@@ -586,8 +586,8 @@ fn backend_capabilities_cases() -> Vec<ConformanceCase> {
             // The TS CLI lists registered backends and pads each column to fit.
             typescript: Some(TypeScriptCase::SharedWithOutput {
                 stdout: Some(OutputMatcher::Regex(
-                r"\r?\n  file +Encrypted File Store +presence-per-use: no\r?\n".into(),
-            )),
+                    r"\r?\n  file +Encrypted File Store +presence-per-use: no\r?\n".into(),
+                )),
                 stderr: None,
             }),
             command: vec!["backend".into(), "capabilities".into()],
