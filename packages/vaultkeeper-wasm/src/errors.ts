@@ -781,9 +781,13 @@ export class MaterializeModeUnsupportedError extends VaultError {
 }
 
 /**
- * Thrown when an operation requires exclusive locking that the active host
- * does not provide. A host must implement
- * `WasmHostPlatform.lockTrustManifest` to publish new trust approvals.
+ * Signals that the active host cannot provide exclusive locking or atomic
+ * publication without replacement.
+ *
+ * Publishing a new trust approval requires `WasmHostPlatform.lockTrustManifest`.
+ * Ordinary wrapping-key storage can fall back to sequential initialization
+ * when `WasmHostPlatform.writeFileIfAbsent` is unavailable. Revocation-state
+ * updates on WASM retain their sequential-ordering guarantee.
  */
 export class LockingNotSupportedError extends VaultError {
   constructor(message: string) {
