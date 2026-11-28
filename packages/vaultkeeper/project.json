@@ -1,0 +1,12 @@
+{
+  "targets": {
+    "test": {
+      "inputs": [
+        "default",
+        "^production",
+        "{workspaceRoot}/.github/workflows/ci.yml",
+        "{workspaceRoot}/.github/workflows/release.yml"
+      ]
+    }
+  }
+}
