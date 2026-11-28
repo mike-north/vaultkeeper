@@ -313,11 +313,15 @@ jobs:
 
       - run: pnpm check:format
 
+      # The docs drift check consumes the models produced on this Node leg.
       - run: pnpm check:api-report
+        if: matrix.node-version == 22
 
       - run: pnpm check:api-docs
+        if: matrix.node-version == 22
 
       - run: pnpm test:api-cache
+        if: matrix.node-version == 22
 
       - name: Download Rust binary
         uses: actions/download-artifact@v4
