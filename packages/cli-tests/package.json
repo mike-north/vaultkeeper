@@ -4,6 +4,11 @@
   "private": true,
   "description": "CLI user acceptance tests for vaultkeeper",
   "type": "module",
+  "nx": {
+    "implicitDependencies": [
+      "@vaultkeeper/cli"
+    ]
+  },
   "scripts": {
     "test": "vitest run",
     "check:typecheck": "tsc --noEmit",

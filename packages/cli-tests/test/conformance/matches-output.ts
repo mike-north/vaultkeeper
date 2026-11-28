@@ -1,7 +1,7 @@
 /**
  * Shared output-matcher logic for the conformance test runners.
  *
- * Both `run-conformance.test.ts` (native Rust CLI conformance) and
+ * Both `run-conformance.test.ts` (TypeScript CLI conformance) and
  * `stub-tool-axes.test.ts` (StubTool axis conformance) assert against the
  * same `OutputMatcher` shape exported by the `vaultkeeper-conformance` Rust
  * crate, so the matching logic — including the `JsonContains` case and the

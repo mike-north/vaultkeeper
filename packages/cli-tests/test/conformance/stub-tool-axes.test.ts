@@ -161,9 +161,8 @@ async function linkStubBinary(binary: string, destDir: string, tool: string): Pr
 
 // ─── Test suite ──────────────────────────────────────────────────
 
-// Skipped when the vk-stub-* binaries this corpus needs aren't built yet
-// (e.g. a TS-only CI job) — mirrors run-conformance.test.ts's
-// RUST_BIN-not-found skip.
+// Local TypeScript-only builds may lack the vk-stub-* binaries these
+// scenarios execute. CI builds and downloads them before running the suite.
 describe.skipIf(!ALL_BINARIES_PRESENT)(
   'StubTool axis conformance (real vk-stub-* subprocess)',
   () => {

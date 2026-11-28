@@ -1,8 +1,8 @@
 //! Conformance test definitions for vaultkeeper.
 //!
-//! Defines data-driven test cases that both the native Rust CLI and the npm
-//! WASM CLI must pass identically. Cases are serializable to JSON so the JS
-//! conformance runner can load them.
+//! Defines data-driven test cases for the native Rust CLI and the TypeScript
+//! CLI. The native runner exercises the full CLI corpus, and the TypeScript
+//! runner uses the cases tagged with a shared contract.
 //!
 //! See [`backend_cases`] for a second, narrower corpus scoped to
 //! backend-level (not CLI-level) behavior, applicable to any `SecretBackend`
@@ -30,12 +30,30 @@ pub enum OutputMatcher {
     Any,
 }
 
+/// Whether the TypeScript CLI shares this native case's contract.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum TypeScriptCase {
+    /// Use the native expectations as written.
+    Shared,
+    /// Share the invocation, exit status, and config assertions, with
+    /// implementation-specific output where the CLIs format it differently.
+    SharedWithOutput {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stdout: Option<OutputMatcher>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stderr: Option<OutputMatcher>,
+    },
+    /// The invocation or behavior is specific to the native CLI.
+    NativeOnly,
+}
+
 /// A single conformance test case.
 ///
 /// # Preprocessing
 ///
 /// The literal `__SELF_BINARY__` in `command` args is a placeholder that each
-/// test runner must replace with the real path to the vaultkeeper binary before
+/// test runner must replace with the path to its vaultkeeper entry point before
 /// execution. This allows the `approve` command (which hashes an executable) to
 /// target a file that is guaranteed to exist.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,6 +61,10 @@ pub enum OutputMatcher {
 pub struct ConformanceCase {
     /// Human-readable test name.
     pub name: String,
+    /// TypeScript applicability and output expectations. Stub scenarios
+    /// omit this field because they exercise the paired tools directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typescript: Option<TypeScriptCase>,
     /// CLI arguments (e.g. `["doctor"]` or `["store", "--name", "mykey"]`).
     ///
     /// May contain the sentinel `__SELF_BINARY__` — see struct-level docs.
@@ -119,10 +141,18 @@ pub struct StubStep {
 
 // ─── Help and usage cases ────────────────────────────────────────
 
+const TS_USAGE: &str = "Usage: vaultkeeper [--config-dir <path>] <command> [options]";
+
 fn help_cases() -> Vec<ConformanceCase> {
     vec![
         ConformanceCase {
             name: "no args prints help and exits 0".into(),
+            // A bare invocation prints help and exits successfully. The TS
+            // usage line belongs on stdout, with stderr empty (issue #202).
+            typescript: Some(TypeScriptCase::SharedWithOutput {
+                stdout: Some(OutputMatcher::Contains(TS_USAGE.into())),
+                stderr: Some(OutputMatcher::Regex("^$".into())),
+            }),
             command: vec![],
             stdin: None,
             needs_config: false,
@@ -135,6 +165,10 @@ fn help_cases() -> Vec<ConformanceCase> {
         },
         ConformanceCase {
             name: "help flag prints help and exits 0".into(),
+            typescript: Some(TypeScriptCase::SharedWithOutput {
+                stdout: Some(OutputMatcher::Contains(TS_USAGE.into())),
+                stderr: None,
+            }),
             command: vec!["--help".into()],
             stdin: None,
             needs_config: false,
@@ -147,6 +181,10 @@ fn help_cases() -> Vec<ConformanceCase> {
         },
         ConformanceCase {
             name: "short help flag prints help and exits 0".into(),
+            typescript: Some(TypeScriptCase::SharedWithOutput {
+                stdout: Some(OutputMatcher::Contains(TS_USAGE.into())),
+                stderr: None,
+            }),
             command: vec!["-h".into()],
             stdin: None,
             needs_config: false,
@@ -159,6 +197,10 @@ fn help_cases() -> Vec<ConformanceCase> {
         },
         ConformanceCase {
             name: "version flag prints version".into(),
+            typescript: Some(TypeScriptCase::SharedWithOutput {
+                stdout: Some(OutputMatcher::Regex(r"^\s*\d+\.\d+\.\d+".into())),
+                stderr: None,
+            }),
             command: vec!["--version".into()],
             stdin: None,
             needs_config: false,
@@ -171,6 +213,17 @@ fn help_cases() -> Vec<ConformanceCase> {
         },
         ConformanceCase {
             name: "help lists all expected commands".into(),
+            // Keep --version discoverable under Global options (issue #202).
+            typescript: Some(TypeScriptCase::SharedWithOutput {
+                stdout: Some(OutputMatcher::Regex(
+                    concat!(
+                        "(?s)run.*exec.*doctor.*approve.*dev-mode.*store.*delete.*config",
+                        ".*rotate-key.*revoke-key.*Global options:.*--version",
+                    )
+                    .into(),
+                )),
+                stderr: None,
+            }),
             command: vec!["--help".into()],
             stdin: None,
             needs_config: false,
@@ -192,6 +245,12 @@ fn help_cases() -> Vec<ConformanceCase> {
 fn error_cases() -> Vec<ConformanceCase> {
     vec![ConformanceCase {
         name: "unknown command exits with error".into(),
+        typescript: Some(TypeScriptCase::SharedWithOutput {
+            stdout: Some(OutputMatcher::Contains(TS_USAGE.into())),
+            stderr: Some(OutputMatcher::Contains(
+                "Unknown command: nonexistent-command".into(),
+            )),
+        }),
         command: vec!["nonexistent-command".into()],
         stdin: None,
         needs_config: false,
@@ -210,6 +269,7 @@ fn argument_validation_cases() -> Vec<ConformanceCase> {
     vec![
         ConformanceCase {
             name: "store requires --name".into(),
+            typescript: Some(TypeScriptCase::Shared),
             command: vec!["store".into()],
             stdin: Some("some-secret".into()),
             needs_config: false,
@@ -222,6 +282,7 @@ fn argument_validation_cases() -> Vec<ConformanceCase> {
         },
         ConformanceCase {
             name: "delete requires --name".into(),
+            typescript: Some(TypeScriptCase::Shared),
             command: vec!["delete".into()],
             stdin: None,
             needs_config: false,
@@ -234,6 +295,8 @@ fn argument_validation_cases() -> Vec<ConformanceCase> {
         },
         ConformanceCase {
             name: "exec requires --token".into(),
+            // The TS exec flow mints a token from --secret/--env/--caller.
+            typescript: Some(TypeScriptCase::NativeOnly),
             command: vec!["exec".into()],
             stdin: None,
             needs_config: false,
@@ -246,6 +309,8 @@ fn argument_validation_cases() -> Vec<ConformanceCase> {
         },
         ConformanceCase {
             name: "approve requires --path".into(),
+            // The TS approve and dev-mode commands use --script.
+            typescript: Some(TypeScriptCase::NativeOnly),
             command: vec!["approve".into()],
             stdin: None,
             needs_config: false,
@@ -258,6 +323,7 @@ fn argument_validation_cases() -> Vec<ConformanceCase> {
         },
         ConformanceCase {
             name: "dev-mode requires --path".into(),
+            typescript: Some(TypeScriptCase::NativeOnly),
             command: vec!["dev-mode".into()],
             stdin: None,
             needs_config: false,
@@ -270,6 +336,7 @@ fn argument_validation_cases() -> Vec<ConformanceCase> {
         },
         ConformanceCase {
             name: "config with no subcommand exits 2".into(),
+            typescript: Some(TypeScriptCase::Shared),
             command: vec!["config".into()],
             stdin: None,
             needs_config: false,
@@ -289,6 +356,7 @@ fn store_delete_cases() -> Vec<ConformanceCase> {
     vec![
         ConformanceCase {
             name: "store succeeds with valid secret".into(),
+            typescript: Some(TypeScriptCase::Shared),
             command: vec!["store".into(), "--name".into(), "conformance-key".into()],
             stdin: Some("conformance-secret".into()),
             needs_config: true,
@@ -301,6 +369,8 @@ fn store_delete_cases() -> Vec<ConformanceCase> {
         },
         ConformanceCase {
             name: "store exits 1 when stdin is empty".into(),
+            // The TS CLI treats empty stdin as a usage error (exit 2).
+            typescript: Some(TypeScriptCase::NativeOnly),
             command: vec!["store".into(), "--name".into(), "empty-key".into()],
             stdin: Some(String::new()),
             needs_config: true,
@@ -313,6 +383,8 @@ fn store_delete_cases() -> Vec<ConformanceCase> {
         },
         ConformanceCase {
             name: "delete succeeds".into(),
+            // The TS CLI reports an error when the requested secret is absent.
+            typescript: Some(TypeScriptCase::NativeOnly),
             command: vec!["delete".into(), "--name".into(), "some-key".into()],
             stdin: None,
             needs_config: true,
@@ -336,6 +408,7 @@ fn config_cases() -> Vec<ConformanceCase> {
             // the 'file' backend on every platform, never a platform-native
             // keychain/dpapi store.
             name: "config init writes the 'file' backend as the zero-config default (#98)".into(),
+            typescript: Some(TypeScriptCase::Shared),
             command: vec!["config".into(), "init".into()],
             stdin: None,
             needs_config: false,
@@ -350,6 +423,7 @@ fn config_cases() -> Vec<ConformanceCase> {
         },
         ConformanceCase {
             name: "config show outputs valid JSON with version".into(),
+            typescript: Some(TypeScriptCase::Shared),
             command: vec!["config".into(), "show".into()],
             stdin: None,
             needs_config: true,
@@ -362,6 +436,8 @@ fn config_cases() -> Vec<ConformanceCase> {
         },
         ConformanceCase {
             name: "config show exits 1 when no config exists".into(),
+            // The TS CLI shows its effective default config when no file exists.
+            typescript: Some(TypeScriptCase::NativeOnly),
             command: vec!["config".into(), "show".into()],
             stdin: None,
             needs_config: false,
@@ -376,6 +452,10 @@ fn config_cases() -> Vec<ConformanceCase> {
         },
         ConformanceCase {
             name: "config init exits 1 when config already exists".into(),
+            typescript: Some(TypeScriptCase::SharedWithOutput {
+                stdout: None,
+                stderr: Some(OutputMatcher::Contains("Config already exists at".into())),
+            }),
             command: vec!["config".into(), "init".into()],
             stdin: None,
             needs_config: true,
@@ -394,6 +474,10 @@ fn config_cases() -> Vec<ConformanceCase> {
 fn doctor_cases() -> Vec<ConformanceCase> {
     vec![ConformanceCase {
         name: "doctor produces output".into(),
+        typescript: Some(TypeScriptCase::SharedWithOutput {
+            stdout: Some(OutputMatcher::Contains("config".into())),
+            stderr: None,
+        }),
         command: vec!["doctor".into()],
         stdin: None,
         needs_config: false,
@@ -412,6 +496,7 @@ fn doctor_cases() -> Vec<ConformanceCase> {
 fn rotate_key_cases() -> Vec<ConformanceCase> {
     vec![ConformanceCase {
         name: "rotate-key succeeds with valid config".into(),
+        typescript: Some(TypeScriptCase::Shared),
         command: vec!["rotate-key".into()],
         stdin: None,
         needs_config: true,
@@ -429,6 +514,8 @@ fn rotate_key_cases() -> Vec<ConformanceCase> {
 fn approve_cases() -> Vec<ConformanceCase> {
     vec![ConformanceCase {
         name: "approve succeeds for existing file".into(),
+        // The TS approve and dev-mode commands use --script.
+        typescript: Some(TypeScriptCase::NativeOnly),
         command: vec![
             "approve".into(),
             "--path".into(),
@@ -452,6 +539,7 @@ fn dev_mode_cases() -> Vec<ConformanceCase> {
     vec![
         ConformanceCase {
             name: "dev-mode enable succeeds".into(),
+            typescript: Some(TypeScriptCase::NativeOnly),
             command: vec![
                 "dev-mode".into(),
                 "--path".into(),
@@ -469,6 +557,7 @@ fn dev_mode_cases() -> Vec<ConformanceCase> {
         },
         ConformanceCase {
             name: "dev-mode disable succeeds".into(),
+            typescript: Some(TypeScriptCase::NativeOnly),
             command: vec![
                 "dev-mode".into(),
                 "--path".into(),
@@ -494,6 +583,13 @@ fn backend_capabilities_cases() -> Vec<ConformanceCase> {
             name:
                 "backend capabilities exits 0 and reports the file backend as not presence-capable"
                     .into(),
+            // The TS CLI lists registered backends and pads each column to fit.
+            typescript: Some(TypeScriptCase::SharedWithOutput {
+                stdout: Some(OutputMatcher::Regex(
+                r"\r?\n  file +Encrypted File Store +presence-per-use: no\r?\n".into(),
+            )),
+                stderr: None,
+            }),
             command: vec!["backend".into(), "capabilities".into()],
             stdin: None,
             // `backend capabilities` is a preflight discovery step (issue
@@ -522,6 +618,7 @@ fn backend_capabilities_cases() -> Vec<ConformanceCase> {
         ConformanceCase {
             name: "backend capabilities --json emits a row with type, displayName, presencePerUse"
                 .into(),
+            typescript: Some(TypeScriptCase::Shared),
             command: vec!["backend".into(), "capabilities".into(), "--json".into()],
             stdin: None,
             // Same discovery-step rationale as the text-mode case above.
@@ -539,6 +636,7 @@ fn backend_capabilities_cases() -> Vec<ConformanceCase> {
         },
         ConformanceCase {
             name: "backend with no subcommand exits 2".into(),
+            typescript: Some(TypeScriptCase::Shared),
             command: vec!["backend".into()],
             stdin: None,
             needs_config: false,
@@ -566,6 +664,8 @@ fn run_cases() -> Vec<ConformanceCase> {
     vec![
         ConformanceCase {
             name: "run requires --profile or --profile-file".into(),
+            // Profile selection, overlays, and dry-runs are native-only.
+            typescript: Some(TypeScriptCase::NativeOnly),
             command: vec!["run".into(), "--".into(), "true".into()],
             stdin: None,
             needs_config: false,
@@ -578,6 +678,7 @@ fn run_cases() -> Vec<ConformanceCase> {
         },
         ConformanceCase {
             name: "run rejects --profile and --profile-file together".into(),
+            typescript: Some(TypeScriptCase::NativeOnly),
             command: vec![
                 "run".into(),
                 "--profile".into(),
@@ -598,6 +699,7 @@ fn run_cases() -> Vec<ConformanceCase> {
         },
         ConformanceCase {
             name: "run rejects a --set value with no '='".into(),
+            typescript: Some(TypeScriptCase::NativeOnly),
             command: vec![
                 "run".into(),
                 "--profile".into(),
@@ -623,6 +725,7 @@ fn run_cases() -> Vec<ConformanceCase> {
             // first) — see the two cases below for genuine coverage of the
             // no-command branch against a profile that actually loads.
             name: "run exits 1 with 'No profile found' for a nonexistent profile".into(),
+            typescript: Some(TypeScriptCase::NativeOnly),
             command: vec![
                 "run".into(),
                 "--profile".into(),
@@ -644,6 +747,7 @@ fn run_cases() -> Vec<ConformanceCase> {
             // profile-lookup error above.
             name: "run exits 1 with 'No command specified' for a valid profile and no command"
                 .into(),
+            typescript: Some(TypeScriptCase::NativeOnly),
             command: vec!["run".into(), "--profile".into(), "empty-profile".into()],
             stdin: None,
             needs_config: true,
@@ -661,6 +765,7 @@ fn run_cases() -> Vec<ConformanceCase> {
             // `--dry-run` against that same real profile is plan-only and
             // needs no trailing command at all.
             name: "run --dry-run against a valid profile prints the plan and exits 0".into(),
+            typescript: Some(TypeScriptCase::NativeOnly),
             command: vec![
                 "run".into(),
                 "--profile".into(),
@@ -685,6 +790,7 @@ fn run_cases() -> Vec<ConformanceCase> {
             // --require-presence-at-issuance set must refuse outright, never
             // proceed silently or with a mere warning.
             name: "run refuses a real launch when --require-presence-at-issuance is set".into(),
+            typescript: Some(TypeScriptCase::NativeOnly),
             command: vec![
                 "run".into(),
                 "--profile".into(),
@@ -707,6 +813,7 @@ fn run_cases() -> Vec<ConformanceCase> {
         },
         ConformanceCase {
             name: "run --help documents the exact --require-presence-at-issuance flag name".into(),
+            typescript: Some(TypeScriptCase::NativeOnly),
             command: vec!["run".into(), "--help".into()],
             stdin: None,
             needs_config: false,
@@ -729,6 +836,7 @@ fn run_cases() -> Vec<ConformanceCase> {
         // established for the predecessor verb.
         ConformanceCase {
             name: "run --token conflicts with --profile, naming both flags".into(),
+            typescript: Some(TypeScriptCase::NativeOnly),
             command: vec![
                 "run".into(),
                 "--profile".into(),
@@ -749,6 +857,7 @@ fn run_cases() -> Vec<ConformanceCase> {
         },
         ConformanceCase {
             name: "run --token conflicts with --profile-file, naming both flags".into(),
+            typescript: Some(TypeScriptCase::NativeOnly),
             command: vec![
                 "run".into(),
                 "--profile-file".into(),
@@ -769,6 +878,8 @@ fn run_cases() -> Vec<ConformanceCase> {
         },
         ConformanceCase {
             name: "run --token rejects an invalid --as var name with a typed error".into(),
+            // The TS CLI treats an invalid --as name as a usage error (exit 2).
+            typescript: Some(TypeScriptCase::NativeOnly),
             command: vec![
                 "run".into(),
                 "--token".into(),
@@ -789,6 +900,7 @@ fn run_cases() -> Vec<ConformanceCase> {
         },
         ConformanceCase {
             name: "run --token --dry-run never redeems or decrypts the token".into(),
+            typescript: Some(TypeScriptCase::NativeOnly),
             command: vec![
                 "run".into(),
                 "--token".into(),
@@ -807,6 +919,7 @@ fn run_cases() -> Vec<ConformanceCase> {
         ConformanceCase {
             name: "run --token conflicts with --require-presence-at-issuance, naming both flags"
                 .into(),
+            typescript: Some(TypeScriptCase::NativeOnly),
             command: vec![
                 "run".into(),
                 "--token".into(),
@@ -833,6 +946,7 @@ fn run_cases() -> Vec<ConformanceCase> {
             name: "run --token --dry-run refuses a --set/--as collision instead of rendering \
                    cleanly"
                 .into(),
+            typescript: Some(TypeScriptCase::NativeOnly),
             command: vec![
                 "run".into(),
                 "--token".into(),
@@ -852,6 +966,8 @@ fn run_cases() -> Vec<ConformanceCase> {
         },
         ConformanceCase {
             name: "exec emits a deprecation notice on stderr even when the token is invalid".into(),
+            // The TS exec command still has its independent minting flow.
+            typescript: Some(TypeScriptCase::NativeOnly),
             command: vec![
                 "exec".into(),
                 "--token".into(),
@@ -876,6 +992,7 @@ fn run_cases() -> Vec<ConformanceCase> {
 fn revoke_key_cases() -> Vec<ConformanceCase> {
     vec![ConformanceCase {
         name: "revoke-key succeeds with valid config".into(),
+        typescript: Some(TypeScriptCase::Shared),
         command: vec!["revoke-key".into()],
         stdin: None,
         needs_config: true,
@@ -888,7 +1005,7 @@ fn revoke_key_cases() -> Vec<ConformanceCase> {
     }]
 }
 
-/// Return all built-in conformance test cases.
+/// Return all built-in CLI conformance cases, including native-only cases.
 pub fn all_cases() -> Vec<ConformanceCase> {
     let mut cases = Vec::new();
     cases.extend(help_cases());
@@ -931,6 +1048,7 @@ pub fn stub_scenario_cases() -> Vec<ConformanceCase> {
     fn stub_case(name: &str, tool: &str, steps: Vec<StubStep>) -> ConformanceCase {
         ConformanceCase {
             name: name.into(),
+            typescript: None,
             command: Vec::new(),
             stdin: None,
             needs_config: false,

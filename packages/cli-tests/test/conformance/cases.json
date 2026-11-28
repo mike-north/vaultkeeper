@@ -1,6 +1,17 @@
 [
   {
     "name": "no args prints help and exits 0",
+    "typescript": {
+      "type": "SharedWithOutput",
+      "stdout": {
+        "type": "Contains",
+        "value": "Usage: vaultkeeper [--config-dir <path>] <command> [options]"
+      },
+      "stderr": {
+        "type": "Regex",
+        "value": "^$"
+      }
+    },
     "command": [],
     "stdin": null,
     "needsConfig": false,
@@ -18,6 +29,13 @@
   },
   {
     "name": "help flag prints help and exits 0",
+    "typescript": {
+      "type": "SharedWithOutput",
+      "stdout": {
+        "type": "Contains",
+        "value": "Usage: vaultkeeper [--config-dir <path>] <command> [options]"
+      }
+    },
     "command": [
       "--help"
     ],
@@ -37,6 +55,13 @@
   },
   {
     "name": "short help flag prints help and exits 0",
+    "typescript": {
+      "type": "SharedWithOutput",
+      "stdout": {
+        "type": "Contains",
+        "value": "Usage: vaultkeeper [--config-dir <path>] <command> [options]"
+      }
+    },
     "command": [
       "-h"
     ],
@@ -56,6 +81,13 @@
   },
   {
     "name": "version flag prints version",
+    "typescript": {
+      "type": "SharedWithOutput",
+      "stdout": {
+        "type": "Regex",
+        "value": "^\\s*\\d+\\.\\d+\\.\\d+"
+      }
+    },
     "command": [
       "--version"
     ],
@@ -75,6 +107,13 @@
   },
   {
     "name": "help lists all expected commands",
+    "typescript": {
+      "type": "SharedWithOutput",
+      "stdout": {
+        "type": "Regex",
+        "value": "(?s)run.*exec.*doctor.*approve.*dev-mode.*store.*delete.*config.*rotate-key.*revoke-key.*Global options:.*--version"
+      }
+    },
     "command": [
       "--help"
     ],
@@ -94,6 +133,17 @@
   },
   {
     "name": "unknown command exits with error",
+    "typescript": {
+      "type": "SharedWithOutput",
+      "stdout": {
+        "type": "Contains",
+        "value": "Usage: vaultkeeper [--config-dir <path>] <command> [options]"
+      },
+      "stderr": {
+        "type": "Contains",
+        "value": "Unknown command: nonexistent-command"
+      }
+    },
     "command": [
       "nonexistent-command"
     ],
@@ -113,6 +163,9 @@
   },
   {
     "name": "store requires --name",
+    "typescript": {
+      "type": "Shared"
+    },
     "command": [
       "store"
     ],
@@ -132,6 +185,9 @@
   },
   {
     "name": "delete requires --name",
+    "typescript": {
+      "type": "Shared"
+    },
     "command": [
       "delete"
     ],
@@ -151,6 +207,9 @@
   },
   {
     "name": "exec requires --token",
+    "typescript": {
+      "type": "NativeOnly"
+    },
     "command": [
       "exec"
     ],
@@ -170,6 +229,9 @@
   },
   {
     "name": "approve requires --path",
+    "typescript": {
+      "type": "NativeOnly"
+    },
     "command": [
       "approve"
     ],
@@ -189,6 +251,9 @@
   },
   {
     "name": "dev-mode requires --path",
+    "typescript": {
+      "type": "NativeOnly"
+    },
     "command": [
       "dev-mode"
     ],
@@ -208,6 +273,9 @@
   },
   {
     "name": "config with no subcommand exits 2",
+    "typescript": {
+      "type": "Shared"
+    },
     "command": [
       "config"
     ],
@@ -226,6 +294,9 @@
   },
   {
     "name": "store succeeds with valid secret",
+    "typescript": {
+      "type": "Shared"
+    },
     "command": [
       "store",
       "--name",
@@ -247,6 +318,9 @@
   },
   {
     "name": "store exits 1 when stdin is empty",
+    "typescript": {
+      "type": "NativeOnly"
+    },
     "command": [
       "store",
       "--name",
@@ -268,6 +342,9 @@
   },
   {
     "name": "delete succeeds",
+    "typescript": {
+      "type": "NativeOnly"
+    },
     "command": [
       "delete",
       "--name",
@@ -289,6 +366,9 @@
   },
   {
     "name": "config init writes the 'file' backend as the zero-config default (#98)",
+    "typescript": {
+      "type": "Shared"
+    },
     "command": [
       "config",
       "init"
@@ -318,6 +398,9 @@
   },
   {
     "name": "config show outputs valid JSON with version",
+    "typescript": {
+      "type": "Shared"
+    },
     "command": [
       "config",
       "show"
@@ -338,6 +421,9 @@
   },
   {
     "name": "config show exits 1 when no config exists",
+    "typescript": {
+      "type": "NativeOnly"
+    },
     "command": [
       "config",
       "show"
@@ -358,6 +444,13 @@
   },
   {
     "name": "config init exits 1 when config already exists",
+    "typescript": {
+      "type": "SharedWithOutput",
+      "stderr": {
+        "type": "Contains",
+        "value": "Config already exists at"
+      }
+    },
     "command": [
       "config",
       "init"
@@ -378,6 +471,13 @@
   },
   {
     "name": "doctor produces output",
+    "typescript": {
+      "type": "SharedWithOutput",
+      "stdout": {
+        "type": "Contains",
+        "value": "config"
+      }
+    },
     "command": [
       "doctor"
     ],
@@ -396,6 +496,9 @@
   },
   {
     "name": "rotate-key succeeds with valid config",
+    "typescript": {
+      "type": "Shared"
+    },
     "command": [
       "rotate-key"
     ],
@@ -415,6 +518,9 @@
   },
   {
     "name": "revoke-key succeeds with valid config",
+    "typescript": {
+      "type": "Shared"
+    },
     "command": [
       "revoke-key"
     ],
@@ -434,6 +540,9 @@
   },
   {
     "name": "approve succeeds for existing file",
+    "typescript": {
+      "type": "NativeOnly"
+    },
     "command": [
       "approve",
       "--path",
@@ -455,6 +564,9 @@
   },
   {
     "name": "dev-mode enable succeeds",
+    "typescript": {
+      "type": "NativeOnly"
+    },
     "command": [
       "dev-mode",
       "--path",
@@ -477,6 +589,9 @@
   },
   {
     "name": "dev-mode disable succeeds",
+    "typescript": {
+      "type": "NativeOnly"
+    },
     "command": [
       "dev-mode",
       "--path",
@@ -498,6 +613,13 @@
   },
   {
     "name": "backend capabilities exits 0 and reports the file backend as not presence-capable",
+    "typescript": {
+      "type": "SharedWithOutput",
+      "stdout": {
+        "type": "Regex",
+        "value": "\\r?\\n  file +Encrypted File Store +presence-per-use: no\\r?\\n"
+      }
+    },
     "command": [
       "backend",
       "capabilities"
@@ -518,6 +640,9 @@
   },
   {
     "name": "backend capabilities --json emits a row with type, displayName, presencePerUse",
+    "typescript": {
+      "type": "Shared"
+    },
     "command": [
       "backend",
       "capabilities",
@@ -545,6 +670,9 @@
   },
   {
     "name": "backend with no subcommand exits 2",
+    "typescript": {
+      "type": "Shared"
+    },
     "command": [
       "backend"
     ],
@@ -563,6 +691,9 @@
   },
   {
     "name": "run requires --profile or --profile-file",
+    "typescript": {
+      "type": "NativeOnly"
+    },
     "command": [
       "run",
       "--",
@@ -584,6 +715,9 @@
   },
   {
     "name": "run rejects --profile and --profile-file together",
+    "typescript": {
+      "type": "NativeOnly"
+    },
     "command": [
       "run",
       "--profile",
@@ -608,6 +742,9 @@
   },
   {
     "name": "run rejects a --set value with no '='",
+    "typescript": {
+      "type": "NativeOnly"
+    },
     "command": [
       "run",
       "--profile",
@@ -633,6 +770,9 @@
   },
   {
     "name": "run exits 1 with 'No profile found' for a nonexistent profile",
+    "typescript": {
+      "type": "NativeOnly"
+    },
     "command": [
       "run",
       "--profile",
@@ -654,6 +794,9 @@
   },
   {
     "name": "run exits 1 with 'No command specified' for a valid profile and no command",
+    "typescript": {
+      "type": "NativeOnly"
+    },
     "command": [
       "run",
       "--profile",
@@ -680,6 +823,9 @@
   },
   {
     "name": "run --dry-run against a valid profile prints the plan and exits 0",
+    "typescript": {
+      "type": "NativeOnly"
+    },
     "command": [
       "run",
       "--profile",
@@ -707,6 +853,9 @@
   },
   {
     "name": "run refuses a real launch when --require-presence-at-issuance is set",
+    "typescript": {
+      "type": "NativeOnly"
+    },
     "command": [
       "run",
       "--profile",
@@ -736,6 +885,9 @@
   },
   {
     "name": "run --help documents the exact --require-presence-at-issuance flag name",
+    "typescript": {
+      "type": "NativeOnly"
+    },
     "command": [
       "run",
       "--help"
@@ -756,6 +908,9 @@
   },
   {
     "name": "run --token conflicts with --profile, naming both flags",
+    "typescript": {
+      "type": "NativeOnly"
+    },
     "command": [
       "run",
       "--profile",
@@ -781,6 +936,9 @@
   },
   {
     "name": "run --token conflicts with --profile-file, naming both flags",
+    "typescript": {
+      "type": "NativeOnly"
+    },
     "command": [
       "run",
       "--profile-file",
@@ -806,6 +964,9 @@
   },
   {
     "name": "run --token rejects an invalid --as var name with a typed error",
+    "typescript": {
+      "type": "NativeOnly"
+    },
     "command": [
       "run",
       "--token",
@@ -831,6 +992,9 @@
   },
   {
     "name": "run --token --dry-run never redeems or decrypts the token",
+    "typescript": {
+      "type": "NativeOnly"
+    },
     "command": [
       "run",
       "--token",
@@ -853,6 +1017,9 @@
   },
   {
     "name": "run --token conflicts with --require-presence-at-issuance, naming both flags",
+    "typescript": {
+      "type": "NativeOnly"
+    },
     "command": [
       "run",
       "--token",
@@ -877,6 +1044,9 @@
   },
   {
     "name": "run --token --dry-run refuses a --set/--as collision instead of rendering cleanly",
+    "typescript": {
+      "type": "NativeOnly"
+    },
     "command": [
       "run",
       "--token",
@@ -902,6 +1072,9 @@
   },
   {
     "name": "exec emits a deprecation notice on stderr even when the token is invalid",
+    "typescript": {
+      "type": "NativeOnly"
+    },
     "command": [
       "exec",
       "--token",
