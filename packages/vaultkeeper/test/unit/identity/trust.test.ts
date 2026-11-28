@@ -1,10 +1,16 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { verifyTrust, verifyTrustPending, commitTrust } from '../../../src/identity/trust.js'
 import { loadManifest, addTrustedHash, saveManifest } from '../../../src/identity/manifest.js'
 import { IdentityMismatchError } from '../../../src/errors.js'
+
+const loadSigstore = vi.hoisted(() => vi.fn())
+vi.mock('sigstore', () => {
+  loadSigstore()
+  return { verify: vi.fn() }
+})
 
 async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vaultkeeper-trust-'))
@@ -49,16 +55,16 @@ describe('verifyTrust — dev mode bypass', () => {
 })
 
 describe('verifyTrust — Tier 3 (first encounter / TOFU)', () => {
-  it('records the hash on first encounter and returns tier 3', async () => {
+  it('records the hash on first encounter and returns tier 3 without loading Sigstore', async () => {
     await withTempDir(async (dir) => {
       const execPath = await createTempBinary(dir, 'my-tool', 'binary-content-v1')
       const configDir = path.join(dir, 'config')
       const result = await verifyTrust(execPath, {
         configDir,
         namespace: 'my-tool',
-        skipSigstore: true,
       })
 
+      expect(loadSigstore).not.toHaveBeenCalled()
       expect(result.identity.trustTier).toBe(3)
       expect(result.identity.verified).toBe(false)
       expect(result.tofuConflict).toBe(false)
@@ -421,24 +427,6 @@ describe('verifyTrustPending / commitTrust — verify/commit split (#148)', () =
       // external callers should keep seeing the pre-split, persisted-tense
       // wording — not the verify phase's "staged" language.
       expect(result.reason).toBe('First encounter — hash recorded via TOFU')
-    })
-  })
-})
-
-describe('verifyTrust — Sigstore skipping', () => {
-  it('skips Sigstore when skipSigstore is true', async () => {
-    await withTempDir(async (dir) => {
-      const execPath = await createTempBinary(dir, 'sig-skip-tool', 'content')
-      const configDir = path.join(dir, 'config')
-
-      // Should not throw even if sigstore is unavailable
-      const result = await verifyTrust(execPath, {
-        configDir,
-        namespace: 'sig-skip',
-        skipSigstore: true,
-      })
-      // Result should be tier 3 (TOFU first use) since we skipped Sigstore
-      expect(result.identity.trustTier).toBe(3)
     })
   })
 })

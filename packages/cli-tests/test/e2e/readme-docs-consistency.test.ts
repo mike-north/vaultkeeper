@@ -16,9 +16,8 @@
  *    `packages/vaultkeeper/src/identity/trust.ts`, the real mechanism is
  *    TOFU-manifest hash checking: a caller's hash is "approved" (found in the
  *    trust manifest), "not yet approved" (first encounter), or "mismatch"
- *    (changed since approval). The Sigstore integration point is a stub that
- *    always falls through, and "tier 2" is not a registry check — it is the
- *    same trust-manifest lookup as tier 3.
+ *    (changed since approval). Tier 1 is reserved for Sigstore, and tier 2
+ *    indicates an approved hash in the local trust manifest.
  *
  * @see https://github.com/mike-north/vaultkeeper/issues/102
  * @see https://github.com/mike-north/vaultkeeper/issues/62
@@ -177,11 +176,9 @@ describe('README trust-tier description matches the real TOFU-manifest mechanism
     expect(trustSection).toMatch(/Not yet approved/i)
     expect(trustSection).toMatch(/Approved/)
     expect(trustSection).toMatch(/Mismatch/i)
-    // The honest caveat: Sigstore is a non-functional stub, and "tier 2" is
-    // not a registry check — both must stay documented so this doesn't drift
-    // back to an overclaim.
-    expect(trustSection).toMatch(/stub/i)
-    expect(trustSection).toMatch(/no executable is verified via Sigstore or any package registry/i)
+    expect(trustSection).toMatch(/Tier `1` is reserved for future Sigstore verification/i)
+    expect(trustSection).toMatch(/Executable verification uses only the local trust manifest/i)
+    expect(trustSection).toMatch(/tier `2` for an approved hash/i)
   })
 
   it('does not claim every setup() call hashes the executable — dev-mode setup() calls skip hashing entirely', () => {

@@ -272,12 +272,11 @@ export class VaultKeeper {
    * `'conflicting-choice'` | `'legacy-dev-sentinel'`) to distinguish the cases.
    *
    * **Executable-trust verification.** When `executablePath` is supplied, the
-   * executable is hashed and run through trust verification (Sigstore →
-   * trust-manifest match → TOFU first-encounter), and the verified hash is bound
-   * into the token's `exe` claim. A hash that conflicts with a previously
-   * approved value throws {@link IdentityMismatchError}. The first-encounter
-   * TOFU record is persisted only after the token has been minted, so a failed
-   * `setup()` never leaves a premature trust record behind.
+   * executable is hashed and checked against the local TOFU manifest. The
+   * verified hash is bound into the token's `exe` claim. A hash that conflicts
+   * with a previously approved value throws {@link IdentityMismatchError}. The
+   * first-encounter TOFU record is persisted only after the token has been
+   * minted, so a failed `setup()` never leaves a premature trust record behind.
    *
    * **Backend divergence.** Unlike the TypeScript `vaultkeeper` library's
    * `setup(secretName, options?)`, this method does not read from the backend —

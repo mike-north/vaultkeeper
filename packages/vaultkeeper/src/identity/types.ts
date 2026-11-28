@@ -84,8 +84,7 @@ export interface TrustOptions {
    */
   namespace?: string | undefined
   /**
-   * When `true`, skip Sigstore verification even if the package is installed.
-   * Useful in offline environments.
+   * Accepted for compatibility. Tier 1 is reserved and this option has no effect.
    */
   skipSigstore?: boolean | undefined
 }

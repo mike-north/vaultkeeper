@@ -32,7 +32,7 @@ pub struct TrustOptions {
     pub config_dir: Option<String>,
     /// Namespace for TOFU and manifest lookups.
     pub namespace: Option<String>,
-    /// When `true`, skip Sigstore verification.
+    /// Accepted for compatibility. Tier 1 is reserved and this option has no effect.
     pub skip_sigstore: Option<bool>,
 }
 

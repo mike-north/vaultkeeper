@@ -6,12 +6,12 @@ use zeroize::Zeroize;
 
 /// Trust tier for executable identity verification.
 ///
-/// - Tier 1: Sigstore-verified
+/// - Tier 1: Reserved for Sigstore verification
 /// - Tier 2: TOFU hash-verified
 /// - Tier 3: Unverified / dev mode
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TrustTier {
-    /// Sigstore-verified identity.
+    /// Reserved for Sigstore verification.
     #[serde(rename = "1")]
     Sigstore = 1,
     /// TOFU hash-verified identity.

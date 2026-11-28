@@ -1,7 +1,7 @@
 /**
  * Trust classification for executables.
  *
- * Tier 1 — Sigstore: cryptographic provenance verified via Sigstore (lazy import).
+ * Tier 1 — Reserved for Sigstore verification.
  * Tier 2 — Registry: hash found in the approved trust manifest.
  * Tier 3 — Unverified: default fallback when no stronger evidence is available.
  *
@@ -18,40 +18,13 @@ import { loadManifest, saveManifest, addTrustedHash, isTrusted } from './manifes
 import { IdentityMismatchError } from '../errors.js'
 import type { TrustVerificationResult, TrustOptions, PendingTrust } from './types.js'
 
-/** Attempt Sigstore bundle verification (Tier 1). Returns `true` on success. */
-async function trySigstore(execPath: string): Promise<boolean> {
-  try {
-    // Dynamic import so the library works without sigstore installed.
-    // @ts-expect-error — sigstore is an optional peer dependency not listed in
-    // package.json; the import will fail at runtime if not installed, which is
-    // the intended behaviour. We catch that case below.
-    const sigstore: unknown = await import('sigstore')
-    // sigstore.verify expects a bundle; for executable verification we check
-    // whether the library is present and functional. If the import succeeds but
-    // the verify function is not available we fall through gracefully.
-    if (typeof sigstore !== 'object' || sigstore === null) {
-      return false
-    }
-    if (!('verify' in sigstore) || typeof sigstore.verify !== 'function') {
-      return false
-    }
-    // Executable bundles are not universally available; treat any error as a
-    // Tier-1 failure rather than a hard error.
-    void execPath // execPath would be used in a full Sigstore bundle lookup
-    return false // Full Sigstore bundle verification not yet available for arbitrary binaries
-  } catch {
-    return false
-  }
-}
-
 /**
  * Verify the trust tier of the executable at `execPath` without writing
  * anything to the trust manifest.
  *
  * This is the verify phase of the verify/commit split: it computes the
  * executable's hash and classifies it against the existing manifest state,
- * but a first-encounter (Tier 3) or Sigstore (Tier 1) result — which would
- * otherwise record a new hash — is only staged on
+ * staging any first-encounter (Tier 3) hash on
  * {@link PendingTrust.pendingWrite}. Nothing is persisted until the caller
  * invokes {@link commitTrust} with the returned value, which callers should do
  * only once the operation the trust decision was gating (e.g. reading the
@@ -95,21 +68,6 @@ export async function verifyTrustPending(
 
   // Hashes already approved for this namespace (empty on a first encounter).
   const approvedHashes = manifest.get(namespace)?.hashes ?? []
-
-  // --- Tier 1: Sigstore ---
-  if (options?.skipSigstore !== true) {
-    const sigstoreVerified = await trySigstore(execPath)
-    if (sigstoreVerified) {
-      return {
-        identity: { hash: currentHash, trustTier: 1, verified: true },
-        tofuConflict: false,
-        approvedHashes,
-        reason: 'Sigstore bundle verified',
-        pendingWrite: { namespace, hash: currentHash },
-        configDir,
-      }
-    }
-  }
 
   // --- Tier 2: Registry (manifest) ---
   if (isTrusted(manifest, namespace, currentHash)) {
@@ -206,7 +164,7 @@ export async function commitTrust(pending: PendingTrust): Promise<void> {
 
 /**
  * Verify the trust tier of the executable at `execPath`, recording any
- * first-encounter (TOFU) or Sigstore hash immediately.
+ * first-encounter (TOFU) hash immediately.
  *
  * This is an eager convenience wrapper around {@link verifyTrustPending} +
  * {@link commitTrust} for callers that don't need to defer the manifest write
@@ -231,8 +189,6 @@ export async function verifyTrust(
   // for existing external callers rather than surfacing "staged" language for
   // something that, by this point, has actually been recorded.
   const reason =
-    pendingWrite !== undefined && identity.trustTier === 3
-      ? 'First encounter — hash recorded via TOFU'
-      : pending.reason
+    pendingWrite !== undefined ? 'First encounter — hash recorded via TOFU' : pending.reason
   return { identity, tofuConflict, approvedHashes, reason }
 }
