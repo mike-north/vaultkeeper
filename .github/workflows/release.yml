@@ -11,100 +11,21 @@ on:
     branches: [main]
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  rust:
-    name: Rust Build & Test
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Format
-        run: cargo fmt --check
-
-      - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Test
-        run: cargo test
-
-      - name: Build release binary
-        run: cargo build --release
-
-      - name: Upload Rust binary
-        uses: actions/upload-artifact@v4
-        with:
-          name: vaultkeeper-binary
-          path: target/release/vaultkeeper
-          retention-days: 1
-
-  ci:
-    name: Build & Check (Node ${{ matrix.node-version }})
-    needs: rust
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        node-version: [20, 22]
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: pnpm/action-setup@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ matrix.node-version }}
-          cache: pnpm
-
-      - run: pnpm install --frozen-lockfile
-
-      - run: pnpm build
-
-      - run: pnpm check:typecheck
-
-      - run: pnpm check:lint-ts
-
-      - run: pnpm check:format
-
-      - run: pnpm check:api-report
-
-      - run: pnpm check:api-docs
-
-      - name: Download Rust binary
-        uses: actions/download-artifact@v4
-        with:
-          name: vaultkeeper-binary
-          path: target/release
-
-      - name: Make binary executable
-        run: chmod +x target/release/vaultkeeper
-
-      # Standalone, non-workspace install of the pinned TypeScript compiler
-      # versions used by the consumer-typecheck TS-version matrix (#125).
-      # Kept out of pnpm-workspace.yaml — see that directory's package.json
-      # for why — so it needs its own install step here. Mirrors ci.yml's
-      # step exactly: release validation must run the same matrix as CI,
-      # not silently skip it (#136).
-      - name: Install TS-version matrix compilers
-        run: pnpm --dir packages/vaultkeeper/test/e2e/ts-version-fixtures install --frozen-lockfile --ignore-workspace
-
-      - name: Test (including conformance and TS-version matrix)
-        run: pnpm test
+  validate:
+    name: Validate
+    # Use the validation workflow from the same commit that will be released.
+    uses: ./.github/workflows/ci.yml
 
   release:
     name: Release
-    needs: ci
+    needs: validate
     runs-on: ubuntu-latest
     environment: npm-publish
     permissions:
@@ -148,10 +69,13 @@ jobs:
 
   publish-crates:
     name: Publish to crates.io
-    needs: [rust, ci, release]
+    needs: [validate, release]
     if: needs.release.outputs.published == 'true'
     runs-on: ubuntu-latest
     environment: crates-publish
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
       - uses: actions/checkout@v4
 
