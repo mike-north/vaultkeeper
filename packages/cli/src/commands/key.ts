@@ -1,22 +1,10 @@
 import { parseArgs } from 'node:util'
-import { VaultKeeper, defaultBackendType } from 'vaultkeeper'
 import type { SigningAlgorithm } from 'vaultkeeper'
 import { shouldSkipDoctor } from '../skip-doctor.js'
 import { formatError } from '../output.js'
 import { CONFIG_DIR_HELP_OPTION, CONFIG_DIR_HELP_ENV } from '../config-dir.js'
-import { configFileExists, noConfigMessage } from '../config-status.js'
+import { initVault } from '../init-vault.js'
 import { SECRET_NAME_PATTERN, SECRET_NAME_RULE } from '../secret-name.js'
-
-/**
- * Print the default-backend notice when no config file exists (uniform with
- * store/exec/sign), then initialize the vault.
- */
-async function initVault(configDir: string, skipDoctor: boolean): Promise<VaultKeeper> {
-  if (!(await configFileExists(configDir))) {
-    process.stderr.write(noConfigMessage(defaultBackendType()))
-  }
-  return VaultKeeper.init({ configDir, skipDoctor })
-}
 
 /**
  * Accepted `--type` values mapped to their strict JOSE algorithm identifier.

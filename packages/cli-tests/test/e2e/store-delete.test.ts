@@ -34,9 +34,11 @@ describe('store and delete lifecycle', () => {
   // which path is under test. The outcome is deterministic either way.
   it('store should exit 2 when stdin is empty (issue #118)', async () => {
     env = await createCliTestEnv()
+    await fs.rm(path.join(env.configDir, 'config.json'))
     const result = await env.runWithStdin(['store', '--name', 'test-secret', '--skip-doctor'], '')
     expect(result.exitCode).toBe(2)
     expect(result.stderr).toContain('No secret provided on stdin')
+    expect(result.stderr).not.toContain('No config file found')
   })
 
   // Regression: issue #118 — delete previously surfaced the file backend's

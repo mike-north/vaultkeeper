@@ -29,13 +29,8 @@
 import { parseArgs } from 'node:util'
 import { spawn } from 'node:child_process'
 import * as path from 'node:path'
-import {
-  VaultKeeper,
-  IdentityMismatchError,
-  SecretNotFoundError,
-  ExecError,
-  defaultBackendType,
-} from 'vaultkeeper'
+import { IdentityMismatchError, SecretNotFoundError, ExecError } from 'vaultkeeper'
+import type { VaultKeeper } from 'vaultkeeper'
 import { promptApproval, NonInteractiveApprovalError } from '../approval.js'
 import { readCachedToken, writeCachedToken, invalidateCache } from '../cache.js'
 import { RedactingStream } from '../redact.js'
@@ -44,7 +39,7 @@ import { shouldAutoApprove } from '../auto-approve.js'
 import { shellQuote } from '../shell-quote.js'
 import { formatError, secretNotFoundMessage } from '../output.js'
 import { CONFIG_DIR_HELP_OPTION, CONFIG_DIR_HELP_ENV } from '../config-dir.js'
-import { configFileExists, noConfigMessage } from '../config-status.js'
+import { initVault } from '../init-vault.js'
 
 /**
  * Outcome of the TOFU trust gate.
@@ -322,14 +317,7 @@ export async function execCommand(args: string[], configDir: string): Promise<nu
   const autoApprove = shouldAutoApprove(values.yes)
 
   try {
-    // No-config story is uniform across store/delete/exec/config show/doctor
-    // (issue #68): fall back to platform defaults and say so, rather than
-    // silently defaulting.
-    if (!(await configFileExists(configDir))) {
-      process.stderr.write(noConfigMessage(defaultBackendType()))
-    }
-
-    const vault = await VaultKeeper.init({ configDir, skipDoctor })
+    const vault = await initVault(configDir, skipDoctor)
 
     // Validate input preconditions (secret existence) BEFORE the trust gate.
     // The trust gate's non-TTY path fails fast with an approval-required

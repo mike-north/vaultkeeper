@@ -135,9 +135,11 @@ describe('sign (AC3, AC9 pipeline-safety)', () => {
   it('empty stdin exits 2 (usage)', async () => {
     const e = await newEnv()
     await e.run(['key', 'create', '--name', 'k', '--type', 'ed25519', '--skip-doctor'])
+    await fs.rm(path.join(e.configDir, 'config.json'))
     const signed = await e.runWithStdin(['sign', '--name', 'k', '--skip-doctor'], '')
     expect(signed.exitCode).toBe(2)
     expect(signed.stderr).toContain('no payload provided on stdin')
+    expect(signed.stderr).not.toContain('No config file found')
   })
 
   it('signing with a missing key exits 1', async () => {
