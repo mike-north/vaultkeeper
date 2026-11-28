@@ -11,16 +11,13 @@ use crate::backend::signing_store;
 use crate::backend::types::{HostPlatform, ListableBackend, SecretBackend, SigningBackend};
 use crate::errors::VaultError;
 use crate::types::{SigningAlgorithm, SigningPublicKey};
-use aes_gcm::aead::Aead;
-use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
-use base64ct::{Base64, Encoding};
+use crate::util::at_rest;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
 const KEY_FILE: &str = ".key";
-const GCM_IV_BYTES: usize = 12;
 const GCM_KEY_BYTES: usize = 32;
 
 /// Encrypted file fallback backend.
@@ -99,71 +96,9 @@ impl FileBackend {
     }
 }
 
-fn encrypt_gcm(key: &[u8], plaintext: &str) -> Result<String, VaultError> {
-    let cipher = Aes256Gcm::new_from_slice(key)
-        .map_err(|e| VaultError::Other(format!("Invalid key: {e}")))?;
-
-    let mut iv = [0u8; GCM_IV_BYTES];
-    getrandom::fill(&mut iv)
-        .map_err(|e| VaultError::Other(format!("Failed to generate IV: {e}")))?;
-    let nonce = Nonce::from_slice(&iv);
-
-    let ciphertext_with_tag = cipher
-        .encrypt(nonce, plaintext.as_bytes())
-        .map_err(|e| VaultError::Other(format!("Encryption failed: {e}")))?;
-
-    // aes-gcm appends the 16-byte auth tag to the ciphertext
-    let tag_start = ciphertext_with_tag.len() - 16;
-    let ciphertext = &ciphertext_with_tag[..tag_start];
-    let auth_tag = &ciphertext_with_tag[tag_start..];
-
-    Ok(format!(
-        "{}:{}:{}",
-        Base64::encode_string(&iv),
-        Base64::encode_string(auth_tag),
-        Base64::encode_string(ciphertext),
-    ))
-}
-
-fn decrypt_gcm(key: &[u8], encoded: &str) -> Result<String, VaultError> {
-    let parts: Vec<&str> = encoded.split(':').collect();
-    if parts.len() != 3 {
-        return Err(VaultError::Other(
-            "Invalid encrypted file format: expected iv:authTag:ciphertext".to_string(),
-        ));
-    }
-
-    let iv = Base64::decode_vec(parts[0])
-        .map_err(|e| VaultError::Other(format!("Invalid IV base64: {e}")))?;
-    if iv.len() != GCM_IV_BYTES {
-        return Err(VaultError::Other(format!(
-            "AES-GCM IV must be {} bytes, got {}",
-            GCM_IV_BYTES,
-            iv.len()
-        )));
-    }
-    let auth_tag = Base64::decode_vec(parts[1])
-        .map_err(|e| VaultError::Other(format!("Invalid auth tag base64: {e}")))?;
-    if auth_tag.len() != 16 {
-        return Err(VaultError::Other(format!(
-            "AES-GCM auth tag must be 16 bytes, got {}",
-            auth_tag.len()
-        )));
-    }
-    let ciphertext = Base64::decode_vec(parts[2])
-        .map_err(|e| VaultError::Other(format!("Invalid ciphertext base64: {e}")))?;
-
-    let cipher = Aes256Gcm::new_from_slice(key)
-        .map_err(|e| VaultError::Other(format!("Invalid key: {e}")))?;
-    let nonce = Nonce::from_slice(&iv);
-
-    // Reconstruct the ciphertext+tag format that aes-gcm expects
-    let mut combined = ciphertext;
-    combined.extend_from_slice(&auth_tag);
-
-    let plaintext = cipher
-        .decrypt(nonce, combined.as_slice())
-        .map_err(|e| VaultError::Other(format!("Decryption failed: {e}")))?;
+fn decrypt_secret(key: &[u8], encoded: &str) -> Result<String, VaultError> {
+    let plaintext =
+        at_rest::decrypt(key, encoded).map_err(|err| VaultError::Other(err.to_string()))?;
 
     String::from_utf8(plaintext)
         .map_err(|e| VaultError::Other(format!("Decrypted data is not valid UTF-8: {e}")))
@@ -211,7 +146,8 @@ impl SecretBackend for FileBackend {
     async fn store(&self, id: &str, secret: &str) -> Result<(), VaultError> {
         self.ensure_storage_dir().await?;
         let key = self.get_or_create_key().await?;
-        let encrypted = encrypt_gcm(&key, secret)?;
+        let encrypted = at_rest::encrypt(&key, secret.as_bytes())
+            .map_err(|err| VaultError::Other(err.to_string()))?;
         let entry_path = self.entry_path(id);
         self.host
             .write_file(&entry_path, encrypted.as_bytes(), 0o600)
@@ -253,7 +189,7 @@ impl SecretBackend for FileBackend {
         })?;
 
         let key = self.get_or_create_key().await?;
-        decrypt_gcm(&key, &encoded).map_err(|e| VaultError::Decryption {
+        decrypt_secret(&key, &encoded).map_err(|e| VaultError::Decryption {
             message: format!("Failed to decrypt secret: {e}"),
             path: entry_path.display().to_string(),
         })
@@ -336,56 +272,6 @@ impl ListableBackend for FileBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn encrypt_decrypt_round_trip() {
-        let mut key = [0u8; 32];
-        getrandom::fill(&mut key).unwrap();
-        let encrypted = encrypt_gcm(&key, "hello secret").unwrap();
-        let decrypted = decrypt_gcm(&key, &encrypted).unwrap();
-        assert_eq!(decrypted, "hello secret");
-    }
-
-    #[test]
-    fn decrypt_with_wrong_key_fails() {
-        let mut key1 = [0u8; 32];
-        let mut key2 = [0u8; 32];
-        getrandom::fill(&mut key1).unwrap();
-        getrandom::fill(&mut key2).unwrap();
-        let encrypted = encrypt_gcm(&key1, "secret").unwrap();
-        assert!(decrypt_gcm(&key2, &encrypted).is_err());
-    }
-
-    #[test]
-    fn decrypt_invalid_format_fails() {
-        let key = [0u8; 32];
-        assert!(decrypt_gcm(&key, "not:enough").is_err());
-        assert!(decrypt_gcm(&key, "single").is_err());
-    }
-
-    #[test]
-    fn decrypt_rejects_wrong_iv_length() {
-        let key = [0u8; 32];
-        // IV too short (base64 of 4 bytes instead of 12)
-        let short_iv = Base64::encode_string(&[0u8; 4]);
-        let tag = Base64::encode_string(&[0u8; 16]);
-        let ct = Base64::encode_string(b"data");
-        let encoded = format!("{short_iv}:{tag}:{ct}");
-        let err = decrypt_gcm(&key, &encoded).unwrap_err();
-        assert!(err.to_string().contains("IV must be"));
-    }
-
-    #[test]
-    fn decrypt_rejects_wrong_tag_length() {
-        let key = [0u8; 32];
-        // Tag too short (8 bytes instead of 16)
-        let iv = Base64::encode_string(&[0u8; GCM_IV_BYTES]);
-        let short_tag = Base64::encode_string(&[0u8; 8]);
-        let ct = Base64::encode_string(b"data");
-        let encoded = format!("{iv}:{short_tag}:{ct}");
-        let err = decrypt_gcm(&key, &encoded).unwrap_err();
-        assert!(err.to_string().contains("auth tag must be 16 bytes"));
-    }
 
     #[test]
     fn hex_round_trip() {
