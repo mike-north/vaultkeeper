@@ -133,6 +133,25 @@ pub trait HostPlatform: Send + Sync {
     /// On non-Unix platforms the mode hint may be ignored.
     async fn write_file(&self, path: &Path, content: &[u8], mode: u32) -> Result<(), VaultError>;
 
+    /// Publish a complete file only if its destination does not already exist.
+    ///
+    /// Returns `true` on publication or `false` if the destination is occupied.
+    /// A failed write must leave the destination untouched. The default
+    /// reports [`VaultError::LockingNotSupported`] without writing anything.
+    async fn write_file_if_absent(
+        &self,
+        path: &Path,
+        _content: &[u8],
+        _mode: u32,
+    ) -> Result<bool, VaultError> {
+        Err(VaultError::LockingNotSupported {
+            message: format!(
+                "Atomic file creation is not supported for {}",
+                path.display()
+            ),
+        })
+    }
+
     /// Check whether a directory entry exists, including a dangling symlink.
     async fn file_exists(&self, path: &Path) -> Result<bool, VaultError>;
 
@@ -146,14 +165,9 @@ pub trait HostPlatform: Send + Sync {
     async fn publish_file_if_absent(
         &self,
         path: &Path,
-        _content: &[u8],
+        content: &[u8],
     ) -> Result<bool, VaultError> {
-        Err(VaultError::Filesystem {
-            message: "Host does not support exclusive file publication".to_string(),
-            path: path.display().to_string(),
-            permission: "write".to_string(),
-            code: None,
-        })
+        self.write_file_if_absent(path, content, 0o600).await
     }
 
     /// Replace `to` with `from`, e.g. for write-to-temp-then-rename

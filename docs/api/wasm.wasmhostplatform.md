@@ -116,7 +116,7 @@ _(Optional)_ Optional interactive human-approval capability (issue \#239). Absen
 
 </td><td>
 
-_(Optional)_ Atomically publish complete owner-only file contents. Resolve to false when the destination exists. Required when initializing persistent state. The content is borrowed until the returned promise settles and may be cleared afterward. Copy it before retaining it beyond settlement.
+_(Optional)_ Atomically publish complete owner-only file contents. Resolve to false when the destination exists. Persistent initialization uses this method when supplied and otherwise calls [WasmHostPlatform.writeFileIfAbsent()](./wasm.wasmhostplatform.writefileifabsent.md)<!-- -->. The content is borrowed until the returned promise settles and may be cleared afterward. Copy it before retaining it beyond settlement.
 
 
 </td></tr>
@@ -144,6 +144,17 @@ _(Optional)_ Atomically publish complete owner-only file contents. Resolve to fa
 
 
 </td><td>
+
+
+</td></tr>
+<tr><td>
+
+[writeFileIfAbsent(path, content, mode)?](./wasm.wasmhostplatform.writefileifabsent.md)
+
+
+</td><td>
+
+_(Optional)_ Atomically publish a complete file. Resolves to false if the destination already exists. The content is borrowed until the returned promise settles. Reject with `LockingNotSupportedError` when this guarantee is unavailable.
 
 
 </td></tr>

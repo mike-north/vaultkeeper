@@ -23,7 +23,7 @@ import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import { encryptGcm, decryptGcm, getOrCreateWrapKey, readWrapKey } from '../util/at-rest.js'
 import { hasErrorCode, publishFile } from '../util/publish-file.js'
-import { DecryptionError, toFilesystemError } from '../errors.js'
+import { DecryptionError, FilesystemError, toFilesystemError } from '../errors.js'
 import type { KeyMaterial, KeyStateSnapshot } from './types.js'
 
 const KEY_STATE_FILE = 'keys.enc'
@@ -72,7 +72,11 @@ function deserializeKey(raw: RawKeyMaterial): KeyMaterial | undefined {
     bytes.fill(0)
     return undefined
   }
-  return { id: raw.id, key: bytes, createdAt }
+  return {
+    id: raw.id,
+    key: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+    createdAt,
+  }
 }
 
 /**
@@ -176,7 +180,10 @@ export async function loadKeyState(configDir: string): Promise<KeyStateSnapshot 
  * @internal
  */
 export async function saveKeyState(configDir: string, snapshot: KeyStateSnapshot): Promise<void> {
-  await persistKeyState(configDir, snapshot, true)
+  if (!(await persistKeyState(configDir, snapshot, true))) {
+    const statePath = path.join(configDir, KEY_STATE_FILE)
+    throw new FilesystemError('Key state was initialized concurrently', statePath, 'write')
+  }
 }
 
 /** Publish initial token state and load the winner if another initializer got there first. */
@@ -222,7 +229,7 @@ async function persistKeyState(
   let stateExists = false
   if (replace) {
     try {
-      await fs.stat(statePath)
+      await fs.lstat(statePath)
       stateExists = true
     } catch (err) {
       if (!hasErrorCode(err, 'ENOENT')) {
@@ -230,7 +237,9 @@ async function persistKeyState(
       }
     }
   }
-  const wrapKey = stateExists ? await readWrapKey(wrapPath) : await getOrCreateWrapKey(wrapPath)
+  const wrapKey = stateExists
+    ? await readWrapKey(wrapPath)
+    : await getOrCreateWrapKey(wrapPath, 'ordinary', `${wrapPath}.r`)
   let envelope: string
   try {
     envelope = encryptGcm(wrapKey, JSON.stringify(raw))
@@ -238,5 +247,5 @@ async function persistKeyState(
     wrapKey.fill(0)
   }
 
-  return publishFile(statePath, envelope, 'key state file', replace)
+  return publishFile(statePath, envelope, 'key state file', stateExists ? 'replace' : 'ordinary')
 }

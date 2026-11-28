@@ -5,8 +5,8 @@
  * expected host platform interface.
  */
 
-import { randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import {
   lstat,
   mkdir,
@@ -21,7 +21,8 @@ import {
 } from 'node:fs/promises'
 import { homedir, platform as osPlatform } from 'node:os'
 import { dirname, join } from 'node:path'
-import { VaultError } from './errors.js'
+import { LockingNotSupportedError, VaultError } from './errors.js'
+import { withPublicationLock } from './publication-lock.js'
 import type { ExecOptions, HttpFetchRequest, HttpFetchResponse, WasmHostPlatform } from './types.js'
 
 /**
@@ -58,6 +59,7 @@ function isErrnoException(err: unknown): err is NodeJS.ErrnoException {
 
 /** Wrap a caught `fs` failure into the {@link HostFilesystemError} contract. */
 function toHostFilesystemError(err: unknown, path: string): HostFilesystemError {
+  if (err instanceof HostFilesystemError) return err
   const message = err instanceof Error ? err.message : String(err)
   const code = isErrnoException(err) && typeof err.code === 'string' ? err.code : undefined
   return new HostFilesystemError(message, path, code)
@@ -135,13 +137,65 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
         }
       }
       try {
-        await writeFile(path, content)
+        // Private files must have their requested mode from the first write.
+        await writeFile(path, content, { mode })
         // chmod is a no-op on Windows; skip to avoid errors
         if (osPlatform() !== 'win32') {
           await chmod(path, mode)
         }
       } catch (err) {
         throw toHostFilesystemError(err, path)
+      }
+    },
+
+    async writeFileIfAbsent(path: string, content: Uint8Array, mode: number): Promise<boolean> {
+      const dir = dirname(path)
+      // Keep private siblings within the same path budget as short store filenames.
+      const temp = join(dir, `.vk-${randomBytes(9).toString('base64url')}`)
+      let file: Awaited<ReturnType<typeof open>>
+      try {
+        await mkdir(dir, { recursive: true, mode: 0o700 })
+        file = await open(temp, 'wx', mode)
+      } catch (err) {
+        throw toHostFilesystemError(err, path)
+      }
+      try {
+        try {
+          await file.writeFile(content)
+          if (osPlatform() !== 'win32') await file.chmod(mode)
+        } catch (err) {
+          await file.close().catch(() => undefined)
+          throw err
+        }
+        await file.close()
+        return await withPublicationLock(dir, async () => {
+          try {
+            await link(temp, path)
+            return true
+          } catch (err) {
+            if (isErrnoException(err)) {
+              if (err.code === 'EEXIST') return false
+              // libuv can report a Windows exFAT link failure as EISDIR.
+              if (
+                err.code === 'ENOTSUP' ||
+                err.code === 'EOPNOTSUPP' ||
+                err.code === 'ENOSYS' ||
+                err.code === 'EPERM' ||
+                (process.platform === 'win32' && err.code === 'EISDIR')
+              ) {
+                throw new LockingNotSupportedError(
+                  `Cannot atomically publish ${path}: ${err.message}`,
+                )
+              }
+            }
+            throw err
+          }
+        })
+      } catch (err) {
+        if (err instanceof LockingNotSupportedError) throw err
+        throw toHostFilesystemError(err, path)
+      } finally {
+        await unlink(temp).catch(() => undefined)
       }
     },
 
@@ -170,28 +224,33 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
     },
 
     async publishFileIfAbsent(path: string, content: Uint8Array): Promise<boolean> {
-      const staging = `${path}.${randomUUID()}.tmp`
       try {
-        await mkdir(dirname(path), { recursive: true, mode: 0o700 })
-        const file = await open(staging, 'wx', 0o600)
-        try {
-          try {
-            // Restore owner access removed by umask before any bytes are published.
-            if (osPlatform() !== 'win32') await file.chmod(0o600)
-            await file.writeFile(content)
-          } finally {
-            await file.close()
+        if (this.writeFileIfAbsent !== undefined) {
+          return await this.writeFileIfAbsent(path, content, 0o600)
+        }
+      } catch (err) {
+        if (!(err instanceof LockingNotSupportedError)) throw err
+      }
+
+      const dir = dirname(path)
+      try {
+        await mkdir(dir, { recursive: true, mode: 0o700 })
+        return await withPublicationLock(dir, async () => {
+          if (await this.fileExists(path)) return false
+          const stage = join(dir, `.${randomBytes(9).toString('base64url')}`)
+          if (await this.fileExists(stage)) {
+            throw new HostFilesystemError('Publication stage is already occupied', stage, 'EEXIST')
           }
           try {
-            await link(staging, path)
+            // writeFile accepts owned bytes, including when an embedding host retains them.
+            await this.writeFile(stage, Uint8Array.from(content), 0o600)
+            await this.renameFile(stage, path)
           } catch (err) {
-            if (isErrnoException(err) && err.code === 'EEXIST') return false
+            await this.deleteFile(stage).catch(() => undefined)
             throw err
           }
           return true
-        } finally {
-          await unlink(staging).catch(() => undefined)
-        }
+        })
       } catch (err) {
         throw toHostFilesystemError(err, path)
       }

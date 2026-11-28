@@ -1290,7 +1290,9 @@ version = "0.4.0"
 dependencies = [
  "assert_cmd",
  "async-trait",
+ "base64ct",
  "clap",
+ "getrandom 0.3.4",
  "libc",
  "predicates",
  "serde",

@@ -1330,10 +1330,11 @@ mod session_mint {
                 code: None,
             })
         }
-        async fn publish_file_if_absent(
+        async fn write_file_if_absent(
             &self,
             path: &Path,
             content: &[u8],
+            _mode: u32,
         ) -> Result<bool, VaultError> {
             use std::io::Write;
             let publish = || -> std::io::Result<bool> {

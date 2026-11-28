@@ -1,0 +1,394 @@
+//! Nonempty-directory publication lock shared with the TypeScript and WASM hosts.
+
+use std::fs;
+use std::io::{self, ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+const LOCK: &str = ".vkl";
+
+/// Owns a complete marker that makes the lock directory nonreplaceable.
+pub(crate) struct PublicationLock {
+    dir: LockDirectory,
+    name: String,
+    owner: String,
+}
+
+impl PublicationLock {
+    pub(crate) fn acquire(path: &Path) -> io::Result<Self> {
+        let dir = LockDirectory::open(path)?;
+        let scope = local_owner_scope();
+        let mut stage = loop {
+            let mut nonce = [0u8; 12];
+            getrandom::fill(&mut nonce).map_err(|error| io::Error::other(error.to_string()))?;
+            use base64ct::{Base64UrlUnpadded, Encoding};
+            let owner = Base64UrlUnpadded::encode_string(&nonce);
+            let name = format!(".vkt-{}", &owner[..6]);
+            match dir.mkdir(&name) {
+                Ok(()) => break Self { dir, name, owner },
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        };
+        stage.dir.write_marker(
+            &stage.name,
+            &stage.owner,
+            &format!("{}\n{scope}", std::process::id()),
+        )?;
+        for attempt in 0..=100 {
+            match stage.dir.rename(&stage.name, LOCK) {
+                Ok(()) => {
+                    stage.name = LOCK.to_owned();
+                    return Ok(stage);
+                }
+                Err(error) if dir_occupied(&error) && attempt < 100 => {
+                    reclaim_lock(&stage.dir, scope)?;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("the last acquisition attempt returns its result")
+    }
+}
+
+impl Drop for PublicationLock {
+    fn drop(&mut self) {
+        self.dir.remove_owned_lock(&self.name, &self.owner);
+    }
+}
+
+fn dir_occupied(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty
+    ) || (cfg!(windows) && error.kind() == ErrorKind::PermissionDenied)
+}
+
+/// Reclaim only an empty directory or the exact marker of a verified-dead local process.
+fn reclaim_lock(dir: &LockDirectory, scope: &str) -> io::Result<()> {
+    let lock_path = dir.path.join(LOCK);
+    match fs::symlink_metadata(&lock_path) {
+        Ok(metadata) if !metadata.is_dir() => return Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+        Ok(_) => (),
+    }
+    let mut entries = match fs::read_dir(lock_path) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let Some(entry) = entries.next().transpose()? else {
+        let _ = dir.remove(LOCK, true);
+        return Ok(());
+    };
+    if entries.next().is_some() || scope.is_empty() {
+        return Ok(());
+    }
+    let name = entry.file_name();
+    let Some(owner) = name.to_str() else {
+        return Ok(());
+    };
+    if owner.len() != 16
+        || !owner
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    {
+        return Ok(());
+    }
+    let details = match dir.read_marker(LOCK, owner) {
+        Ok(details) => details,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if let Some((pid, owner_scope)) = details.split_once('\n')
+        && owner_scope == scope
+        && let Ok(pid) = pid.parse::<i32>()
+        && pid > 0
+        && owner_has_exited(pid)
+    {
+        dir.remove_owned_lock(LOCK, owner);
+    }
+    Ok(())
+}
+
+/// Owner scope must match across runtimes before consulting local PID liveness.
+fn local_owner_scope() -> &'static str {
+    static SCOPE: OnceLock<String> = OnceLock::new();
+    SCOPE.get_or_init(identify_owner_scope)
+}
+
+#[cfg(target_os = "linux")]
+fn identify_owner_scope() -> String {
+    match (
+        fs::read_link("/proc/self/ns/pid"),
+        fs::read_to_string("/proc/sys/kernel/random/boot_id"),
+    ) {
+        (Ok(namespace), Ok(boot)) if !boot.trim().is_empty() => {
+            format!("linux:{}:{}", namespace.display(), boot.trim())
+        }
+        _ => String::new(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn identify_owner_scope() -> String {
+    let output = std::process::Command::new("/usr/sbin/ioreg")
+        .args(["-rd1", "-c", "IOPlatformExpertDevice"])
+        .output();
+    machine_scope(output, "\"IOPlatformUUID\" = ", "darwin")
+}
+
+#[cfg(windows)]
+fn identify_owner_scope() -> String {
+    let Some(root) = std::env::var_os("SystemRoot") else {
+        return String::new();
+    };
+    let output = std::process::Command::new(PathBuf::from(root).join("System32").join("reg.exe"))
+        .args([
+            "query",
+            r"HKLM\SOFTWARE\Microsoft\Cryptography",
+            "/v",
+            "MachineGuid",
+        ])
+        .output();
+    machine_scope(output, "REG_SZ", "win32")
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn machine_scope(output: io::Result<std::process::Output>, label: &str, platform: &str) -> String {
+    let Ok(output) = output else {
+        return String::new();
+    };
+    if !output.status.success() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let Some(machine) = text.lines().find_map(|line| {
+        line.split_once(label)
+            .map(|(_, machine)| machine.trim().trim_matches('"'))
+    }) else {
+        return String::new();
+    };
+    if machine.len() != 36
+        || !machine
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+    {
+        return String::new();
+    }
+    format!("{platform}:{}", machine.to_ascii_lowercase())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+fn identify_owner_scope() -> String {
+    String::new()
+}
+
+#[cfg(unix)]
+fn owner_has_exited(pid: i32) -> bool {
+    // SAFETY: pid is positive. Signal zero checks existence without sending a signal.
+    let failed = unsafe { libc::kill(pid, 0) != 0 };
+    failed && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(windows)]
+fn owner_has_exited(pid: i32) -> bool {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        #[link_name = "OpenProcess"]
+        fn open_process(access: u32, inherit: i32, process_id: u32) -> *mut c_void;
+        #[link_name = "WaitForSingleObject"]
+        fn wait_for_single_object(handle: *mut c_void, milliseconds: u32) -> u32;
+        #[link_name = "CloseHandle"]
+        fn close_handle(handle: *mut c_void) -> i32;
+    }
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+    let Ok(pid) = u32::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: wait and close use only a handle returned by OpenProcess.
+    unsafe {
+        let handle = open_process(SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER);
+        }
+        let exited = wait_for_single_object(handle, 0) == 0;
+        close_handle(handle);
+        exited
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn owner_has_exited(_pid: i32) -> bool {
+    false
+}
+
+/// Resolve lock operations relative to the vault, preserving the OS path budget.
+struct LockDirectory {
+    path: PathBuf,
+    #[cfg(unix)]
+    handle: fs::File,
+}
+
+impl LockDirectory {
+    fn open(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            path: path.to_owned(),
+            #[cfg(unix)]
+            handle: fs::File::open(path)?,
+        })
+    }
+
+    fn write_marker(&self, stage: &str, owner: &str, scope: &str) -> io::Result<()> {
+        let path = Path::new(stage).join(owner);
+        let mut file = self.open_marker(&path, true)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(scope.as_bytes())
+    }
+
+    fn read_marker(&self, stage: &str, owner: &str) -> io::Result<String> {
+        let mut scope = String::new();
+        self.open_marker(&Path::new(stage).join(owner), false)?
+            .take(256)
+            .read_to_string(&mut scope)?;
+        Ok(scope)
+    }
+
+    fn remove_owned_lock(&self, lock: &str, owner: &str) {
+        let _ = self.remove(&format!("{lock}/{owner}"), false);
+        // A delayed cleaner cannot remove a successor's nonempty directory.
+        let _ = self.remove(lock, true);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dead_local_owner_does_not_block_native_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join(LOCK);
+        let scope = local_owner_scope();
+        assert!(!scope.is_empty());
+        fs::create_dir(&lock).unwrap();
+        fs::write(
+            lock.join("priorOwnerMarker"),
+            format!("2147483647\n{scope}"),
+        )
+        .unwrap();
+        let acquired = PublicationLock::acquire(dir.path()).unwrap();
+        assert!(lock.join(&acquired.owner).is_file());
+        drop(acquired);
+        assert!(!lock.exists());
+    }
+
+    #[test]
+    fn cleanup_of_an_earlier_owner_cannot_remove_a_successor() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = PublicationLock::acquire(dir.path()).unwrap();
+        let old_owner = original.owner.clone();
+        drop(original);
+        let successor = PublicationLock::acquire(dir.path()).unwrap();
+        successor.dir.remove_owned_lock(LOCK, &old_owner);
+        reclaim_lock(&successor.dir, local_owner_scope()).unwrap();
+        assert!(dir.path().join(LOCK).join(&successor.owner).is_file());
+    }
+}
+
+#[cfg(unix)]
+impl LockDirectory {
+    fn open_marker(&self, path: &Path, write: bool) -> io::Result<fs::File> {
+        use std::os::fd::FromRawFd;
+        let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+        let flags = if write {
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL
+        } else {
+            libc::O_RDONLY | libc::O_NOFOLLOW
+        };
+        // SAFETY: the parent descriptor and NUL-terminated pathname remain live.
+        let fd =
+            unsafe { libc::openat(self.fd(), path.as_ptr(), flags | libc::O_CLOEXEC, 0o600_i32) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: openat returned a live, uniquely owned file descriptor.
+        Ok(unsafe { fs::File::from_raw_fd(fd) })
+    }
+
+    fn fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+        self.handle.as_raw_fd()
+    }
+
+    fn mkdir(&self, name: &str) -> io::Result<()> {
+        let path = std::ffi::CString::new(name)?;
+        // SAFETY: the parent descriptor and NUL-terminated pathname remain live.
+        if unsafe { libc::mkdirat(self.fd(), path.as_ptr(), 0o700) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Restore the requested permissions under a restrictive umask.
+        if unsafe { libc::fchmodat(self.fd(), path.as_ptr(), 0o700, 0) } != 0 {
+            let error = io::Error::last_os_error();
+            let _ = self.remove(name, true);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        let from = std::ffi::CString::new(from)?;
+        let to = std::ffi::CString::new(to)?;
+        // SAFETY: both descriptors and NUL-terminated pathnames remain live.
+        let result = unsafe { libc::renameat(self.fd(), from.as_ptr(), self.fd(), to.as_ptr()) };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    fn remove(&self, path: &str, directory: bool) -> io::Result<()> {
+        let path = std::ffi::CString::new(path)?;
+        let flags = if directory { libc::AT_REMOVEDIR } else { 0 };
+        // SAFETY: the parent descriptor and NUL-terminated pathname remain live.
+        let result = unsafe { libc::unlinkat(self.fd(), path.as_ptr(), flags) };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl LockDirectory {
+    fn open_marker(&self, path: &Path, write: bool) -> io::Result<fs::File> {
+        fs::OpenOptions::new()
+            .read(!write)
+            .write(write)
+            .create_new(write)
+            .open(self.path.join(path))
+    }
+    fn mkdir(&self, name: &str) -> io::Result<()> {
+        fs::create_dir(self.path.join(name))
+    }
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        fs::rename(self.path.join(from), self.path.join(to))
+    }
+    fn remove(&self, path: &str, directory: bool) -> io::Result<()> {
+        if directory {
+            fs::remove_dir(self.path.join(path))
+        } else {
+            fs::remove_file(self.path.join(path))
+        }
+    }
+}

@@ -109,16 +109,65 @@ async function readKeyIfPresent(keyPath: string): Promise<Buffer | undefined> {
   throw new DecryptionError('Invalid key material: expected 32 bytes', keyPath)
 }
 
-/** Create a key only when absent, or read the complete key published by another writer. */
-export async function getOrCreateWrapKey(keyPath: string): Promise<Buffer> {
-  const existing = await readKeyIfPresent(keyPath)
-  if (existing !== undefined) return existing
+/** Enrollment requires a no-replace publisher with hard-link support. @internal */
+export type WrapKeyPublication = 'ordinary' | 'atomic'
+
+/** Open a key for a write, optionally repairing malformed material via a shared candidate. */
+export async function getOrCreateWrapKey(
+  keyPath: string,
+  mode: WrapKeyPublication = 'ordinary',
+  repairPath?: string,
+): Promise<Buffer> {
+  try {
+    const existing = await readKeyIfPresent(keyPath)
+    if (existing !== undefined) return existing
+  } catch (error) {
+    if (!(error instanceof DecryptionError) || repairPath === undefined) throw error
+    return repairWrapKey(keyPath, repairPath, mode)
+  }
 
   const candidate = crypto.randomBytes(GCM_KEY_BYTES)
   try {
-    if (await publishFile(keyPath, candidate, 'wrapping key file')) return Buffer.from(candidate)
+    if (await publishFile(keyPath, candidate, 'wrapping key file', mode))
+      return Buffer.from(candidate)
   } finally {
     candidate.fill(0)
   }
   return readWrapKey(keyPath)
+}
+
+/** All repairers install the same complete candidate, including after interruption. */
+async function repairWrapKey(
+  keyPath: string,
+  repairPath: string,
+  mode: WrapKeyPublication,
+): Promise<Buffer> {
+  let candidate: Buffer = crypto.randomBytes(GCM_KEY_BYTES)
+  try {
+    if (!(await publishFile(repairPath, candidate, 'wrapping key repair', mode))) {
+      candidate.fill(0)
+      try {
+        const selected = await readKeyIfPresent(repairPath)
+        if (selected === undefined) return await readWrapKey(keyPath)
+        candidate = selected
+      } catch (error) {
+        if (error instanceof DecryptionError) return await readWrapKey(keyPath)
+        throw error
+      }
+    }
+
+    let active: Buffer
+    try {
+      active = await readWrapKey(keyPath)
+    } catch (error) {
+      if (!(error instanceof DecryptionError)) throw error
+      await publishFile(keyPath, candidate, 'wrapping key repair', 'replace')
+      active = Buffer.from(candidate)
+    }
+    // Publish the active key before releasing the candidate selected by peers.
+    await fs.unlink(repairPath).catch(() => undefined)
+    return active
+  } finally {
+    candidate.fill(0)
+  }
 }

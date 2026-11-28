@@ -421,10 +421,11 @@ mod tests {
                 .insert(path.to_path_buf(), content.to_vec());
             Ok(())
         }
-        async fn publish_file_if_absent(
+        async fn write_file_if_absent(
             &self,
             path: &Path,
             content: &[u8],
+            _mode: u32,
         ) -> Result<bool, VaultError> {
             use std::collections::hash_map::Entry;
             let mut files = self.files.lock().unwrap();

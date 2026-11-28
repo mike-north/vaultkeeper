@@ -1,45 +1,95 @@
-import { randomUUID } from 'node:crypto'
+/** Publish complete owner-only files from a private stage in the same directory. */
+import { randomBytes } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import { platform } from 'node:os'
+import * as path from 'node:path'
 import { toFilesystemError } from '../errors.js'
+import { withPublicationLock } from './publication-lock.js'
 
 export function hasErrorCode(error: unknown, code: string): boolean {
   return error instanceof Error && 'code' in error && error.code === code
 }
 
-/** Publish complete bytes at a new path. Replacement is reserved for updates. */
+/** A compact stage also fits when .key or .enc is at the platform path limit. */
+async function openStage(destination: string): Promise<{ stage: string; file: fs.FileHandle }> {
+  const dir = path.dirname(destination)
+  let compact = false
+  for (let attempt = 0; ; attempt++) {
+    const name = compact
+      ? randomBytes(3).toString('base64url')
+      : `.${randomBytes(9).toString('base64url')}`
+    const stage = path.join(dir, name)
+    try {
+      return { stage, file: await fs.open(stage, 'wx', 0o600) }
+    } catch (error) {
+      if (!compact && hasErrorCode(error, 'ENAMETOOLONG')) {
+        compact = true
+      } else if (!hasErrorCode(error, 'EEXIST') || attempt >= 3) {
+        throw error
+      }
+    }
+  }
+}
+
+/** Whether ordinary storage can fall back to a guarded rename on this volume. */
+function hardLinksUnavailable(error: unknown): boolean {
+  return (
+    ['ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EPERM'].some((code) => hasErrorCode(error, code)) ||
+    (process.platform === 'win32' && hasErrorCode(error, 'EISDIR'))
+  )
+}
+
+/** Publish a complete file. Replacement is reserved for updates to existing state. */
 export async function publishFile(
-  path: string,
+  destination: string,
   content: Buffer | string,
   description: string,
-  replace = false,
+  mode: 'atomic' | 'ordinary' | 'replace' = 'atomic',
 ): Promise<boolean> {
-  const temp = `${path}.${randomUUID()}.tmp`
-  let file
+  let stage: string | undefined
+  let errorPath = destination
   try {
-    file = await fs.open(temp, 'wx', 0o600)
-  } catch (err) {
-    throw toFilesystemError(err, description, temp, 'write')
-  }
-
-  try {
+    const opened = await openStage(destination)
+    stage = opened.stage
+    errorPath = stage
     try {
-      // The process umask must not strip the owner's access to key material.
-      if (platform() !== 'win32') await file.chmod(0o600)
-      await file.writeFile(content)
-    } finally {
-      await file.close()
+      // Restore owner access filtered by umask before writing key material.
+      if (platform() !== 'win32') await opened.file.chmod(0o600)
+      await opened.file.writeFile(content)
+    } catch (error) {
+      await opened.file.close().catch(() => undefined)
+      throw error
     }
-    if (replace) {
-      await fs.rename(temp, path)
-    } else {
-      await fs.link(temp, path)
+    await opened.file.close()
+    errorPath = destination
+
+    const privatePath = stage
+    const replace = async (): Promise<boolean> => {
+      await fs.rename(privatePath, destination)
+      stage = undefined
+      return true
     }
-    return true
-  } catch (err) {
-    if (!replace && hasErrorCode(err, 'EEXIST')) return false
-    throw toFilesystemError(err, description, path, 'write')
+    if (mode === 'replace') return await replace()
+
+    return await withPublicationLock(path.dirname(destination), async () => {
+      try {
+        await fs.link(privatePath, destination)
+        return true
+      } catch (error) {
+        if (hasErrorCode(error, 'EEXIST')) return false
+        if (mode !== 'ordinary' || !hardLinksUnavailable(error)) throw error
+      }
+      try {
+        await fs.lstat(destination)
+        return false
+      } catch (error) {
+        if (!hasErrorCode(error, 'ENOENT')) throw error
+      }
+      return replace()
+    })
+  } catch (error) {
+    throw toFilesystemError(error, description, errorPath, 'write')
   } finally {
-    await fs.unlink(temp).catch(() => undefined)
+    if (stage !== undefined) await fs.unlink(stage).catch(() => undefined)
   }
 }

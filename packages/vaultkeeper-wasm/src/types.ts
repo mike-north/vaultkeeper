@@ -60,7 +60,8 @@ export interface ApprovalContext {
 export interface WasmHostPlatform {
   /**
    * Atomically publish complete owner-only file contents. Resolve to false
-   * when the destination exists. Required when initializing persistent state.
+   * when the destination exists. Persistent initialization uses this method
+   * when supplied and otherwise calls {@link WasmHostPlatform.writeFileIfAbsent}.
    * The content is borrowed until the returned promise settles and may be
    * cleared afterward. Copy it before retaining it beyond settlement.
    */
@@ -77,6 +78,12 @@ export interface WasmHostPlatform {
   ): Promise<{ stdout: Uint8Array; stderr: Uint8Array; exitCode: number }>
   readFile(path: string): Promise<Uint8Array>
   writeFile(path: string, content: Uint8Array, mode: number): Promise<void>
+  /**
+   * Atomically publish a complete file. Resolves to false if the destination
+   * already exists. The content is borrowed until the returned promise settles.
+   * Reject with `LockingNotSupportedError` when this guarantee is unavailable.
+   */
+  writeFileIfAbsent?(path: string, content: Uint8Array, mode: number): Promise<boolean>
   /** Whether the directory entry exists, including a dangling symlink. */
   fileExists(path: string): Promise<boolean>
   deleteFile(path: string): Promise<void>

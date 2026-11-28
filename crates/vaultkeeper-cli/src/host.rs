@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use vaultkeeper_core::backend::{ExecOptions, ExecOutput, HostPlatform, Platform};
 use vaultkeeper_core::errors::VaultError;
 
+use crate::publication_lock::PublicationLock;
+
 /// Native host platform implementation for the CLI.
 pub struct NativeHostPlatform {
     config_dir: PathBuf,
@@ -37,44 +39,115 @@ impl NativeHostPlatform {
     }
 }
 
-/// Open a private staging file on the destination filesystem.
-fn stage_owner_only_file(parent: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+fn dirs_fallback() -> PathBuf {
+    std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/tmp"))
+}
+
+/// Classify errors from linking an owned sibling. Linux filesystems can
+/// report EPERM when links are unavailable despite permitting ordinary I/O.
+fn hard_link_unavailable(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    #[cfg(unix)]
+    return matches!(error.raw_os_error(), Some(libc::EPERM | libc::ENOSYS));
+    #[cfg(windows)]
+    {
+        // CreateHardLinkW can return ERROR_INVALID_FUNCTION on exFAT.
+        const ERROR_INVALID_FUNCTION: i32 = 1;
+        const ERROR_NOT_SUPPORTED: i32 = 50;
+        return matches!(
+            error.raw_os_error(),
+            Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED)
+        );
+    }
+    #[cfg(not(any(unix, windows)))]
+    false
+}
+
+/// Write a private stage, then select a single winner without exposing a
+/// partial destination. Ordinary storage also supports guarded rename.
+fn publish_local_file(
+    path: &Path,
+    content: &[u8],
+    mode: u32,
+    allow_rename: bool,
+) -> Result<bool, VaultError> {
+    use std::io::ErrorKind;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
+    let error = |err: std::io::Error| VaultError::Filesystem {
+        message: format!("Failed to publish {}: {err}", path.display()),
+        path: path.display().to_string(),
+        permission: "write".to_string(),
+        code: None,
+    };
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    create_dir_all_secure(parent).map_err(error)?;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options.mode(mode);
     }
-    loop {
-        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let staging = parent.join(format!(".vk-publish-{}-{sequence}.tmp", std::process::id()));
-        match options.open(&staging) {
-            Ok(file) => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    // Restore owner access filtered by umask before publishing any bytes.
-                    if let Err(err) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
-                        let _ = std::fs::remove_file(&staging);
-                        return Err(err);
-                    }
-                }
-                return Ok((staging, file));
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
+    let _ = mode;
+    let (stage, mut file) = loop {
+        let counter = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
+        let stage = parent.join(format!(".v{:x}-{counter:x}", std::process::id()));
+        match options.open(&stage) {
+            Ok(file) => break (stage, file),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(error(err)),
         }
-    }
-}
+    };
 
-fn dirs_fallback() -> PathBuf {
-    std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/tmp"))
+    #[cfg(unix)]
+    let written = {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(mode))
+            .and_then(|()| file.write_all(content))
+    };
+    #[cfg(not(unix))]
+    let written = file.write_all(content);
+    drop(file);
+
+    let mut stage_consumed = false;
+    let published = written.map_err(error).and_then(|()| {
+        let _lock = PublicationLock::acquire(parent).map_err(error)?;
+        match std::fs::hard_link(&stage, path) {
+            Ok(()) => return Ok(true),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => return Ok(false),
+            Err(err) if hard_link_unavailable(&err) => {
+                if !allow_rename {
+                    return Err(VaultError::LockingNotSupported {
+                        message: format!("Cannot atomically publish {}: {err}", path.display()),
+                    });
+                }
+            }
+            Err(err) => return Err(error(err)),
+        }
+
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => Ok(false),
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                std::fs::rename(&stage, path).map_err(error)?;
+                stage_consumed = true;
+                Ok(true)
+            }
+            Err(err) => Err(error(err)),
+        }
+    });
+    if !stage_consumed {
+        let _ = std::fs::remove_file(stage);
+    }
+    published
 }
 
 /// Create a directory (and any missing parents), setting owner-only
@@ -216,30 +289,12 @@ impl HostPlatform for NativeHostPlatform {
         path: &Path,
         content: &[u8],
     ) -> Result<bool, VaultError> {
-        let fs_error = |err: std::io::Error| VaultError::Filesystem {
-            message: format!("Failed to publish {}: {err}", path.display()),
-            path: path.display().to_string(),
-            permission: "write".to_string(),
-            code: None,
-        };
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        create_dir_all_secure(parent).map_err(fs_error)?;
-        let (staging, mut file) = stage_owner_only_file(parent).map_err(fs_error)?;
-        let written = file.write_all(content);
-        drop(file);
-        let result = written.and_then(|()| match std::fs::hard_link(&staging, path) {
-            Ok(()) => Ok(true),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-            Err(err) => Err(err),
-        });
-        let _ = std::fs::remove_file(staging);
-        result.map_err(fs_error)
+        publish_local_file(path, content, 0o600, true)
     }
 
     async fn write_file(&self, path: &Path, content: &[u8], mode: u32) -> Result<(), VaultError> {
+        use std::io::Write;
+
         // Ensure parent directory exists, created owner-only (0o700) on Unix
         // per #255 — matches the TS library's `fs.mkdir(dir, { mode: 0o700 })`
         // contract for config/key/secret storage directories.
@@ -252,28 +307,49 @@ impl HostPlatform for NativeHostPlatform {
             })?;
         }
 
-        std::fs::write(path, content).map_err(|e| VaultError::Filesystem {
+        let error = |e| VaultError::Filesystem {
             message: format!("Failed to write {}: {e}", path.display()),
             path: path.display().to_string(),
             permission: "write".to_string(),
             code: None,
-        })?;
+        };
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        // Newly created wrapping-key stages must be owner-only before the
+        // first byte is written, even when atomic publication is unavailable.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(mode);
+        }
+        let mut file = options.open(path).map_err(error)?;
+        file.write_all(content).map_err(error)?;
 
         // Set permissions on Unix
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let perms = std::fs::Permissions::from_mode(mode);
-            std::fs::set_permissions(path, perms).map_err(|e| VaultError::Filesystem {
-                message: format!("Failed to set permissions on {}: {e}", path.display()),
-                path: path.display().to_string(),
-                permission: "write".to_string(),
-                code: None,
-            })?;
+            file.set_permissions(perms)
+                .map_err(|e| VaultError::Filesystem {
+                    message: format!("Failed to set permissions on {}: {e}", path.display()),
+                    path: path.display().to_string(),
+                    permission: "write".to_string(),
+                    code: None,
+                })?;
         }
 
         let _ = mode; // suppress unused warning on non-Unix
         Ok(())
+    }
+
+    async fn write_file_if_absent(
+        &self,
+        path: &Path,
+        content: &[u8],
+        mode: u32,
+    ) -> Result<bool, VaultError> {
+        publish_local_file(path, content, mode, false)
     }
 
     async fn file_exists(&self, path: &Path) -> Result<bool, VaultError> {
@@ -460,6 +536,33 @@ fn write_lock_file_contents(
 mod tests {
     use super::*;
     use std::fs;
+
+    /// Ordinary persistence can recover from a missing link primitive.
+    /// A write-permission failure must still propagate to the caller.
+    #[test]
+    fn hard_link_unavailability_preserves_permission_errors() {
+        use std::io::{Error, ErrorKind};
+
+        assert!(hard_link_unavailable(&Error::from(ErrorKind::Unsupported)));
+        assert!(!hard_link_unavailable(&Error::from(
+            ErrorKind::PermissionDenied
+        )));
+        #[cfg(unix)]
+        {
+            assert!(hard_link_unavailable(&Error::from_raw_os_error(
+                libc::EPERM
+            )));
+            assert!(!hard_link_unavailable(&Error::from_raw_os_error(
+                libc::EACCES
+            )));
+        }
+        #[cfg(windows)]
+        {
+            assert!(hard_link_unavailable(&Error::from_raw_os_error(1)));
+            assert!(hard_link_unavailable(&Error::from_raw_os_error(50)));
+            assert!(!hard_link_unavailable(&Error::from_raw_os_error(5)));
+        }
+    }
 
     /// Regression test for PR #135 review feedback: `file_exists` must map a
     /// genuine "does not exist" (ENOENT) to `Ok(false)`, not lose that
@@ -793,7 +896,7 @@ mod tests {
     /// Signing-key private material (issue #289) is sealed under
     /// `<config_dir>/signing/`, a directory `FileBackend::generate_signing_key`
     /// creates the same way every other storage directory is created — via
-    /// `write_file`'s implicit parent-dir creation. Mirrors the `file/`-dir
+    /// the host's implicit parent-dir creation. Mirrors the `file/`-dir
     /// permission tests above: driven through the real production path
     /// (`FileBackend` + `NativeHostPlatform`, not the generic `write_file`
     /// helper directly), this proves `signing/` itself, not just an
@@ -822,6 +925,122 @@ mod tests {
             mode, 0o700,
             "freshly created signing/ dir must be 0o700, got {mode:o}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn racing_signing_creators_agree_with_a_reopened_native_store() {
+        use std::sync::Arc;
+        use tokio::sync::Barrier;
+        use vaultkeeper_core::backend::{FileBackend, SigningBackend};
+        use vaultkeeper_core::types::SigningAlgorithm;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let enroll = |barrier: Arc<Barrier>, backend: FileBackend| async move {
+            barrier.wait().await;
+            backend
+                .generate_signing_key("release", SigningAlgorithm::EdDsa)
+                .await?;
+            backend.get_public_key("release").await
+        };
+        let barrier = Arc::new(Barrier::new(2));
+        let open = || FileBackend::new(Arc::new(NativeHostPlatform::new(root.clone())));
+        let first = tokio::spawn(enroll(Arc::clone(&barrier), open()));
+        let second = tokio::spawn(enroll(barrier, open()));
+
+        let (winner, loser) = match (first.await.unwrap(), second.await.unwrap()) {
+            (Ok(key), Err(err)) | (Err(err), Ok(key)) => (key, err),
+            outcome => panic!("expected one successful enrollment, got {outcome:?}"),
+        };
+        assert!(matches!(loser, VaultError::SigningKeyAlreadyExists { .. }));
+        let persisted = open().get_public_key("release").await.unwrap();
+        assert_eq!(winner.public_key_pem, persisted.public_key_pem);
+        assert_eq!(winner.kid, persisted.kid);
+        assert_eq!(winner.algorithm, persisted.algorithm);
+        assert_eq!(fs::read_dir(root.join("signing")).unwrap().count(), 1);
+    }
+
+    /// A complete candidate left by an interrupted repair still selects the
+    /// wrapping key for native signing enrollments in the same store.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn signing_enrollment_resumes_interrupted_wrap_key_repair() {
+        use std::sync::Arc;
+        use vaultkeeper_core::backend::{FileBackend, SigningBackend};
+        use vaultkeeper_core::types::SigningAlgorithm;
+
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join(".keys.wrap");
+        let repair_path = dir.path().join(".keys.wrap.r");
+        let candidate = [0x42; 32];
+        let host = NativeHostPlatform::new(dir.path().to_path_buf());
+        host.write_file(&key_path, &[0], 0o600).await.unwrap();
+        host.write_file(&repair_path, &candidate, 0o600)
+            .await
+            .unwrap();
+
+        let open = || FileBackend::new(Arc::new(NativeHostPlatform::new(dir.path().to_path_buf())));
+        let enroll = |backend: FileBackend, label: &'static str| async move {
+            backend
+                .generate_signing_key(label, SigningAlgorithm::EdDsa)
+                .await
+                .unwrap();
+            backend.get_public_key(label).await.unwrap().kid
+        };
+        let first = tokio::spawn(enroll(open(), "first"));
+        let second = tokio::spawn(enroll(open(), "second"));
+        let (first_kid, second_kid) = (first.await.unwrap(), second.await.unwrap());
+
+        assert!(fs::read(&key_path).unwrap() == candidate);
+        assert!(!repair_path.exists());
+        let reopened = open();
+        assert_eq!(
+            reopened.get_public_key("first").await.unwrap().kid,
+            first_kid
+        );
+        assert_eq!(
+            reopened.get_public_key("second").await.unwrap().kid,
+            second_kid
+        );
+    }
+
+    /// The valid wrapping key and its repair candidate fit in a 990-byte
+    /// config directory. Installing the repair must fit there as well.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn signing_enrollment_repairs_wrap_key_at_macos_path_boundary() {
+        use std::sync::Arc;
+        use vaultkeeper_core::backend::{FileBackend, SigningBackend};
+        use vaultkeeper_core::types::SigningAlgorithm;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut root = dir.path().to_path_buf();
+        while root.as_os_str().len() < 990 {
+            let remaining = 989 - root.as_os_str().len();
+            let component = if remaining == 201 {
+                199
+            } else {
+                remaining.min(200)
+            };
+            root.push("a".repeat(component));
+        }
+        assert_eq!(root.as_os_str().len(), 990);
+        let key_path = root.join(".keys.wrap");
+        let repair_path = root.join(".keys.wrap.r");
+        let candidate = [0x42; 32];
+        let host = Arc::new(NativeHostPlatform::new(root));
+        host.write_file(&key_path, &[0], 0o600).await.unwrap();
+        host.write_file(&repair_path, &candidate, 0o600)
+            .await
+            .unwrap();
+
+        let backend = FileBackend::new(host);
+        backend
+            .generate_signing_key("a", SigningAlgorithm::EdDsa)
+            .await
+            .unwrap();
+        assert!(fs::read(&key_path).unwrap() == candidate);
+        assert!(!repair_path.exists());
+        assert!(backend.get_public_key("a").await.is_ok());
     }
 
     /// Non-Unix (Windows) sanity check: `create_dir_all_secure` still

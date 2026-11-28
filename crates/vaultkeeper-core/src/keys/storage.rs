@@ -21,7 +21,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::util::persistent_key::{get_or_create_key, read_if_present, read_key};
+use crate::util::persistent_key::{Publication, open_key_for_write, read_if_present, read_key};
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use base64ct::{Base64, Encoding};
@@ -940,7 +940,8 @@ async fn write_raw_state(
     let wrap_key = if replace {
         read_key(host, &wrap_path).await?
     } else {
-        get_or_create_key(host, &wrap_path).await?
+        let repair_path = host.config_dir().join(".keys.wrap.r");
+        open_key_for_write(host, &wrap_path, Some(&repair_path), Publication::Ordinary).await?
     };
 
     let raw = RawKeyState {
@@ -1108,6 +1109,7 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> Option<i64> {
 mod tests {
     use super::*;
     use crate::backend::{ExecOptions, ExecOutput, Platform};
+    use crate::util::persistent_key::get_or_create_key;
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
