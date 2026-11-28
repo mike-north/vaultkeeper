@@ -41,7 +41,7 @@ jobs:
         run: cargo test
 
       - name: Build release binary
-        run: cargo build --release
+        run: cargo build --release -p vaultkeeper-cli --bin vaultkeeper
 
       - name: Upload Rust binary
         uses: actions/upload-artifact@v4
@@ -87,8 +87,10 @@ jobs:
           name: vaultkeeper-binary
           path: target/release
 
-      - name: Make binary executable
-        run: chmod +x target/release/vaultkeeper
+      - name: Verify downloaded Rust binary is executable
+        run: |
+          chmod +x target/release/vaultkeeper
+          target/release/vaultkeeper --version
 
       # Standalone, non-workspace install of the pinned TypeScript compiler
       # versions used by the consumer-typecheck TS-version matrix (#125).
