@@ -244,8 +244,11 @@ SHA-256 hex digest; Dev-tier leases retain the `dev` sentinel.
 
 The Rust `FileBackend::from_config` constructor selects the first enabled
 file backend's configured path for encrypted secret storage, falling back to
-the host's default file directory when no path is configured. Where signing
-filenames may overlap, new entries use a secret-only suffix and existing
+the host's default file directory when no path is configured. It validates the
+complete `VaultConfig` and returns a typed failure before construction when a
+direct library caller supplies invalid configuration, including an empty or
+whitespace-only file path that could otherwise select the working directory.
+Where signing filenames may overlap, new entries use a secret-only suffix and existing
 entries in the live signing directory must authenticate under the secret
 store's key. Secret operations continue to find both kinds of secret entry
 after a signing alias changes and protect envelopes at a former signing path

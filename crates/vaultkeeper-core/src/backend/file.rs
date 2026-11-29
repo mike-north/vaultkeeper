@@ -42,6 +42,7 @@ pub struct FileBackend {
 struct StorageLayout {
     directory: PathBuf,
     signing: SigningOverlap,
+    legacy_ownership: LegacyOwnership,
 }
 
 /// The relationship between the resolved secret directory and the signing path.
@@ -50,6 +51,19 @@ enum SigningOverlap {
     Separate,
     Shared,
     Unresolved,
+}
+
+/// Whether legacy `.enc` names need cryptographic ownership classification.
+///
+/// The implicit default directory was historically a secret-only namespace,
+/// so its metadata operations must remain possible when ciphertext is
+/// unreadable. Configured directories can be current or former signing
+/// targets, and therefore require authentication before an ambiguous entry is
+/// treated as a secret.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LegacyOwnership {
+    SecretOnly,
+    Authenticate,
 }
 
 /// `.enc` names are shared by legacy secrets and signing identities.
@@ -81,15 +95,25 @@ impl FileBackend {
     ///
     /// The first enabled file entry supplies the secret storage directory;
     /// without one, the ordinary default directory is used. Signing keys have
-    /// their own separate storage and are not affected by this setting.
-    pub fn from_config(host: Arc<dyn HostPlatform>, config: &crate::types::VaultConfig) -> Self {
+    /// their own separate storage and are not affected by this setting. This
+    /// validates the complete configuration so direct library callers cannot
+    /// bypass the invariants enforced by config loading.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError`] when `config` violates a configuration invariant.
+    pub fn from_config(
+        host: Arc<dyn HostPlatform>,
+        config: &crate::types::VaultConfig,
+    ) -> Result<Self, VaultError> {
+        crate::config::validate_config(config)?;
         let storage_dir = config
             .backends
             .iter()
             .find(|backend| backend.enabled && backend.backend_type == "file")
             .and_then(|backend| backend.path.as_ref())
             .map(PathBuf::from);
-        Self { host, storage_dir }
+        Ok(Self { host, storage_dir })
     }
 
     fn storage_dir(&self) -> PathBuf {
@@ -107,6 +131,7 @@ impl FileBackend {
                 return Ok(StorageLayout {
                     directory: requested,
                     signing: SigningOverlap::Separate,
+                    legacy_ownership: LegacyOwnership::SecretOnly,
                 });
             }
             return Err(VaultError::Filesystem {
@@ -129,6 +154,11 @@ impl FileBackend {
                 Ok(None) | Err(_) => SigningOverlap::Unresolved,
             }
         };
+        let legacy_ownership = if self.storage_dir.is_none() && signing != SigningOverlap::Shared {
+            LegacyOwnership::SecretOnly
+        } else {
+            LegacyOwnership::Authenticate
+        };
         Ok(StorageLayout {
             // Preserve default-path spelling in ordinary filesystem diagnostics.
             directory: if self.storage_dir.is_some() || signing == SigningOverlap::Shared {
@@ -137,6 +167,7 @@ impl FileBackend {
                 requested
             },
             signing,
+            legacy_ownership,
         })
     }
 
@@ -155,7 +186,14 @@ impl FileBackend {
             return Ok(isolated);
         }
         let legacy = layout.entry_path(id, SECRET_SUFFIX);
-        match self.legacy_entry(&legacy, layout.signing).await? {
+        // The default namespace never needs an ownership read to choose its
+        // established filename. Individual operations can then perform only
+        // the access they require: retrieve reads, while store and metadata
+        // operations retain their historical write/stat-only behavior.
+        if layout.legacy_ownership == LegacyOwnership::SecretOnly {
+            return Ok(legacy);
+        }
+        match self.legacy_entry(&legacy, layout).await? {
             LegacyEntry::Secret => Ok(legacy),
             LegacyEntry::Missing if layout.signing == SigningOverlap::Separate => Ok(legacy),
             LegacyEntry::Missing | LegacyEntry::Reserved => Ok(isolated),
@@ -168,8 +206,15 @@ impl FileBackend {
     async fn legacy_entry(
         &self,
         path: &Path,
-        signing: SigningOverlap,
+        layout: &StorageLayout,
     ) -> Result<LegacyEntry, VaultError> {
+        if layout.legacy_ownership == LegacyOwnership::SecretOnly {
+            return Ok(if self.host.file_exists(path).await? {
+                LegacyEntry::Secret
+            } else {
+                LegacyEntry::Missing
+            });
+        }
         let Some(data) = self.read_if_present(path).await? else {
             return Ok(LegacyEntry::Missing);
         };
@@ -185,13 +230,13 @@ impl FileBackend {
             // A former signing target can still hold identities that become
             // active again if the alias is restored. Authenticate without
             // creating or repairing key state during a secret operation.
-            if signing != SigningOverlap::Shared
+            if layout.signing != SigningOverlap::Shared
                 && signing_store::authenticates_envelope(self.host.as_ref(), envelope).await?
             {
                 return Ok(LegacyEntry::Reserved);
             }
         }
-        Ok(if signing == SigningOverlap::Shared {
+        Ok(if layout.signing == SigningOverlap::Shared {
             LegacyEntry::Reserved
         } else {
             LegacyEntry::Secret
@@ -433,8 +478,7 @@ impl SecretBackend for FileBackend {
             return Err(secret_not_found(id));
         }
         let legacy = layout.entry_path(id, SECRET_SUFFIX);
-        if entry_path != legacy
-            && self.legacy_entry(&legacy, layout.signing).await? == LegacyEntry::Secret
+        if entry_path != legacy && self.legacy_entry(&legacy, &layout).await? == LegacyEntry::Secret
         {
             // A write under the previous layout could leave two versions.
             // Delete the older copy first so a failed delete preserves the
@@ -514,7 +558,7 @@ impl ListableBackend for FileBackend {
                 && !seen.contains(&name)
                 && (!legacy
                     || self
-                        .legacy_entry(&layout.directory.join(filename), layout.signing)
+                        .legacy_entry(&layout.directory.join(filename), &layout)
                         .await?
                         == LegacyEntry::Secret)
             {
@@ -747,6 +791,26 @@ mod tests {
         })
     }
 
+    /// A public constructor must preserve the same nonblank configured-path
+    /// invariant as config loading, because library callers can construct a
+    /// [`VaultConfig`] directly without passing through the parser.
+    #[test]
+    fn from_config_rejects_blank_file_storage_paths() {
+        for invalid_path in ["", " \t "] {
+            let host = make_test_host();
+            let mut config = crate::config::default_config();
+            config.backends[0].path = Some(invalid_path.to_string());
+
+            match FileBackend::from_config(host, &config) {
+                Ok(_) => panic!("blank configured file path must be rejected"),
+                Err(error) => assert_eq!(
+                    error.to_string(),
+                    "backends[0].path must be a non-empty string"
+                ),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn file_backend_store_and_retrieve() {
         let host = make_test_host();
@@ -805,6 +869,64 @@ mod tests {
             }
             other => panic!("expected VaultError::Filesystem, got {other:?}"),
         }
+    }
+
+    /// The implicit default directory is an ordinary secret namespace when
+    /// it does not alias signing storage. Presence checks need only filename
+    /// metadata, so unreadable ciphertext must not turn an existing secret
+    /// into an operational failure.
+    #[tokio::test]
+    async fn exists_does_not_read_ordinary_default_legacy_entry() {
+        let host = make_test_host();
+        let backend = FileBackend::new(host.clone());
+        backend.store("unreadable", "value").await.unwrap();
+        let entry = backend.storage_dir().join("756e7265616461626c65.enc");
+        host.deny_read.lock().unwrap().insert(entry);
+
+        assert!(backend.exists("unreadable").await.unwrap());
+    }
+
+    /// Listing an ordinary default store is a directory-metadata operation;
+    /// one unreadable ciphertext file must not hide every stored identifier.
+    #[tokio::test]
+    async fn list_does_not_read_ordinary_default_legacy_entry() {
+        let host = make_test_host();
+        let backend = FileBackend::new(host.clone());
+        backend.store("unreadable", "value").await.unwrap();
+        let entry = backend.storage_dir().join("756e7265616461626c65.enc");
+        host.deny_read.lock().unwrap().insert(entry);
+
+        assert_eq!(backend.list().await.unwrap(), ["unreadable"]);
+    }
+
+    /// Deletion depends on write access to the parent directory, not read
+    /// access to ciphertext. Preserve that recovery path for unreadable
+    /// legacy entries in the ordinary default store.
+    #[tokio::test]
+    async fn delete_does_not_read_ordinary_default_legacy_entry() {
+        let host = make_test_host();
+        let backend = FileBackend::new(host.clone());
+        backend.store("unreadable", "value").await.unwrap();
+        let entry = backend.storage_dir().join("756e7265616461626c65.enc");
+        host.deny_read.lock().unwrap().insert(entry.clone());
+
+        backend.delete("unreadable").await.unwrap();
+        assert!(!host.file_exists(&entry).await.unwrap());
+    }
+
+    /// Replacing an ordinary default-store entry requires write permission,
+    /// but does not require reading the ciphertext being superseded.
+    #[tokio::test]
+    async fn store_does_not_read_ordinary_default_legacy_entry() {
+        let host = make_test_host();
+        let backend = FileBackend::new(host.clone());
+        backend.store("unreadable", "old").await.unwrap();
+        let entry = backend.storage_dir().join("756e7265616461626c65.enc");
+        host.deny_read.lock().unwrap().insert(entry.clone());
+
+        backend.store("unreadable", "new").await.unwrap();
+        host.deny_read.lock().unwrap().remove(&entry);
+        assert_eq!(backend.retrieve("unreadable").await.unwrap(), "new");
     }
 
     /// Regression test for PR #135 review feedback: when the read fails AND
@@ -985,7 +1107,7 @@ mod tests {
         let storage = host.config_dir.join("isolated");
         let mut config = crate::config::default_config();
         config.backends[0].path = Some(storage.display().to_string());
-        let backend = FileBackend::from_config(host.clone(), &config);
+        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
         backend.store("alpha", "value").await.unwrap();
         host.write_file(&storage.join("aéb.sec"), b"unrelated", 0o600)
             .await
@@ -1005,7 +1127,7 @@ mod tests {
         let host = make_test_host();
         let mut config = crate::config::default_config();
         config.backends[0].path = Some(host.config_dir.join("signing").display().to_string());
-        let backend = FileBackend::from_config(host, &config);
+        let backend = FileBackend::from_config(host, &config).unwrap();
         backend
             .generate_signing_key("shared", SigningAlgorithm::EdDsa)
             .await
@@ -1030,7 +1152,7 @@ mod tests {
         let signing = host.config_dir.join("signing");
         let mut config = crate::config::default_config();
         config.backends[0].path = Some(signing.display().to_string());
-        let backend = FileBackend::from_config(host.clone(), &config);
+        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
         backend
             .generate_signing_key("identity", SigningAlgorithm::EdDsa)
             .await
@@ -1089,7 +1211,7 @@ mod tests {
             .unwrap();
         let mut config = crate::config::default_config();
         config.backends[0].path = Some(storage.display().to_string());
-        let backend = FileBackend::from_config(host.clone(), &config);
+        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
 
         assert!(!backend.exists("shared").await.unwrap());
         assert!(backend.list().await.unwrap().is_empty());

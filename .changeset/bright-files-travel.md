@@ -1,5 +1,5 @@
 ---
-'@vaultkeeper/wasm': patch
+'@vaultkeeper/wasm': minor
 ---
 
 Honor the configured file backend storage path for secret operations.
