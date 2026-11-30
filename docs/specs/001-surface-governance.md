@@ -258,6 +258,8 @@ whether membership is intentional.
   `ExecutableTrustRequiredError`, `IdentityMismatchError`.
   Trust-manifest mutations serialize the read, approval check, and atomic publication
   across the native CLI, TypeScript SDK and CLI, and Node WASM SDK (issue #389).
+  On POSIX, config directory aliases, including `..` after a symlink, use the
+  same manifest and lock as the directory reached by the filesystem.
   A second first-use commit succeeds idempotently for the same hash and fails
   with an identity mismatch for a different hash in the same namespace.
   Explicit approval appends the hash while retaining previously approved hashes.

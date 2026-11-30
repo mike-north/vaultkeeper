@@ -8,6 +8,7 @@ vi.mock('../../../../vaultkeeper-wasm/host/trust-lock.js', () => ({
 vi.mock('node:fs/promises', () => ({
   readFile: vi.fn(),
   mkdir: vi.fn(),
+  realpath: vi.fn((dir: string) => Promise.resolve(dir)),
   writeFile: vi.fn(),
   unlink: vi.fn().mockResolvedValue(undefined),
   rename: vi.fn(),

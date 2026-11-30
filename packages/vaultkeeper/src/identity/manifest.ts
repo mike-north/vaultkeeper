@@ -11,6 +11,15 @@ import type { TrustManifest, TrustManifestEntry } from './types.js'
 
 const MANIFEST_FILENAME = 'trust-manifest.json'
 
+/** Preserve POSIX symlink traversal before `..`, as the native and WASM hosts do. */
+function manifestReadPath(configDir: string): string {
+  if (path.sep === '/' && configDir !== '') {
+    const separator = configDir.endsWith('/') ? '' : '/'
+    return `${configDir}${separator}${MANIFEST_FILENAME}`
+  }
+  return path.join(configDir, MANIFEST_FILENAME)
+}
+
 /** Raw shape persisted to disk (plain object, not a Map). */
 interface RawManifest {
   version: number
@@ -53,7 +62,7 @@ function isTrustManifestEntry(value: unknown): value is TrustManifestEntry {
  * @internal
  */
 export async function loadManifest(configDir: string): Promise<TrustManifest> {
-  const manifestPath = path.join(configDir, MANIFEST_FILENAME)
+  const manifestPath = manifestReadPath(configDir)
   let rawText: string
   try {
     rawText = await fs.readFile(manifestPath, 'utf8')
@@ -114,13 +123,16 @@ export async function updateManifest(
   })
 }
 
+/** Lock and publish against one physical directory, even when the caller uses an alias. */
 async function withManifestLock<T>(
   configDir: string,
   operation: (dir: string) => Promise<T>,
 ): Promise<T> {
-  const dir = path.resolve(configDir)
+  const requestedDir = configDir || '.'
+  let dir: string
   try {
-    await fs.mkdir(dir, { recursive: true })
+    await fs.mkdir(requestedDir, { recursive: true })
+    dir = await fs.realpath(requestedDir)
   } catch (err) {
     throw toFilesystemError(err, 'trust-manifest directory', configDir, 'create')
   }
