@@ -19,6 +19,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 const KEY_FILE: &str = ".key";
+/// Shared marker that makes current-store deletion authoritative over fallback.
+const DELETED_ENTRY_MARKER: &[u8] = b"vaultkeeper:file-deleted:v1\n";
 const GCM_IV_BYTES: usize = 12;
 const GCM_KEY_BYTES: usize = 32;
 
@@ -43,6 +45,67 @@ impl FileBackend {
     fn entry_path(&self, id: &str) -> PathBuf {
         let safe_id = hex_encode(id.as_bytes());
         self.storage_dir().join(format!("{safe_id}.enc"))
+    }
+
+    /// Return the pre-#99 path for `id` when the embedding host shares that
+    /// lookup location with another VaultKeeper implementation.
+    fn legacy_entry_path(&self, id: &str) -> Option<PathBuf> {
+        self.host.legacy_file_store_dir().map(|storage_dir| {
+            let safe_id = hex_encode(id.as_bytes());
+            storage_dir.join(format!("{safe_id}.enc"))
+        })
+    }
+
+    /// Determine whether current and legacy directories name one store.
+    /// Alias detection prevents a marker-plus-unlink sequence from erasing a
+    /// replacement written through the other directory name.
+    async fn legacy_storage_is_current(&self) -> bool {
+        let Some(legacy_dir) = self.host.legacy_file_store_dir() else {
+            return false;
+        };
+        let current_dir = self.storage_dir();
+        if legacy_dir == current_dir {
+            return true;
+        }
+        match (
+            self.host.canonicalize_path(&current_dir).await,
+            self.host.canonicalize_path(legacy_dir).await,
+        ) {
+            (Ok(current), Ok(legacy)) => current == legacy,
+            _ => false,
+        }
+    }
+
+    /// Classify the current path without treating a deletion marker as data.
+    async fn current_entry_state(
+        &self,
+        entry_path: &std::path::Path,
+    ) -> Result<EntryState, VaultError> {
+        if !self.host.file_exists(entry_path).await? {
+            return Ok(EntryState::Missing);
+        }
+        match self.host.read_file(entry_path).await {
+            Ok(data) if data == DELETED_ENTRY_MARKER => Ok(EntryState::Deleted),
+            // Deletion only needs authority over the parent directory. An
+            // unreadable ciphertext remains a present entry that can be
+            // unlinked, matching the pre-marker deletion contract.
+            Ok(_) | Err(_) => Ok(EntryState::Present),
+        }
+    }
+
+    /// Delete an ordinary current entry while retaining an authoritative
+    /// marker that may still be masking data for another client.
+    async fn delete_current_entry(
+        &self,
+        id: &str,
+        entry_path: &std::path::Path,
+    ) -> Result<(), VaultError> {
+        match self.current_entry_state(entry_path).await? {
+            EntryState::Present => self.host.delete_file(entry_path).await,
+            EntryState::Missing | EntryState::Deleted => Err(VaultError::SecretNotFound {
+                message: format!("Secret not found in file store: {id}"),
+            }),
+        }
     }
 
     async fn ensure_storage_dir(&self) -> Result<(), VaultError> {
@@ -85,6 +148,43 @@ impl FileBackend {
             }
         }
     }
+
+    /// Atomically replace the current entry with a deletion marker.
+    ///
+    /// The same-directory stage prevents the write from following a current
+    /// symlink into legacy storage and prevents readers from observing a
+    /// partial marker. Stores may subsequently overwrite the marker normally.
+    async fn publish_deletion_marker(
+        &self,
+        entry_path: &std::path::Path,
+    ) -> Result<(), VaultError> {
+        self.ensure_storage_dir().await?;
+        let mut random = [0_u8; 9];
+        getrandom::fill(&mut random).map_err(|error| {
+            VaultError::Other(format!("Failed to generate stage name: {error}"))
+        })?;
+        let stage_path = self
+            .storage_dir()
+            .join(format!(".delete-{}", hex_encode(&random)));
+        self.host
+            .write_file(&stage_path, DELETED_ENTRY_MARKER, 0o600)
+            .await?;
+        match self.host.rename_file(&stage_path, entry_path).await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let _ = self.host.delete_file(&stage_path).await;
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Semantic state of the current entry used to control legacy fallback.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EntryState {
+    Missing,
+    Deleted,
+    Present,
 }
 
 fn encrypt_gcm(key: &[u8], plaintext: &str) -> Result<String, VaultError> {
@@ -231,6 +331,12 @@ impl SecretBackend for FileBackend {
             }
         };
 
+        if data == DELETED_ENTRY_MARKER {
+            return Err(VaultError::SecretNotFound {
+                message: format!("Secret not found in file store: {id}"),
+            });
+        }
+
         // A stored entry is always `iv:authTag:ciphertext` UTF-8 text (see
         // module docs); invalid UTF-8 means the on-disk entry is corrupted,
         // the same class of failure as a bad auth tag below — type it the
@@ -249,18 +355,33 @@ impl SecretBackend for FileBackend {
 
     async fn delete(&self, id: &str) -> Result<(), VaultError> {
         let entry_path = self.entry_path(id);
-        match self.host.file_exists(&entry_path).await {
-            Ok(true) => self.host.delete_file(&entry_path).await,
-            Ok(false) => Err(VaultError::SecretNotFound {
-                message: format!("Secret not found in file store: {id}"),
-            }),
-            Err(e) => Err(e),
+        let Some(legacy_entry_path) = self.legacy_entry_path(id) else {
+            return self.delete_current_entry(id, &entry_path).await;
+        };
+
+        if self.legacy_storage_is_current().await {
+            return self.delete_current_entry(id, &entry_path).await;
         }
+
+        let legacy_exists = self.host.file_exists(&legacy_entry_path).await?;
+        if legacy_exists {
+            // Publish before inspecting the current entry. Besides closing
+            // the fallback window, rename can safely replace a current
+            // symlink that ordinary existence and read probes cannot resolve.
+            self.publish_deletion_marker(&entry_path).await?;
+            self.host.delete_file(&legacy_entry_path).await?;
+            return Ok(());
+        }
+
+        self.delete_current_entry(id, &entry_path).await
     }
 
     async fn exists(&self, id: &str) -> Result<bool, VaultError> {
         let entry_path = self.entry_path(id);
-        self.host.file_exists(&entry_path).await
+        if !self.host.file_exists(&entry_path).await? {
+            return Ok(false);
+        }
+        Ok(self.host.read_file(&entry_path).await? != DELETED_ENTRY_MARKER)
     }
 }
 
@@ -314,6 +435,13 @@ impl ListableBackend for FileBackend {
                 && let Ok(bytes) = hex_decode(hex_name)
                 && let Ok(name) = String::from_utf8(bytes)
             {
+                let entry_path = storage_dir.join(filename);
+                if matches!(
+                    self.host.read_file(&entry_path).await,
+                    Ok(data) if data == DELETED_ENTRY_MARKER
+                ) {
+                    continue;
+                }
                 names.push(name);
             }
         }
@@ -403,9 +531,13 @@ mod tests {
     struct TestHost {
         files: Mutex<HashMap<PathBuf, Vec<u8>>>,
         config_dir: PathBuf,
+        legacy_file_store_dir: Option<PathBuf>,
         deny_read: Mutex<HashSet<PathBuf>>,
         deny_delete: Mutex<HashSet<PathBuf>>,
         deny_exists: Mutex<HashSet<PathBuf>>,
+        canonical_paths: Mutex<HashMap<PathBuf, PathBuf>>,
+        rename_count: Mutex<usize>,
+        replacement_after_delete: Mutex<HashMap<PathBuf, Vec<u8>>>,
     }
 
     #[async_trait::async_trait]
@@ -495,7 +627,19 @@ mod tests {
                 .unwrap()
                 .remove(path)
                 .ok_or_else(|| VaultError::Other(format!("Not found: {}", path.display())))?;
+            if let Some(replacement) = self.replacement_after_delete.lock().unwrap().remove(path) {
+                self.files
+                    .lock()
+                    .unwrap()
+                    .insert(path.to_path_buf(), replacement);
+            }
             Ok(())
+        }
+        async fn rename_file(&self, from: &Path, to: &Path) -> Result<(), VaultError> {
+            *self.rename_count.lock().unwrap() += 1;
+            let data = self.read_file(from).await?;
+            self.write_file(to, &data, 0o600).await?;
+            self.delete_file(from).await
         }
         async fn list_dir(&self, path: &Path) -> Result<Vec<String>, VaultError> {
             let files = self.files.lock().unwrap();
@@ -517,15 +661,46 @@ mod tests {
         fn config_dir(&self) -> &Path {
             &self.config_dir
         }
+        fn legacy_file_store_dir(&self) -> Option<&Path> {
+            self.legacy_file_store_dir.as_deref()
+        }
+        async fn canonicalize_path(&self, path: &Path) -> Result<PathBuf, VaultError> {
+            Ok(self
+                .canonical_paths
+                .lock()
+                .unwrap()
+                .get(path)
+                .cloned()
+                .unwrap_or_else(|| path.to_path_buf()))
+        }
     }
 
     fn make_test_host() -> Arc<TestHost> {
         Arc::new(TestHost {
             files: Mutex::new(HashMap::new()),
             config_dir: PathBuf::from("/test/config"),
+            legacy_file_store_dir: None,
             deny_read: Mutex::new(HashSet::new()),
             deny_delete: Mutex::new(HashSet::new()),
             deny_exists: Mutex::new(HashSet::new()),
+            canonical_paths: Mutex::new(HashMap::new()),
+            rename_count: Mutex::new(0),
+            replacement_after_delete: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Build a host whose current and pre-#99 file stores are distinct.
+    fn make_test_host_with_legacy_store() -> Arc<TestHost> {
+        Arc::new(TestHost {
+            files: Mutex::new(HashMap::new()),
+            config_dir: PathBuf::from("/test/config"),
+            legacy_file_store_dir: Some(PathBuf::from("/test/.vaultkeeper/file")),
+            deny_read: Mutex::new(HashSet::new()),
+            deny_delete: Mutex::new(HashSet::new()),
+            deny_exists: Mutex::new(HashSet::new()),
+            canonical_paths: Mutex::new(HashMap::new()),
+            rename_count: Mutex::new(0),
+            replacement_after_delete: Mutex::new(HashMap::new()),
         })
     }
 
@@ -736,6 +911,222 @@ mod tests {
         assert!(backend.exists("delete-me").await.unwrap());
         backend.delete("delete-me").await.unwrap();
         assert!(!backend.exists("delete-me").await.unwrap());
+    }
+
+    /// Deletion must cover every lookup location shared with the TypeScript
+    /// SDK so reopening through that SDK cannot reveal a retired value.
+    #[tokio::test]
+    async fn file_backend_delete_removes_current_and_legacy_copies() {
+        let host = make_test_host_with_legacy_store();
+        let backend = FileBackend::new(host.clone());
+        backend.store("rotated", "current").await.unwrap();
+        let legacy_entry = host
+            .legacy_file_store_dir
+            .as_ref()
+            .unwrap()
+            .join(format!("{}.enc", hex_encode(b"rotated")));
+        let unrelated_entry = host
+            .legacy_file_store_dir
+            .as_ref()
+            .unwrap()
+            .join(format!("{}.enc", hex_encode(b"unrelated")));
+        host.files
+            .lock()
+            .unwrap()
+            .insert(legacy_entry.clone(), b"retired".to_vec());
+        host.files
+            .lock()
+            .unwrap()
+            .insert(unrelated_entry.clone(), b"keep".to_vec());
+
+        backend.delete("rotated").await.unwrap();
+
+        {
+            let files = host.files.lock().unwrap();
+            assert!(!files.contains_key(&legacy_entry));
+            assert!(files.contains_key(&unrelated_entry));
+        }
+        assert!(!backend.exists("rotated").await.unwrap());
+        assert!(matches!(
+            backend.retrieve("rotated").await,
+            Err(VaultError::SecretNotFound { .. })
+        ));
+        assert!(
+            !backend
+                .list()
+                .await
+                .unwrap()
+                .contains(&"rotated".to_string())
+        );
+    }
+
+    /// A failed legacy unlink must leave a semantic deletion marker in the
+    /// current store rather than unmasking the retired credential.
+    #[tokio::test]
+    async fn file_backend_delete_masks_legacy_copy_when_legacy_unlink_fails() {
+        let host = make_test_host_with_legacy_store();
+        let backend = FileBackend::new(host.clone());
+        backend.store("rotated", "current").await.unwrap();
+        let current_entry = backend.entry_path("rotated");
+        let legacy_entry = host
+            .legacy_file_store_dir
+            .as_ref()
+            .unwrap()
+            .join(format!("{}.enc", hex_encode(b"rotated")));
+        host.files
+            .lock()
+            .unwrap()
+            .insert(legacy_entry.clone(), b"retired".to_vec());
+        host.deny_delete
+            .lock()
+            .unwrap()
+            .insert(legacy_entry.clone());
+
+        assert!(matches!(
+            backend.delete("rotated").await,
+            Err(VaultError::Filesystem { .. })
+        ));
+
+        assert!(host.files.lock().unwrap().contains_key(&current_entry));
+        assert!(!backend.exists("rotated").await.unwrap());
+        assert!(matches!(
+            backend.retrieve("rotated").await,
+            Err(VaultError::SecretNotFound { .. })
+        ));
+        assert!(
+            !backend
+                .list()
+                .await
+                .unwrap()
+                .contains(&"rotated".to_string())
+        );
+    }
+
+    /// Legacy deletion must publish its marker before inspecting a current
+    /// path that the host cannot resolve, such as a self-referential symlink.
+    #[tokio::test]
+    async fn file_backend_delete_replaces_unresolvable_current_entry_before_legacy_cleanup() {
+        let host = make_test_host_with_legacy_store();
+        let backend = FileBackend::new(host.clone());
+        let current_entry = backend.entry_path("rotated");
+        let legacy_entry = host
+            .legacy_file_store_dir
+            .as_ref()
+            .unwrap()
+            .join(format!("{}.enc", hex_encode(b"rotated")));
+        host.files
+            .lock()
+            .unwrap()
+            .insert(legacy_entry.clone(), b"retired".to_vec());
+        host.deny_exists
+            .lock()
+            .unwrap()
+            .insert(current_entry.clone());
+
+        backend.delete("rotated").await.unwrap();
+
+        assert_eq!(
+            host.files.lock().unwrap().get(&current_entry),
+            Some(&DELETED_ENTRY_MARKER.to_vec())
+        );
+        assert!(!host.files.lock().unwrap().contains_key(&legacy_entry));
+    }
+
+    /// Deletion requires directory authority, not permission to read the
+    /// encrypted payload that is about to be unlinked.
+    #[tokio::test]
+    async fn file_backend_delete_removes_unreadable_current_entry() {
+        let host = make_test_host_with_legacy_store();
+        let backend = FileBackend::new(host.clone());
+        backend.store("rotated", "current").await.unwrap();
+        let current_entry = backend.entry_path("rotated");
+        host.deny_read.lock().unwrap().insert(current_entry.clone());
+
+        backend.delete("rotated").await.unwrap();
+
+        assert!(!host.files.lock().unwrap().contains_key(&current_entry));
+    }
+
+    /// A retained marker is absence, not another credential to delete.
+    #[tokio::test]
+    async fn file_backend_repeated_delete_after_legacy_cleanup_returns_not_found() {
+        let host = make_test_host_with_legacy_store();
+        let backend = FileBackend::new(host.clone());
+        let legacy_entry = host
+            .legacy_file_store_dir
+            .as_ref()
+            .unwrap()
+            .join(format!("{}.enc", hex_encode(b"rotated")));
+        host.files
+            .lock()
+            .unwrap()
+            .insert(legacy_entry, b"retired".to_vec());
+
+        backend.delete("rotated").await.unwrap();
+        assert!(matches!(
+            backend.delete("rotated").await,
+            Err(VaultError::SecretNotFound { .. })
+        ));
+    }
+
+    /// An explicitly scoped host may encounter a marker left by a default
+    /// client. Deleting that marker must not reopen legacy fallback later.
+    #[tokio::test]
+    async fn file_backend_without_legacy_store_preserves_deletion_marker() {
+        let host = make_test_host();
+        let backend = FileBackend::new(host.clone());
+        let current_entry = backend.entry_path("rotated");
+        host.files
+            .lock()
+            .unwrap()
+            .insert(current_entry.clone(), DELETED_ENTRY_MARKER.to_vec());
+
+        assert!(matches!(
+            backend.delete("rotated").await,
+            Err(VaultError::SecretNotFound { .. })
+        ));
+        assert_eq!(
+            host.files.lock().unwrap().get(&current_entry),
+            Some(&DELETED_ENTRY_MARKER.to_vec())
+        );
+    }
+
+    /// Canonical directory aliases share one entry. Deletion must unlink it
+    /// once so a replacement stored after that unlink remains authoritative.
+    #[tokio::test]
+    async fn file_backend_alias_delete_preserves_concurrent_replacement() {
+        let host = make_test_host_with_legacy_store();
+        let backend = FileBackend::new(host.clone());
+        backend.store("rotated", "current").await.unwrap();
+        let current_dir = backend.storage_dir();
+        let legacy_dir = host.legacy_file_store_dir.as_ref().unwrap().clone();
+        let canonical_dir = PathBuf::from("/canonical/shared-file-store");
+        host.canonical_paths
+            .lock()
+            .unwrap()
+            .insert(current_dir, canonical_dir.clone());
+        host.canonical_paths
+            .lock()
+            .unwrap()
+            .insert(legacy_dir.clone(), canonical_dir);
+
+        let current_entry = backend.entry_path("rotated");
+        let legacy_entry = legacy_dir.join(format!("{}.enc", hex_encode(b"rotated")));
+        host.files
+            .lock()
+            .unwrap()
+            .insert(legacy_entry, b"same aliased entry".to_vec());
+        let key = backend.get_or_create_key().await.unwrap();
+        let replacement = encrypt_gcm(&key, "replacement").unwrap().into_bytes();
+        host.replacement_after_delete
+            .lock()
+            .unwrap()
+            .insert(current_entry, replacement);
+
+        backend.delete("rotated").await.unwrap();
+
+        assert_eq!(*host.rename_count.lock().unwrap(), 0);
+        assert_eq!(backend.retrieve("rotated").await.unwrap(), "replacement");
     }
 
     #[tokio::test]

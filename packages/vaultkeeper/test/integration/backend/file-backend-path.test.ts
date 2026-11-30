@@ -255,9 +255,8 @@ describe('BackendConfig.path plumbing (file backend)', () => {
     await fs.symlink(path.join(currentDir, 'missing'), path.join(currentDir, entryFile('key')))
 
     await backend.delete('key')
-    await expect(fs.lstat(path.join(currentDir, entryFile('key')))).rejects.toMatchObject({
-      code: 'ENOENT',
-    })
+    await expect(backend.retrieve('key')).rejects.toBeInstanceOf(SecretNotFoundError)
+    await expect(backend.exists('key')).resolves.toBe(false)
     await expect(backend.list()).resolves.not.toContain('key')
   })
 
@@ -354,6 +353,42 @@ describe('BackendConfig.path plumbing (file backend)', () => {
     await new FileBackend(legacyDir).store('rotated-key', 'retired-value')
     await reopened.delete('rotated-key')
     await expect(reopened.retrieve('rotated-key')).rejects.toBeInstanceOf(SecretNotFoundError)
+  })
+
+  it('keeps a retired value masked when legacy deletion fails behind a broken current link', async () => {
+    const backend = new FileBackend(undefined, fakeHome)
+    const legacyDir = path.join(fakeHome, '.vaultkeeper', 'file')
+    const legacyEntry = path.join(legacyDir, entryFile('key'))
+    await new FileBackend(legacyDir).store('key', 'retired-value')
+    const currentDir = path.join(fakeHome, 'file')
+    const currentEntry = path.join(currentDir, entryFile('key'))
+    await fs.mkdir(currentDir, { recursive: true })
+    await fs.symlink(entryFile('key'), currentEntry)
+
+    const actualFs = await vi.importActual<typeof fs>('node:fs/promises')
+    vi.mocked(fs.unlink).mockImplementation(async (entryPath) => {
+      if (entryPath === legacyEntry) {
+        throw Object.assign(new Error('legacy entry is protected'), { code: 'EPERM' })
+      }
+      await actualFs.unlink(entryPath)
+    })
+
+    await expect(backend.delete('key')).rejects.toMatchObject({
+      name: FilesystemError.name,
+      path: legacyEntry,
+      permission: 'delete',
+    })
+    await expect(backend.retrieve('key')).rejects.toBeInstanceOf(SecretNotFoundError)
+    await expect(backend.exists('key')).resolves.toBe(false)
+    await expect(backend.list()).resolves.not.toContain('key')
+
+    const explicitlyScoped = new FileBackend(currentDir)
+    await expect(explicitlyScoped.delete('key')).rejects.toBeInstanceOf(SecretNotFoundError)
+    await expect(backend.retrieve('key')).rejects.toBeInstanceOf(SecretNotFoundError)
+
+    vi.mocked(fs.unlink).mockImplementation(actualFs.unlink)
+    await backend.delete('key')
+    await expect(backend.retrieve('key')).rejects.toBeInstanceOf(SecretNotFoundError)
   })
 
   it('unlinks the entry once when the config directory already points at the legacy store', async () => {

@@ -35,6 +35,8 @@ use vaultkeeper_core::{ClaimsKind, ExecutableTrustRequiredReason, VaultClaims, V
 /// - `listDir(path)` → `Promise<string[]>`
 /// - `platform()` → `string` ("darwin"|"linux"|"win32")
 /// - `configDir()` → `string`
+/// - `legacyFileStoreDir?()` → `string` (pre-#99 shared file store)
+/// - `canonicalizePath?(path)` → `Promise<string>` (filesystem alias resolution)
 /// - `httpFetch(request)` → `Promise<{status, headers, body}>` (issue #239)
 /// - `promptApproval?(context)` → `Promise<boolean>` (issue #239, optional —
 ///   absent means fail closed, never an automatic allow)
@@ -79,6 +81,7 @@ use vaultkeeper_core::{ClaimsKind, ExecutableTrustRequiredReason, VaultClaims, V
 struct JsHostPlatform {
     host: JsValue,
     config_dir: PathBuf,
+    legacy_file_store_dir: Option<PathBuf>,
     platform: Platform,
 }
 
@@ -110,9 +113,45 @@ impl JsHostPlatform {
             .as_string()
             .ok_or_else(|| JsError::new("configDir() must return a string"))?;
 
+        let legacy_file_store_dir = Reflect::get(&host, &JsValue::from_str("legacyFileStoreDir"))
+            .map_err(|error| {
+            JsError::new(&format!("legacyFileStoreDir lookup failed: {error:?}"))
+        })?;
+        let legacy_file_store_dir = if legacy_file_store_dir.is_undefined() {
+            None
+        } else {
+            let callback = legacy_file_store_dir
+                .dyn_into::<Function>()
+                .map_err(|_| JsError::new("legacyFileStoreDir is not a function"))?;
+            let value = callback.call0(&host).map_err(|error| {
+                JsError::new(&format!("legacyFileStoreDir() failed: {error:?}"))
+            })?;
+            let value = value
+                .as_string()
+                .ok_or_else(|| JsError::new("legacyFileStoreDir() must return a string"))?;
+            Some(PathBuf::from(value))
+        };
+
+        // A host that opts into legacy lookup also opts into alias-safe
+        // deletion. Reject the capability pair at construction instead of
+        // silently treating lexical paths as distinct physical stores.
+        if legacy_file_store_dir.is_some() {
+            let canonicalize_path = Reflect::get(&host, &JsValue::from_str("canonicalizePath"))
+                .map_err(|error| {
+                    JsError::new(&format!("canonicalizePath lookup failed: {error:?}"))
+                })?;
+            if canonicalize_path.is_undefined() {
+                return Err(JsError::new("legacyFileStoreDir requires canonicalizePath"));
+            }
+            if !canonicalize_path.is_function() {
+                return Err(JsError::new("canonicalizePath is not a function"));
+            }
+        }
+
         Ok(Self {
             host,
             config_dir: PathBuf::from(config_dir_str),
+            legacy_file_store_dir,
             platform,
         })
     }
@@ -542,6 +581,32 @@ impl HostPlatform for JsHostPlatform {
 
     fn config_dir(&self) -> &Path {
         &self.config_dir
+    }
+
+    fn legacy_file_store_dir(&self) -> Option<&Path> {
+        self.legacy_file_store_dir.as_deref()
+    }
+
+    async fn canonicalize_path(&self, path: &Path) -> Result<PathBuf, VaultError> {
+        let callback = Reflect::get(&self.host, &JsValue::from_str("canonicalizePath"))
+            .map_err(|error| fs_rejection_to_vault_error(&error, path, "read"))?;
+        if callback.is_undefined() {
+            return Ok(path.to_path_buf());
+        }
+        let callback = callback
+            .dyn_into::<Function>()
+            .map_err(|_| js_err("canonicalizePath is not a function"))?;
+        let js_path = JsValue::from_str(&path.to_string_lossy());
+        let promise = callback
+            .call1(&self.host, &js_path)
+            .map_err(|error| fs_rejection_to_vault_error(&error, path, "read"))?;
+        let result = JsFuture::from(Promise::from(promise))
+            .await
+            .map_err(|error| fs_rejection_to_vault_error(&error, path, "read"))?;
+        result
+            .as_string()
+            .map(PathBuf::from)
+            .ok_or_else(|| js_err("canonicalizePath must resolve to a string"))
     }
 
     /// Bridges to the JS host's required `httpFetch(request)` method over

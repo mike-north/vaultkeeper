@@ -33,6 +33,17 @@ Description
 </th></tr></thead>
 <tbody><tr><td>
 
+[canonicalizePath(path)?](./wasm.wasmhostplatform.canonicalizepath.md)
+
+
+</td><td>
+
+_(Optional)_ Resolve filesystem aliases when deletion compares storage directories.
+
+
+</td></tr>
+<tr><td>
+
 [configDir()](./wasm.wasmhostplatform.configdir.md)
 
 
@@ -75,6 +86,17 @@ Description
 </td><td>
 
 Perform an HTTP request through the host's networking stack (issue \#239). [createNodeHost()](./wasm.createnodehost.md) implements this over the global `fetch`<!-- -->.
+
+
+</td></tr>
+<tr><td>
+
+[legacyFileStoreDir()?](./wasm.wasmhostplatform.legacyfilestoredir.md)
+
+
+</td><td>
+
+_(Optional)_ Pre-\#99 file store shared with TypeScript clients, when one exists. Hosts that provide it must also provide [WasmHostPlatform.canonicalizePath()](./wasm.wasmhostplatform.canonicalizepath.md)<!-- -->.
 
 
 </td></tr>

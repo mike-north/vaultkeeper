@@ -83,6 +83,13 @@ export interface WasmHostPlatform {
   platform(): string
   configDir(): string
   /**
+   * Pre-#99 file store shared with TypeScript clients, when one exists.
+   * Hosts that provide it must also provide {@link WasmHostPlatform.canonicalizePath}.
+   */
+  legacyFileStoreDir?(): string
+  /** Resolve filesystem aliases when deletion compares storage directories. */
+  canonicalizePath?(path: string): Promise<string>
+  /**
    * Perform an HTTP request through the host's networking stack (issue
    * #239). {@link createNodeHost} implements this over the global `fetch`.
    *

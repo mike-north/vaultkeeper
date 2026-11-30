@@ -435,7 +435,7 @@ The `file` backend works on all platforms and requires no system dependencies, w
 
 To use the native Linux credential store instead, install `secret-tool` (`sudo apt install libsecret-tools`) and set `"type": "secret-tool"` in your config.
 
-> **Upgrading from before this default changed:** the `file` backend's default storage directory moved from `$HOME/.vaultkeeper/file` to `<configDir>/file`. Existing secrets at the old location are still readable — `retrieve`/`exists`/`delete`/`list` fall back to it transparently when a secret isn't found at the new default — but `store` always writes to the new location going forward. Secrets you write after upgrading land in the new location; nothing at the old location is migrated automatically.
+> **Upgrading from before this default changed:** the `file` backend's default storage directory moved from `$HOME/.vaultkeeper/file` to `<configDir>/file`. Existing secrets at the old location remain readable through `retrieve`/`exists`, and `list` combines both locations. `delete` clears the requested id from both locations so removing a current credential cannot reveal a retired value. `store` always writes to the new location; nothing at the old location is migrated automatically.
 
 ## Access patterns
 

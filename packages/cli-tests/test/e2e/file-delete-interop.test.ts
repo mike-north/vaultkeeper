@@ -1,0 +1,101 @@
+/** A WASM delete must cover the legacy fallback used by the TypeScript SDK. */
+import { mkdir, mkdtemp, rm, symlink } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { expect, it, vi } from 'vitest'
+import { createVaultKeeper } from '@vaultkeeper/wasm'
+import { SecretNotFoundError, VaultKeeper } from 'vaultkeeper'
+import type { VaultConfig } from 'vaultkeeper'
+
+/** Use the same config shape for default and explicitly scoped test clients. */
+function config(storagePath?: string): VaultConfig {
+  return {
+    version: 1,
+    backends: [
+      storagePath === undefined
+        ? { type: 'file', enabled: true }
+        : { type: 'file', enabled: true, path: storagePath },
+    ],
+    keyRotation: { gracePeriodDays: 7 },
+    defaults: { ttlMinutes: 30, trustTier: 3 },
+  }
+}
+
+it('keeps a retired file credential absent from TypeScript after a WASM delete', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'vk-delete-interop-'))
+  vi.stubEnv('HOME', home)
+  vi.stubEnv('USERPROFILE', home)
+  try {
+    // Verify isolation before either client can touch the legacy store.
+    expect(homedir()).toBe(home)
+    const configDir = join(home, 'current')
+    const legacy = await VaultKeeper.init({
+      config: config(join(home, '.vaultkeeper', 'file')),
+      configDir,
+      skipDoctor: true,
+    })
+    await legacy.store('rotated', 'retired-value')
+    await legacy.store('unrelated', 'keep-this')
+
+    const wasm = await createVaultKeeper({ skipDoctor: true }, configDir)
+    try {
+      await wasm.store('rotated', 'current-value')
+      await expect(wasm.retrieve('rotated')).resolves.toBe('current-value')
+      await wasm.delete('rotated')
+      await expect(wasm.retrieve('rotated')).rejects.toThrow('Secret not found')
+      await expect(wasm.delete('rotated')).rejects.toThrow('Secret not found')
+    } finally {
+      wasm.dispose()
+    }
+
+    const reopened = await VaultKeeper.init({ config: config(), configDir, skipDoctor: true })
+    await expect(reopened.setup('rotated', { skipTrust: true })).rejects.toBeInstanceOf(
+      SecretNotFoundError,
+    )
+    await expect(reopened.setup('unrelated', { skipTrust: true })).resolves.toEqual(
+      expect.any(String),
+    )
+  } finally {
+    vi.unstubAllEnvs()
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+it('replaces an unresolvable current symlink before deleting the legacy credential', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'vk-delete-symlink-'))
+  vi.stubEnv('HOME', home)
+  vi.stubEnv('USERPROFILE', home)
+  try {
+    expect(homedir()).toBe(home)
+    const configDir = join(home, 'current')
+    const legacy = await VaultKeeper.init({
+      config: config(join(home, '.vaultkeeper', 'file')),
+      configDir,
+      skipDoctor: true,
+    })
+    await legacy.store('rotated', 'retired-value')
+
+    const currentStore = join(configDir, 'file')
+    const currentEntry = join(currentStore, `${Buffer.from('rotated').toString('hex')}.enc`)
+    await mkdir(currentStore, { recursive: true })
+    // A self-link reproduces Node's ELOOP result for access/read while still
+    // permitting rename to publish an authoritative marker over the link.
+    await symlink(currentEntry, currentEntry)
+
+    const wasm = await createVaultKeeper({ skipDoctor: true }, configDir)
+    try {
+      await wasm.delete('rotated')
+      await expect(wasm.retrieve('rotated')).rejects.toThrow('Secret not found')
+    } finally {
+      wasm.dispose()
+    }
+
+    const reopened = await VaultKeeper.init({ config: config(), configDir, skipDoctor: true })
+    await expect(reopened.setup('rotated', { skipTrust: true })).rejects.toBeInstanceOf(
+      SecretNotFoundError,
+    )
+  } finally {
+    vi.unstubAllEnvs()
+    await rm(home, { recursive: true, force: true })
+  }
+})

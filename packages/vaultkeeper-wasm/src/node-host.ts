@@ -14,6 +14,7 @@ import {
   mkdir,
   readdir,
   readFile,
+  realpath,
   rename,
   unlink,
   writeFile,
@@ -245,6 +246,20 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
 
     configDir(): string {
       return configDir
+    },
+
+    /** Return the retired store whose entries remain visible to the TS SDK. */
+    legacyFileStoreDir(): string {
+      return join(homedir(), '.vaultkeeper', 'file')
+    },
+
+    /** Resolve directory aliases so deletion never unlinks one store twice. */
+    async canonicalizePath(path: string): Promise<string> {
+      try {
+        return await realpath(path)
+      } catch (err) {
+        throw toHostFilesystemError(err, path)
+      }
     },
 
     /**

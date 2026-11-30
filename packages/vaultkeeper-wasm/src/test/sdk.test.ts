@@ -61,9 +61,19 @@ function assertPermissionDeniedCode(code: string | undefined): void {
 
 async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
   const dir = await mkdtemp(join(tmpdir(), 'vk-wasm-test-'))
+  const previousHome = process.env.HOME
+  const previousUserProfile = process.env.USERPROFILE
+  // The Node host now participates in legacy file-store deletion. Keep both
+  // platform home variables inside the same disposable boundary as config.
+  process.env.HOME = dir
+  process.env.USERPROFILE = dir
   try {
     await fn(dir)
   } finally {
+    if (previousHome === undefined) delete process.env.HOME
+    else process.env.HOME = previousHome
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE
+    else process.env.USERPROFILE = previousUserProfile
     await rm(dir, { recursive: true, force: true })
   }
 }
@@ -133,6 +143,14 @@ async function readApprovedHashes(configDir: string, namespace: string): Promise
 }
 
 describe('@vaultkeeper/wasm SDK', () => {
+  it('keeps the compatibility file store inside the disposable test home', async () => {
+    await withTempDir((dir) => {
+      const host = createNodeHost(dir)
+      assert.equal(host.legacyFileStoreDir?.(), join(dir, '.vaultkeeper', 'file'))
+      return Promise.resolve()
+    })
+  })
+
   it('creates a VaultKeeper instance', async () => {
     await withTempDir(async (dir) => {
       const vault = await createTestVault(dir)

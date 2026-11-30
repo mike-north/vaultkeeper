@@ -305,6 +305,16 @@ error, so enrollment requires a host that implements atomic publication. The
 Node WASM host also provides this primitive through
 `WasmHostPlatform.writeFileIfAbsent` for shared wrapping-key initialization.
 Built-in hosts use same-directory hard links for no-replace publication.
+File-backed deletion is authoritative across the current store and the pre-#99
+`$HOME/.vaultkeeper/file` lookup source. Rust hosts expose that source through
+`HostPlatform::legacy_file_store_dir`; the WASM bridge's optional
+`WasmHostPlatform.legacyFileStoreDir` supplies it to embedded hosts. Such hosts
+also resolve directory aliases through `HostPlatform::canonicalize_path` /
+`WasmHostPlatform.canonicalizePath`, preventing one physical store from being
+unlinked twice. Deletion publishes a current-store marker before removing a
+legacy-only or linked entry, so partial failure cannot expose a retired value
+and a concurrent store can replace the marker without being removed by the
+older deletion.
 Ordinary file storage and key-state persistence retain sequential wrapping-key
 initialization when the host cannot publish atomically. Callers using that
 fallback must serialize access to shared storage externally. Signing enrollment

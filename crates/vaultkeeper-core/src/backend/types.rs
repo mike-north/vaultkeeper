@@ -2,7 +2,7 @@
 
 use crate::errors::VaultError;
 use crate::types::{SigningAlgorithm, SigningPublicKey};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Output from a subprocess execution.
 #[derive(Debug, Clone)]
@@ -240,6 +240,27 @@ pub trait HostPlatform: Send + Sync {
 
     /// Get config directory.
     fn config_dir(&self) -> &Path;
+
+    /// Return the pre-#99 file-store directory when this host shares storage
+    /// with clients that still consult `$HOME/.vaultkeeper/file`.
+    ///
+    /// Hosts return `None` when no legacy lookup location exists. A host that
+    /// returns `Some` must also override [`HostPlatform::canonicalize_path`]
+    /// with genuine filesystem alias resolution. File-backed deletion uses
+    /// both capabilities to retire every location that can expose a credential
+    /// with the requested id without unlinking one store twice.
+    fn legacy_file_store_dir(&self) -> Option<&Path> {
+        None
+    }
+
+    /// Resolve filesystem aliases for a storage directory.
+    ///
+    /// The default preserves the lexical path for abstract hosts with no
+    /// legacy store. Hosts that expose [`HostPlatform::legacy_file_store_dir`]
+    /// must override this with real filesystem canonicalization.
+    async fn canonicalize_path(&self, path: &Path) -> Result<PathBuf, VaultError> {
+        Ok(path.to_path_buf())
+    }
 }
 
 /// Abstraction interface for all secret storage backends.

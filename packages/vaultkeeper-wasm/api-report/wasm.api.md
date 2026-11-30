@@ -434,6 +434,7 @@ export interface VaultResponse {
 
 // @public
 export interface WasmHostPlatform {
+    canonicalizePath?(path: string): Promise<string>;
     // (undocumented)
     configDir(): string;
     // (undocumented)
@@ -447,6 +448,7 @@ export interface WasmHostPlatform {
     // (undocumented)
     fileExists(path: string): Promise<boolean>;
     httpFetch(request: HttpFetchRequest): Promise<HttpFetchResponse>;
+    legacyFileStoreDir?(): string;
     // (undocumented)
     listDir(path: string): Promise<string[]>;
     // (undocumented)

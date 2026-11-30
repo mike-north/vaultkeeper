@@ -7,12 +7,18 @@ use vaultkeeper_core::errors::VaultError;
 /// Native host platform implementation for the CLI.
 pub struct NativeHostPlatform {
     config_dir: PathBuf,
+    /// Pre-#99 store still consulted by the TypeScript SDK.
+    legacy_file_store_dir: Option<PathBuf>,
 }
 
 impl NativeHostPlatform {
     /// Create a new native host platform.
     pub fn new(config_dir: PathBuf) -> Self {
-        Self { config_dir }
+        Self {
+            config_dir,
+            legacy_file_store_dir: resolve_home_dir()
+                .map(|home| home.join(".vaultkeeper").join("file")),
+        }
     }
 
     /// Get the platform-appropriate default config directory.
@@ -37,9 +43,90 @@ impl NativeHostPlatform {
 }
 
 fn dirs_fallback() -> PathBuf {
-    std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/tmp"))
+    resolve_home_dir().unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+/// Resolve the same account home boundary used by Node's `os.homedir()`.
+/// Returning `None` is safer than consulting a shared temporary directory for
+/// legacy deletion when the operating system cannot identify an account home.
+fn resolve_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(profile) = non_empty_env_path("USERPROFILE") {
+            return Some(profile);
+        }
+        let drive = std::env::var_os("HOMEDRIVE")?;
+        let path = std::env::var_os("HOMEPATH")?;
+        if drive.is_empty() || path.is_empty() {
+            return None;
+        }
+        let mut home = drive;
+        home.push(path);
+        return Some(PathBuf::from(home));
+    }
+
+    #[cfg(unix)]
+    {
+        if let Some(home) = non_empty_env_path("HOME") {
+            return Some(home);
+        }
+        unix_account_home_dir()
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    non_empty_env_path("HOME")
+}
+
+/// Read a non-empty filesystem path from the process environment.
+fn non_empty_env_path(name: &str) -> Option<PathBuf> {
+    let value = std::env::var_os(name)?;
+    if value.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(value))
+}
+
+/// Resolve the effective Unix account's home through the password database.
+#[cfg(unix)]
+fn unix_account_home_dir() -> Option<PathBuf> {
+    use std::ffi::CStr;
+    use std::mem::MaybeUninit;
+    use std::os::unix::ffi::OsStrExt;
+    use std::ptr;
+
+    // A negative sysconf result means the platform has no fixed suggestion;
+    // 16 KiB is the customary getpwuid_r fallback and is ample for passwd rows.
+    let suggested = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
+    let capacity = if suggested > 0 {
+        usize::try_from(suggested).ok()?
+    } else {
+        16 * 1024
+    };
+    let mut buffer = vec![0_u8; capacity];
+    let mut passwd = MaybeUninit::<libc::passwd>::uninit();
+    let mut result = ptr::null_mut();
+    // SAFETY: every pointer refers to live, writable storage for this call;
+    // getpwuid_r initializes `passwd` only when it returns success and a
+    // non-null result, which is checked before either field is read.
+    let status = unsafe {
+        libc::getpwuid_r(
+            libc::geteuid(),
+            passwd.as_mut_ptr(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut result,
+        )
+    };
+    if status != 0 || result.is_null() {
+        return None;
+    }
+    // SAFETY: `result` points at the initialized `passwd` above and pw_dir is
+    // a NUL-terminated string backed by `buffer` for the remainder of scope.
+    let directory = unsafe { CStr::from_ptr((*result).pw_dir) };
+    if directory.to_bytes().is_empty() {
+        return None;
+    }
+    Some(std::ffi::OsStr::from_bytes(directory.to_bytes()).into())
 }
 
 /// Classify errors from linking an owned sibling. Linux filesystems can
@@ -447,6 +534,19 @@ impl HostPlatform for NativeHostPlatform {
     fn config_dir(&self) -> &Path {
         &self.config_dir
     }
+
+    fn legacy_file_store_dir(&self) -> Option<&Path> {
+        self.legacy_file_store_dir.as_deref()
+    }
+
+    async fn canonicalize_path(&self, path: &Path) -> Result<PathBuf, VaultError> {
+        std::fs::canonicalize(path).map_err(|error| VaultError::Filesystem {
+            message: format!("Failed to resolve path {}: {error}", path.display()),
+            path: path.display().to_string(),
+            permission: "read".to_string(),
+            code: error.raw_os_error().map(|code| code.to_string()),
+        })
+    }
 }
 
 /// Write `content` to an already-`create_new`-opened lock `file` at `path`,
@@ -503,6 +603,19 @@ fn write_lock_file_contents(
 mod tests {
     use super::*;
     use std::fs;
+
+    /// The Unix account fallback must identify a real home, never the shared
+    /// temporary directory formerly used when HOME was absent.
+    #[cfg(unix)]
+    #[test]
+    fn unix_account_home_is_not_the_shared_tmp_fallback() {
+        let legacy_dir = unix_account_home_dir().map(|home| home.join(".vaultkeeper").join("file"));
+        assert_ne!(
+            legacy_dir,
+            Some(PathBuf::from("/tmp").join(".vaultkeeper").join("file"))
+        );
+        assert!(legacy_dir.is_some());
+    }
 
     /// Ordinary persistence can recover from a missing link primitive.
     /// A write-permission failure must still propagate to the caller.

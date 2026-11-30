@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { statSync } from 'node:fs'
 import * as path from 'node:path'
 import * as os from 'node:os'
 
@@ -16,6 +17,7 @@ vi.mock('node:fs/promises', () => ({
   link: vi.fn(() => Promise.resolve(undefined)),
   readFile: vi.fn(),
   readdir: vi.fn(),
+  rename: vi.fn(),
   realpath: vi.fn(),
   lstat: vi.fn(),
   stat: vi.fn(),
@@ -38,6 +40,9 @@ describe('FileBackend', () => {
   beforeEach(() => {
     backend = new FileBackend()
     vi.clearAllMocks()
+    // Most unit cases model an ordinary current entry. Tests for missing,
+    // linked, or legacy entries override this classification explicitly.
+    mockFs.lstat.mockResolvedValue(statSync(new URL(import.meta.url)))
   })
 
   describe('isAvailable', () => {
@@ -490,6 +495,10 @@ describe('FileBackend', () => {
         .mockResolvedValueOnce(path.join(configDir, 'file'))
         .mockResolvedValueOnce(legacyDir)
       mockFs.lstat.mockRejectedValueOnce(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }))
+      const legacyEntry = statSync(new URL(import.meta.url))
+      vi.spyOn(legacyEntry, 'isFile').mockReturnValue(true)
+      mockFs.lstat.mockResolvedValueOnce(legacyEntry)
+      mockFs.readFile.mockResolvedValueOnce('encrypted legacy entry')
       const permError = Object.assign(new Error('EPERM'), { code: 'EPERM' })
       mockFs.unlink.mockRejectedValueOnce(permError)
 
@@ -514,17 +523,29 @@ describe('FileBackend', () => {
 
   describe('exists', () => {
     it('should return true when encrypted file exists', async () => {
-      mockFs.access.mockResolvedValue(undefined)
+      mockFs.readFile.mockResolvedValueOnce('encrypted entry')
 
       const result = await backend.exists('my-secret')
       expect(result).toBe(true)
     })
 
     it('should return false when encrypted file does not exist', async () => {
-      mockFs.access.mockRejectedValue(new Error('ENOENT'))
+      mockFs.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }))
 
       const result = await backend.exists('missing')
       expect(result).toBe(false)
+    })
+
+    it('should preserve a filesystem error when the encrypted file is unreadable', async () => {
+      const permissionError = Object.assign(new Error('EACCES'), { code: 'EACCES' })
+      mockFs.readFile.mockRejectedValue(permissionError)
+
+      await expect(backend.exists('protected')).rejects.toMatchObject({
+        name: 'FilesystemError',
+        permission: 'read',
+        code: 'EACCES',
+        cause: permissionError,
+      })
     })
   })
 

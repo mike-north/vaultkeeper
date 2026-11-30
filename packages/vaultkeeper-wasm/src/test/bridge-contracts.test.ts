@@ -129,6 +129,27 @@ async function loadDiagnosticBindings(): Promise<DiagnosticBindings> {
   return import('../../wasm/vaultkeeper_wasm.js')
 }
 
+describe('JsHostPlatform legacy file-store capability contract', () => {
+  it('rejects a legacy store without filesystem alias resolution', async () => {
+    const bindings = await loadDiagnosticBindings()
+    const host = {
+      ...baseHost(),
+      legacyFileStoreDir: () => '/tmp/vk-legacy-file-store',
+      httpFetch: () => Promise.resolve({ status: 200, headers: {}, body: new Uint8Array() }),
+    }
+
+    await assert.rejects(
+      () =>
+        bindings.__testHttpFetch(host, {
+          method: 'GET',
+          url: 'https://example.test/',
+          headers: {},
+        }),
+      /legacyFileStoreDir requires canonicalizePath/,
+    )
+  })
+})
+
 // ---------------------------------------------------------------------------
 // AC1: exec gains { stdin?, env?, cwd? } options
 // ---------------------------------------------------------------------------
