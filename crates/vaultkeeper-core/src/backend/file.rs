@@ -55,15 +55,19 @@ enum SigningOverlap {
 
 /// Whether legacy `.enc` names need cryptographic ownership classification.
 ///
-/// The implicit default directory was historically a secret-only namespace,
-/// so its metadata operations must remain possible when ciphertext is
-/// unreadable. Configured directories can be current or former signing
-/// targets, and therefore require authentication before an ambiguous entry is
-/// treated as a secret.
+/// Configured directories can be current or former signing targets and always
+/// require authentication. The implicit default retains metadata-only legacy
+/// behavior only when wrapping-key metadata proves that no signing envelope
+/// could have been published there; otherwise it has the same ambiguity.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LegacyOwnership {
+    /// Wrapping metadata proves this is the historical secret-only namespace.
     SecretOnly,
+    /// Active wrapping state can authenticate the two encryption domains.
     Authenticate,
+    /// Repair state reserves entries that the ordinary storage key does not
+    /// authenticate, because the repair candidate may own their ciphertext.
+    Preserve,
 }
 
 /// `.enc` names are shared by legacy secrets and signing identities.
@@ -128,10 +132,22 @@ impl FileBackend {
         let requested = self.storage_dir();
         let Some(directory) = self.host.canonicalize_path(&requested).await? else {
             if self.storage_dir.is_none() {
+                let legacy_ownership =
+                    match signing_store::envelope_authentication_state(self.host.as_ref()).await {
+                        signing_store::EnvelopeAuthenticationState::ProvenAbsent => {
+                            LegacyOwnership::SecretOnly
+                        }
+                        signing_store::EnvelopeAuthenticationState::ActiveMayExist => {
+                            LegacyOwnership::Authenticate
+                        }
+                        signing_store::EnvelopeAuthenticationState::RepairCandidateMayExist => {
+                            LegacyOwnership::Preserve
+                        }
+                    };
                 return Ok(StorageLayout {
                     directory: requested,
-                    signing: SigningOverlap::Separate,
-                    legacy_ownership: LegacyOwnership::SecretOnly,
+                    signing: SigningOverlap::Unresolved,
+                    legacy_ownership,
                 });
             }
             return Err(VaultError::Filesystem {
@@ -154,11 +170,21 @@ impl FileBackend {
                 Ok(None) | Err(_) => SigningOverlap::Unresolved,
             }
         };
-        let legacy_ownership = if self.storage_dir.is_none() && signing != SigningOverlap::Shared {
-            LegacyOwnership::SecretOnly
-        } else {
-            LegacyOwnership::Authenticate
-        };
+        let legacy_ownership =
+            match signing_store::envelope_authentication_state(self.host.as_ref()).await {
+                signing_store::EnvelopeAuthenticationState::RepairCandidateMayExist => {
+                    LegacyOwnership::Preserve
+                }
+                signing_store::EnvelopeAuthenticationState::ProvenAbsent
+                    if self.storage_dir.is_none() && signing != SigningOverlap::Shared =>
+                {
+                    LegacyOwnership::SecretOnly
+                }
+                signing_store::EnvelopeAuthenticationState::ProvenAbsent
+                | signing_store::EnvelopeAuthenticationState::ActiveMayExist => {
+                    LegacyOwnership::Authenticate
+                }
+            };
         Ok(StorageLayout {
             // Preserve default-path spelling in ordinary filesystem diagnostics.
             directory: if self.storage_dir.is_some() || signing == SigningOverlap::Shared {
@@ -186,10 +212,8 @@ impl FileBackend {
             return Ok(isolated);
         }
         let legacy = layout.entry_path(id, SECRET_SUFFIX);
-        // The default namespace never needs an ownership read to choose its
-        // established filename. Individual operations can then perform only
-        // the access they require: retrieve reads, while store and metadata
-        // operations retain their historical write/stat-only behavior.
+        // Proven signing-state absence lets the implicit default retain the
+        // established filename without reading ordinary secret ciphertext.
         if layout.legacy_ownership == LegacyOwnership::SecretOnly {
             return Ok(legacy);
         }
@@ -230,17 +254,22 @@ impl FileBackend {
             // A former signing target can still hold identities that become
             // active again if the alias is restored. Authenticate without
             // creating or repairing key state during a secret operation.
-            if layout.signing != SigningOverlap::Shared
+            if layout.legacy_ownership != LegacyOwnership::Preserve
+                && layout.signing != SigningOverlap::Shared
                 && signing_store::authenticates_envelope(self.host.as_ref(), envelope).await?
             {
                 return Ok(LegacyEntry::Reserved);
             }
         }
-        Ok(if layout.signing == SigningOverlap::Shared {
-            LegacyEntry::Reserved
-        } else {
-            LegacyEntry::Secret
-        })
+        Ok(
+            if layout.legacy_ownership == LegacyOwnership::Preserve
+                || layout.signing == SigningOverlap::Shared
+            {
+                LegacyEntry::Reserved
+            } else {
+                LegacyEntry::Secret
+            },
+        )
     }
 
     /// Verify that an override can be resolved before creating its directory.
@@ -651,6 +680,7 @@ mod tests {
     struct TestHost {
         files: Mutex<HashMap<PathBuf, Vec<u8>>>,
         config_dir: PathBuf,
+        supports_canonicalize: Mutex<bool>,
         deny_read: Mutex<HashSet<PathBuf>>,
         deny_delete: Mutex<HashSet<PathBuf>>,
         deny_exists: Mutex<HashSet<PathBuf>>,
@@ -732,6 +762,9 @@ mod tests {
         }
 
         async fn canonicalize_path(&self, path: &Path) -> Result<Option<PathBuf>, VaultError> {
+            if !*self.supports_canonicalize.lock().unwrap() {
+                return Ok(None);
+            }
             if self.deny_canonicalize.lock().unwrap().contains(path) {
                 return Err(VaultError::Filesystem {
                     message: format!("Permission denied resolving {}", path.display()),
@@ -784,6 +817,7 @@ mod tests {
         Arc::new(TestHost {
             files: Mutex::new(HashMap::new()),
             config_dir: PathBuf::from("/test/config"),
+            supports_canonicalize: Mutex::new(true),
             deny_read: Mutex::new(HashSet::new()),
             deny_delete: Mutex::new(HashSet::new()),
             deny_exists: Mutex::new(HashSet::new()),
@@ -1231,6 +1265,158 @@ mod tests {
             original.get_public_key("shared").await.unwrap().kid,
             public.kid
         );
+    }
+
+    /// The implicit default directory can also be a former signing target.
+    /// Removing that alias must not reclassify an authenticated private-key
+    /// envelope as an ordinary secret that store or delete may destroy.
+    #[tokio::test]
+    async fn implicit_default_preserves_a_detached_signing_envelope() {
+        let host = make_test_host();
+        let backend = FileBackend::new(host.clone());
+        // An unrelated secret proves that `.key` may coexist with signing
+        // ciphertext and therefore cannot establish per-entry ownership.
+        backend.store("ordinary", "value").await.unwrap();
+        backend
+            .generate_signing_key("shared", SigningAlgorithm::EdDsa)
+            .await
+            .unwrap();
+        let signing_entry = host.config_dir.join("signing/736861726564.enc");
+        let detached_entry = host.config_dir.join("file/736861726564.enc");
+        // Model `<config_dir>/signing` having resolved to the implicit
+        // `<config_dir>/file` store before the alias was removed.
+        let envelope = host.read_file(&signing_entry).await.unwrap();
+        host.delete_file(&signing_entry).await.unwrap();
+        host.write_file(&detached_entry, &envelope, 0o600)
+            .await
+            .unwrap();
+
+        assert!(!backend.exists("shared").await.unwrap());
+        assert_eq!(backend.list().await.unwrap(), ["ordinary"]);
+        assert!(matches!(
+            backend.delete("shared").await.unwrap_err(),
+            VaultError::SecretNotFound { .. }
+        ));
+        backend.store("shared", "secret").await.unwrap();
+        assert_eq!(backend.retrieve("shared").await.unwrap(), "secret");
+        backend.delete("shared").await.unwrap();
+        assert_eq!(host.read_file(&detached_entry).await.unwrap(), envelope);
+        assert_eq!(backend.retrieve("ordinary").await.unwrap(), "value");
+    }
+
+    /// An unreadable legacy entry is indeterminate once signing wrapping
+    /// state exists. Destructive operations must preserve it rather than use
+    /// a failed ownership read as permission to overwrite or delete it.
+    #[tokio::test]
+    async fn implicit_default_preserves_an_unreadable_ambiguous_envelope() {
+        let host = make_test_host();
+        let backend = FileBackend::new(host.clone());
+        backend.store("ordinary", "value").await.unwrap();
+        backend
+            .generate_signing_key("shared", SigningAlgorithm::EdDsa)
+            .await
+            .unwrap();
+        let signing_entry = host.config_dir.join("signing/736861726564.enc");
+        let detached_entry = host.config_dir.join("file/736861726564.enc");
+        let envelope = host.read_file(&signing_entry).await.unwrap();
+        host.write_file(&detached_entry, &envelope, 0o600)
+            .await
+            .unwrap();
+        host.deny_read
+            .lock()
+            .unwrap()
+            .insert(detached_entry.clone());
+
+        assert!(matches!(
+            backend.store("shared", "replacement").await.unwrap_err(),
+            VaultError::Filesystem { .. }
+        ));
+        assert!(matches!(
+            backend.delete("shared").await.unwrap_err(),
+            VaultError::Filesystem { .. }
+        ));
+        host.deny_read.lock().unwrap().remove(&detached_entry);
+        assert_eq!(host.read_file(&detached_entry).await.unwrap(), envelope);
+    }
+
+    /// A repair candidate without the active wrapping-key name is evidence of
+    /// interrupted or externally damaged signing state, not permission to
+    /// classify a detached envelope as an ordinary secret. Ordinary entries
+    /// that authenticate with the storage key remain mutable, and deletion
+    /// must not leave an older value that reappears after repair completes.
+    #[tokio::test]
+    async fn implicit_default_preserves_an_envelope_with_candidate_only_wrap_state() {
+        let host = make_test_host();
+        let backend = FileBackend::new(host.clone());
+        backend.store("ordinary", "value").await.unwrap();
+        backend
+            .generate_signing_key("shared", SigningAlgorithm::EdDsa)
+            .await
+            .unwrap();
+        let wrap_path = host.config_dir.join(".keys.wrap");
+        let candidate_path = host.config_dir.join(".keys.wrap.r");
+        let wrap_key = host.read_file(&wrap_path).await.unwrap();
+        host.delete_file(&wrap_path).await.unwrap();
+        host.write_file(&candidate_path, &wrap_key, 0o600)
+            .await
+            .unwrap();
+
+        assert_eq!(backend.retrieve("ordinary").await.unwrap(), "value");
+        backend.store("ordinary", "updated").await.unwrap();
+        assert_eq!(backend.retrieve("ordinary").await.unwrap(), "updated");
+        backend.delete("ordinary").await.unwrap();
+        assert!(!backend.exists("ordinary").await.unwrap());
+
+        let signing_entry = host.config_dir.join("signing/736861726564.enc");
+        let detached_entry = host.config_dir.join("file/736861726564.enc");
+        let envelope = host.read_file(&signing_entry).await.unwrap();
+        host.write_file(&detached_entry, &envelope, 0o600)
+            .await
+            .unwrap();
+
+        assert!(!backend.exists("shared").await.unwrap());
+        assert!(matches!(
+            backend.delete("shared").await.unwrap_err(),
+            VaultError::SecretNotFound { .. }
+        ));
+        backend.store("shared", "secret").await.unwrap();
+        backend.delete("shared").await.unwrap();
+        assert_eq!(host.read_file(&detached_entry).await.unwrap(), envelope);
+
+        host.write_file(&wrap_path, &wrap_key, 0o600).await.unwrap();
+        host.delete_file(&candidate_path).await.unwrap();
+        assert!(!backend.exists("ordinary").await.unwrap());
+        assert_eq!(host.read_file(&detached_entry).await.unwrap(), envelope);
+    }
+
+    /// A legacy host without alias resolution still exposes wrapping-key
+    /// evidence. Its implicit default must preserve authenticated signing
+    /// envelopes even though it cannot determine the live directory overlap.
+    #[tokio::test]
+    async fn implicit_default_without_alias_resolution_preserves_signing_envelopes() {
+        let host = make_test_host();
+        let backend = FileBackend::new(host.clone());
+        backend.store("ordinary", "value").await.unwrap();
+        backend
+            .generate_signing_key("shared", SigningAlgorithm::EdDsa)
+            .await
+            .unwrap();
+        let signing_entry = host.config_dir.join("signing/736861726564.enc");
+        let detached_entry = host.config_dir.join("file/736861726564.enc");
+        let envelope = host.read_file(&signing_entry).await.unwrap();
+        host.write_file(&detached_entry, &envelope, 0o600)
+            .await
+            .unwrap();
+        *host.supports_canonicalize.lock().unwrap() = false;
+
+        assert!(!backend.exists("shared").await.unwrap());
+        assert!(matches!(
+            backend.delete("shared").await.unwrap_err(),
+            VaultError::SecretNotFound { .. }
+        ));
+        backend.store("shared", "secret").await.unwrap();
+        backend.delete("shared").await.unwrap();
+        assert_eq!(host.read_file(&detached_entry).await.unwrap(), envelope);
     }
 
     /// A signing lookup outage does not turn a damaged credential into a

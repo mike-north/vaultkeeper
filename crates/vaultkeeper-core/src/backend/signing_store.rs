@@ -203,6 +203,40 @@ pub(super) async fn authenticates_envelope(
     Ok(decrypt_gcm(&seal_key, envelope).is_ok())
 }
 
+/// Metadata evidence available before classifying an ambiguous `.enc` entry.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum EnvelopeAuthenticationState {
+    /// Neither active nor repair wrapping state exists, so no signing
+    /// envelope could have been published under the current config state.
+    ProvenAbsent,
+    /// The active key exists or its metadata probe was inconclusive; reading
+    /// it during authentication will determine whether the entry is signing.
+    ActiveMayExist,
+    /// A repair candidate exists or its metadata probe was inconclusive.
+    /// Ambiguous entries must be preserved until repair establishes one
+    /// active key, because an active-key authentication failure is not proof
+    /// that candidate-owned ciphertext belongs to the secret namespace.
+    RepairCandidateMayExist,
+}
+
+/// Classify persisted wrapping state without reading secret key bytes.
+pub(super) async fn envelope_authentication_state(
+    host: &dyn HostPlatform,
+) -> EnvelopeAuthenticationState {
+    let wrap_path = host.config_dir().join(KEY_WRAP_FILE);
+    let mut candidate_name = wrap_path.as_os_str().to_os_string();
+    candidate_name.push(".r");
+    let candidate_path = PathBuf::from(candidate_name);
+    match host.file_exists(&candidate_path).await {
+        Ok(false) => {}
+        Ok(true) | Err(_) => return EnvelopeAuthenticationState::RepairCandidateMayExist,
+    }
+    match host.file_exists(&wrap_path).await {
+        Ok(false) => EnvelopeAuthenticationState::ProvenAbsent,
+        Ok(true) | Err(_) => EnvelopeAuthenticationState::ActiveMayExist,
+    }
+}
+
 /// Load and decrypt the PKCS#8 private key for `id`, or
 /// [`VaultError::SigningKeyNotFound`] when no signing key exists under `id`.
 async fn load_signing_key(host: &dyn HostPlatform, id: &str) -> Result<SigningKey, VaultError> {

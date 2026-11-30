@@ -464,6 +464,65 @@ describe('@vaultkeeper/wasm SDK', () => {
     })
   })
 
+  it('authorizes legacy TypeScript tokens with a numeric wire trust tier (#423)', async () => {
+    await withTempDir(async (dir) => {
+      // Use the shared TypeScript-written key-state fixture and mint a fresh
+      // payload in the old format so the token is always within its TTL.
+      const fixture = new URL(
+        '../../../../crates/vaultkeeper-core/tests/fixtures/ts-written-keystate/',
+        import.meta.url,
+      )
+      for (const name of ['.keys.wrap', 'keys.enc']) {
+        await writeFile(join(dir, name), await readFile(new URL(name, fixture)), { mode: 0o600 })
+      }
+      const header = Buffer.from(
+        JSON.stringify({ alg: 'dir', enc: 'A256GCM', kid: 'k-fixture-1705314600000-abcd' }),
+      ).toString('base64url')
+      const key = Buffer.from(Array.from({ length: 32 }, (_, index) => 0x10 + index))
+      const iv = randomBytes(12)
+      const cipher = createCipheriv('aes-256-gcm', key, iv)
+      key.fill(0)
+      cipher.setAAD(Buffer.from(header, 'ascii'))
+      const iat = Math.floor(Date.now() / 1000)
+      const ciphertext = Buffer.concat([
+        cipher.update(
+          JSON.stringify({
+            jti: 'legacy-numeric-tier',
+            iat,
+            exp: iat + 60,
+            sub: 'fixture',
+            exe: 'dev',
+            use: null,
+            tid: 3,
+            bkd: 'file',
+            ref: 'fixture',
+            val: 'fixture-value',
+          }),
+        ),
+        cipher.final(),
+      ])
+      const token = [
+        header,
+        '',
+        iv.toString('base64url'),
+        ciphertext.toString('base64url'),
+        cipher.getAuthTag().toString('base64url'),
+      ].join('.')
+
+      const vault = await createTestVault(dir)
+      try {
+        const result = vault.authorize(token)
+        assert.equal(result.claims.tid, '3')
+        assert.equal(
+          result.secret.read((value) => value),
+          'fixture-value',
+        )
+      } finally {
+        vault.dispose()
+      }
+    })
+  })
+
   it('store and retrieve a secret', async () => {
     await withTempDir(async (dir) => {
       const vault = await createTestVault(dir)
@@ -720,6 +779,50 @@ describe('@vaultkeeper/wasm SDK', () => {
   )
 
   it(
+    'preserves signing ciphertext left in the implicit default after its alias is removed',
+    { skip: process.platform === 'win32' },
+    async () => {
+      await withTempDir(async (dir) => {
+        const storage = join(dir, 'file')
+        const signing = join(dir, 'signing')
+        const entry = join(storage, '736861726564.enc')
+        await mkdir(storage)
+        await symlink(storage, signing, 'dir')
+        const vault = await createTestVault(dir)
+        try {
+          // A real secret key may coexist with signing ciphertext, so `.key`
+          // alone cannot establish ownership of the ambiguous entry.
+          await vault.store('ordinary', 'value')
+          // A signing envelope can legitimately remain under the implicit
+          // default when the signing alias is later removed or retargeted.
+          const wrapKey = await readFile(join(dir, '.keys.wrap'))
+          const sealKey = Buffer.from(
+            hkdfSync('sha256', wrapKey, '', 'vaultkeeper-core/backend/file/signing-key/v1', 32),
+          )
+          try {
+            await writeFile(entry, fileEnvelope(sealKey, 'authenticated signing fixture'))
+          } finally {
+            wrapKey.fill(0)
+            sealKey.fill(0)
+          }
+          const envelope = await readFile(entry, 'utf8')
+          await unlink(signing)
+
+          await assert.rejects(() => vault.retrieve('shared'), SecretNotFoundError)
+          await assert.rejects(() => vault.delete('shared'), SecretNotFoundError)
+          await vault.store('shared', 'secret')
+          assert.equal(await vault.retrieve('shared'), 'secret')
+          await vault.delete('shared')
+          assert.equal(await readFile(entry, 'utf8'), envelope)
+          assert.equal(await vault.retrieve('ordinary'), 'value')
+        } finally {
+          vault.dispose()
+        }
+      })
+    },
+  )
+
+  it(
     'keeps signing entries intact through a symlinked secret directory',
     { skip: process.platform === 'win32' },
     async () => {
@@ -823,6 +926,43 @@ describe('@vaultkeeper/wasm SDK', () => {
       })
     },
   )
+
+  it('preserves implicit signing ciphertext on a custom host without path alias resolution', async () => {
+    await withTempDir(async (dir) => {
+      const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+      const legacyHost = createNodeHost(dir)
+      delete legacyHost.canonicalizePath
+      const vault = await createVaultKeeper(legacyHost, { skipDoctor: true })
+      try {
+        await vault.store('ordinary', 'value')
+        const entry = join(dir, 'file', '736861726564.enc')
+        const wrapKey = await readFile(join(dir, '.keys.wrap'))
+        const sealKey = Buffer.from(
+          hkdfSync('sha256', wrapKey, '', 'vaultkeeper-core/backend/file/signing-key/v1', 32),
+        )
+        try {
+          await writeFile(entry, fileEnvelope(sealKey, 'authenticated signing fixture'))
+        } finally {
+          wrapKey.fill(0)
+          sealKey.fill(0)
+        }
+        const envelope = await readFile(entry, 'utf8')
+
+        await assert.rejects(() => vault.retrieve('shared'), {
+          vaultErrorCode: 'secret-not-found',
+        })
+        await assert.rejects(() => vault.delete('shared'), {
+          vaultErrorCode: 'secret-not-found',
+        })
+        await vault.store('shared', 'secret')
+        await vault.delete('shared')
+        assert.equal(await readFile(entry, 'utf8'), envelope)
+        assert.equal(await vault.retrieve('ordinary'), 'value')
+      } finally {
+        vault.free()
+      }
+    })
+  })
 
   it(
     'does not use the default store when config is inaccessible',

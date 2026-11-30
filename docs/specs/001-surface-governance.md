@@ -252,7 +252,8 @@ Where signing filenames may overlap, new entries use a secret-only suffix and ex
 entries in the live signing directory must authenticate under the secret
 store's key. Secret operations continue to find both kinds of secret entry
 after a signing alias changes and protect envelopes at a former signing path
-that authenticate with the vault's current signing seal key. An inaccessible
+that authenticate with the vault's current signing seal key, including when
+the former signing path is the implicit default. An inaccessible
 signing path does not block access to a healthy secret store. Filesystem hosts
 resolve aliases via
 `HostPlatform::canonicalize_path` or `WasmHostPlatform.canonicalizePath` at the
