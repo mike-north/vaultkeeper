@@ -26,7 +26,7 @@ vi.mock('node:fs/promises', () => ({
 
 import * as fs from 'node:fs/promises'
 import { FileBackend } from '../../../src/backend/file-backend.js'
-import { getDefaultConfigDir } from '../../../src/config.js'
+import { getDefaultConfigDir, getPlatformDefaultConfigDir } from '../../../src/config.js'
 import { SecretNotFoundError, FilesystemError, DecryptionError } from '../../../src/errors.js'
 
 const mockFs = vi.mocked(fs)
@@ -42,7 +42,12 @@ describe('FileBackend', () => {
     vi.clearAllMocks()
     // Most unit cases model an ordinary current entry. Tests for missing,
     // linked, or legacy entries override this classification explicitly.
-    mockFs.lstat.mockResolvedValue(statSync(new URL(import.meta.url)))
+    mockFs.lstat.mockImplementation((entryPath) => {
+      if (String(entryPath).endsWith('.del')) {
+        return Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }))
+      }
+      return Promise.resolve(statSync(new URL(import.meta.url)))
+    })
   })
 
   describe('isAvailable', () => {
@@ -117,7 +122,17 @@ describe('FileBackend', () => {
       expect(mockFs.unlink).toHaveBeenCalledWith(stage)
       expect(mockFs.writeFile).toHaveBeenCalledTimes(1)
       const encryptedWriteCall = mockFs.writeFile.mock.calls[0]
-      expect(encryptedWriteCall?.[0]).toEqual(expect.stringContaining('.enc'))
+      const encryptedStage = encryptedWriteCall?.[0]
+      if (typeof encryptedStage !== 'string') throw new TypeError('expected a string stage path')
+      expect(path.dirname(encryptedStage)).toBe(defaultStorageDir)
+      expect(path.basename(encryptedStage)).toHaveLength(
+        `${Buffer.from('my-secret').toString('hex')}.enc`.length,
+      )
+      expect(path.basename(encryptedStage)).not.toContain('.')
+      expect(mockFs.rename).toHaveBeenCalledWith(
+        encryptedStage,
+        path.join(defaultStorageDir, `${Buffer.from('my-secret').toString('hex')}.enc`),
+      )
       // Stored value is a base64:base64:base64 string (iv:authTag:ciphertext)
       expect(encryptedWriteCall?.[1]).toEqual(
         expect.stringMatching(/^[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]*$/),
@@ -324,6 +339,23 @@ describe('FileBackend', () => {
   })
 
   describe('retrieve', () => {
+    it('preserves a deletion-marker metadata failure for an isolated store', async () => {
+      const scopedBackend = new FileBackend('/isolated/file-store')
+      const permissionError = Object.assign(new Error('EACCES'), { code: 'EACCES' })
+      mockFs.lstat.mockRejectedValueOnce(permissionError)
+
+      await expect(scopedBackend.retrieve('protected')).rejects.toMatchObject({
+        name: FilesystemError.name,
+        permission: 'read',
+        code: 'EACCES',
+        cause: permissionError,
+      })
+      expect(mockFs.readFile).toHaveBeenCalledWith(
+        path.join('/isolated/file-store', `${Buffer.from('protected').toString('hex')}.enc`),
+        'utf8',
+      )
+    })
+
     it('should decrypt and return the secret', async () => {
       // Use a real AES-256-GCM round-trip through the module by providing
       // a properly-formatted encrypted string and the matching key.
@@ -423,6 +455,18 @@ describe('FileBackend', () => {
   })
 
   describe('delete', () => {
+    it('does not open an ordinary current entry before unlinking it', async () => {
+      const scopedBackend = new FileBackend('/isolated/file-store')
+      mockFs.unlink.mockResolvedValue(undefined)
+
+      await scopedBackend.delete('my-secret')
+
+      expect(mockFs.readFile).not.toHaveBeenCalled()
+      expect(mockFs.unlink).toHaveBeenCalledWith(
+        path.join('/isolated/file-store', `${Buffer.from('my-secret').toString('hex')}.enc`),
+      )
+    })
+
     const explicitBackend = new FileBackend(defaultStorageDir)
 
     it('should unlink the encrypted file', async () => {
@@ -488,19 +532,22 @@ describe('FileBackend', () => {
 
     // Same operation-label bug on the legacy-location delete path.
     it('should describe a non-ENOENT unlink failure on the legacy path as a delete', async () => {
-      const configDir = path.join(os.tmpdir(), 'vk-config')
+      const configDir = getPlatformDefaultConfigDir()
       const legacyBackendForDelete = new FileBackend(undefined, configDir)
       const legacyDir = path.join(os.homedir(), '.vaultkeeper', 'file')
       mockFs.realpath
         .mockResolvedValueOnce(path.join(configDir, 'file'))
         .mockResolvedValueOnce(legacyDir)
-      mockFs.lstat.mockRejectedValueOnce(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }))
+      const missing = Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+      mockFs.lstat.mockRejectedValueOnce(missing)
       const legacyEntry = statSync(new URL(import.meta.url))
       vi.spyOn(legacyEntry, 'isFile').mockReturnValue(true)
       mockFs.lstat.mockResolvedValueOnce(legacyEntry)
-      mockFs.readFile.mockResolvedValueOnce('encrypted legacy entry')
       const permError = Object.assign(new Error('EPERM'), { code: 'EPERM' })
-      mockFs.unlink.mockRejectedValueOnce(permError)
+      mockFs.unlink.mockImplementation(async (entryPath) => {
+        if (path.dirname(String(entryPath)) === legacyDir) throw permError
+        throw missing
+      })
 
       let caught: unknown
       try {
@@ -517,11 +564,34 @@ describe('FileBackend', () => {
         expect(caught.code).toBe('EPERM')
         expect(caught.cause).toBe(permError)
       }
+      expect(mockFs.unlink).toHaveBeenCalledWith(
+        path.join(legacyDir, `${Buffer.from('protected').toString('hex')}.enc`),
+      )
       expect(mockFs.unlink).toHaveBeenCalledTimes(1)
     })
   })
 
   describe('exists', () => {
+    it('rechecks the preferred current entry before a marker reports absence', async () => {
+      const missing = Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+      mockFs.access.mockRejectedValueOnce(missing).mockResolvedValueOnce(undefined)
+      mockFs.lstat.mockResolvedValueOnce(statSync(new URL(import.meta.url)))
+
+      await expect(backend.exists('replacement')).resolves.toBe(true)
+      expect(mockFs.access).toHaveBeenCalledTimes(2)
+    })
+
+    it('rechecks current after a concurrent legacy removal reports absence', async () => {
+      const missing = Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+      mockFs.access
+        .mockRejectedValueOnce(missing)
+        .mockRejectedValueOnce(missing)
+        .mockResolvedValueOnce(undefined)
+
+      await expect(backend.exists('replacement')).resolves.toBe(true)
+      expect(mockFs.access).toHaveBeenCalledTimes(3)
+    })
+
     it('should return true when encrypted file exists', async () => {
       mockFs.readFile.mockResolvedValueOnce('encrypted entry')
 
@@ -530,22 +600,19 @@ describe('FileBackend', () => {
     })
 
     it('should return false when encrypted file does not exist', async () => {
-      mockFs.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }))
+      mockFs.access.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }))
 
       const result = await backend.exists('missing')
       expect(result).toBe(false)
     })
 
-    it('should preserve a filesystem error when the encrypted file is unreadable', async () => {
+    it('should report an unreadable but metadata-visible encrypted file as present', async () => {
       const permissionError = Object.assign(new Error('EACCES'), { code: 'EACCES' })
+      mockFs.access.mockResolvedValue(undefined)
       mockFs.readFile.mockRejectedValue(permissionError)
 
-      await expect(backend.exists('protected')).rejects.toMatchObject({
-        name: 'FilesystemError',
-        permission: 'read',
-        code: 'EACCES',
-        cause: permissionError,
-      })
+      await expect(backend.exists('protected')).resolves.toBe(true)
+      expect(mockFs.readFile).not.toHaveBeenCalled()
     })
   })
 
@@ -561,6 +628,7 @@ describe('FileBackend', () => {
 
       const result = await backend.list()
       expect(result).toEqual(['secret-1', 'secret-2'])
+      expect(mockFs.readFile).not.toHaveBeenCalled()
     })
 
     it('should return an empty array when storage directory does not exist', async () => {

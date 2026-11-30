@@ -28,7 +28,7 @@ it('keeps a retired file credential absent from TypeScript after a WASM delete',
   try {
     // Verify isolation before either client can touch the legacy store.
     expect(homedir()).toBe(home)
-    const configDir = join(home, 'current')
+    const configDir = join(home, '.config', 'vaultkeeper')
     const legacy = await VaultKeeper.init({
       config: config(join(home, '.vaultkeeper', 'file')),
       configDir,
@@ -61,13 +61,13 @@ it('keeps a retired file credential absent from TypeScript after a WASM delete',
   }
 })
 
-it('replaces an unresolvable current symlink before deleting the legacy credential', async () => {
+it('masks an unresolvable current symlink before deleting the legacy credential', async () => {
   const home = await mkdtemp(join(tmpdir(), 'vk-delete-symlink-'))
   vi.stubEnv('HOME', home)
   vi.stubEnv('USERPROFILE', home)
   try {
     expect(homedir()).toBe(home)
-    const configDir = join(home, 'current')
+    const configDir = join(home, '.config', 'vaultkeeper')
     const legacy = await VaultKeeper.init({
       config: config(join(home, '.vaultkeeper', 'file')),
       configDir,
@@ -78,8 +78,8 @@ it('replaces an unresolvable current symlink before deleting the legacy credenti
     const currentStore = join(configDir, 'file')
     const currentEntry = join(currentStore, `${Buffer.from('rotated').toString('hex')}.enc`)
     await mkdir(currentStore, { recursive: true })
-    // A self-link reproduces Node's ELOOP result for access/read while still
-    // permitting rename to publish an authoritative marker over the link.
+    // A self-link reproduces Node's ELOOP result for access/read. Deletion
+    // must classify and unlink the directory entry without opening it.
     await symlink(currentEntry, currentEntry)
 
     const wasm = await createVaultKeeper({ skipDoctor: true }, configDir)

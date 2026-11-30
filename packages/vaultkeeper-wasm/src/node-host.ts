@@ -8,7 +8,7 @@
 import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import {
-  access,
+  lstat,
   link,
   open,
   mkdir,
@@ -75,8 +75,16 @@ function toHostFilesystemError(err: unknown, path: string): HostFilesystemError 
  */
 export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
   const configDir = configDirOverride ?? resolveConfigDir()
+  const legacyFileStoreCapability =
+    configDir === resolvePlatformConfigDir()
+      ? {
+          /** Return the retired store visible only to the machine-default SDK. */
+          legacyFileStoreDir: (): string => join(homedir(), '.vaultkeeper', 'file'),
+        }
+      : {}
 
   return {
+    ...legacyFileStoreCapability,
     async exec(
       cmd: string,
       args: string[],
@@ -199,7 +207,10 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
 
     async fileExists(path: string): Promise<boolean> {
       try {
-        await access(path)
+        // Presence is about the directory entry, not whether a link target is
+        // currently resolvable. Deletion relies on this to unlink dangling and
+        // self-referential links without opening or following them.
+        await lstat(path)
         return true
       } catch (err) {
         // Mirror the native host's `file_exists` (crates/vaultkeeper-cli/src/host.rs):
@@ -248,11 +259,6 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
       return configDir
     },
 
-    /** Return the retired store whose entries remain visible to the TS SDK. */
-    legacyFileStoreDir(): string {
-      return join(homedir(), '.vaultkeeper', 'file')
-    },
-
     /** Resolve directory aliases so deletion never unlinks one store twice. */
     async canonicalizePath(path: string): Promise<string> {
       try {
@@ -288,6 +294,11 @@ function resolveConfigDir(): string {
   const envDir = process.env.VAULTKEEPER_CONFIG_DIR
   if (envDir) return envDir
 
+  return resolvePlatformConfigDir()
+}
+
+/** Resolve the machine default without crossing an explicit config override. */
+function resolvePlatformConfigDir(): string {
   const p = osPlatform()
   const home = homedir()
   if (p === 'win32')

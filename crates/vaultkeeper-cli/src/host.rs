@@ -14,10 +14,14 @@ pub struct NativeHostPlatform {
 impl NativeHostPlatform {
     /// Create a new native host platform.
     pub fn new(config_dir: PathBuf) -> Self {
+        let legacy_file_store_dir = if config_dir == Self::platform_default_config_dir() {
+            resolve_home_dir().map(|home| home.join(".vaultkeeper").join("file"))
+        } else {
+            None
+        };
         Self {
             config_dir,
-            legacy_file_store_dir: resolve_home_dir()
-                .map(|home| home.join(".vaultkeeper").join("file")),
+            legacy_file_store_dir,
         }
     }
 
@@ -29,6 +33,13 @@ impl NativeHostPlatform {
             return PathBuf::from(dir);
         }
 
+        Self::platform_default_config_dir()
+    }
+
+    /// Return the machine-default config directory without honoring an
+    /// override. Legacy migration is confined to this location so an
+    /// isolated invocation can never mutate the account's retired store.
+    fn platform_default_config_dir() -> PathBuf {
         if cfg!(target_os = "windows") {
             if let Ok(appdata) = std::env::var("APPDATA") {
                 return PathBuf::from(appdata).join("vaultkeeper");
@@ -407,12 +418,11 @@ impl HostPlatform for NativeHostPlatform {
     }
 
     async fn file_exists(&self, path: &Path) -> Result<bool, VaultError> {
-        // `Path::exists()` swallows every error (including EACCES) and
-        // reports `false`, which would let a permission failure masquerade
-        // as "does not exist" for callers (like FileBackend::retrieve) that
-        // rely on this to distinguish the two. Use `metadata` directly so
-        // only a genuine ENOENT-equivalent maps to `Ok(false)`.
-        match std::fs::metadata(path) {
+        // Presence is about the directory entry, not whether a link target is
+        // resolvable. `symlink_metadata` lets deletion unlink dangling and
+        // self-referential links without opening or following them. It also
+        // preserves non-ENOENT failures instead of swallowing them as absent.
+        match std::fs::symlink_metadata(path) {
             Ok(_) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(VaultError::Filesystem {
@@ -603,6 +613,16 @@ fn write_lock_file_contents(
 mod tests {
     use super::*;
     use std::fs;
+
+    /// A caller-selected config directory is an isolation boundary and must
+    /// never enroll the account's retired home store for deletion.
+    #[test]
+    fn isolated_config_dir_has_no_legacy_home_store() {
+        let config_dir = tempfile::tempdir().unwrap();
+        let host = NativeHostPlatform::new(config_dir.path().to_path_buf());
+
+        assert!(host.legacy_file_store_dir().is_none());
+    }
 
     /// The Unix account fallback must identify a real home, never the shared
     /// temporary directory formerly used when HOME was absent.

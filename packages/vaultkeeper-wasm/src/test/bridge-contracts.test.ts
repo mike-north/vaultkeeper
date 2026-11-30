@@ -14,8 +14,8 @@ import * as assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { homedir, tmpdir } from 'node:os'
+import { join, sep } from 'node:path'
 import { createNodeHost } from '../node-host.js'
 import {
   mapWasmError,
@@ -130,6 +130,19 @@ async function loadDiagnosticBindings(): Promise<DiagnosticBindings> {
 }
 
 describe('JsHostPlatform legacy file-store capability contract', () => {
+  it('omits the real-home legacy store for an isolated config directory', () => {
+    const host = createNodeHost('/tmp/vk-isolated-config')
+
+    assert.ok(host.legacyFileStoreDir === undefined)
+  })
+
+  it('does not grant legacy access when lexical normalization only looks like the default', () => {
+    const deceptiveOverride = `${join(homedir(), 'outside-link')}${sep}..${sep}.config${sep}vaultkeeper`
+    const host = createNodeHost(deceptiveOverride)
+
+    assert.ok(host.legacyFileStoreDir === undefined)
+  })
+
   it('rejects a legacy store without filesystem alias resolution', async () => {
     const bindings = await loadDiagnosticBindings()
     const host = {

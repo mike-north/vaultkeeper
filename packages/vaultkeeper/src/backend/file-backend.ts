@@ -35,23 +35,17 @@ import {
   InvalidKeyMaterialError,
 } from '../errors.js'
 import { encryptGcm, decryptGcm, getOrCreateWrapKey, writeFileIfAbsent } from '../util/at-rest.js'
-import { getDefaultConfigDir } from '../config.js'
+import { getDefaultConfigDir, getPlatformDefaultConfigDir } from '../config.js'
 import type { ListableBackend, SigningBackend } from './types.js'
 import type { SigningAlgorithm, SigningPublicKey } from '../types.js'
 import type { WrapKeyPublication } from '../util/at-rest.js'
 
 const STORAGE_DIR_NAME = 'file'
 const KEY_FILE = '.key'
-/**
- * On-disk marker that makes a deletion authoritative over legacy fallback.
- *
- * A marker occupies the current entry path only when removing that path first
- * could expose a retired legacy value. Stores overwrite it normally. Readers
- * treat it as an intentional absence and therefore never consult fallback.
- */
+/** Persistent metadata marker that suppresses the retired fallback location. */
+const DELETED_ENTRY_SUFFIX = '.del'
+/** Versioned payload for suppression markers created without an entry to move. */
 const DELETED_ENTRY_MARKER = 'vaultkeeper:file-deleted:v1\n'
-/** Internal result that distinguishes a deletion marker from a missing entry. */
-const DELETED_ENTRY = Symbol('deleted file-backend entry')
 /** All writers select the same repair candidate, with the same path budget as `.key`. */
 const KEY_REPAIR_FILE = '.k.r'
 /**
@@ -131,18 +125,11 @@ async function sameStorageDirectory(first: string, second: string): Promise<bool
   }
 }
 
-/** Classify an entry without following a symlink to another store. */
-async function entryKind(entryPath: string): Promise<'missing' | 'deleted' | 'symlink' | 'other'> {
+/** Classify an entry from metadata without opening a file or following a link. */
+async function entryKind(entryPath: string): Promise<'missing' | 'symlink' | 'other'> {
   try {
     const entry = await fs.lstat(entryPath)
     if (entry.isSymbolicLink()) return 'symlink'
-    if (entry.isFile()) {
-      try {
-        if ((await fs.readFile(entryPath, 'utf8')) === DELETED_ENTRY_MARKER) return 'deleted'
-      } catch {
-        // Deletion can still unlink an unreadable ordinary file.
-      }
-    }
     return 'other'
   } catch (err) {
     if (err instanceof Error && 'code' in err && err.code === 'ENOENT') {
@@ -157,25 +144,68 @@ function getEntryPath(storageDir: string, id: string): string {
   return path.join(storageDir, `${safeId}.enc`)
 }
 
-/**
- * Atomically replace an entry (including a symlink) with a deletion marker.
- * The private sibling prevents readers from observing a partially written
- * marker and prevents the write itself from following a link into legacy
- * storage.
- */
-async function publishDeletionMarker(storageDir: string, id: string): Promise<void> {
+/** Return the tombstone path paired with an encrypted entry. */
+function getDeletionPath(storageDir: string, id: string): string {
+  const safeId = Buffer.from(id, 'utf8').toString('hex')
+  return path.join(storageDir, `${safeId}${DELETED_ENTRY_SUFFIX}`)
+}
+
+/** Atomically replace one store file without following the target path. */
+async function publishFileAt(
+  storageDir: string,
+  targetPath: string,
+  contents: string,
+  description: string,
+): Promise<void> {
   await ensureStorageDir(storageDir)
-  const entryPath = getEntryPath(storageDir, id)
-  const stagePath = path.join(storageDir, `.delete-${crypto.randomBytes(9).toString('base64url')}`)
+  const targetName = path.basename(targetPath)
+  // Keep the sibling no longer than the target so atomic publication does not
+  // reduce the backend's macOS path limit. Base64url contains no dot, so the
+  // stage cannot masquerade as an encrypted entry during listing.
+  const stageName = crypto
+    .randomBytes(targetName.length)
+    .toString('base64url')
+    .slice(0, targetName.length)
+  const stagePath = path.join(storageDir, stageName)
   let published = false
   try {
-    await fs.writeFile(stagePath, DELETED_ENTRY_MARKER, { mode: 0o600 })
-    await fs.rename(stagePath, entryPath)
+    await fs.writeFile(stagePath, contents, { mode: 0o600 })
+    await fs.rename(stagePath, targetPath)
     published = true
   } catch (err) {
-    throw toFilesystemError(err, 'deletion marker', entryPath, 'write')
+    throw toFilesystemError(err, description, targetPath, 'write')
   } finally {
     if (!published) await fs.unlink(stagePath).catch(() => undefined)
+  }
+}
+
+/** Suppress legacy fallback when no current directory entry can be moved. */
+async function publishDeletionMarker(storageDir: string, id: string): Promise<void> {
+  await publishFileAt(
+    storageDir,
+    getDeletionPath(storageDir, id),
+    DELETED_ENTRY_MARKER,
+    'deletion marker',
+  )
+}
+
+/**
+ * Move a current link out of the active namespace without following it.
+ * The destination remains as durable evidence that an absent current entry
+ * must not resume lookup in the retired legacy directory. A later store is
+ * visible at `.enc` without removing that evidence.
+ */
+async function moveCurrentToDeletionState(storageDir: string, id: string): Promise<void> {
+  const currentPath = getEntryPath(storageDir, id)
+  const deletionPath = getDeletionPath(storageDir, id)
+  try {
+    await fs.rename(currentPath, deletionPath)
+  } catch (err) {
+    if (err instanceof Error && 'code' in err && err.code === 'ENOENT') {
+      await publishDeletionMarker(storageDir, id)
+      return
+    }
+    throw toFilesystemError(err, 'deletion marker', deletionPath, 'write')
   }
 }
 
@@ -240,8 +270,14 @@ export class FileBackend implements ListableBackend, SigningBackend {
    *   `storageDir` is given. Defaults to `getDefaultConfigDir()`.
    */
   constructor(storageDir?: string, configDir?: string) {
-    this.#storageDir = resolveStorageDir(storageDir, configDir)
-    this.#legacyStorageDir = storageDir === undefined ? legacyStorageDir() : undefined
+    const resolvedConfigDir = configDir ?? getDefaultConfigDir()
+    this.#storageDir = resolveStorageDir(storageDir, resolvedConfigDir)
+    // Legacy fallback is migration behavior for the machine-default store,
+    // not permission to cross a caller-selected config isolation boundary.
+    this.#legacyStorageDir =
+      storageDir === undefined && resolvedConfigDir === getPlatformDefaultConfigDir()
+        ? legacyStorageDir()
+        : undefined
     this.#signingDir = path.join(this.#storageDir, SIGNING_DIR_NAME)
   }
 
@@ -261,11 +297,9 @@ export class FileBackend implements ListableBackend, SigningBackend {
     const key = await getOrCreateKey(storageDir)
     const entryPath = getEntryPath(storageDir, id)
     const encrypted = encryptGcm(key, secret)
-    try {
-      await fs.writeFile(entryPath, encrypted, { mode: 0o600 })
-    } catch (err) {
-      throw toFilesystemError(err, 'secret file', entryPath, 'write')
-    }
+    // Rename is the publication point: readers never observe partial
+    // ciphertext, and an existing link is replaced instead of followed.
+    await publishFileAt(storageDir, entryPath, encrypted, 'secret file')
   }
 
   /**
@@ -273,10 +307,7 @@ export class FileBackend implements ListableBackend, SigningBackend {
    * Returns `undefined` (rather than throwing) when the entry does not
    * exist in `storageDir`, so callers can probe a fallback location.
    */
-  async #tryRetrieveFrom(
-    storageDir: string,
-    id: string,
-  ): Promise<string | typeof DELETED_ENTRY | undefined> {
+  async #tryRetrieveFrom(storageDir: string, id: string): Promise<string | undefined> {
     const entryPath = getEntryPath(storageDir, id)
 
     let encoded: string
@@ -287,10 +318,6 @@ export class FileBackend implements ListableBackend, SigningBackend {
         return undefined
       }
       throw toFilesystemError(err, 'secret file', entryPath, 'read')
-    }
-
-    if (encoded === DELETED_ENTRY_MARKER) {
-      return DELETED_ENTRY
     }
 
     const key = await getOrCreateKey(storageDir)
@@ -306,21 +333,35 @@ export class FileBackend implements ListableBackend, SigningBackend {
 
   async retrieve(id: string): Promise<string> {
     const fromPrimary = await this.#tryRetrieveFrom(this.#storageDir, id)
-    if (fromPrimary === DELETED_ENTRY) {
-      throw new SecretNotFoundError(`Secret not found in file store: ${id}`)
-    }
     if (fromPrimary !== undefined) {
       return fromPrimary
+    }
+    if (await FileBackend.#deletionMarkerExists(this.#storageDir, id)) {
+      // A store may publish after the first current read but before this
+      // marker probe. Current storage always outranks fallback suppression.
+      const concurrentPrimary = await this.#tryRetrieveFrom(this.#storageDir, id)
+      if (concurrentPrimary !== undefined) return concurrentPrimary
+      throw new SecretNotFoundError(`Secret not found in file store: ${id}`)
     }
 
     if (this.#legacyStorageDir !== undefined) {
       const fromLegacy = await this.#tryRetrieveFrom(this.#legacyStorageDir, id)
-      if (fromLegacy === DELETED_ENTRY) {
-        throw new SecretNotFoundError(`Secret not found in file store: ${id}`)
-      }
       if (fromLegacy !== undefined) {
+        // The marker is monotonic: stores publish a preferred `.enc` without
+        // erasing it. Rechecking therefore detects every deletion that became
+        // authoritative while this fallback read was in flight.
+        if (await FileBackend.#deletionMarkerExists(this.#storageDir, id)) {
+          const concurrentPrimary = await this.#tryRetrieveFrom(this.#storageDir, id)
+          if (concurrentPrimary !== undefined) return concurrentPrimary
+          throw new SecretNotFoundError(`Secret not found in file store: ${id}`)
+        }
         return fromLegacy
       }
+      // Legacy removal and current publication can cross after both initial
+      // probes. A final current read preserves continuous availability across
+      // that handoff without ever releasing the retired fallback value.
+      const concurrentPrimary = await this.#tryRetrieveFrom(this.#storageDir, id)
+      if (concurrentPrimary !== undefined) return concurrentPrimary
     }
 
     throw new SecretNotFoundError(`Secret not found in file store: ${id}`)
@@ -339,10 +380,7 @@ export class FileBackend implements ListableBackend, SigningBackend {
       } catch (err) {
         throw toFilesystemError(err, 'secret file', currentPath, 'delete')
       }
-      // A retained marker is already authoritative absence. Removing it from
-      // an explicitly scoped or aliased client could resurrect legacy data
-      // when a default client later resumes fallback lookup.
-      if (currentKind === 'missing' || currentKind === 'deleted') {
+      if (currentKind === 'missing') {
         throw new SecretNotFoundError(`Secret not found in file store: ${id}`)
       }
       try {
@@ -370,17 +408,21 @@ export class FileBackend implements ListableBackend, SigningBackend {
       throw toFilesystemError(err, 'secret file', legacyPath, 'delete')
     }
 
-    if ((currentKind === 'missing' || currentKind === 'deleted') && legacyKind === 'missing') {
+    if (currentKind === 'missing' && legacyKind === 'missing') {
       throw new SecretNotFoundError(`Secret not found in file store: ${id}`)
     }
 
-    // A missing current entry or a link can expose or redirect writes into
-    // legacy storage. Replace it atomically before touching the retired copy.
+    // A missing current entry or a link requires durable suppression of the
+    // retired lookup location. A link is moved atomically so the rename is its
+    // only removal event; a later `.enc` store remains authoritative.
     const markerRequired =
-      legacyKind !== 'missing' &&
-      (currentKind === 'missing' || currentKind === 'deleted' || currentKind === 'symlink')
+      legacyKind !== 'missing' && (currentKind === 'missing' || currentKind === 'symlink')
     if (markerRequired) {
-      await publishDeletionMarker(this.#storageDir, id)
+      if (currentKind === 'symlink') {
+        await moveCurrentToDeletionState(this.#storageDir, id)
+      } else {
+        await publishDeletionMarker(this.#storageDir, id)
+      }
     }
 
     if (legacyKind !== 'missing') {
@@ -393,10 +435,15 @@ export class FileBackend implements ListableBackend, SigningBackend {
       }
     }
 
-    // Keep a marker in place: a concurrent store may already have replaced
-    // it, and a final unlink could erase that newer credential.
+    // The persistent marker suppresses only fallback. Any current `.enc`
+    // published before or after it remains visible and must survive.
     if (markerRequired) return
 
+    // The snapshot decides whether this delete owns the current entry. A
+    // store that creates a previously absent current entry after the snapshot
+    // is newer and must survive; an entry present at the snapshot is removed
+    // after the legacy copy so fallback can never resurface old data between
+    // the two unlinks.
     if (currentKind !== 'missing') {
       try {
         await fs.unlink(currentPath)
@@ -409,25 +456,38 @@ export class FileBackend implements ListableBackend, SigningBackend {
   }
 
   async exists(id: string): Promise<boolean> {
-    const currentState = await FileBackend.#entryState(this.#storageDir, id)
-    if (currentState === 'present') return true
-    if (currentState === 'deleted' || this.#legacyStorageDir === undefined) return false
-    return (await FileBackend.#entryState(this.#legacyStorageDir, id)) === 'present'
+    if (await FileBackend.#entryExists(this.#storageDir, id)) return true
+    if (await FileBackend.#deletionMarkerExists(this.#storageDir, id)) {
+      // Preserve current-entry precedence when a store overlaps the marker
+      // probe after the first metadata check reported absence.
+      return FileBackend.#entryExists(this.#storageDir, id)
+    }
+    if (this.#legacyStorageDir === undefined) return false
+    if (await FileBackend.#entryExists(this.#legacyStorageDir, id)) return true
+    // Recheck current after a negative legacy probe: a store may have
+    // completed while deletion retired the fallback location.
+    return FileBackend.#entryExists(this.#storageDir, id)
   }
 
-  /** Distinguish authoritative deletion from an entry that can fall back. */
-  static async #entryState(
-    storageDir: string,
-    id: string,
-  ): Promise<'missing' | 'deleted' | 'present'> {
-    const entryPath = getEntryPath(storageDir, id)
+  /** Preserve the backend's historical metadata-only presence probe. */
+  static async #entryExists(storageDir: string, id: string): Promise<boolean> {
     try {
-      return (await fs.readFile(entryPath, 'utf8')) === DELETED_ENTRY_MARKER
-        ? 'deleted'
-        : 'present'
+      await fs.access(getEntryPath(storageDir, id))
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /** Probe deletion authority from metadata without opening any payload. */
+  static async #deletionMarkerExists(storageDir: string, id: string): Promise<boolean> {
+    const deletionPath = getDeletionPath(storageDir, id)
+    try {
+      await fs.lstat(deletionPath)
+      return true
     } catch (err) {
-      if (err instanceof Error && 'code' in err && err.code === 'ENOENT') return 'missing'
-      throw toFilesystemError(err, 'secret file', entryPath, 'read')
+      if (err instanceof Error && 'code' in err && err.code === 'ENOENT') return false
+      throw toFilesystemError(err, 'deletion marker', deletionPath, 'read')
     }
   }
 
@@ -443,7 +503,7 @@ export class FileBackend implements ListableBackend, SigningBackend {
     return Array.from(ids)
   }
 
-  /** Return visible ids and deletion markers that mask the legacy listing. */
+  /** Return entry and tombstone ids from filenames without opening payloads. */
   static async #listEntries(
     storageDir: string,
   ): Promise<{ present: Set<string>; deleted: Set<string> }> {
@@ -455,17 +515,14 @@ export class FileBackend implements ListableBackend, SigningBackend {
     }
     const present = new Set<string>()
     const deleted = new Set<string>()
-    for (const filename of entries.filter((entry) => entry.endsWith('.enc'))) {
-      const id = Buffer.from(filename.slice(0, -4), 'hex').toString('utf8')
-      try {
-        if ((await fs.readFile(path.join(storageDir, filename), 'utf8')) === DELETED_ENTRY_MARKER) {
-          deleted.add(id)
-          continue
-        }
-      } catch {
-        // Preserve the prior filename-based listing for unreadable entries.
+    for (const filename of entries) {
+      if (filename.endsWith('.enc')) {
+        present.add(Buffer.from(filename.slice(0, -4), 'hex').toString('utf8'))
+      } else if (filename.endsWith(DELETED_ENTRY_SUFFIX)) {
+        deleted.add(
+          Buffer.from(filename.slice(0, -DELETED_ENTRY_SUFFIX.length), 'hex').toString('utf8'),
+        )
       }
-      present.add(id)
     }
     return { present, deleted }
   }
