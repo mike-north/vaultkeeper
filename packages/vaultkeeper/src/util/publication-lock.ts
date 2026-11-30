@@ -214,7 +214,12 @@ function relativeLockOperation(
     const child = execFile(
       process.execPath,
       ['--input-type=commonjs', '-e', relativeFilesystemWorker],
-      { cwd: dir },
+      {
+        cwd: dir,
+        // The worker has its own cwd and a fixed stdout protocol. Application
+        // startup hooks are evaluated in the embedding process's context.
+        env: { ...process.env, NODE_OPTIONS: '' },
+      },
       (error, stdout) => {
         if (error !== null) {
           reject(
@@ -241,62 +246,99 @@ function relativeLockOperation(
   })
 }
 
-/** All paths are relative to the same physical vault directory, even at PATH_MAX. */
+/** Keep the shared lock in the vault, using relative I/O only on actual path overflow. */
 async function lockFilesystem(dir: string) {
   const canonical = await fs.realpath(dir)
-  const relative = process.platform !== 'win32' && Buffer.byteLength(canonical) > 970
   const call = (operation: LockOperation, ...args: (string | number)[]): Promise<unknown> =>
     relativeLockOperation(canonical, operation, ...args)
   const full = (path: string): string => join(canonical, path)
+
+  // An operation must pass the embedding process's filesystem access checks
+  // before it can use the worker to handle the kernel's pathname limit.
+  async function withRelativeFallback<T>(
+    absolute: () => Promise<T>,
+    relative: () => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await absolute()
+    } catch (error) {
+      if (process.platform === 'win32' || !codeIs(error, 'ENAMETOOLONG')) throw error
+      return relative()
+    }
+  }
+
+  /** File mutations have no result to decode from the worker. */
+  function mutate(
+    absolute: () => Promise<void>,
+    operation: LockOperation,
+    ...args: (string | number)[]
+  ): Promise<void> {
+    return withRelativeFallback(absolute, async () => {
+      await call(operation, ...args)
+    })
+  }
+
   return {
-    async makeStage(): Promise<string> {
-      if (!relative) return basename(await fs.mkdtemp(full('.vkt-')))
-      const value = await call('mkdtemp', '.vkt-')
-      if (typeof value === 'string') return value
-      throw new TypeError('Invalid publication stage name')
+    makeStage(): Promise<string> {
+      return withRelativeFallback(
+        async () => basename(await fs.mkdtemp(full('.vkt-'))),
+        async () => {
+          const value = await call('mkdtemp', '.vkt-')
+          if (typeof value === 'string') return value
+          throw new TypeError('Invalid publication stage name')
+        },
+      )
     },
-    async chmod(path: string, mode: number): Promise<void> {
-      if (relative) await call('chmod', path, mode)
-      else await fs.chmod(full(path), mode)
+    chmod(path: string, mode: number): Promise<void> {
+      return mutate(() => fs.chmod(full(path), mode), 'chmod', path, mode)
     },
-    async writeMarker(path: string, scope: string): Promise<void> {
-      if (relative) await call('writeMarker', path, scope)
-      else {
-        const marker = await fs.open(full(path), 'wx', 0o600)
-        try {
-          await marker.writeFile(scope)
-        } finally {
-          await marker.close()
-        }
-      }
+    writeMarker(path: string, scope: string): Promise<void> {
+      return mutate(
+        async () => {
+          const marker = await fs.open(full(path), 'wx', 0o600)
+          try {
+            await marker.writeFile(scope)
+          } finally {
+            await marker.close()
+          }
+        },
+        'writeMarker',
+        path,
+        scope,
+      )
     },
-    async rename(from: string, to: string): Promise<void> {
-      if (relative) await call('rename', from, to)
-      else await fs.rename(full(from), full(to))
+    rename(from: string, to: string): Promise<void> {
+      return mutate(() => fs.rename(full(from), full(to)), 'rename', from, to)
     },
-    async readDirectory(path: string): Promise<string[]> {
-      if (!relative) {
-        const entry = await fs.lstat(full(path))
-        return entry.isDirectory() ? fs.readdir(full(path)) : ['occupied']
-      }
-      const value = await call('readDirectory', path)
-      if (Array.isArray(value) && value.every((entry: unknown) => typeof entry === 'string'))
-        return value
-      throw new TypeError('Invalid publication lock entries')
+    readDirectory(path: string): Promise<string[]> {
+      return withRelativeFallback(
+        async () => {
+          const entry = await fs.lstat(full(path))
+          return entry.isDirectory() ? fs.readdir(full(path)) : ['occupied']
+        },
+        async () => {
+          const value = await call('readDirectory', path)
+          if (Array.isArray(value) && value.every((entry: unknown) => typeof entry === 'string'))
+            return value
+          throw new TypeError('Invalid publication lock entries')
+        },
+      )
     },
-    async readMarker(path: string): Promise<string> {
-      if (!relative) return fs.readFile(full(path), 'utf8')
-      const value = await call('readMarker', path)
-      if (typeof value === 'string') return value
-      throw new TypeError('Invalid publication lock marker')
+    readMarker(path: string): Promise<string> {
+      return withRelativeFallback(
+        () => fs.readFile(full(path), 'utf8'),
+        async () => {
+          const value = await call('readMarker', path)
+          if (typeof value === 'string') return value
+          throw new TypeError('Invalid publication lock marker')
+        },
+      )
     },
-    async unlink(path: string): Promise<void> {
-      if (relative) await call('unlink', path)
-      else await fs.unlink(full(path))
+    unlink(path: string): Promise<void> {
+      return mutate(() => fs.unlink(full(path)), 'unlink', path)
     },
-    async rmdir(path: string): Promise<void> {
-      if (relative) await call('rmdir', path)
-      else await fs.rmdir(full(path))
+    rmdir(path: string): Promise<void> {
+      return mutate(() => fs.rmdir(full(path)), 'rmdir', path)
     },
   }
 }
