@@ -38,7 +38,7 @@ use hkdf::Hkdf;
 use sha2::Sha256;
 use zeroize::{Zeroize, Zeroizing};
 
-use super::file::hex_encode;
+use super::file::{authenticates_secret_envelope, hex_encode};
 use crate::backend::HostPlatform;
 use crate::errors::VaultError;
 use crate::keys::storage::{KEY_WRAP_FILE, WrapKeyPublication, get_or_create_wrap_key};
@@ -52,6 +52,12 @@ const SIGNING_DIR: &str = "signing";
 const GCM_IV_BYTES: usize = 12;
 const GCM_KEY_BYTES: usize = 32;
 const GCM_TAG_BYTES: usize = 16;
+/// Established signing filename suffix retained for existing identities and
+/// for new identities when no secret already owns that name.
+const LEGACY_SIGNING_SUFFIX: &str = ".enc";
+/// Signing-only suffix selected when an established `.enc` entry is proven to
+/// be a file-backend secret with the same caller-facing id.
+const SIGNING_ONLY_SUFFIX: &str = ".sig";
 
 /// Distinct HKDF namespace label for the signing-key seal key. Any other
 /// purpose that in the future also derives a key from `.keys.wrap` must use
@@ -61,14 +67,20 @@ const GCM_TAG_BYTES: usize = 16;
 /// keys, not merely different directories.
 const HKDF_INFO: &[u8] = b"vaultkeeper-core/backend/file/signing-key/v1";
 
-/// The reserved directory whose `.enc` entries belong to signing identities.
+/// The reserved directory containing signing identities. Established `.enc`
+/// entries and collision-safe `.sig` entries are both part of this store.
 pub(super) fn signing_dir(host: &dyn HostPlatform) -> PathBuf {
     host.config_dir().join(SIGNING_DIR)
 }
 
 fn signing_key_path(host: &dyn HostPlatform, id: &str) -> PathBuf {
     let safe_id = hex_encode(id.as_bytes());
-    signing_dir(host).join(format!("{safe_id}.enc"))
+    signing_dir(host).join(format!("{safe_id}{LEGACY_SIGNING_SUFFIX}"))
+}
+
+fn signing_only_key_path(host: &dyn HostPlatform, id: &str) -> PathBuf {
+    let safe_id = hex_encode(id.as_bytes());
+    signing_dir(host).join(format!("{safe_id}{SIGNING_ONLY_SUFFIX}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -240,23 +252,28 @@ pub(super) async fn envelope_authentication_state(
 /// Load and decrypt the PKCS#8 private key for `id`, or
 /// [`VaultError::SigningKeyNotFound`] when no signing key exists under `id`.
 async fn load_signing_key(host: &dyn HostPlatform, id: &str) -> Result<SigningKey, VaultError> {
-    let path = signing_key_path(host, id);
-
     // Same "definitive read failure vs. disambiguating exists-probe" pattern
     // as `FileBackend::retrieve`: only a confirmed-missing entry becomes
     // `SigningKeyNotFound`; any other read failure (e.g. permissions)
     // propagates unchanged.
-    let data = match host.read_file(&path).await {
-        Ok(data) => data,
-        Err(read_err) => {
-            return match host.file_exists(&path).await {
-                Ok(false) => Err(VaultError::SigningKeyNotFound {
-                    message: format!("Signing key not found: {id}"),
-                    id: id.to_string(),
-                }),
-                Ok(true) | Err(_) => Err(read_err),
-            };
+    let mut stored = None;
+    for path in [signing_only_key_path(host, id), signing_key_path(host, id)] {
+        match host.read_file(&path).await {
+            Ok(data) => {
+                stored = Some((path, data));
+                break;
+            }
+            Err(read_err) => match host.file_exists(&path).await {
+                Ok(false) => {}
+                Ok(true) | Err(_) => return Err(read_err),
+            },
         }
+    }
+    let Some((path, data)) = stored else {
+        return Err(VaultError::SigningKeyNotFound {
+            message: format!("Signing key not found: {id}"),
+            id: id.to_string(),
+        });
     };
 
     let envelope = String::from_utf8(data).map_err(|e| VaultError::Decryption {
@@ -298,8 +315,8 @@ pub(crate) async fn generate_signing_key(
         SigningAlgorithm::EdDsa => {}
     }
 
-    let path = signing_key_path(host, id);
-    match host.file_exists(&path).await {
+    let signing_only_path = signing_only_key_path(host, id);
+    match host.file_exists(&signing_only_path).await {
         Ok(true) => {
             return Err(VaultError::SigningKeyAlreadyExists {
                 message: format!("Signing key already exists: {id}"),
@@ -309,6 +326,39 @@ pub(crate) async fn generate_signing_key(
         Ok(false) => {}
         Err(e) => return Err(e),
     }
+
+    let established_path = signing_key_path(host, id);
+    let path = match host.read_file(&established_path).await {
+        Ok(data) => {
+            let Ok(envelope) = std::str::from_utf8(&data) else {
+                return Err(VaultError::SigningKeyAlreadyExists {
+                    message: format!("Signing key already exists: {id}"),
+                    id: id.to_string(),
+                });
+            };
+            if authenticates_envelope(host, envelope).await? {
+                return Err(VaultError::SigningKeyAlreadyExists {
+                    message: format!("Signing key already exists: {id}"),
+                    id: id.to_string(),
+                });
+            }
+            if authenticates_secret_envelope(host, &established_path, envelope).await? {
+                signing_only_path
+            } else {
+                // Unknown or damaged established-name state may be a signing
+                // identity whose wrapping material is temporarily unavailable.
+                // Preserve it instead of silently enrolling a replacement.
+                return Err(VaultError::SigningKeyAlreadyExists {
+                    message: format!("Signing key already exists: {id}"),
+                    id: id.to_string(),
+                });
+            }
+        }
+        Err(read_err) => match host.file_exists(&established_path).await {
+            Ok(false) => established_path,
+            Ok(true) | Err(_) => return Err(read_err),
+        },
+    };
 
     let mut seed = zeroize::Zeroizing::new([0u8; 32]);
     getrandom::fill(seed.as_mut())
@@ -393,6 +443,10 @@ mod tests {
         /// but cannot do it for the wrapping key in the config directory.
         no_atomic_wrap: bool,
         missing_key_barrier: Option<tokio::sync::Barrier>,
+        /// Missing paths synchronized by `missing_key_barrier`. Collision-only
+        /// probes are excluded so the double can model the two publication
+        /// races the test intends without imposing lockstep on every lookup.
+        barrier_missing_paths: HashSet<PathBuf>,
     }
 
     impl TestHost {
@@ -404,6 +458,7 @@ mod tests {
                 deny_write_under: Mutex::new(None),
                 no_atomic_wrap: false,
                 missing_key_barrier: None,
+                barrier_missing_paths: HashSet::new(),
             }
         }
     }
@@ -454,7 +509,10 @@ mod tests {
         }
         async fn file_exists(&self, path: &Path) -> Result<bool, VaultError> {
             let exists = self.files.lock().unwrap().contains_key(path);
-            if !exists && let Some(barrier) = &self.missing_key_barrier {
+            if !exists
+                && self.barrier_missing_paths.contains(path)
+                && let Some(barrier) = &self.missing_key_barrier
+            {
                 barrier.wait().await;
             }
             Ok(exists)
@@ -584,11 +642,13 @@ mod tests {
     #[tokio::test]
     async fn concurrent_creation_has_one_winner_whose_public_key_is_persisted() {
         // Gate both the absent identity probe and the absent wrapping-key probe.
-        let host = TestHost {
-            missing_key_barrier: Some(tokio::sync::Barrier::new(2)),
-            ..TestHost::new()
-        };
         let id = "concurrent-key";
+        let mut host = TestHost::new();
+        host.missing_key_barrier = Some(tokio::sync::Barrier::new(2));
+        host.barrier_missing_paths = HashSet::from([
+            signing_key_path(&host, id),
+            host.config_dir.join(KEY_WRAP_FILE),
+        ]);
         let enroll = || async {
             generate_signing_key(&host, id, SigningAlgorithm::EdDsa).await?;
             get_public_key(&host, id).await

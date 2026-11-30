@@ -250,7 +250,14 @@ direct library caller supplies invalid configuration, including an empty or
 whitespace-only file path that could otherwise select the working directory.
 Where signing filenames may overlap, new entries use a secret-only suffix and existing
 entries in the live signing directory must authenticate under the secret
-store's key. Secret operations continue to find both kinds of secret entry
+store's key. The Rust and TypeScript file backends both recognize that
+secret-only suffix, so a configured store remains readable, listable, and
+deletable across runtimes. The TypeScript backend authenticates established-name
+native signing envelopes under the Rust signing domain before excluding them
+from secret operations. Signing enrollment selects its own filename when an
+established-name entry authenticates as a secret, preserving equal secret and
+signing-key ids regardless of which resource was created first. Secret
+operations continue to find both kinds of secret entry
 after a signing alias changes and protect envelopes at a former signing path
 that authenticate with the vault's current signing seal key, including when
 the former signing path is the implicit default. An inaccessible

@@ -327,6 +327,34 @@ fn validate_key(data: Vec<u8>) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     }
 }
 
+/// Determine whether an ambiguous established-name envelope belongs to the
+/// file-secret domain. Signing enrollment uses this proof before selecting a
+/// different filename; malformed or unreadable state is never treated as a
+/// secret merely because signing authentication failed.
+pub(super) async fn authenticates_secret_envelope(
+    host: &dyn HostPlatform,
+    path: &Path,
+    envelope: &str,
+) -> Result<bool, VaultError> {
+    let Ok(entry) = EncryptedEntry::parse(envelope) else {
+        return Ok(false);
+    };
+    let key_path = path.with_file_name(KEY_FILE);
+    let key = match host.read_file(&key_path).await {
+        Ok(key) => Zeroizing::new(key),
+        Err(error) => {
+            return match host.file_exists(&key_path).await {
+                Ok(false) => Ok(false),
+                Ok(true) | Err(_) => Err(error),
+            };
+        }
+    };
+    if key.len() != GCM_KEY_BYTES {
+        return Ok(false);
+    }
+    Ok(entry.decrypt(&key).is_ok())
+}
+
 fn encrypt_gcm(key: &[u8], plaintext: &str) -> Result<String, VaultError> {
     let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|e| VaultError::Other(format!("Invalid key: {e}")))?;
@@ -1176,6 +1204,74 @@ mod tests {
         let after = backend.get_public_key("shared").await.unwrap();
         assert_eq!(before.public_key_pem, after.public_key_pem);
         backend.sign_with_key("shared", b"message").await.unwrap();
+    }
+
+    /// A secret created before its directory becomes the signing target keeps
+    /// the established `.enc` name. Later signing enrollment with the same id
+    /// must select the signing-only namespace instead of treating that secret
+    /// as a pre-existing identity.
+    #[tokio::test]
+    async fn secret_first_then_signing_enrollment_with_the_same_id_does_not_collide() {
+        let host = make_test_host();
+        let isolated = host.config_dir.join("isolated");
+        let signing = host.config_dir.join("signing");
+        let mut isolated_config = crate::config::default_config();
+        isolated_config.backends[0].path = Some(isolated.display().to_string());
+        let isolated_backend = FileBackend::from_config(host.clone(), &isolated_config).unwrap();
+        isolated_backend
+            .store("shared", "secret-value")
+            .await
+            .unwrap();
+
+        // Model the configured directory later becoming `<config_dir>/signing`:
+        // the filesystem preserves the already-published secret filename and
+        // key while alias resolution changes where the directory is reached.
+        {
+            let mut files = host.files.lock().unwrap();
+            for name in [KEY_FILE, "736861726564.enc"] {
+                let bytes = files
+                    .remove(&isolated.join(name))
+                    .expect("the isolated secret store must contain its key and entry");
+                files.insert(signing.join(name), bytes);
+            }
+        }
+
+        let mut shared_config = crate::config::default_config();
+        shared_config.backends[0].path = Some(signing.display().to_string());
+        let shared_backend = FileBackend::from_config(host.clone(), &shared_config).unwrap();
+        shared_backend
+            .generate_signing_key("shared", SigningAlgorithm::EdDsa)
+            .await
+            .unwrap();
+
+        {
+            let files = host.files.lock().unwrap();
+            assert!(
+                files.contains_key(&signing.join("736861726564.enc")),
+                "the established filename must remain the secret entry"
+            );
+            assert!(
+                files.contains_key(&signing.join("736861726564.sig")),
+                "the signing identity must use its collision-safe filename"
+            );
+        }
+
+        assert_eq!(
+            shared_backend.retrieve("shared").await.unwrap(),
+            "secret-value"
+        );
+        let signature = shared_backend
+            .sign_with_key("shared", b"payload")
+            .await
+            .unwrap();
+        let public_key = shared_backend.get_public_key("shared").await.unwrap();
+        let verifying_key =
+            crate::signing::ed25519::parse_public_key_pem(&public_key.public_key_pem).unwrap();
+        assert!(crate::signing::ed25519::verify(
+            &verifying_key,
+            b"payload",
+            &signature
+        ));
     }
 
     /// Legacy `.enc` credentials and signing keys must remain distinguishable

@@ -23,6 +23,7 @@ import * as fs from 'node:fs/promises'
 import { FileBackend } from '../../../src/backend/file-backend.js'
 import { getDefaultConfigDir } from '../../../src/config.js'
 import { SecretNotFoundError, FilesystemError, DecryptionError } from '../../../src/errors.js'
+import { encryptGcm } from '../../../src/util/at-rest.js'
 
 const mockFs = vi.mocked(fs)
 
@@ -35,6 +36,14 @@ describe('FileBackend', () => {
   beforeEach(() => {
     backend = new FileBackend()
     vi.clearAllMocks()
+    const noFileError = Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+    // The secret-only namespace is absent unless a test explicitly models a
+    // Rust-written entry. Default mocks must preserve ordinary `.enc` behavior.
+    mockFs.access.mockRejectedValue(noFileError)
+    mockFs.unlink.mockImplementation((target) => {
+      const filePath = typeof target === 'string' ? target : ''
+      return filePath.endsWith('.sec') ? Promise.reject(noFileError) : Promise.resolve(undefined)
+    })
   })
 
   describe('isAvailable', () => {
@@ -279,10 +288,13 @@ describe('FileBackend', () => {
         if (filePath.startsWith(defaultStorageDir)) {
           return Promise.reject(noFileError)
         }
+        if (filePath.endsWith('.sec')) {
+          return Promise.reject(noFileError)
+        }
         if (filePath.endsWith('.enc')) {
           return Promise.resolve(encoded)
         }
-        return Promise.resolve(key)
+        return Promise.resolve(Buffer.from(key))
       })
 
       const result = await legacyBackend.retrieve('legacy-secret')
@@ -416,7 +428,17 @@ describe('FileBackend', () => {
 
   describe('delete', () => {
     it('should unlink the encrypted file', async () => {
-      mockFs.unlink.mockResolvedValue(undefined)
+      const noFileError = Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+      const key = Buffer.alloc(32, 0x7a)
+      const encoded = encryptGcm(key, 'delete-me')
+      mockFs.unlink.mockRejectedValueOnce(noFileError).mockResolvedValueOnce(undefined)
+      mockFs.readFile.mockImplementation((target) => {
+        const filePath = typeof target === 'string' ? target : ''
+        if (filePath.endsWith('.enc')) {
+          return Promise.resolve(encoded)
+        }
+        return Promise.resolve(Buffer.from(key))
+      })
 
       await backend.delete('my-secret')
 
@@ -510,7 +532,9 @@ describe('FileBackend', () => {
     })
 
     it('should return false when encrypted file does not exist', async () => {
-      mockFs.access.mockRejectedValue(new Error('ENOENT'))
+      const noFileError = Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+      mockFs.access.mockRejectedValue(noFileError)
+      mockFs.readFile.mockRejectedValue(noFileError)
 
       const result = await backend.exists('missing')
       expect(result).toBe(false)
@@ -521,11 +545,20 @@ describe('FileBackend', () => {
     it('should return decoded secret IDs from .enc filenames', async () => {
       const id1Hex = Buffer.from('secret-1', 'utf8').toString('hex')
       const id2Hex = Buffer.from('secret-2', 'utf8').toString('hex')
+      const key = Buffer.alloc(32, 0x7b)
+      const encoded = encryptGcm(key, 'listed-value')
       mockFs.readdir.mockResolvedValue([
         `${id1Hex}.enc`,
         `${id2Hex}.enc`,
         '.key', // should be filtered out
       ])
+      mockFs.readFile.mockImplementation((target) => {
+        const filePath = typeof target === 'string' ? target : ''
+        if (filePath.endsWith('.enc')) {
+          return Promise.resolve(encoded)
+        }
+        return Promise.resolve(Buffer.from(key))
+      })
 
       const result = await backend.list()
       expect(result).toEqual(['secret-1', 'secret-2'])
