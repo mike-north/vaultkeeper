@@ -2,7 +2,6 @@
 
 use std::path::Path;
 
-use base64ct::{Base64UrlUnpadded, Encoding};
 use zeroize::Zeroizing;
 
 use crate::{VaultError, backend::HostPlatform};
@@ -57,14 +56,6 @@ async fn read_key_if_present(
         });
     }
     Ok(Some(key))
-}
-
-/// Initialize an absent master key or return the winner selected by another writer.
-pub(crate) async fn get_or_create_key(
-    host: &dyn HostPlatform,
-    path: &Path,
-) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-    open_key_for_write(host, path, None, Publication::Ordinary).await
 }
 
 /// Signing requires the dedicated atomic host operation, even on a host that
@@ -139,15 +130,10 @@ async fn repair_key(
     let active = match read_key(host, path).await {
         Ok(existing) => existing,
         Err(VaultError::Decryption { .. }) => {
-            let mut suffix = [0; 9];
-            getrandom::fill(&mut suffix).map_err(|err| {
-                VaultError::Other(format!("Failed to generate key stage name: {err}"))
-            })?;
-            let stage =
-                path.with_file_name(format!(".{}", Base64UrlUnpadded::encode_string(&suffix)));
+            let stage = repair_stage_path(path)?;
             if !publish(host, &stage, &candidate, publication).await? {
                 return Err(VaultError::Filesystem {
-                    message: "Wrapping key staging path already exists".to_string(),
+                    message: "Key repair staging path already exists".to_string(),
                     path: stage.display().to_string(),
                     permission: "write".to_string(),
                     code: Some("EEXIST".to_string()),
@@ -163,4 +149,61 @@ async fn repair_key(
     };
     let _ = host.delete_file(repair_path).await;
     Ok(active)
+}
+
+/// Select a private sibling for replacing malformed active key material.
+fn repair_stage_path(path: &Path) -> Result<std::path::PathBuf, VaultError> {
+    let mut suffix = [0; 2];
+    getrandom::fill(&mut suffix)
+        .map_err(|err| VaultError::Other(format!("Failed to generate key stage name: {err}")))?;
+    Ok(path.with_file_name(repair_stage_name(suffix)))
+}
+
+/// Encode every two-byte repair ticket as a distinct four-byte sibling name.
+fn repair_stage_name(suffix: [u8; 2]) -> String {
+    // The restricted first alphabet excludes prefixes used by persistent
+    // protocol entries and the native host's `.vXX` inner stages. The other
+    // twelve bits retain the full two-byte namespace without increasing the
+    // four-byte path budget shared with `.key` and `.k.r`.
+    const FIRST: &[u8; 16] = b"0123456789abcdfg";
+    const REST: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let ticket = u16::from_be_bytes(suffix);
+    let mut name = String::with_capacity(4);
+    name.push('.');
+    name.push(char::from(FIRST[usize::from(ticket >> 12)]));
+    name.push(char::from(REST[usize::from((ticket >> 6) & 0x3f)]));
+    name.push(char::from(REST[usize::from(ticket & 0x3f)]));
+    name
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The replacement stage must fit anywhere `.key`, the shortest active
+    /// key filename, and its equally short repair candidate already fit.
+    #[test]
+    fn repair_stage_respects_shortest_key_path_budget() {
+        let active = Path::new("/vault/.key");
+        let stage = repair_stage_path(active).unwrap();
+        assert_ne!(stage, active);
+        assert!(stage.file_name().unwrap().len() <= ".key".len());
+    }
+
+    /// Every possible replacement name occupies a namespace distinct from
+    /// native host publication stages and persistent protocol entries. This
+    /// prevents a random repair ticket from becoming its own inner stage.
+    #[test]
+    fn repair_stage_namespace_is_disjoint_from_publication_protocol() {
+        let mut names = std::collections::HashSet::new();
+        for value in 0..=u16::MAX {
+            let name = repair_stage_name(value.to_be_bytes());
+            assert_eq!(name.len(), ".000".len());
+            assert!(names.insert(name.clone()), "duplicate repair stage {name}");
+            assert!(!name.to_ascii_lowercase().starts_with(".v"));
+            for reserved in [".key", ".k.r", ".vkl", ".enc"] {
+                assert!(!name.eq_ignore_ascii_case(reserved));
+            }
+        }
+    }
 }

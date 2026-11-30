@@ -57,6 +57,49 @@ function isErrnoException(err: unknown): err is NodeJS.ErrnoException {
   return err instanceof Error && 'code' in err
 }
 
+/** An exclusively owned sibling remains private until a publication primitive selects it. */
+interface PublicationStage {
+  readonly path: string
+  readonly file: Awaited<ReturnType<typeof open>>
+}
+
+/** Open a private sibling that fits within the four-byte `.key` path budget. */
+async function openPublicationStage(dir: string, mode: number): Promise<PublicationStage> {
+  let compact = false
+  for (let attempt = 0; attempt < 16; attempt++) {
+    // Compact names are four base64url bytes with no leading dot, so they
+    // cannot alias `.key`, `.k.r`, or the `.vkl` lock entry.
+    const name = compact
+      ? randomBytes(3).toString('base64url')
+      : `.vk-${randomBytes(9).toString('base64url')}`
+    const stage = join(dir, name)
+    try {
+      return { path: stage, file: await open(stage, 'wx', mode) }
+    } catch (err) {
+      if (!compact && isErrnoException(err) && err.code === 'ENAMETOOLONG') {
+        compact = true
+      } else if (!(isErrnoException(err) && err.code === 'EEXIST')) {
+        throw err
+      }
+    }
+  }
+  throw new HostFilesystemError('Publication staging namespace is exhausted', dir, 'EEXIST')
+}
+
+/** Write borrowed bytes completely before closing their private stage. */
+async function writePublicationStage(
+  stage: PublicationStage,
+  content: Uint8Array,
+  mode: number,
+): Promise<void> {
+  try {
+    if (osPlatform() !== 'win32') await stage.file.chmod(mode)
+    await stage.file.writeFile(content)
+  } finally {
+    await stage.file.close()
+  }
+}
+
 /** Wrap a caught `fs` failure into the {@link HostFilesystemError} contract. */
 function toHostFilesystemError(err: unknown, path: string): HostFilesystemError {
   if (err instanceof HostFilesystemError) return err
@@ -77,7 +120,7 @@ function toHostFilesystemError(err: unknown, path: string): HostFilesystemError 
 export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
   const configDir = configDirOverride ?? resolveConfigDir()
 
-  return {
+  const host: WasmHostPlatform = {
     async exec(
       cmd: string,
       args: string[],
@@ -150,27 +193,18 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
 
     async writeFileIfAbsent(path: string, content: Uint8Array, mode: number): Promise<boolean> {
       const dir = dirname(path)
-      // Keep private siblings within the same path budget as short store filenames.
-      const temp = join(dir, `.vk-${randomBytes(9).toString('base64url')}`)
-      let file: Awaited<ReturnType<typeof open>>
+      let stage: PublicationStage
       try {
         await mkdir(dir, { recursive: true, mode: 0o700 })
-        file = await open(temp, 'wx', mode)
+        stage = await openPublicationStage(dir, mode)
       } catch (err) {
         throw toHostFilesystemError(err, path)
       }
       try {
-        try {
-          await file.writeFile(content)
-          if (osPlatform() !== 'win32') await file.chmod(mode)
-        } catch (err) {
-          await file.close().catch(() => undefined)
-          throw err
-        }
-        await file.close()
+        await writePublicationStage(stage, content, mode)
         return await withPublicationLock(dir, async () => {
           try {
-            await link(temp, path)
+            await link(stage.path, path)
             return true
           } catch (err) {
             if (isErrnoException(err)) {
@@ -195,7 +229,7 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
         if (err instanceof LockingNotSupportedError) throw err
         throw toHostFilesystemError(err, path)
       } finally {
-        await unlink(temp).catch(() => undefined)
+        await unlink(stage.path).catch(() => undefined)
       }
     },
 
@@ -237,17 +271,41 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
         await mkdir(dir, { recursive: true, mode: 0o700 })
         return await withPublicationLock(dir, async () => {
           if (await this.fileExists(path)) return false
-          const stage = join(dir, `.${randomBytes(9).toString('base64url')}`)
-          if (await this.fileExists(stage)) {
-            throw new HostFilesystemError('Publication stage is already occupied', stage, 'EEXIST')
-          }
-          try {
-            // writeFile accepts owned bytes, including when an embedding host retains them.
-            await this.writeFile(stage, Uint8Array.from(content), 0o600)
-            await this.renameFile(stage, path)
-          } catch (err) {
-            await this.deleteFile(stage).catch(() => undefined)
-            throw err
+          const builtInFilesystem =
+            this.writeFile === builtInFilesystemMethods.writeFile &&
+            this.renameFile === builtInFilesystemMethods.renameFile &&
+            this.deleteFile === builtInFilesystemMethods.deleteFile &&
+            this.fileExists === builtInFilesystemMethods.fileExists
+          if (builtInFilesystem) {
+            const stage = await openPublicationStage(dir, 0o600)
+            try {
+              // The Rust bridge owns and zeroes `content` after this Promise
+              // settles. The built-in path writes those borrowed bytes before
+              // settlement and creates no additional long-lived key array.
+              await writePublicationStage(stage, content, 0o600)
+              await rename(stage.path, path)
+            } catch (err) {
+              await unlink(stage.path).catch(() => undefined)
+              throw err
+            }
+          } else {
+            const stage = join(dir, randomBytes(3).toString('base64url'))
+            if (await this.fileExists(stage)) {
+              throw new HostFilesystemError(
+                'Publication stage is already occupied',
+                stage,
+                'EEXIST',
+              )
+            }
+            try {
+              // Custom hosts own writeFile inputs and may retain them as the
+              // persisted value, so preserve that contract with a copy.
+              await this.writeFile(stage, Uint8Array.from(content), 0o600)
+              await this.renameFile(stage, path)
+            } catch (err) {
+              await this.deleteFile(stage).catch(() => undefined)
+              throw err
+            }
           }
           return true
         })
@@ -303,6 +361,9 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
       return { status: response.status, headers, body }
     },
   }
+  /** Immutable identities distinguish direct overrides on the returned host. */
+  const builtInFilesystemMethods = Object.freeze({ ...host })
+  return host
 }
 
 function resolveConfigDir(): string {

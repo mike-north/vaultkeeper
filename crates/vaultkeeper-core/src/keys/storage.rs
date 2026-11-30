@@ -1109,7 +1109,6 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> Option<i64> {
 mod tests {
     use super::*;
     use crate::backend::{ExecOptions, ExecOutput, Platform};
-    use crate::util::persistent_key::get_or_create_key;
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
@@ -1523,9 +1522,14 @@ mod tests {
     #[tokio::test]
     async fn truncated_store_degrades_to_no_state() {
         let host = TestHost::new();
-        get_or_create_key(&host, &host.config_dir().join(KEY_WRAP_FILE))
-            .await
-            .unwrap();
+        open_key_for_write(
+            &host,
+            &host.config_dir().join(KEY_WRAP_FILE),
+            None,
+            Publication::Ordinary,
+        )
+        .await
+        .unwrap();
         let state_path = host.config_dir().join(KEY_STATE_FILE);
         host.write_file(&state_path, b"not-an-envelope", 0o600)
             .await

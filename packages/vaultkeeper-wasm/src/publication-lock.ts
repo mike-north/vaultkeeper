@@ -6,6 +6,18 @@ import { platform } from 'node:os'
 import { basename, join } from 'node:path'
 import { setTimeout } from 'node:timers/promises'
 import { promisify } from 'node:util'
+import { VaultError } from './errors.js'
+
+/** Typed transport for an errno reported by the relative filesystem helper. */
+class PublicationLockFilesystemError extends VaultError {
+  readonly code: string | undefined
+
+  constructor(message: string, code: unknown) {
+    super(message)
+    this.name = 'PublicationLockFilesystemError'
+    this.code = typeof code === 'string' ? code : undefined
+  }
+}
 
 function codeIs(error: unknown, ...codes: string[]): boolean {
   return (
@@ -27,6 +39,17 @@ async function identifyOwnerScope(): Promise<string> {
     if (process.platform === 'linux') {
       const namespace = await fs.readlink('/proc/self/ns/pid')
       const boot = await fs.readFile('/proc/sys/kernel/random/boot_id', 'utf8')
+      let machine = ''
+      for (const file of ['/etc/machine-id', '/var/lib/dbus/machine-id']) {
+        try {
+          machine = (await fs.readFile(file, 'utf8')).trim().toLowerCase()
+          if (/^[0-9a-f]{32}$/.test(machine)) break
+          machine = ''
+        } catch {
+          // Try the next standard machine-id location.
+        }
+      }
+      if (namespace && boot.trim() && machine) return `linux|${machine}|${namespace}|${boot.trim()}`
       if (namespace && boot.trim()) return `linux:${namespace}:${boot.trim()}`
     }
     if (process.platform === 'darwin') {
@@ -63,6 +86,93 @@ function ownerHasExited(pid: number): boolean {
   } catch (error) {
     return codeIs(error, 'ESRCH')
   }
+}
+
+/** Comparable Linux runtime identity; an empty machine marks a legacy scope. */
+interface LinuxOwnerScope {
+  readonly machine: string
+  readonly namespace: string
+  readonly boot: string
+}
+
+/** Decode both the machine-aware scope and the legacy boot-only scope. */
+function parseLinuxOwnerScope(scope: string): LinuxOwnerScope | undefined {
+  const current = scope.split('|')
+  if (
+    current.length === 4 &&
+    current[0] === 'linux' &&
+    current[1] !== undefined &&
+    current[2] !== undefined &&
+    current[3] !== undefined
+  ) {
+    return { machine: current[1], namespace: current[2], boot: current[3] }
+  }
+  const legacy = /^linux:(pid:\[[^\]]+\]):(.+)$/.exec(scope)
+  if (legacy?.[1] !== undefined && legacy[2] !== undefined) {
+    return { machine: '', namespace: legacy[1], boot: legacy[2] }
+  }
+  return undefined
+}
+
+/** Pin locale-sensitive process identity output to one cross-client representation. */
+export function canonicalProcessIdentityEnvironment(
+  environment: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  return { ...environment, TZ: 'UTC', LC_ALL: 'C' }
+}
+
+/** Identify a process incarnation so PID reuse cannot impersonate an owner. */
+async function processIdentity(pid: number): Promise<string> {
+  try {
+    if (process.platform === 'linux') {
+      const stat = await fs.readFile(`/proc/${String(pid)}/stat`, 'utf8')
+      const afterName = stat
+        .slice(stat.lastIndexOf(')') + 1)
+        .trim()
+        .split(/\s+/)
+      return afterName[19] ?? ''
+    }
+    if (process.platform === 'darwin') {
+      const { stdout } = await promisify(execFile)(
+        '/bin/ps',
+        ['-o', 'lstart=', '-p', String(pid)],
+        { env: canonicalProcessIdentityEnvironment() },
+      )
+      return stdout.trim()
+    }
+  } catch {
+    // A missing process is confirmed below with the platform liveness probe.
+  }
+  return ''
+}
+
+/** Reclaim only a provably dead process incarnation or an identified prior boot. */
+async function ownerCanBeReclaimed(
+  pid: number,
+  ownerScope: string,
+  ownerIdentity: string,
+  scope: string,
+): Promise<boolean> {
+  const ownerLinux = parseLinuxOwnerScope(ownerScope)
+  const localLinux = parseLinuxOwnerScope(scope)
+  const sameRuntime =
+    ownerScope === scope ||
+    (ownerLinux !== undefined &&
+      ownerLinux.namespace === localLinux?.namespace &&
+      ownerLinux.boot === localLinux.boot)
+  if (sameRuntime) {
+    const currentIdentity = await processIdentity(pid)
+    if (ownerIdentity !== '' && currentIdentity !== '' && ownerIdentity !== currentIdentity)
+      return true
+    return currentIdentity === '' && ownerHasExited(pid)
+  }
+  return (
+    ownerLinux !== undefined &&
+    localLinux !== undefined &&
+    ownerLinux.machine !== '' &&
+    ownerLinux.machine === localLinux.machine &&
+    ownerLinux.boot !== localLinux.boot
+  )
 }
 
 /** Only lock metadata is sent to the helper. The parent always writes vault data. */
@@ -117,7 +227,7 @@ function relativeLockOperation(
           if (typeof reply !== 'object' || reply === null) {
             reject(new TypeError('Invalid publication lock response'))
           } else if ('code' in reply && 'message' in reply && typeof reply.message === 'string') {
-            reject(Object.assign(new Error(reply.message), { code: reply.code }))
+            reject(new PublicationLockFilesystemError(reply.message, reply.code))
           } else {
             resolve('value' in reply ? reply.value : undefined)
           }
@@ -211,14 +321,14 @@ async function reclaimLock(files: LockFilesystem, lock: string, scope: string): 
     if (entries.length !== 1 || owner === undefined || scope === '') return
     if (!/^[A-Za-z0-9_-]{16}$/.test(owner)) return
     const details = await files.readMarker(join(lock, owner))
-    const [pidText, ownerScope] = details.split('\n')
+    const [pidText, ownerScope, ownerIdentity = ''] = details.split('\n')
     const pid = Number(pidText)
     if (
-      ownerScope === scope &&
+      ownerScope !== undefined &&
       Number.isInteger(pid) &&
       pid > 0 &&
       pid <= 0x7fffffff &&
-      ownerHasExited(pid)
+      (await ownerCanBeReclaimed(pid, ownerScope, ownerIdentity, scope))
     ) {
       await removeOwnedLock(files, lock, owner)
     }
@@ -238,7 +348,8 @@ export async function withPublicationLock<T>(dir: string, publish: () => Promise
   try {
     if (platform() !== 'win32') await files.chmod(stage, 0o700)
     const marker = join(stage, owner)
-    await files.writeMarker(marker, `${String(process.pid)}\n${scope}`)
+    const identity = await processIdentity(process.pid)
+    await files.writeMarker(marker, `${String(process.pid)}\n${scope}\n${identity}`)
     if (platform() !== 'win32') await files.chmod(marker, 0o600)
     for (let attempt = 0; ; attempt++) {
       try {

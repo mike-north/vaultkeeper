@@ -640,7 +640,6 @@ mod rotate_key {
     fn restrictive_umask_keeps_published_keys_readable() {
         use std::os::unix::fs::PermissionsExt;
         let (_, dir) = cli_test_env();
-        fs::create_dir(dir.path().join("file")).unwrap();
         let binary = env!("CARGO_BIN_EXE_vaultkeeper");
         for args in ["store --name first", "store --name second", "rotate-key"] {
             let mut cmd = std::process::Command::new("sh");
@@ -673,6 +672,14 @@ mod rotate_key {
                 0o600
             );
         }
+        assert_eq!(
+            fs::metadata(dir.path().join("file"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
     }
 
     #[test]

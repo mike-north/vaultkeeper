@@ -11,7 +11,7 @@ use crate::backend::signing_store;
 use crate::backend::types::{HostPlatform, ListableBackend, SecretBackend, SigningBackend};
 use crate::errors::VaultError;
 use crate::types::{SigningAlgorithm, SigningPublicKey};
-use crate::util::persistent_key::{get_or_create_key, read_key};
+use crate::util::persistent_key::{Publication, open_key_for_write, read_key};
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use base64ct::{Base64, Encoding};
@@ -20,6 +20,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 const KEY_FILE: &str = ".key";
+/// Shared candidate used to select one replacement for malformed key material.
+const KEY_REPAIR_FILE: &str = ".k.r";
 const GCM_IV_BYTES: usize = 12;
 #[cfg(test)]
 const GCM_KEY_BYTES: usize = 32;
@@ -168,7 +170,16 @@ impl SecretBackend for FileBackend {
 
     async fn store(&self, id: &str, secret: &str) -> Result<(), VaultError> {
         self.ensure_storage_dir().await?;
-        let key = get_or_create_key(self.host.as_ref(), &self.storage_dir().join(KEY_FILE)).await?;
+        let storage_dir = self.storage_dir();
+        let key_path = storage_dir.join(KEY_FILE);
+        let repair_path = storage_dir.join(KEY_REPAIR_FILE);
+        let key = open_key_for_write(
+            self.host.as_ref(),
+            &key_path,
+            Some(&repair_path),
+            Publication::Ordinary,
+        )
+        .await?;
         let encrypted = encrypt_gcm(&key, secret)?;
         let entry_path = self.entry_path(id);
         self.host
@@ -542,6 +553,25 @@ mod tests {
         assert!(!host.file_exists(&path).await.unwrap());
     }
 
+    /// A malformed master key cannot decrypt existing records, but a new
+    /// write is allowed to repair an otherwise unusable store. The write and
+    /// a subsequently reopened backend must agree on the replacement key.
+    #[tokio::test]
+    async fn writing_repairs_malformed_master_key_for_reopened_store() {
+        let host = make_test_host();
+        let backend = FileBackend::new(host.clone());
+        let key_path = backend.storage_dir().join(KEY_FILE);
+        host.files
+            .lock()
+            .unwrap()
+            .insert(key_path, vec![0; GCM_KEY_BYTES - 1]);
+
+        backend.store("record", "secret").await.unwrap();
+
+        let reopened = FileBackend::new(host);
+        assert_eq!(reopened.retrieve("record").await.unwrap(), "secret");
+    }
+
     #[tokio::test]
     async fn file_backend_store_and_retrieve() {
         let host = make_test_host();
@@ -634,12 +664,12 @@ mod tests {
         }
     }
 
-    /// Regression test for PR #135 review feedback: `get_or_create_key()` has
+    /// Regression test for PR #135 review feedback: write-time key opening has
     /// the identical read-failure / exists-probe-failure pattern as
     /// `retrieve()` — a failing exists-probe must not mask the original
     /// failure to read an existing key file.
     #[tokio::test]
-    async fn get_or_create_key_read_failure_survives_exists_probe_failure() {
+    async fn open_key_for_write_read_failure_survives_exists_probe_failure() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
         let key_path = backend.storage_dir().join(KEY_FILE);
@@ -652,9 +682,14 @@ mod tests {
         host.deny_read.lock().unwrap().insert(key_path.clone());
         host.deny_exists.lock().unwrap().insert(key_path.clone());
 
-        let err = get_or_create_key(backend.host.as_ref(), &key_path)
-            .await
-            .unwrap_err();
+        let err = open_key_for_write(
+            backend.host.as_ref(),
+            &key_path,
+            None,
+            Publication::Ordinary,
+        )
+        .await
+        .unwrap_err();
         match err {
             VaultError::Filesystem { message, .. } => {
                 assert!(

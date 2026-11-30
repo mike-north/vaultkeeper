@@ -33,7 +33,11 @@ impl PublicationLock {
         stage.dir.write_marker(
             &stage.name,
             &stage.owner,
-            &format!("{}\n{scope}", std::process::id()),
+            &format!(
+                "{}\n{scope}\n{}",
+                std::process::id(),
+                process_identity(std::process::id() as i32).unwrap_or_default()
+            ),
         )?;
         for attempt in 0..=100 {
             match stage.dir.rename(&stage.name, LOCK) {
@@ -102,11 +106,11 @@ fn reclaim_lock(dir: &LockDirectory, scope: &str) -> io::Result<()> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    if let Some((pid, owner_scope)) = details.split_once('\n')
-        && owner_scope == scope
+    let mut lines = details.lines();
+    if let (Some(pid), Some(owner_scope)) = (lines.next(), lines.next())
         && let Ok(pid) = pid.parse::<i32>()
         && pid > 0
-        && owner_has_exited(pid)
+        && owner_can_be_reclaimed(pid, owner_scope, lines.next().unwrap_or_default(), scope)
     {
         dir.remove_owned_lock(LOCK, owner);
     }
@@ -122,14 +126,31 @@ fn local_owner_scope() -> &'static str {
 #[cfg(target_os = "linux")]
 fn identify_owner_scope() -> String {
     match (
+        fs::read_to_string("/etc/machine-id")
+            .or_else(|_| fs::read_to_string("/var/lib/dbus/machine-id")),
         fs::read_link("/proc/self/ns/pid"),
         fs::read_to_string("/proc/sys/kernel/random/boot_id"),
     ) {
-        (Ok(namespace), Ok(boot)) if !boot.trim().is_empty() => {
+        (Ok(machine), Ok(namespace), Ok(boot))
+            if valid_linux_machine_id(machine.trim()) && !boot.trim().is_empty() =>
+        {
+            format!(
+                "linux|{}|{}|{}",
+                machine.trim().to_ascii_lowercase(),
+                namespace.display(),
+                boot.trim()
+            )
+        }
+        (_, Ok(namespace), Ok(boot)) if !boot.trim().is_empty() => {
             format!("linux:{}:{}", namespace.display(), boot.trim())
         }
         _ => String::new(),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn valid_linux_machine_id(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 #[cfg(target_os = "macos")]
@@ -186,6 +207,105 @@ fn identify_owner_scope() -> String {
     String::new()
 }
 
+/// Comparable Linux runtime identity; `None` machine denotes a legacy scope.
+struct LinuxOwnerScope<'a> {
+    machine: Option<&'a str>,
+    namespace: &'a str,
+    boot: &'a str,
+}
+
+/// Decode machine-aware scopes and markers written by the earlier boot-only format.
+fn parse_linux_owner_scope(scope: &str) -> Option<LinuxOwnerScope<'_>> {
+    if let Some(rest) = scope.strip_prefix("linux|") {
+        let mut parts = rest.split('|');
+        let parsed = LinuxOwnerScope {
+            machine: Some(parts.next()?),
+            namespace: parts.next()?,
+            boot: parts.next()?,
+        };
+        return parts.next().is_none().then_some(parsed);
+    }
+    let rest = scope.strip_prefix("linux:")?;
+    let namespace_end = rest.find("]:")? + 1;
+    Some(LinuxOwnerScope {
+        machine: None,
+        namespace: &rest[..namespace_end],
+        boot: &rest[namespace_end + 1..],
+    })
+}
+
+/// Identify a process incarnation so a reused PID cannot impersonate the owner.
+#[cfg(target_os = "linux")]
+fn process_identity(pid: i32) -> Option<String> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_name = stat.get(stat.rfind(')')? + 1..)?;
+    after_name.split_whitespace().nth(19).map(str::to_owned)
+}
+
+#[cfg(target_os = "macos")]
+fn process_identity(pid: i32) -> Option<String> {
+    let output = process_identity_command(pid).output().ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .filter(|identity| !identity.is_empty())
+}
+
+/// Build the macOS start-time probe in a locale- and timezone-stable environment.
+#[cfg(target_os = "macos")]
+fn process_identity_command(pid: i32) -> std::process::Command {
+    let mut command = std::process::Command::new("/bin/ps");
+    command
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .env("TZ", "UTC")
+        .env("LC_ALL", "C");
+    command
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn process_identity(_pid: i32) -> Option<String> {
+    None
+}
+
+/// Reclaim only a dead incarnation in this runtime or this machine's prior boot.
+fn owner_can_be_reclaimed(pid: i32, owner_scope: &str, owner_identity: &str, scope: &str) -> bool {
+    let owner_linux = parse_linux_owner_scope(owner_scope);
+    let local_linux = parse_linux_owner_scope(scope);
+    let same_runtime = owner_scope == scope
+        || owner_linux.as_ref().is_some_and(|owner| {
+            local_linux
+                .as_ref()
+                .is_some_and(|local| owner.namespace == local.namespace && owner.boot == local.boot)
+        });
+    if same_runtime {
+        let current = process_identity(pid);
+        return incarnation_can_be_reclaimed(
+            owner_identity,
+            current.as_deref(),
+            owner_has_exited(pid),
+        );
+    }
+    owner_linux.is_some_and(|owner| {
+        local_linux.is_some_and(|local| {
+            owner.machine.is_some() && owner.machine == local.machine && owner.boot != local.boot
+        })
+    })
+}
+
+/// Decide liveness from an independently observed incarnation and PID state.
+fn incarnation_can_be_reclaimed(
+    owner_identity: &str,
+    current_identity: Option<&str>,
+    pid_has_exited: bool,
+) -> bool {
+    match current_identity {
+        Some(current) if !owner_identity.is_empty() => current != owner_identity,
+        Some(_) => false,
+        None => pid_has_exited,
+    }
+}
+
 #[cfg(unix)]
 fn owner_has_exited(pid: i32) -> bool {
     // SAFETY: pid is positive. Signal zero checks existence without sending a signal.
@@ -239,7 +359,7 @@ impl LockDirectory {
         Ok(Self {
             path: path.to_owned(),
             #[cfg(unix)]
-            handle: fs::File::open(path)?,
+            handle: open_searchable_directory(path)?,
         })
     }
 
@@ -267,6 +387,29 @@ impl LockDirectory {
         // A delayed cleaner cannot remove a successor's nonempty directory.
         let _ = self.remove(lock, true);
     }
+}
+
+/// Open a directory for relative mutation without requiring listing permission.
+#[cfg(unix)]
+fn open_searchable_directory(path: &Path) -> io::Result<fs::File> {
+    use std::os::fd::FromRawFd;
+
+    let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    #[cfg(target_vendor = "apple")]
+    let flags = libc::O_SEARCH | libc::O_CLOEXEC;
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+
+    // SAFETY: `path` is NUL-terminated and the returned descriptor is checked
+    // before ownership transfers to `File`.
+    let fd = unsafe { libc::open(path.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `open` returned a live descriptor uniquely owned here.
+    Ok(unsafe { fs::File::from_raw_fd(fd) })
 }
 
 #[cfg(all(test, unix))]
@@ -301,6 +444,80 @@ mod tests {
         successor.dir.remove_owned_lock(LOCK, &old_owner);
         reclaim_lock(&successor.dir, local_owner_scope()).unwrap();
         assert!(dir.path().join(LOCK).join(&successor.owner).is_file());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reused_local_pid_does_not_pin_native_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join(LOCK);
+        let scope = local_owner_scope();
+        assert!(!scope.is_empty());
+        fs::create_dir(&lock).unwrap();
+        fs::write(
+            lock.join("priorOwnerMarker"),
+            format!("{}\n{scope}\nnot-the-current-process", std::process::id()),
+        )
+        .unwrap();
+        let acquired = PublicationLock::acquire(dir.path()).unwrap();
+        assert!(lock.join(&acquired.owner).is_file());
+    }
+
+    #[test]
+    fn a_different_process_incarnation_is_reclaimable() {
+        assert!(incarnation_can_be_reclaimed(
+            "recorded-start",
+            Some("reused-pid-start"),
+            false
+        ));
+        assert!(!incarnation_can_be_reclaimed(
+            "recorded-start",
+            Some("recorded-start"),
+            false
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_identified_prior_linux_boot_does_not_pin_native_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join(LOCK);
+        let machine = fs::read_to_string("/etc/machine-id").unwrap();
+        let namespace = fs::read_link("/proc/self/ns/pid").unwrap();
+        let prior_scope = format!(
+            "linux|{}|{}|prior-boot",
+            machine.trim(),
+            namespace.display()
+        );
+        fs::create_dir(&lock).unwrap();
+        fs::write(
+            lock.join("priorOwnerMarker"),
+            format!("{}\n{prior_scope}\nprior-start", std::process::id()),
+        )
+        .unwrap();
+
+        let acquired = PublicationLock::acquire(dir.path()).unwrap();
+        assert!(lock.join(&acquired.owner).is_file());
+    }
+
+    /// macOS renders `lstart` through locale and timezone settings. Every
+    /// client must probe it in the same canonical environment before using a
+    /// string difference as proof that a PID belongs to another incarnation.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_process_identity_uses_a_canonical_environment() {
+        use std::ffi::OsStr;
+
+        let command = process_identity_command(std::process::id() as i32);
+        let environments = command.get_envs().collect::<Vec<_>>();
+        assert!(
+            environments
+                .iter()
+                .any(|(key, value)| *key == OsStr::new("TZ") && *value == Some(OsStr::new("UTC")))
+        );
+        assert!(environments
+            .iter()
+            .any(|(key, value)| *key == OsStr::new("LC_ALL") && *value == Some(OsStr::new("C"))));
     }
 }
 

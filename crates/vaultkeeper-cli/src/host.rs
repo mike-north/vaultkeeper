@@ -67,6 +67,26 @@ fn hard_link_unavailable(error: &std::io::Error) -> bool {
     false
 }
 
+/// Number of distinct four-byte names reserved for native publication stages.
+const PUBLICATION_STAGE_NAMES: u64 = 62 * 62;
+
+/// Produce a dedicated four-byte sibling name. Four bytes is the budget of
+/// `.key`, the shortest persistent destination published here, so a valid
+/// destination remains valid when the private stage is created beside it.
+/// The alphabet excludes `k`/`K`, preventing a stage from aliasing the `.vkl`
+/// lock on case-insensitive volumes. Exclusive creation selects an unused
+/// stage when another process chooses the same candidate.
+fn publication_stage_name(ticket: u64) -> String {
+    const ALPHABET: &[u8; 62] = b"0123456789ABCDEFGHIJLMNOPQRSTUVWXYZabcdefghijlmnopqrstuvwxyz_-";
+
+    let value = ticket % PUBLICATION_STAGE_NAMES;
+    let mut name = String::with_capacity(4);
+    name.push_str(".v");
+    name.push(char::from(ALPHABET[(value / 62) as usize]));
+    name.push(char::from(ALPHABET[(value % 62) as usize]));
+    name
+}
+
 /// Write a private stage, then select a single winner without exposing a
 /// partial destination. Ordinary storage also supports guarded rename.
 fn publish_local_file(
@@ -98,9 +118,23 @@ fn publish_local_file(
         options.mode(mode);
     }
     let _ = mode;
+    let mut attempts = 0;
     let (stage, mut file) = loop {
+        if attempts == PUBLICATION_STAGE_NAMES {
+            return Err(error(std::io::Error::new(
+                ErrorKind::AlreadyExists,
+                "publication staging namespace is exhausted",
+            )));
+        }
+        attempts += 1;
         let counter = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
-        let stage = parent.join(format!(".v{:x}-{counter:x}", std::process::id()));
+        // Multiplication by an odd constant distributes neighboring process
+        // identifiers across the fixed filename space. A collision is
+        // harmless because `create_new` below advances to the next ticket.
+        let ticket = u64::from(std::process::id())
+            .wrapping_mul(0x9e37_79b9)
+            .wrapping_add(counter);
+        let stage = parent.join(publication_stage_name(ticket));
         match options.open(&stage) {
             Ok(file) => break (stage, file),
             Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
@@ -151,17 +185,17 @@ fn publish_local_file(
 }
 
 /// Create a directory (and any missing parents), setting owner-only
-/// (`0o700`) permissions atomically at creation time on every directory this
-/// call actually creates — mirroring the TS library's
+/// (`0o700`) permissions on every directory this call actually creates —
+/// mirroring the TS library's
 /// `fs.mkdir(dir, { recursive: true, mode: 0o700 })` contract (see #255) so
 /// config/key/secret storage directories created by the native CLI are never
 /// left group/world-listable under a permissive umask.
 ///
-/// The mode is passed to the `mkdir(2)` syscall itself (via
-/// `DirBuilderExt::mode`), not applied afterward with a separate
-/// `set_permissions` call, so there is no create-then-chmod window: no other
-/// process can observe (or race to widen) the directory between creation and
-/// its final permissions.
+/// The mode is passed to `mkdir(2)` and restored after a successful creation.
+/// A restrictive umask can only remove owner permissions from the initial
+/// mode, never add group/world access, so restoring `0o700` does not create an
+/// exposure window. The restoration runs only when this call won creation;
+/// an `AlreadyExists` result never changes another creator's directory.
 ///
 /// Any directory in the path that **already exists** — the target itself or
 /// an intermediate parent — is left completely untouched, including its
@@ -193,10 +227,10 @@ pub(crate) fn create_dir_all_secure(path: &Path) -> std::io::Result<()> {
 /// directory's permissions.
 #[cfg(unix)]
 fn create_dir_all_secure_unix(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
     match std::fs::DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => Ok(()),
+        Ok(()) => std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // A missing parent is the only other reason plain `mkdir` (no
@@ -207,7 +241,9 @@ fn create_dir_all_secure_unix(path: &Path) -> std::io::Result<()> {
                 Some(parent) => {
                     create_dir_all_secure_unix(parent)?;
                     match std::fs::DirBuilder::new().mode(0o700).create(path) {
-                        Ok(()) => Ok(()),
+                        Ok(()) => {
+                            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+                        }
                         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
                         Err(e) => Err(e),
                     }
@@ -561,6 +597,21 @@ mod tests {
             assert!(hard_link_unavailable(&Error::from_raw_os_error(1)));
             assert!(hard_link_unavailable(&Error::from_raw_os_error(50)));
             assert!(!hard_link_unavailable(&Error::from_raw_os_error(5)));
+        }
+    }
+
+    /// Native publication stages have a dedicated namespace that cannot be
+    /// mistaken for persistent key material or the publication lock itself,
+    /// including on case-insensitive filesystems.
+    #[test]
+    fn publication_stage_names_do_not_alias_protocol_entries() {
+        for ticket in 0..PUBLICATION_STAGE_NAMES {
+            let name = publication_stage_name(ticket);
+            assert_eq!(name.len(), ".v00".len());
+            assert!(name.starts_with(".v"));
+            for reserved in [".key", ".k.r", ".vkl"] {
+                assert!(!name.eq_ignore_ascii_case(reserved));
+            }
         }
     }
 
@@ -1013,7 +1064,9 @@ mod tests {
         use vaultkeeper_core::types::SigningAlgorithm;
 
         let dir = tempfile::tempdir().unwrap();
-        let mut root = dir.path().to_path_buf();
+        // Resolve macOS's `/var` -> `/private/var` symlink before budgeting;
+        // the kernel accounts for the canonical path during nested lookups.
+        let mut root = fs::canonicalize(dir.path()).unwrap();
         while root.as_os_str().len() < 990 {
             let remaining = 989 - root.as_os_str().len();
             let component = if remaining == 201 {
@@ -1041,6 +1094,37 @@ mod tests {
         assert!(fs::read(&key_path).unwrap() == candidate);
         assert!(!repair_path.exists());
         assert!(backend.get_public_key("a").await.is_ok());
+    }
+
+    /// A malformed file-store key is repairable where `.keep`, `.key`, and
+    /// `.k.r` fit but the former long replacement-stage basename did not.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn file_store_repairs_master_key_at_macos_path_boundary() {
+        use std::sync::Arc;
+        use vaultkeeper_core::backend::{FileBackend, SecretBackend};
+
+        let dir = tempfile::tempdir().unwrap();
+        // Resolve macOS's `/var` -> `/private/var` symlink before budgeting.
+        let mut root = fs::canonicalize(dir.path()).unwrap();
+        while root.as_os_str().len() < 1008 {
+            let remaining = 1007 - root.as_os_str().len();
+            let component = if remaining == 201 {
+                199
+            } else {
+                remaining.min(200)
+            };
+            root.push("a".repeat(component));
+        }
+        assert_eq!(root.as_os_str().len(), 1008);
+        let storage = root.join("file");
+        fs::create_dir_all(&storage).unwrap();
+        fs::write(storage.join(".keep"), []).unwrap();
+        fs::write(storage.join(".key"), [0]).unwrap();
+
+        let backend = FileBackend::new(Arc::new(NativeHostPlatform::new(root)));
+        backend.store("a", "secret").await.unwrap();
+        assert_eq!(backend.retrieve("a").await.unwrap(), "secret");
     }
 
     /// Non-Unix (Windows) sanity check: `create_dir_all_secure` still
@@ -1103,6 +1187,70 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    /// Publication requires directory search and mutation, not listing. An
+    /// existing owner-write/search-only vault therefore remains supported.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exclusive_publication_accepts_a_non_listable_parent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o300)).unwrap();
+        let path = dir.path().join(".key");
+        let host = NativeHostPlatform::new(dir.path().to_path_buf());
+
+        let result = host
+            .publish_file_if_absent(&path, b"complete candidate")
+            .await;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(result.unwrap());
+        assert_eq!(fs::read(path).unwrap(), b"complete candidate");
+    }
+
+    /// A valid destination at the Unix path ceiling must remain writable.
+    /// The private sibling used during publication may not consume more path
+    /// bytes than the shortest persistent filename (`.key`).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exclusive_publication_fits_at_unix_path_ceiling() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut candidate_length = libc::PATH_MAX as usize - 1;
+        let path = loop {
+            let mut parent = temp.path().to_path_buf();
+            let parent_length = candidate_length - "/.key".len();
+            while parent.as_os_str().len() < parent_length {
+                let remaining = parent_length - parent.as_os_str().len() - 1;
+                parent.push("a".repeat(remaining.min(200)));
+            }
+            let candidate = parent.join(".key");
+
+            // Filesystems differ slightly in how much of nominal PATH_MAX is
+            // usable. Select the longest destination this filesystem proves
+            // it can create, then require publication to fit beside it.
+            if create_dir_all_secure(&parent).is_ok()
+                && fs::write(&candidate, b"boundary probe").is_ok()
+            {
+                fs::remove_file(&candidate).unwrap();
+                break candidate;
+            }
+            candidate_length -= 1;
+            assert!(
+                candidate_length > temp.path().as_os_str().len() + "/.key".len(),
+                "test filesystem must accept a nested .key path"
+            );
+        };
+        assert_eq!(path.as_os_str().len(), candidate_length);
+
+        let host = NativeHostPlatform::new(temp.path().to_path_buf());
+        assert!(
+            host.publish_file_if_absent(&path, b"complete candidate")
+                .await
+                .unwrap()
+        );
+        assert_eq!(fs::read(path).unwrap(), b"complete candidate");
     }
 
     // `try_create_lock_file` (issue #322) — real `O_EXCL` semantics, and

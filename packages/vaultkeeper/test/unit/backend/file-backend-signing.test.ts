@@ -19,6 +19,7 @@ import {
   SigningKeyAlreadyExistsError,
   FilesystemError,
   InvalidKeyMaterialError,
+  DecryptionError,
 } from '../../../src/errors.js'
 import { encryptGcm, getOrCreateWrapKey } from '../../../src/util/at-rest.js'
 
@@ -242,6 +243,18 @@ describe('FileBackend signing contract', () => {
     await expect(
       backend.signWithKey('signing-key:missing', Buffer.from('x')),
     ).rejects.toBeInstanceOf(SigningKeyNotFoundError)
+  })
+
+  it('does not recreate a missing wrapping key while reading an enrolled signing key', async () => {
+    await backend.generateSigningKey(ID, 'EdDSA')
+    const keyPath = path.join(storageDir, '.key')
+    await fs.unlink(keyPath)
+
+    await expect(backend.getPublicKey(ID)).rejects.toBeInstanceOf(DecryptionError)
+    await expect(backend.signWithKey(ID, Buffer.from('payload'))).rejects.toBeInstanceOf(
+      DecryptionError,
+    )
+    await expect(fs.stat(keyPath)).rejects.toMatchObject({ code: 'ENOENT' })
   })
 
   // Corrupt/tampered on-disk key material (decrypts cleanly but is not a valid

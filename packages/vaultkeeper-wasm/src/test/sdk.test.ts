@@ -35,6 +35,7 @@ import {
   TokenExpiredError,
   UsageLimitExceededError,
 } from '../index.js'
+import { canonicalProcessIdentityEnvironment } from '../publication-lock.js'
 
 /**
  * Permission-bit tests need a real POSIX filesystem and a non-root user
@@ -133,6 +134,13 @@ async function readApprovedHashes(configDir: string, namespace: string): Promise
 }
 
 describe('@vaultkeeper/wasm SDK', () => {
+  it('canonicalizes the environment used to compare macOS process start times', () => {
+    assert.deepEqual(
+      canonicalProcessIdentityEnvironment({ TZ: 'Asia/Tokyo', LC_ALL: 'de_DE.UTF-8' }),
+      { TZ: 'UTC', LC_ALL: 'C' },
+    )
+  })
+
   it('creates a VaultKeeper instance', async () => {
     await withTempDir(async (dir) => {
       const vault = await createTestVault(dir)
@@ -159,6 +167,28 @@ describe('@vaultkeeper/wasm SDK', () => {
       assert.deepEqual(await readFile(file), firstPublished ? firstContent : secondContent)
     })
   })
+
+  it(
+    'recovers an identified prior-Linux-boot publication reservation',
+    { skip: process.platform !== 'linux' },
+    async () => {
+      await withTempDir(async (dir) => {
+        const machine = (await readFile('/etc/machine-id', 'utf8')).trim()
+        const namespace = await promises.readlink('/proc/self/ns/pid')
+        const lock = join(dir, '.vkl')
+        await mkdir(lock)
+        await writeFile(
+          join(lock, 'priorOwnerMarker'),
+          `${String(process.pid)}\nlinux|${machine}|${namespace}|prior-boot\nprior-start`,
+        )
+        const host = createNodeHost(dir)
+        assert.equal(
+          await host.publishFileIfAbsent?.(join(dir, '.key'), new Uint8Array([1, 2, 3])),
+          true,
+        )
+      })
+    },
+  )
 
   it('publishes the initial wrapping key through the WASM host bridge', async () => {
     await withTempDir(async (dir) => {
@@ -264,6 +294,32 @@ describe('@vaultkeeper/wasm SDK', () => {
       } finally {
         rename.mock.restore()
         link.mock.restore()
+        syncBuiltinESMExports()
+      }
+    })
+  })
+
+  it('built-in hard-link fallback writes borrowed bytes through an exclusive stage', async (t) => {
+    await withTempDir(async (dir) => {
+      const actualWriteFile = promises.writeFile.bind(promises)
+      const ordinaryWrite = t.mock.method(promises, 'writeFile', actualWriteFile)
+      const link = t.mock.method(promises, 'link', () =>
+        Promise.reject(Object.assign(new Error('hard links unavailable'), { code: 'ENOTSUP' })),
+      )
+      syncBuiltinESMExports()
+      try {
+        const host = createNodeHost(dir)
+        const content = new Uint8Array([1, 2, 3, 4])
+        assert.equal(await host.publishFileIfAbsent?.(join(dir, '.key'), content), true)
+        assert.deepEqual(await readFile(join(dir, '.key')), Buffer.from(content))
+        assert.equal(
+          ordinaryWrite.mock.callCount(),
+          0,
+          'the built-in fallback must not create an owned copy via writeFile',
+        )
+      } finally {
+        link.mock.restore()
+        ordinaryWrite.mock.restore()
         syncBuiltinESMExports()
       }
     })
@@ -399,6 +455,62 @@ describe('@vaultkeeper/wasm SDK', () => {
     })
   })
 
+  it('honors custom filesystem methods assigned directly to the built-in host', async () => {
+    await withTempDir(async (dir) => {
+      const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+      const host = createNodeHost(dir)
+      delete host.writeFileIfAbsent
+      const files = new Map<string, Uint8Array>()
+
+      host.fileExists = (path: string) => Promise.resolve(files.has(path))
+      host.readFile = (path: string): Promise<Uint8Array> => {
+        const content = files.get(path)
+        if (content !== undefined) return Promise.resolve(content)
+        return Promise.reject(Object.assign(new Error('missing file'), { code: 'ENOENT' }))
+      }
+      host.writeFile = (path: string, content: Uint8Array): Promise<void> => {
+        files.set(path, content)
+        return Promise.resolve()
+      }
+      host.renameFile = (from: string, to: string): Promise<void> => {
+        const content = files.get(from)
+        assert.ok(content)
+        files.set(to, content)
+        files.delete(from)
+        return Promise.resolve()
+      }
+      host.deleteFile = (path: string): Promise<void> => {
+        files.delete(path)
+        return Promise.resolve()
+      }
+
+      try {
+        const first = await createVaultKeeper(host, { skipDoctor: true })
+        let token: string
+        try {
+          token = await first.setup('example', 'value', { skipTrust: true })
+        } finally {
+          first.free()
+        }
+        const reopened = await createVaultKeeper(host, { skipDoctor: true })
+        try {
+          const auth = reopened.authorize(token)
+          try {
+            assert.equal(auth.readSecret(), 'value')
+          } finally {
+            auth.free()
+          }
+        } finally {
+          reopened.free()
+        }
+        assert.ok(files.size > 0)
+        assert.deepEqual(await readdir(dir), [])
+      } finally {
+        for (const content of files.values()) content.fill(0)
+      }
+    })
+  })
+
   for (const state of ['fresh', 'repair']) {
     it(
       `initializes a ${state} vault at the macOS path boundary`,
@@ -406,11 +518,11 @@ describe('@vaultkeeper/wasm SDK', () => {
       async () => {
         await withTempDir(async (dir) => {
           let target = dir
-          while (Buffer.byteLength(target) < 990) {
-            const remaining = 989 - Buffer.byteLength(target)
+          while (Buffer.byteLength(target) < 1003) {
+            const remaining = 1002 - Buffer.byteLength(target)
             target = join(target, 'a'.repeat(remaining === 201 ? 199 : Math.min(remaining, 200)))
           }
-          assert.equal(Buffer.byteLength(target), 990)
+          assert.equal(Buffer.byteLength(target), 1003)
           await mkdir(target, { recursive: true })
           const keyPath = join(target, '.keys.wrap')
           const candidate = Buffer.alloc(32, 0x42)
@@ -430,6 +542,33 @@ describe('@vaultkeeper/wasm SDK', () => {
       },
     )
   }
+
+  it(
+    'initializes at the macOS path boundary when hard links are unavailable',
+    { skip: process.platform !== 'darwin' },
+    async (t) => {
+      await withTempDir(async (dir) => {
+        let target = dir
+        while (Buffer.byteLength(target) < 1003) {
+          const remaining = 1002 - Buffer.byteLength(target)
+          target = join(target, 'a'.repeat(remaining === 201 ? 199 : Math.min(remaining, 200)))
+        }
+        await mkdir(target, { recursive: true })
+        const link = t.mock.method(promises, 'link', () =>
+          Promise.reject(Object.assign(new Error('hard links unavailable'), { code: 'ENOTSUP' })),
+        )
+        syncBuiltinESMExports()
+        try {
+          const vault = await createTestVault(target)
+          vault.dispose()
+          assert.equal((await readFile(join(target, '.keys.wrap'))).byteLength, 32)
+        } finally {
+          link.mock.restore()
+          syncBuiltinESMExports()
+        }
+      })
+    },
+  )
 
   it('resumes an interrupted wrapping-key repair during WASM initialization', async () => {
     await withTempDir(async (dir) => {

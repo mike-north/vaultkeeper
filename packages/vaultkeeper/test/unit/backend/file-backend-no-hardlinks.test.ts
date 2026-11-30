@@ -7,6 +7,7 @@ import { promisify } from 'node:util'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { FileBackend } from '../../../src/backend/file-backend.js'
 import { FilesystemError } from '../../../src/errors.js'
+import { canonicalProcessIdentityEnvironment } from '../../../src/util/publication-lock.js'
 
 vi.mock('node:fs/promises', async (importOriginal) => ({
   ...(await importOriginal<typeof import('node:fs/promises')>()),
@@ -19,34 +20,84 @@ beforeEach(() => {
     .mockRejectedValue(Object.assign(new Error('unsupported'), { code: 'ENOTSUP' }))
 })
 
+/** Reproduce the cross-runtime owner scope encoded in publication markers. */
+async function localPublicationScope(): Promise<string> {
+  if (process.platform === 'linux') {
+    const namespace = await fs.readlink('/proc/self/ns/pid')
+    const boot = await fs.readFile('/proc/sys/kernel/random/boot_id', 'utf8')
+    return `linux:${namespace}:${boot.trim()}`
+  }
+  const { stdout } = await promisify(execFile)('/usr/sbin/ioreg', [
+    '-rd1',
+    '-c',
+    'IOPlatformExpertDevice',
+  ])
+  const machine = /"IOPlatformUUID"\s*=\s*"([0-9A-Fa-f-]+)"/.exec(stdout)?.[1]
+  if (machine === undefined) throw new TypeError('The fixture requires a local machine ID')
+  return `darwin:${machine.toLowerCase()}`
+}
+
 describe('file backend without hard links', () => {
+  it('canonicalizes the environment used to compare macOS process start times', () => {
+    expect(
+      canonicalProcessIdentityEnvironment({ TZ: 'America/Los_Angeles', LC_ALL: 'fr_FR.UTF-8' }),
+    ).toMatchObject({ TZ: 'UTC', LC_ALL: 'C' })
+  })
+
   it.skipIf(process.platform !== 'darwin' && process.platform !== 'linux')(
     'recovers a publication reservation left by an exited local writer',
     async () => {
       const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-dead-publisher-'))
       const lock = path.join(dir, '.vkl')
       try {
-        let scope: string
-        if (process.platform === 'linux') {
-          const namespace = await fs.readlink('/proc/self/ns/pid')
-          const boot = await fs.readFile('/proc/sys/kernel/random/boot_id', 'utf8')
-          scope = `linux:${namespace}:${boot.trim()}`
-        } else {
-          const { stdout } = await promisify(execFile)('/usr/sbin/ioreg', [
-            '-rd1',
-            '-c',
-            'IOPlatformExpertDevice',
-          ])
-          const machine = /"IOPlatformUUID"\s*=\s*"([0-9A-Fa-f-]+)"/.exec(stdout)?.[1]
-          if (machine === undefined) throw new TypeError('The fixture requires a local machine ID')
-          scope = `darwin:${machine.toLowerCase()}`
-        }
+        const scope = await localPublicationScope()
         await fs.mkdir(lock)
         // The maximum signed PID is outside the PID allocation range on the test hosts.
         await fs.writeFile(path.join(lock, 'priorOwnerMarker'), `2147483647\n${scope}`)
         await new FileBackend(dir).store('example', 'value')
         expect(await new FileBackend(dir).retrieve('example')).toBe('value')
         await expect(fs.lstat(lock)).rejects.toMatchObject({ code: 'ENOENT' })
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true })
+      }
+    },
+  )
+
+  it.skipIf(process.platform !== 'linux')(
+    'recovers a publication reservation after its PID is reused',
+    async () => {
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-reused-publisher-'))
+      const lock = path.join(dir, '.vkl')
+      try {
+        const scope = await localPublicationScope()
+        await fs.mkdir(lock)
+        await fs.writeFile(
+          path.join(lock, 'priorOwnerMarker'),
+          `${String(process.pid)}\n${scope}\nnot-the-current-process`,
+        )
+        await new FileBackend(dir).store('example', 'value')
+        expect(await new FileBackend(dir).retrieve('example')).toBe('value')
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true })
+      }
+    },
+  )
+
+  it.skipIf(process.platform !== 'linux')(
+    'recovers a publication reservation from an identified prior Linux boot',
+    async () => {
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-prior-boot-publisher-'))
+      const lock = path.join(dir, '.vkl')
+      try {
+        const machine = (await fs.readFile('/etc/machine-id', 'utf8')).trim()
+        const namespace = await fs.readlink('/proc/self/ns/pid')
+        await fs.mkdir(lock)
+        await fs.writeFile(
+          path.join(lock, 'priorOwnerMarker'),
+          `${String(process.pid)}\nlinux|${machine}|${namespace}|prior-boot\nprior-start`,
+        )
+        await new FileBackend(dir).store('example', 'value')
+        expect(await new FileBackend(dir).retrieve('example')).toBe('value')
       } finally {
         await fs.rm(dir, { recursive: true, force: true })
       }
