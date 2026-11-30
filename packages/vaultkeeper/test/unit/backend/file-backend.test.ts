@@ -452,6 +452,18 @@ describe('FileBackend', () => {
       await expect(backend.delete('missing')).rejects.toBeInstanceOf(SecretNotFoundError)
     })
 
+    it('preserves the current .sec value when an older .enc copy cannot be read', async () => {
+      const customDir = path.join(path.sep, 'custom', 'delete-order')
+      const customBackend = new FileBackend(customDir)
+      const readError = Object.assign(new Error('permission denied'), { code: 'EACCES' })
+      mockFs.access.mockResolvedValueOnce(undefined)
+      mockFs.readFile.mockRejectedValueOnce(readError)
+
+      await expect(customBackend.delete('shared')).rejects.toBeInstanceOf(FilesystemError)
+
+      expect(mockFs.unlink).not.toHaveBeenCalled()
+    })
+
     // Regression: issue #115 — a non-ENOENT unlink error (e.g. EPERM/EACCES)
     // previously propagated as the raw Node error instead of a typed
     // VaultError subclass.
@@ -573,6 +585,13 @@ describe('FileBackend', () => {
 
     it('should return an empty array when no .enc files exist', async () => {
       mockFs.readdir.mockResolvedValue(['.key'])
+
+      const result = await backend.list()
+      expect(result).toEqual([])
+    })
+
+    it('ignores .sec filenames that are not even-length ASCII hex encoding valid UTF-8', async () => {
+      mockFs.readdir.mockResolvedValue(['aéb.sec', 'f.sec', 'zz.sec', 'ff.sec'])
 
       const result = await backend.list()
       expect(result).toEqual([])

@@ -55,6 +55,37 @@ export function encryptGcm(key: Buffer, plaintext: string): string {
  * @internal
  */
 export function decryptGcm(key: Buffer, encoded: string, path = ''): string {
+  const plaintext = decryptGcmBuffer(key, encoded, path)
+  try {
+    return plaintext.toString('utf8')
+  } finally {
+    plaintext.fill(0)
+  }
+}
+
+/**
+ * Authenticate an at-rest envelope without exposing its plaintext.
+ *
+ * Ownership probes need the authentication decision, not the protected value.
+ * Keeping that decision byte-oriented avoids creating an immutable JavaScript
+ * string and guarantees every plaintext buffer is cleared before returning.
+ *
+ * @internal
+ */
+export function authenticateGcm(key: Buffer, encoded: string, path = ''): boolean {
+  let plaintext: Buffer | undefined
+  try {
+    plaintext = decryptGcmBuffer(key, encoded, path)
+    return true
+  } catch {
+    return false
+  } finally {
+    plaintext?.fill(0)
+  }
+}
+
+/** Decrypt to zeroizable bytes; callers own and must clear the returned buffer. */
+function decryptGcmBuffer(key: Buffer, encoded: string, path: string): Buffer {
   const parts = encoded.split(':')
   if (parts.length !== 3) {
     throw new DecryptionError('Invalid encrypted envelope: expected iv:authTag:ciphertext', path)
@@ -67,6 +98,7 @@ export function decryptGcm(key: Buffer, encoded: string, path = ''): string {
   const authTag = Buffer.from(authTagB64, 'base64')
   const ciphertext = Buffer.from(ciphertextB64, 'base64')
 
+  const plaintextChunks: Buffer[] = []
   try {
     // Inside the try from createDecipheriv onward: the iv and authTag lengths
     // come from the on-disk envelope, so a truncated/corrupt entry can make
@@ -76,8 +108,8 @@ export function decryptGcm(key: Buffer, encoded: string, path = ''): string {
       authTagLength: GCM_TAG_LENGTH_BITS / 8,
     })
     decipher.setAuthTag(authTag)
-    const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()])
-    return decrypted.toString('utf8')
+    plaintextChunks.push(decipher.update(ciphertext), decipher.final())
+    return Buffer.concat(plaintextChunks)
   } catch (err) {
     // Wrap every native crypto failure so the documented
     // @throws {DecryptionError} contract holds on every path.
@@ -85,6 +117,10 @@ export function decryptGcm(key: Buffer, encoded: string, path = ''): string {
       `Failed to decrypt envelope: ${err instanceof Error ? err.message : String(err)}`,
       path,
     )
+  } finally {
+    for (const chunk of plaintextChunks) {
+      chunk.fill(0)
+    }
   }
 }
 

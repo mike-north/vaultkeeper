@@ -215,6 +215,36 @@ pub(super) async fn authenticates_envelope(
     Ok(decrypt_gcm(&seal_key, envelope).is_ok())
 }
 
+/// Authenticate against the selected repair key without installing it.
+///
+/// A caller deleting an unambiguous secret may need to distinguish a known
+/// signing identity from unknown ciphertext while `.keys.wrap.r` temporarily
+/// reserves ownership. This read-only probe never promotes repair state and
+/// never exposes decrypted private material.
+pub(super) async fn authenticates_repair_envelope(
+    host: &dyn HostPlatform,
+    envelope: &str,
+) -> Result<bool, VaultError> {
+    let wrap_path = host.config_dir().join(KEY_WRAP_FILE);
+    let mut candidate_name = wrap_path.as_os_str().to_os_string();
+    candidate_name.push(".r");
+    let candidate_path = PathBuf::from(candidate_name);
+    let wrap_key = match host.read_file(&candidate_path).await {
+        Ok(key) => Zeroizing::new(key),
+        Err(error) => {
+            return match host.file_exists(&candidate_path).await {
+                Ok(false) => Ok(false),
+                Ok(true) | Err(_) => Err(error),
+            };
+        }
+    };
+    if wrap_key.len() != GCM_KEY_BYTES {
+        return Ok(false);
+    }
+    let seal_key = derive_signing_seal_key(&wrap_key)?;
+    Ok(decrypt_gcm(&seal_key, envelope).is_ok())
+}
+
 /// Metadata evidence available before classifying an ambiguous `.enc` entry.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum EnvelopeAuthenticationState {
@@ -256,14 +286,16 @@ async fn load_signing_key(host: &dyn HostPlatform, id: &str) -> Result<SigningKe
     // as `FileBackend::retrieve`: only a confirmed-missing entry becomes
     // `SigningKeyNotFound`; any other read failure (e.g. permissions)
     // propagates unchanged.
+    let signing_only_path = signing_only_key_path(host, id);
+    let established_path = signing_key_path(host, id);
     let mut stored = None;
-    for path in [signing_only_key_path(host, id), signing_key_path(host, id)] {
-        match host.read_file(&path).await {
+    for path in [&signing_only_path, &established_path] {
+        match host.read_file(path).await {
             Ok(data) => {
-                stored = Some((path, data));
+                stored = Some((path.to_path_buf(), data));
                 break;
             }
-            Err(read_err) => match host.file_exists(&path).await {
+            Err(read_err) => match host.file_exists(path).await {
                 Ok(false) => {}
                 Ok(true) | Err(_) => return Err(read_err),
             },
@@ -280,6 +312,25 @@ async fn load_signing_key(host: &dyn HostPlatform, id: &str) -> Result<SigningKe
         message: format!("Signing key file is not valid UTF-8: {e}"),
         path: path.display().to_string(),
     })?;
+
+    if path == established_path {
+        let authenticates_as_signing = authenticates_envelope(host, &envelope).await?
+            || authenticates_repair_envelope(host, &envelope).await?;
+        if !authenticates_as_signing
+            && authenticates_secret_envelope(host, &path, &envelope).await?
+        {
+            return Err(VaultError::SigningKeyNotFound {
+                message: format!("Signing key not found: {id}"),
+                id: id.to_string(),
+            });
+        }
+        if !authenticates_as_signing {
+            return Err(VaultError::Decryption {
+                message: "Failed to authenticate signing key ownership".to_string(),
+                path: path.display().to_string(),
+            });
+        }
+    }
 
     let seal_key = get_signing_seal_key(host).await?;
     let pem = decrypt_gcm(&seal_key, &envelope).map_err(|e| VaultError::Decryption {

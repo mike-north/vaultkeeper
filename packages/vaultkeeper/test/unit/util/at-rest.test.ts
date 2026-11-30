@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import * as crypto from 'node:crypto'
 import { encryptGcm, decryptGcm } from '../../../src/util/at-rest.js'
 import { DecryptionError } from '../../../src/errors.js'
@@ -9,6 +9,26 @@ describe('encryptGcm / decryptGcm', () => {
   it('round-trips plaintext through encrypt then decrypt', () => {
     const encrypted = encryptGcm(KEY, 'hunter2')
     expect(decryptGcm(KEY, encrypted, '/entries/a.enc')).toBe('hunter2')
+  })
+
+  it('zeroes the mutable plaintext buffer after converting a retrieved value to a string', () => {
+    const plaintext = 'plaintext-zeroize-sentinel'
+    const encrypted = encryptGcm(KEY, plaintext)
+    const fillSpy = vi.spyOn(Buffer.prototype, 'fill')
+
+    try {
+      expect(decryptGcm(KEY, encrypted, '/entries/a.enc')).toBe(plaintext)
+      const plaintextBuffers = fillSpy.mock.contexts.filter(
+        (context): context is Buffer =>
+          Buffer.isBuffer(context) && context.length === plaintext.length,
+      )
+      expect(plaintextBuffers.length).toBeGreaterThan(0)
+      for (const buffer of plaintextBuffers) {
+        expect(buffer).toEqual(Buffer.alloc(plaintext.length))
+      }
+    } finally {
+      fillSpy.mockRestore()
+    }
   })
 
   // Regression: issue #127 — a malformed envelope (wrong number of

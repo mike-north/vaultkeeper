@@ -535,12 +535,47 @@ impl SecretBackend for FileBackend {
             return Err(secret_not_found(id));
         }
         let legacy = layout.entry_path(id, SECRET_SUFFIX);
-        if entry_path != legacy && self.legacy_entry(&legacy, &layout).await? == LegacyEntry::Secret
-        {
-            // A write under the previous layout could leave two versions.
-            // Delete the older copy first so a failed delete preserves the
-            // current value and a successful one cannot expose a stale value.
-            self.host.delete_file(&legacy).await?;
+        if entry_path != legacy {
+            match self.legacy_entry(&legacy, &layout).await? {
+                LegacyEntry::Secret => {
+                    // A write under the previous layout could leave two versions.
+                    // Delete the older copy first so a failed delete preserves the
+                    // current value and a successful one cannot expose a stale value.
+                    self.host.delete_file(&legacy).await?;
+                }
+                LegacyEntry::Reserved => {
+                    // In the live shared directory, the established name is
+                    // reserved for signing by layout, even when its damaged
+                    // contents cannot authenticate. It cannot become a stale
+                    // secret while that namespace relationship holds.
+                    if layout.signing == SigningOverlap::Shared {
+                        self.host.delete_file(&entry_path).await?;
+                        return Ok(());
+                    }
+                    let envelope = self
+                        .read_if_present(&legacy)
+                        .await?
+                        .and_then(|data| String::from_utf8(data).ok());
+                    let authenticated_signing = if let Some(envelope) = envelope {
+                        signing_store::authenticates_envelope(self.host.as_ref(), &envelope).await?
+                            || signing_store::authenticates_repair_envelope(
+                                self.host.as_ref(),
+                                &envelope,
+                            )
+                            .await?
+                    } else {
+                        false
+                    };
+                    if !authenticated_signing {
+                        return Err(VaultError::Decryption {
+                            message: "Cannot classify older encrypted entry before deletion"
+                                .to_string(),
+                            path: legacy.display().to_string(),
+                        });
+                    }
+                }
+                LegacyEntry::Missing => {}
+            }
         }
         self.host.delete_file(&entry_path).await
     }
@@ -1274,6 +1309,52 @@ mod tests {
         ));
     }
 
+    /// A secret that owns the established `.enc` filename is not a signing
+    /// identity. Read-only signing lookup must report the typed absence and
+    /// must not create signing wrapping state merely because the two stores
+    /// currently share a directory.
+    #[tokio::test]
+    async fn secret_first_signing_lookup_reports_not_found_without_initializing_wrap_state() {
+        let host = make_test_host();
+        let isolated = host.config_dir.join("isolated");
+        let signing = host.config_dir.join("signing");
+        let mut isolated_config = crate::config::default_config();
+        isolated_config.backends[0].path = Some(isolated.display().to_string());
+        let isolated_backend = FileBackend::from_config(host.clone(), &isolated_config).unwrap();
+        isolated_backend
+            .store("shared", "secret-value")
+            .await
+            .unwrap();
+
+        {
+            let mut files = host.files.lock().unwrap();
+            for name in [KEY_FILE, "736861726564.enc"] {
+                let bytes = files
+                    .remove(&isolated.join(name))
+                    .expect("the isolated store must contain its key and secret entry");
+                files.insert(signing.join(name), bytes);
+            }
+        }
+
+        let mut shared_config = crate::config::default_config();
+        shared_config.backends[0].path = Some(signing.display().to_string());
+        let shared_backend = FileBackend::from_config(host.clone(), &shared_config).unwrap();
+        let error = shared_backend.get_public_key("shared").await.unwrap_err();
+
+        assert!(matches!(error, VaultError::SigningKeyNotFound { .. }));
+        assert!(
+            !host
+                .file_exists(&host.config_dir.join(".keys.wrap"))
+                .await
+                .unwrap(),
+            "lookup must not create wrapping state for a secret-owned filename"
+        );
+        assert_eq!(
+            shared_backend.retrieve("shared").await.unwrap(),
+            "secret-value"
+        );
+    }
+
     /// Legacy `.enc` credentials and signing keys must remain distinguishable
     /// in a shared directory even though their envelope format is identical.
     #[tokio::test]
@@ -1483,6 +1564,48 @@ mod tests {
         host.delete_file(&candidate_path).await.unwrap();
         assert!(!backend.exists("ordinary").await.unwrap());
         assert_eq!(host.read_file(&detached_entry).await.unwrap(), envelope);
+    }
+
+    /// A replacement in the unambiguous namespace must remain current until
+    /// an older ambiguous `.enc` copy can be classified and removed. Reporting
+    /// successful deletion while repair state reserves that older copy would
+    /// let it reappear as the same ID when repair completes.
+    #[tokio::test]
+    async fn configured_store_delete_preserves_replacement_while_older_copy_is_reserved() {
+        let host = make_test_host();
+        let storage = host.config_dir.join("isolated");
+        let mut config = crate::config::default_config();
+        config.backends[0].path = Some(storage.display().to_string());
+        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        backend.store("shared", "original").await.unwrap();
+
+        let established = storage.join("736861726564.enc");
+        let wrong_key = Zeroizing::new([42; GCM_KEY_BYTES]);
+        host.write_file(
+            &established,
+            encrypt_gcm(wrong_key.as_ref(), "stale").unwrap().as_bytes(),
+            0o600,
+        )
+        .await
+        .unwrap();
+        let candidate = host.config_dir.join(".keys.wrap.r");
+        host.write_file(&candidate, &[7; GCM_KEY_BYTES], 0o600)
+            .await
+            .unwrap();
+
+        backend.store("shared", "replacement").await.unwrap();
+        let isolated = storage.join("736861726564.sec");
+        assert!(host.file_exists(&isolated).await.unwrap());
+
+        assert!(backend.delete("shared").await.is_err());
+        assert_eq!(backend.retrieve("shared").await.unwrap(), "replacement");
+        assert!(host.file_exists(&isolated).await.unwrap());
+
+        host.delete_file(&candidate).await.unwrap();
+        backend.delete("shared").await.unwrap();
+        assert!(!backend.exists("shared").await.unwrap());
+        assert!(!host.file_exists(&established).await.unwrap());
+        assert!(!host.file_exists(&isolated).await.unwrap());
     }
 
     /// A legacy host without alias resolution still exposes wrapping-key
