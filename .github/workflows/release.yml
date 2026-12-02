@@ -13,141 +13,22 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   validate:
     name: Validate
     # Use the validation workflow from the same commit that will be released.
     uses: ./.github/workflows/ci.yml
 
-  release:
-    name: Release
+  publish:
+    name: Publish
     needs: validate
-    runs-on: ubuntu-latest
-    environment: npm-publish
+    # Keep both publishing jobs in the same lock, without limiting validation.
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: write
       pull-requests: write
       id-token: write
-    outputs:
-      published: ${{ steps.changesets.outputs.published }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: pnpm/action-setup@v4
-
-      - uses: actions/setup-node@v7
-        with:
-          # Pin and update this intentionally. Trusted publishing currently
-          # requires Node >=22.14.0 and npm >=11.5.1.
-          node-version: '24.14.0'
-          registry-url: https://registry.npmjs.org
-          package-manager-cache: false
-
-      - name: Show release toolchain
-        run: node --version && npm --version && pnpm --version
-
-      - name: Manual-residue register reminder
-        run: |
-          echo "::notice::Before publishing a release that bumps a backend's underlying tool/OS/SDK dependency (security, the 1Password desktop app/op, ykman, secret-tool/gnome-keyring, powershell/Windows), run the shared conformance corpus against that backend's real adapter and record the outcome in the release notes, per docs/manual-tests/manual-residue-register.md (issue #312)."
-          echo "See: docs/manual-tests/manual-residue-register.md"
-
-      - run: pnpm install --frozen-lockfile
-
-      - run: pnpm build
-
-      - uses: changesets/action@v1
-        id: changesets
-        with:
-          version: bash scripts/version.sh
-          publish: pnpm exec changeset publish
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-  publish-crates:
-    name: Publish to crates.io
-    needs: [validate, release]
-    if: needs.release.outputs.published == 'true'
-    runs-on: ubuntu-latest
-    environment: crates-publish
-    permissions:
-      contents: write
-      pull-requests: write
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-
-      # Only vaultkeeper-core can be pre-verified here. Packaging
-      # vaultkeeper-cli requires vaultkeeper-core to already exist on the
-      # crates.io index (its manifest carries `vaultkeeper-core = { path =
-      # "...", version = "<X>" }`, and `cargo package` — even with --no-verify —
-      # resolves that dependency against the registry). At release time the
-      # just-bumped core version has not been published yet, so packaging
-      # cli here always failed with "no matching package named
-      # vaultkeeper-core found". cli packaging is instead exercised by its
-      # own publish step below, which retries to absorb index propagation
-      # after core is published.
-      - name: Verify vaultkeeper-core packaging
-        run: |
-          cargo package -p vaultkeeper-core --no-verify
-
-      - name: Publish vaultkeeper-core
-        run: |
-          set +e
-          OUTPUT=$(cargo publish -p vaultkeeper-core --no-verify 2>&1)
-          STATUS=$?
-          set -e
-          echo "$OUTPUT"
-          if [ $STATUS -ne 0 ]; then
-            case "$OUTPUT" in
-              *"already uploaded"*)
-                echo "vaultkeeper-core: already published, skipping."
-                ;;
-              *)
-                echo "vaultkeeper-core: publish failed."
-                exit $STATUS
-                ;;
-            esac
-          fi
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_TOKEN }}
-
-      - name: Publish vaultkeeper-cli (with retry for index propagation)
-        run: |
-          attempts=0
-          max_attempts=6
-          delay=15
-          while [ "$attempts" -lt "$max_attempts" ]; do
-            attempts=$((attempts + 1))
-            echo "Attempt ${attempts}/${max_attempts}..."
-            set +e
-            OUTPUT=$(cargo publish -p vaultkeeper-cli --no-verify 2>&1)
-            STATUS=$?
-            set -e
-            echo "$OUTPUT"
-            if [ $STATUS -eq 0 ]; then
-              echo "vaultkeeper-cli published successfully."
-              exit 0
-            fi
-            case "$OUTPUT" in
-              *"already uploaded"*)
-                echo "vaultkeeper-cli: already published, skipping."
-                exit 0
-                ;;
-            esac
-            if [ "$attempts" -ge "$max_attempts" ]; then
-              echo "Failed to publish vaultkeeper-cli after ${max_attempts} attempts."
-              exit $STATUS
-            fi
-            echo "Retrying in ${delay}s..."
-            sleep "$delay"
-            delay=$((delay * 2))
-          done
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_TOKEN }}
+    uses: ./.github/workflows/publish.yml
+    secrets: inherit
