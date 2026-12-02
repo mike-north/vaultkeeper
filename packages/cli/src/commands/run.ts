@@ -34,11 +34,11 @@
 import { parseArgs } from 'node:util'
 import { spawn } from 'node:child_process'
 import * as os from 'node:os'
-import { VaultKeeper, ExecError, defaultBackendType } from 'vaultkeeper'
+import { ExecError } from 'vaultkeeper'
 import { shouldSkipDoctor } from '../skip-doctor.js'
 import { formatError } from '../output.js'
 import { CONFIG_DIR_HELP_OPTION, CONFIG_DIR_HELP_ENV } from '../config-dir.js'
-import { configFileExists, noConfigMessage } from '../config-status.js'
+import { initVault } from '../init-vault.js'
 
 /** The default env var a redeemed token's secret is injected under — the
  * same default `exec` has always used, so `run --token <jwe>` (no `--as`)
@@ -138,11 +138,7 @@ export async function runCommand(args: string[], configDir: string): Promise<num
   const skipDoctor = shouldSkipDoctor(values['skip-doctor'])
 
   try {
-    if (!(await configFileExists(configDir))) {
-      process.stderr.write(noConfigMessage(defaultBackendType()))
-    }
-
-    const vault = await VaultKeeper.init({ configDir, skipDoctor })
+    const vault = await initVault(configDir, skipDoctor)
 
     const { token: capabilityToken } = await vault.authorize(token)
     const accessor = vault.getSecret(capabilityToken)

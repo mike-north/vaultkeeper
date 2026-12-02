@@ -1,9 +1,8 @@
 import { parseArgs } from 'node:util'
-import { VaultKeeper, defaultBackendType } from 'vaultkeeper'
 import { shouldSkipDoctor } from '../skip-doctor.js'
 import { formatError } from '../output.js'
 import { CONFIG_DIR_HELP_OPTION, CONFIG_DIR_HELP_ENV } from '../config-dir.js'
-import { configFileExists, noConfigMessage } from '../config-status.js'
+import { initVault } from '../init-vault.js'
 import { SECRET_NAME_PATTERN, SECRET_NAME_RULE } from '../secret-name.js'
 import { readStdinBytes } from '../stdin.js'
 
@@ -78,10 +77,7 @@ export async function signCommand(args: string[], configDir: string): Promise<nu
       return 2
     }
 
-    if (!(await configFileExists(configDir))) {
-      process.stderr.write(noConfigMessage(defaultBackendType()))
-    }
-    const vault = await VaultKeeper.init({ configDir, skipDoctor })
+    const vault = await initVault(configDir, skipDoctor)
     const token = await vault.authorizeSigningKey(name)
     const { result } = await vault.sign(
       token,

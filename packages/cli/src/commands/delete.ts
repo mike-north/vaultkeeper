@@ -1,9 +1,9 @@
 import { parseArgs } from 'node:util'
-import { VaultKeeper, SecretNotFoundError, defaultBackendType } from 'vaultkeeper'
+import { SecretNotFoundError } from 'vaultkeeper'
 import { shouldSkipDoctor } from '../skip-doctor.js'
 import { formatError, secretNotFoundMessage } from '../output.js'
 import { CONFIG_DIR_HELP_OPTION, CONFIG_DIR_HELP_ENV } from '../config-dir.js'
-import { configFileExists, noConfigMessage } from '../config-status.js'
+import { initVault } from '../init-vault.js'
 
 // Same character policy as `store --name` (see store.ts) — keep in sync.
 const SECRET_NAME_PATTERN = /^[A-Za-z0-9._/-]+$/
@@ -78,16 +78,9 @@ export async function deleteCommand(args: string[], configDir: string): Promise<
   const skipDoctor = shouldSkipDoctor(values['skip-doctor'])
 
   try {
-    // No-config story is uniform across store/delete/exec/config show/doctor
-    // (issue #68): fall back to platform defaults and say so, rather than
-    // silently defaulting.
-    if (!(await configFileExists(configDir))) {
-      process.stderr.write(noConfigMessage(defaultBackendType()))
-    }
-
     // Delete via VaultKeeper, which resolves the first enabled backend from the
     // loaded config and forwards that backend's config (including `path`).
-    const vault = await VaultKeeper.init({ configDir, skipDoctor })
+    const vault = await initVault(configDir, skipDoctor)
 
     try {
       await vault.delete(values.name, {
