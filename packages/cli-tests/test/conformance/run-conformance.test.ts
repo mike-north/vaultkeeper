@@ -145,7 +145,8 @@ async function runCase(testCase: ConformanceCase): Promise<RunResult> {
         if (child.stdin !== null) {
           // A usage error may close the pipe before the child reads stdin.
           child.stdin.on('error', (error: NodeJS.ErrnoException) => {
-            if (error.code !== 'EPIPE') reject(error)
+            if (error.code !== 'EPIPE')
+              reject(new ExecError(`stdin: ${error.message}`, cliEntryPoint))
           })
           if (testCase.stdin !== null) {
             child.stdin.write(testCase.stdin)

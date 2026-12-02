@@ -142,6 +142,7 @@ fn run_case(case: &ConformanceCase, bin: &std::path::Path) -> Result<(), String>
         case.stdin.as_deref(),
         &case.name,
         Duration::from_secs(15),
+        case.name == "store requires --name" && case.expected_exit_code == 2,
     )?;
     check_output(case, &output, &config_path)
 }
@@ -152,6 +153,7 @@ fn run_command(
     input: Option<&str>,
     case_name: &str,
     timeout: Duration,
+    allow_broken_pipe: bool,
 ) -> Result<Output, String> {
     let mut child = cmd
         .stdin(if input.is_some() {
@@ -229,7 +231,7 @@ fn run_command(
             .join()
             .map_err(|_| format!("case '{case_name}': stdin writer panicked"))?
         {
-            Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+            Err(e) if !allow_broken_pipe || e.kind() != std::io::ErrorKind::BrokenPipe => {
                 return Err(format!("case '{case_name}': failed to write stdin: {e}"));
             }
             _ => {}
@@ -316,8 +318,14 @@ mod subprocess_tests {
         for input in [None, Some("input")] {
             let mut cmd = Command::new("sh");
             cmd.args(["-c", "exec sleep 10"]);
-            let error = run_command(&mut cmd, input, "hanging case", Duration::from_millis(100))
-                .unwrap_err();
+            let error = run_command(
+                &mut cmd,
+                input,
+                "hanging case",
+                Duration::from_millis(100),
+                false,
+            )
+            .unwrap_err();
             assert!(
                 error.contains("hanging case") && error.contains("timed out"),
                 "{error}"
@@ -335,10 +343,27 @@ mod subprocess_tests {
             Some(&input),
             "early close",
             Duration::from_secs(5),
+            true,
         )
         .unwrap();
         assert_eq!(output.status.code(), Some(2));
         assert_eq!(output.stdout, b"expected");
+    }
+
+    #[test]
+    fn early_stdin_close_fails_successful_case() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exec 0<&-; printf expected; exit 0"]);
+        let input = "x".repeat(1_000_000);
+        let error = run_command(
+            &mut cmd,
+            Some(&input),
+            "early close",
+            Duration::from_secs(5),
+            false,
+        )
+        .unwrap_err();
+        assert!(error.contains("failed to write stdin"), "{error}");
     }
 }
 
