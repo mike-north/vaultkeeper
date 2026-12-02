@@ -299,7 +299,7 @@ describe('setup() defers the TOFU manifest write until the operation succeeds (#
     expect(await manifestExists()).toBe(false)
   })
   // AC2 + AC3: the exact scenario from #148. Previously #resolveExecutableIdentity
-  // ran verifyTrust() — which records a first-encounter (or Sigstore) hash
+  // ran verifyTrust() — which records a first-encounter hash
   // immediately — before backend.retrieve(); a SecretNotFoundError from a
   // nonexistent secret therefore still left the caller's hash durably recorded,
   // letting an attacker (or a typo'd script) pre-seed TOFU trust without ever

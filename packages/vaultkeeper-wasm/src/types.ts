@@ -216,12 +216,11 @@ export type SetupOptions = SetupOptionsBase &
     | {
         /**
          * The calling executable's real path. When supplied, `setup()` hashes
-         * the executable and runs trust-on-first-use verification (Sigstore →
-         * trust-manifest match → TOFU first-encounter), binding the verified
-         * hash into the minted token's `exe` claim; a hash conflicting with a
-         * previously approved value throws `IdentityMismatchError`. Mutually
-         * exclusive with `skipTrust`. The retired `'dev'` sentinel is rejected —
-         * use `skipTrust: true` to skip verification instead.
+         * the executable and checks it against the local TOFU manifest, binding
+         * the verified hash into the minted token's `exe` claim. A hash that
+         * conflicts with a previously approved value throws `IdentityMismatchError`.
+         * Mutually exclusive with `skipTrust`. The retired `'dev'` sentinel is
+         * rejected — use `skipTrust: true` to skip verification instead.
          */
         executablePath: string
         skipTrust?: never

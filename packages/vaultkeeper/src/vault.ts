@@ -648,7 +648,7 @@ export class VaultKeeper {
     // and this call throws ExecutableTrustRequiredError instead of dereferencing
     // `undefined`. Past this point `options` is guaranteed present.
     //
-    // This only *verifies* trust; a first-encounter (TOFU) or Sigstore hash is
+    // This only *verifies* trust; a first-encounter (TOFU) hash is
     // staged, not written yet. The manifest write is deferred via
     // `commitExecutableTrust` until the whole operation succeeds below — see
     // issue #148 (a failed setup() must never durably pre-seed TOFU trust).
@@ -689,7 +689,7 @@ export class VaultKeeper {
     const token = await createToken(currentKey.key, claims, { kid: currentKey.id })
 
     // Only now that the secret was retrieved and the token minted does a
-    // first-encounter (or Sigstore) trust decision become a durable manifest
+    // first-encounter trust decision become a durable manifest
     // write. A failure anywhere above (e.g. SecretNotFoundError) leaves the
     // trust manifest untouched.
     await commitExecutableTrust()
@@ -1460,7 +1460,7 @@ export class VaultKeeper {
    * was gating has actually succeeded. This is the fail-fast/defer-write split
    * from issue #148: shape validation (missing/conflicting/legacy-sentinel)
    * still throws immediately here, before any backend read, but a
-   * first-encounter or Sigstore hash is not durably recorded until `commit`
+   * first-encounter hash is not durably recorded until `commit`
    * runs.
    *
    * @throws {ExecutableTrustRequiredError} If neither `executablePath` nor
@@ -1529,7 +1529,7 @@ export class VaultKeeper {
     // which resolve. A relative path approved earlier (stored under its absolute
     // key) therefore matches here too.
     //
-    // verifyTrustPending only *verifies* — a first-encounter or Sigstore hash
+    // verifyTrustPending only *verifies* — a first-encounter hash
     // is staged on the returned value, not written. Committing it is deferred
     // to the caller (see #148).
     const pending = await verifyTrustPending(path.resolve(executablePath), {

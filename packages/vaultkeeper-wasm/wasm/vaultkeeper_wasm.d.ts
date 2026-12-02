@@ -129,9 +129,9 @@ export class WasmVaultKeeper {
      * Create a JWE token encapsulating a secret.
      *
      * When `options.executablePath` is supplied, the executable is hashed and
-     * run through trust verification (Sigstore → trust-manifest match → TOFU
-     * first-encounter) via the host bridge; a first-encounter TOFU record is
-     * persisted only after the token has been minted (issue #148).
+     * checked against the local TOFU manifest via the host bridge. A
+     * first-encounter record is persisted only after minting the token (issue
+     * #148).
      */
     setup(secret_name: string, secret_value: string, options: any): Promise<string>;
     /**

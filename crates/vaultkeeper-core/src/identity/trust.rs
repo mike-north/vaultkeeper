@@ -1,6 +1,6 @@
 //! Trust verification — classify executables into trust tiers.
 //!
-//! Tier 1 — Sigstore: cryptographic provenance (not yet implemented for arbitrary binaries).
+//! Tier 1 — Reserved for Sigstore verification.
 //! Tier 2 — Registry: hash found in the approved trust manifest.
 //! Tier 3 — Unverified: default fallback / TOFU first-encounter.
 //!
@@ -51,9 +51,7 @@ pub struct PendingTrust {
 }
 
 impl PendingTrust {
-    /// Persist the pending trust-manifest write, if any — staged by a Tier-1
-    /// (Sigstore) approval or a Tier-3 (TOFU first-encounter) recording. A
-    /// no-op when there is nothing to record.
+    /// Persist the staged first-encounter hash, if any, to the trust manifest.
     ///
     /// Call this only after the overall operation has otherwise succeeded (e.g.
     /// the token has been minted) so a failure never leaves a premature
@@ -111,7 +109,7 @@ impl PendingTrust {
 /// any persistence side effect.
 ///
 /// This is the side-effect-free half of trust verification: it computes the
-/// hash, consults the manifest (Sigstore → registry match → TOFU), and returns
+/// hash, checks it against the trust manifest, and returns
 /// a [`PendingTrust`] describing the decision plus the manifest write (if any)
 /// that a subsequent [`PendingTrust::commit`] would apply. No manifest write
 /// happens here — see [`PendingTrust`] and issue #148 for why the write is
@@ -148,25 +146,6 @@ pub async fn verify_trust_pending(
 
     // Load the manifest for TOFU and registry checks.
     let manifest = load_manifest(host).await?;
-
-    // --- Tier 1: Sigstore (placeholder — always falls through) ---
-    let skip_sigstore = options.and_then(|o| o.skip_sigstore).unwrap_or(false);
-    if !skip_sigstore {
-        let sigstore_verified = try_sigstore(exec_path).await;
-        if sigstore_verified {
-            return Ok(PendingTrust {
-                identity: IdentityInfo {
-                    hash: current_hash.clone(),
-                    trust_tier: TrustTier::Sigstore,
-                    verified: true,
-                },
-                tofu_conflict: false,
-                reason: "Sigstore bundle verified".to_string(),
-                approved_hashes: Vec::new(),
-                pending_write: Some((namespace.to_string(), current_hash)),
-            });
-        }
-    }
 
     // --- Tier 2: Registry (manifest) ---
     if is_trusted(&manifest, namespace, &current_hash) {
@@ -218,7 +197,7 @@ pub async fn verify_trust_pending(
 }
 
 /// Verify the trust tier of the executable at `exec_path`, recording a
-/// first-encounter/Sigstore hash immediately.
+/// first-encounter (TOFU) hash immediately.
 ///
 /// This is the eager convenience form: it runs [`verify_trust_pending`] and
 /// commits any pending manifest write before returning. Callers that must not
@@ -239,14 +218,6 @@ pub async fn verify_trust(
         tofu_conflict: pending.tofu_conflict,
         reason: pending.reason,
     })
-}
-
-/// Attempt Sigstore bundle verification (Tier 1).
-///
-/// Currently always returns `false` — full Sigstore bundle verification
-/// is not yet available for arbitrary binaries.
-async fn try_sigstore(_exec_path: &str) -> bool {
-    false
 }
 
 #[cfg(test)]

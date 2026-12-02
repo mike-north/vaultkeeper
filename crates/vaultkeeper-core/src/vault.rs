@@ -583,10 +583,10 @@ impl VaultKeeper {
     /// than silently minting an unverified `"dev"`-bound token.
     ///
     /// When an `executable_path` is supplied, the executable is hashed and run
-    /// through trust verification ([`crate::identity::trust`]): Sigstore →
-    /// trust-manifest match → TOFU first-encounter. A hash that conflicts with a
-    /// previously approved value returns [`VaultError::IdentityMismatch`]. The
-    /// verified hash is bound into the token's `exe` claim.
+    /// through trust verification ([`crate::identity::trust`]) against the local
+    /// TOFU manifest. A hash that conflicts with a previously approved value
+    /// returns [`VaultError::IdentityMismatch`]. The verified hash is bound into
+    /// the token's `exe` claim.
     ///
     /// **Ordering (issue #148):** shape validation fails fast before any side
     /// effect, and a first-encounter TOFU manifest write is committed only after
@@ -631,7 +631,7 @@ impl VaultKeeper {
         // Commit the deferred TOFU manifest write only now that the token has
         // minted successfully. A failure anywhere above leaves the manifest
         // untouched (issue #148). A no-op when there is nothing to record
-        // (skip_trust, a manifest/Sigstore match, or a conflict).
+        // (skip_trust or a manifest match).
         if let Some(pending) = pending_trust {
             pending.commit(host).await?;
         }
@@ -645,10 +645,9 @@ impl VaultKeeper {
     /// Returns the sentinel `"dev"` (no executable binding, nothing to commit)
     /// when trust is deliberately skipped; otherwise hashes the supplied
     /// executable and runs it through trust verification
-    /// ([`crate::identity::trust::verify_trust_pending`]) — Sigstore →
-    /// trust-manifest match → TOFU first-encounter — returning the verified hash
-    /// to bind into the token's `exe` claim, together with any deferred manifest
-    /// write for the caller to commit after the token mints (issue #148).
+    /// ([`crate::identity::trust::verify_trust_pending`]) against the local TOFU
+    /// manifest. It returns the verified hash to bind into the token's `exe`
+    /// claim and any manifest write to commit after minting (issue #148).
     ///
     /// Returns [`VaultError::ExecutableTrustRequired`] when the caller makes no
     /// unambiguous choice — mirroring the TypeScript library's
