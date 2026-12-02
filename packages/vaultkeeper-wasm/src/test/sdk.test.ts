@@ -201,6 +201,75 @@ describe('@vaultkeeper/wasm SDK', () => {
     })
   })
 
+  it('does not stage over a destination containing a dot path segment', async (t) => {
+    await withTempDir(async (dir) => {
+      const realOpen = promises.open.bind(promises)
+      const open = t.mock.method(promises, 'open', async (...args: Parameters<typeof realOpen>) => {
+        if (String(args[0]).includes('.vk-')) {
+          throw new FilesystemError('path too long', String(args[0]), 'write', 'ENAMETOOLONG')
+        }
+        return realOpen(...args)
+      })
+      const crypto: unknown = createRequire(import.meta.url)('node:crypto')
+      function hasRandomBytes(value: unknown): value is { randomBytes: (size: number) => Buffer } {
+        return typeof value === 'object' && value !== null && 'randomBytes' in value
+      }
+      assert.ok(hasRandomBytes(crypto))
+      const random = t.mock.method(crypto, 'randomBytes', (size: number) =>
+        size === 2 ? Buffer.from([0x0a, 0xbc]) : Buffer.alloc(size),
+      )
+      syncBuiltinESMExports()
+      try {
+        const path = `${dir}/./.abc`
+        assert.equal(
+          await createNodeHost(dir).writeFileIfAbsent?.(path, Buffer.from('value'), 0o600),
+          true,
+        )
+        assert.equal(await readFile(path, 'utf8'), 'value')
+        assert.equal(
+          open.mock.calls.some(({ arguments: args }) => String(args[0]) === join(dir, '.abc')),
+          false,
+        )
+      } finally {
+        open.mock.restore()
+        random.mock.restore()
+        syncBuiltinESMExports()
+      }
+    })
+  })
+
+  it('fails with a filesystem error after exhausting short staging names', async (t) => {
+    await withTempDir(async (dir) => {
+      const names = new Set<string>()
+      const open = t.mock.method(promises, 'open', (...args: Parameters<typeof promises.open>) => {
+        const path = String(args[0])
+        if (path.includes('.vk-')) {
+          return Promise.reject(new FilesystemError('path too long', path, 'write', 'ENAMETOOLONG'))
+        }
+        assert.ok(!names.has(path), `repeated staging name: ${path}`)
+        names.add(path)
+        return Promise.reject(new FilesystemError('already exists', path, 'write', 'EEXIST'))
+      })
+      syncBuiltinESMExports()
+      try {
+        const path = join(dir, 'destination')
+        await assert.rejects(
+          createNodeHost(dir).writeFileIfAbsent?.(path, Buffer.from('value'), 0o600) ??
+            Promise.resolve(),
+          {
+            name: 'HostFilesystemError',
+            code: 'EEXIST',
+            path,
+          },
+        )
+        assert.equal(names.size, 4096)
+      } finally {
+        open.mock.restore()
+        syncBuiltinESMExports()
+      }
+    })
+  })
+
   it('stores and reopens a short entry at the macOS path boundary', async (t) => {
     await withTempDir(async (root) => {
       let dir = root
