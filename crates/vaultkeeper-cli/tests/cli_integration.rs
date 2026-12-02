@@ -228,6 +228,30 @@ mod store_delete {
             ));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn first_store_at_path_limit() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = TempDir::new().unwrap();
+        let mut dir = root.path().to_path_buf();
+        while dir.as_os_str().as_bytes().len() < 4083 {
+            let remaining = 4083 - dir.as_os_str().as_bytes().len() - 1;
+            dir.push("a".repeat(remaining.min(200)));
+        }
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.json"), r#"{"version":1,"backends":[{"type":"file","enabled":true}],"keyRotation":{"gracePeriodDays":7},"defaults":{"ttlMinutes":60,"trustTier":"3"}}"#).unwrap();
+        Command::cargo_bin("vaultkeeper")
+            .unwrap()
+            .env("VAULTKEEPER_CONFIG_DIR", &dir)
+            .args(["store", "--name", "a"])
+            .write_stdin("value")
+            .assert()
+            .success();
+        assert!(dir.join("file/.key").exists());
+        assert!(dir.join("file/61.enc").exists());
+    }
+
     #[test]
     fn delete_succeeds() {
         let (mut cmd, _dir) = cli_test_env();
