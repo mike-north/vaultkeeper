@@ -36,6 +36,9 @@ test('a test-only edit rebuilds the compiled WASM SDK tests with a warm cache', 
       filter: (path) =>
         !['node_modules', 'dist', 'tmp'].some((dir) => path === join(source, packageRoot, dir)),
     })
+    const fixture = 'crates/vaultkeeper-core/tests/fixtures/ts-written-keystate'
+    mkdirSync(join(workspace, fixture), { recursive: true })
+    cpSync(join(source, fixture), join(workspace, fixture), { recursive: true })
     for (const root of ['', packageRoot]) {
       symlinkSync(
         join(source, root, 'node_modules'),
