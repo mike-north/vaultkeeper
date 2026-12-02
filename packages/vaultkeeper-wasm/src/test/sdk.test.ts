@@ -14,7 +14,7 @@ import { describe, it } from 'node:test'
 import * as assert from 'node:assert/strict'
 import { promises } from 'node:fs'
 import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises'
-import { syncBuiltinESMExports } from 'node:module'
+import { createRequire, syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { chmod, readFile, writeFile } from 'node:fs/promises'
@@ -160,6 +160,47 @@ describe('@vaultkeeper/wasm SDK', () => {
     })
   })
 
+  it('keeps short staging names distinct from .key under case folding', async (t) => {
+    await withTempDir(async (dir) => {
+      const realOpen = promises.open.bind(promises)
+      const open = t.mock.method(promises, 'open', async (...args: Parameters<typeof realOpen>) => {
+        const name = String(args[0]).slice(dir.length + 1)
+        if (name.startsWith('.vk-')) {
+          throw new FilesystemError('path too long', String(args[0]), 'write', 'ENAMETOOLONG')
+        }
+        assert.notEqual(name.toLowerCase(), '.key')
+        return realOpen(...args)
+      })
+      // These bytes encoded as base64url produced the alias `.keY`.
+      const crypto: unknown = createRequire(import.meta.url)('node:crypto')
+      function hasRandomBytes(value: unknown): value is { randomBytes: (size: number) => Buffer } {
+        return (
+          typeof value === 'object' &&
+          value !== null &&
+          'randomBytes' in value &&
+          value.randomBytes === randomBytes
+        )
+      }
+      assert.ok(hasRandomBytes(crypto))
+      const random = t.mock.method(crypto, 'randomBytes', (size: number) =>
+        Buffer.from(Array.from({ length: size }, (_, i) => [0x91, 0xe6][i % 2] ?? 0)),
+      )
+      syncBuiltinESMExports()
+      try {
+        const path = join(dir, '.key')
+        assert.equal(
+          await createNodeHost(dir).writeFileIfAbsent?.(path, Buffer.from('key'), 0o600),
+          true,
+        )
+        assert.equal(await readFile(path, 'utf8'), 'key')
+      } finally {
+        open.mock.restore()
+        random.mock.restore()
+        syncBuiltinESMExports()
+      }
+    })
+  })
+
   it('stores and reopens a short entry at the macOS path boundary', async (t) => {
     await withTempDir(async (root) => {
       let dir = root
@@ -173,7 +214,7 @@ describe('@vaultkeeper/wasm SDK', () => {
       const realOpen = promises.open.bind(promises)
       const open = t.mock.method(promises, 'open', async (...args: Parameters<typeof realOpen>) => {
         if (Buffer.byteLength(String(args[0])) >= 1024) {
-          throw Object.assign(new Error('path too long'), { code: 'ENAMETOOLONG' })
+          throw new FilesystemError('path too long', String(args[0]), 'write', 'ENAMETOOLONG')
         }
         return realOpen(...args)
       })

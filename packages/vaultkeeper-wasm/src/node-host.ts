@@ -160,8 +160,8 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
           // Match the four-byte .key filename budget near a path limit.
           // Exclusive creation makes collisions safe; retry with a fresh name.
           for (;;) {
-            temp = join(dir, `.${randomBytes(2).toString('base64url')}`)
-            if (temp === path) continue
+            temp = join(dir, `.${randomBytes(2).toString('hex').slice(0, 3)}`)
+            if (temp.toLowerCase() === path.toLowerCase()) continue
             try {
               file = await open(temp, 'wx', mode)
               break
