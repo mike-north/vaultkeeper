@@ -4,8 +4,8 @@
     "typescript": {
       "type": "SharedWithOutput",
       "stdout": {
-        "type": "Contains",
-        "value": "Usage: vaultkeeper [--config-dir <path>] <command> [options]"
+        "type": "Regex",
+        "value": "(?:^|\\n)Usage: vaultkeeper \\[--config-dir <path>\\] <command> \\[options\\]\\r?(?:\\n|$)"
       },
       "stderr": {
         "type": "Regex",
@@ -32,8 +32,8 @@
     "typescript": {
       "type": "SharedWithOutput",
       "stdout": {
-        "type": "Contains",
-        "value": "Usage: vaultkeeper [--config-dir <path>] <command> [options]"
+        "type": "Regex",
+        "value": "(?:^|\\n)Usage: vaultkeeper \\[--config-dir <path>\\] <command> \\[options\\]\\r?(?:\\n|$)"
       }
     },
     "command": [
@@ -58,8 +58,8 @@
     "typescript": {
       "type": "SharedWithOutput",
       "stdout": {
-        "type": "Contains",
-        "value": "Usage: vaultkeeper [--config-dir <path>] <command> [options]"
+        "type": "Regex",
+        "value": "(?:^|\\n)Usage: vaultkeeper \\[--config-dir <path>\\] <command> \\[options\\]\\r?(?:\\n|$)"
       }
     },
     "command": [
@@ -111,7 +111,7 @@
       "type": "SharedWithOutput",
       "stdout": {
         "type": "Regex",
-        "value": "(?s)run.*exec.*doctor.*approve.*dev-mode.*store.*delete.*config.*rotate-key.*revoke-key.*Global options:.*--version"
+        "value": "(?s)run.*exec.*doctor.*approve.*dev-mode.*store.*delete.*config.*rotate-key.*revoke-key.*Global options:\\r?\\n(?:[ \\t]+[^\\r\\n]*\\r?\\n)*[ \\t]+--version(?:,|[ \\t])"
       }
     },
     "command": [
@@ -136,8 +136,8 @@
     "typescript": {
       "type": "SharedWithOutput",
       "stdout": {
-        "type": "Contains",
-        "value": "Usage: vaultkeeper [--config-dir <path>] <command> [options]"
+        "type": "Regex",
+        "value": "(?:^|\\n)Usage: vaultkeeper \\[--config-dir <path>\\] <command> \\[options\\]\\r?(?:\\n|$)"
       },
       "stderr": {
         "type": "Contains",

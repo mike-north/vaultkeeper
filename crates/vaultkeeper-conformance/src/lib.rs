@@ -141,7 +141,8 @@ pub struct StubStep {
 
 // ─── Help and usage cases ────────────────────────────────────────
 
-const TS_USAGE: &str = "Usage: vaultkeeper [--config-dir <path>] <command> [options]";
+const TS_USAGE: &str =
+    r"(?:^|\n)Usage: vaultkeeper \[--config-dir <path>\] <command> \[options\]\r?(?:\n|$)";
 
 fn help_cases() -> Vec<ConformanceCase> {
     vec![
@@ -150,7 +151,7 @@ fn help_cases() -> Vec<ConformanceCase> {
             // A bare invocation prints help and exits successfully. The TS
             // usage line belongs on stdout, with stderr empty (issue #202).
             typescript: Some(TypeScriptCase::SharedWithOutput {
-                stdout: Some(OutputMatcher::Contains(TS_USAGE.into())),
+                stdout: Some(OutputMatcher::Regex(TS_USAGE.into())),
                 stderr: Some(OutputMatcher::Regex("^$".into())),
             }),
             command: vec![],
@@ -166,7 +167,7 @@ fn help_cases() -> Vec<ConformanceCase> {
         ConformanceCase {
             name: "help flag prints help and exits 0".into(),
             typescript: Some(TypeScriptCase::SharedWithOutput {
-                stdout: Some(OutputMatcher::Contains(TS_USAGE.into())),
+                stdout: Some(OutputMatcher::Regex(TS_USAGE.into())),
                 stderr: None,
             }),
             command: vec!["--help".into()],
@@ -182,7 +183,7 @@ fn help_cases() -> Vec<ConformanceCase> {
         ConformanceCase {
             name: "short help flag prints help and exits 0".into(),
             typescript: Some(TypeScriptCase::SharedWithOutput {
-                stdout: Some(OutputMatcher::Contains(TS_USAGE.into())),
+                stdout: Some(OutputMatcher::Regex(TS_USAGE.into())),
                 stderr: None,
             }),
             command: vec!["-h".into()],
@@ -218,7 +219,7 @@ fn help_cases() -> Vec<ConformanceCase> {
                 stdout: Some(OutputMatcher::Regex(
                     concat!(
                         "(?s)run.*exec.*doctor.*approve.*dev-mode.*store.*delete.*config",
-                        ".*rotate-key.*revoke-key.*Global options:.*--version",
+                        r".*rotate-key.*revoke-key.*Global options:\r?\n(?:[ \t]+[^\r\n]*\r?\n)*[ \t]+--version(?:,|[ \t])",
                     )
                     .into(),
                 )),
@@ -246,7 +247,7 @@ fn error_cases() -> Vec<ConformanceCase> {
     vec![ConformanceCase {
         name: "unknown command exits with error".into(),
         typescript: Some(TypeScriptCase::SharedWithOutput {
-            stdout: Some(OutputMatcher::Contains(TS_USAGE.into())),
+            stdout: Some(OutputMatcher::Regex(TS_USAGE.into())),
             stderr: Some(OutputMatcher::Contains(
                 "Unknown command: nonexistent-command".into(),
             )),
@@ -1250,6 +1251,44 @@ mod tests {
         names.sort();
         names.dedup();
         assert_eq!(names.len(), cases.len(), "duplicate case names found");
+    }
+
+    #[test]
+    fn typescript_help_matchers_enforce_line_and_section() {
+        let cases = help_cases();
+        let usage_matcher = match cases[0].typescript.as_ref().unwrap() {
+            TypeScriptCase::SharedWithOutput {
+                stdout: Some(matcher),
+                ..
+            } => matcher,
+            _ => panic!("missing usage matcher"),
+        };
+        assert!(matches_output(
+            usage_matcher,
+            "Usage: vaultkeeper [--config-dir <path>] <command> [options]\n"
+        ));
+        assert!(!matches_output(
+            usage_matcher,
+            "Usage: vaultkeeper [--config-dir <path>] <command> [options] <required>\n"
+        ));
+        let options_matcher = match cases[4].typescript.as_ref().unwrap() {
+            TypeScriptCase::SharedWithOutput {
+                stdout: Some(matcher),
+                ..
+            } => matcher,
+            _ => panic!("missing options matcher"),
+        };
+        let commands = "run exec doctor approve dev-mode store delete config rotate-key revoke-key";
+        assert!(matches_output(
+            options_matcher,
+            &format!("{commands}\nGlobal options:\n  --version, -V\n\nEnvironment variables:\n")
+        ));
+        assert!(!matches_output(
+            options_matcher,
+            &format!(
+                "{commands}\nGlobal options:\n  --help\n\nEnvironment variables:\n  --version, -V\n"
+            )
+        ));
     }
 
     #[test]
