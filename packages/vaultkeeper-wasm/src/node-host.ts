@@ -149,11 +149,27 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
     async writeFileIfAbsent(path: string, content: Uint8Array, mode: number): Promise<boolean> {
       const dir = dirname(path)
       // Keep private siblings within the same path budget as short store filenames.
-      const temp = join(dir, `.vk-${randomBytes(9).toString('base64url')}`)
+      let temp = join(dir, `.vk-${randomBytes(9).toString('base64url')}`)
       let file: Awaited<ReturnType<typeof open>>
       try {
         await mkdir(dir, { recursive: true, mode: 0o700 })
-        file = await open(temp, 'wx', mode)
+        try {
+          file = await open(temp, 'wx', mode)
+        } catch (err) {
+          if (!isErrnoException(err) || err.code !== 'ENAMETOOLONG') throw err
+          // Match the four-byte .key filename budget near a path limit.
+          // Exclusive creation makes collisions safe; retry with a fresh name.
+          for (;;) {
+            temp = join(dir, `.${randomBytes(2).toString('base64url')}`)
+            if (temp === path) continue
+            try {
+              file = await open(temp, 'wx', mode)
+              break
+            } catch (shortErr) {
+              if (!isErrnoException(shortErr) || shortErr.code !== 'EEXIST') throw shortErr
+            }
+          }
+        }
       } catch (err) {
         throw toHostFilesystemError(err, path)
       }

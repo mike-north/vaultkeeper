@@ -160,6 +160,47 @@ describe('@vaultkeeper/wasm SDK', () => {
     })
   })
 
+  it('stores and reopens a short entry at the macOS path boundary', async (t) => {
+    await withTempDir(async (root) => {
+      let dir = root
+      while (Buffer.byteLength(dir) < 1002) {
+        const remaining = 1002 - Buffer.byteLength(dir) - 1
+        const length = remaining === 201 ? 199 : Math.min(remaining, 200)
+        dir = join(dir, 'a'.repeat(length))
+      }
+      await mkdir(dir, { recursive: true })
+      assert.equal(Buffer.byteLength(dir), 1002)
+      const realOpen = promises.open.bind(promises)
+      const open = t.mock.method(promises, 'open', async (...args: Parameters<typeof realOpen>) => {
+        if (Buffer.byteLength(String(args[0])) >= 1024) {
+          throw Object.assign(new Error('path too long'), { code: 'ENAMETOOLONG' })
+        }
+        return realOpen(...args)
+      })
+      syncBuiltinESMExports()
+      try {
+        const vault = await createTestVault(dir)
+        try {
+          await vault.store('a', 'value')
+        } finally {
+          vault.dispose()
+        }
+        const reopened = await createTestVault(dir)
+        try {
+          assert.equal(await reopened.retrieve('a'), 'value')
+        } finally {
+          reopened.dispose()
+        }
+        assert.ok(
+          open.mock.calls.some(({ arguments: args }) => Buffer.byteLength(String(args[0])) >= 1024),
+        )
+      } finally {
+        open.mock.restore()
+        syncBuiltinESMExports()
+      }
+    })
+  })
+
   it('publishes the initial wrapping key through the WASM host bridge', async () => {
     await withTempDir(async (dir) => {
       const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
