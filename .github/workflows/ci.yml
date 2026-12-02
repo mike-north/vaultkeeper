@@ -1,10 +1,10 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
+  # Trigger PR checks directly to preserve the protected job names.
   pull_request:
     branches: [main]
+  workflow_call:
 
 permissions:
   contents: read

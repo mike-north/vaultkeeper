@@ -42,16 +42,14 @@ describe('ts-version matrix skip/fail predicate (issue #136)', () => {
     expect(message).toContain(FIXTURES_INSTALL_COMMAND)
   })
 
-  // The drift #136 guards against is a workflow edit dropping or changing
-  // the fixtures-install step. Asserting against the workflow files (not a
-  // string literal copied from the constant) means renaming the step,
-  // removing it, or changing its flags fails this test at PR time, before
-  // the in-CI cell failure can ever fire on a workflow run.
-  it.each(['.github/workflows/ci.yml', '.github/workflows/release.yml'])(
-    '%s runs the fixtures-install command the remediation message names',
-    (workflow) => {
-      const contents = readFileSync(resolve(repoRoot, workflow), 'utf8')
-      expect(contents).toContain(FIXTURES_INSTALL_COMMAND)
-    },
-  )
+  // Release reaches the same fixtures-install step through the reusable CI workflow.
+  it('runs the fixtures-install command in shared validation', () => {
+    const contents = readFileSync(resolve(repoRoot, '.github/workflows/ci.yml'), 'utf8')
+    expect(contents).toContain(`run: ${FIXTURES_INSTALL_COMMAND}`)
+  })
+
+  it('calls shared validation from Release', () => {
+    const contents = readFileSync(resolve(repoRoot, '.github/workflows/release.yml'), 'utf8')
+    expect(contents).toContain('uses: ./.github/workflows/ci.yml')
+  })
 })

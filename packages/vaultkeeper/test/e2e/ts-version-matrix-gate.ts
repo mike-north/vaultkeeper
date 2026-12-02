@@ -17,7 +17,7 @@ export function shouldSkipMatrixCell(typescriptRoot: string | undefined, isCI: b
   return typescriptRoot === undefined && !isCI
 }
 
-/** Command used by both `ci.yml` and `release.yml` to install the pinned TS-version matrix compilers. */
+/** Command used by shared CI to install the pinned TypeScript matrix compilers. */
 export const FIXTURES_INSTALL_COMMAND =
   'pnpm --dir packages/vaultkeeper/test/e2e/ts-version-fixtures install --frozen-lockfile --ignore-workspace'
 
