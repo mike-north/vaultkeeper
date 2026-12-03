@@ -20,7 +20,7 @@ import {
   chmod,
 } from 'node:fs/promises'
 import { homedir, platform as osPlatform } from 'node:os'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, join, sep } from 'node:path'
 import { LockingNotSupportedError } from './errors.js'
 import type { ExecOptions, HttpFetchRequest, HttpFetchResponse, WasmHostPlatform } from './types.js'
 
@@ -149,7 +149,7 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
     async writeFileIfAbsent(path: string, content: Uint8Array, mode: number): Promise<boolean> {
       const dir = dirname(path)
       // Keep private siblings within the same path budget as short store filenames.
-      let temp = join(dir, `.vk-${randomBytes(9).toString('base64url')}`)
+      let temp = `${dir}${sep}.vk-${randomBytes(9).toString('base64url')}`
       let file: Awaited<ReturnType<typeof open>> | undefined
       try {
         await mkdir(dir, { recursive: true, mode: 0o700 })
@@ -163,7 +163,7 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
           for (let i = 0; i < 4096; i++) {
             const name = `.${((start + i) % 4096).toString(16).padStart(3, '0')}`
             if (name.toLowerCase() === basename(path).toLowerCase()) continue
-            temp = join(dir, name)
+            temp = `${dir}${sep}${name}`
             try {
               file = await open(temp, 'wx', mode)
               break
