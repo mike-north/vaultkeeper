@@ -973,8 +973,11 @@ mod vault_keeper {
             &self,
             _path: &Path,
             _nonce: &str,
-        ) -> Result<Box<dyn Send>, VaultError> {
-            Ok(Box::new(self.trust_lock.clone().lock_owned().await))
+        ) -> Result<(PathBuf, Box<dyn Send>), VaultError> {
+            Ok((
+                self.config_dir.clone(),
+                Box::new(self.trust_lock.clone().lock_owned().await),
+            ))
         }
         async fn file_exists(&self, path: &Path) -> Result<bool, VaultError> {
             Ok(self.files.lock().unwrap().contains_key(path))

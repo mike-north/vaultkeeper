@@ -1,3 +1,5 @@
+/** Process-shared trust-manifest locking for the Node hosts. */
+
 import { randomUUID } from 'node:crypto'
 import { rmdirSync, unlinkSync } from 'node:fs'
 import { mkdir, readdir, realpath, rename, rmdir, unlink, writeFile } from 'node:fs/promises'
@@ -60,15 +62,17 @@ async function recover(lock) {
  * dead owner's unique marker, never a successor's marker. PID reuse is
  * conservative: a marker with a live PID stays in place.
  *
- * The caller creates the parent directory before acquiring the lock.
+ * The caller creates the parent directory before acquiring the lock and uses
+ * the returned directory for the entire manifest transaction.
  *
  * @param {string} lockPath
- * @returns {Promise<() => void>}
+ * @returns {Promise<{ directory: string, release: () => void }>}
  */
 export async function lockTrustManifest(lockPath) {
   // Resolve the parent through the filesystem before normalizing the final
   // name: lexical resolution changes the meaning of symlink/.. paths.
-  const lock = join(await realpath(dirname(lockPath)), basename(lockPath))
+  const directory = await realpath(dirname(lockPath))
+  const lock = join(directory, basename(lockPath))
   const owner = `${String(currentPid)}-${randomUUID()}`
   const candidate = lock + '.' + owner
   const marker = join(lock, owner)
@@ -89,7 +93,7 @@ export async function lockTrustManifest(lockPath) {
         continue
       }
 
-      return () => {
+      const release = () => {
         // In particular, a cleanup error must not turn a published approval
         // into a reported failure. Recovery can reap the marker after exit.
         try {
@@ -103,6 +107,7 @@ export async function lockTrustManifest(lockPath) {
           // A waiter can already have removed or replaced the empty directory.
         }
       }
+      return { directory, release }
     }
   } catch (error) {
     await unlink(join(candidate, owner)).catch(() => undefined)

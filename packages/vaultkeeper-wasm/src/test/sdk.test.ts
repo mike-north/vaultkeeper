@@ -12,6 +12,7 @@
 
 import { describe, it } from 'node:test'
 import * as assert from 'node:assert/strict'
+import { EventEmitter, once } from 'node:events'
 import { promises } from 'node:fs'
 import {
   chmod,
@@ -19,6 +20,7 @@ import {
   mkdtemp,
   readFile,
   readdir,
+  rename,
   rm,
   stat,
   symlink,
@@ -145,6 +147,67 @@ async function readApprovedHashes(configDir: string, namespace: string): Promise
 
 describe('@vaultkeeper/wasm SDK', () => {
   it(
+    'keeps overlapping first-use commits in their locked directories when a config alias is retargeted',
+    { skip: process.platform === 'win32', timeout: 10_000 },
+    async () => {
+      await withTempDir(async (dir) => {
+        const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+        const original = join(dir, 'original')
+        const replacement = join(dir, 'replacement')
+        const alias = join(dir, 'config')
+        const nextAlias = join(dir, 'next-config')
+        await mkdir(original)
+        await mkdir(replacement)
+        await symlink(original, alias)
+        await symlink(replacement, nextAlias)
+        const first = await writeFakeExecutable(dir, 'first-app', 'first executable')
+        const second = await writeFakeExecutable(dir, 'second-app', 'second executable')
+
+        const gates = new EventEmitter()
+        const locked = once(gates, 'locked')
+        const host = createNodeHost(alias)
+        const lockManifest = host.lockTrustManifest?.bind(host)
+        assert.ok(lockManifest)
+        const aliasVault = await createVaultKeeper(
+          {
+            ...host,
+            async lockTrustManifest(path: string): ReturnType<typeof lockManifest> {
+              const lock = await lockManifest(path)
+              // Let the other first-use commit run while this lock is held
+              // and before the bridge can start reading the manifest.
+              const resume = once(gates, 'resume')
+              gates.emit('locked')
+              await resume
+              return lock
+            },
+          },
+          { skipDoctor: true },
+        )
+        const replacementVault = await VaultKeeper.create({ skipDoctor: true }, replacement)
+        const firstSetup = aliasVault.setup('s', 'v', { executablePath: first.path })
+        try {
+          await Promise.race([locked, firstSetup])
+          await rename(nextAlias, alias)
+          await replacementVault.setup('s', 'v', { executablePath: second.path })
+        } finally {
+          gates.emit('resume')
+          try {
+            await firstSetup
+          } finally {
+            aliasVault.free()
+            replacementVault.dispose()
+          }
+        }
+
+        assert.deepEqual(await readApprovedHashes(original, first.path), [first.hash])
+        assert.deepEqual(await readApprovedHashes(original, second.path), [])
+        assert.deepEqual(await readApprovedHashes(replacement, first.path), [])
+        assert.deepEqual(await readApprovedHashes(replacement, second.path), [second.hash])
+      })
+    },
+  )
+
+  it(
     'publishes the wrapping key and waits for the actual manifest lock when the config path traverses a symlink',
     { skip: process.platform === 'win32' },
     async () => {
@@ -155,7 +218,9 @@ describe('@vaultkeeper/wasm SDK', () => {
         await symlink(join(real, 'nested'), join(dir, 'link'))
         const vault = await VaultKeeper.create({ skipDoctor: true }, `${dir}/link/../config`)
         const executable = await writeFakeExecutable(dir, 'executable', 'executable')
-        const release = await lockTrustManifest(join(real, 'config', 'trust-manifest.json.lock'))
+        const { release } = await lockTrustManifest(
+          join(real, 'config', 'trust-manifest.json.lock'),
+        )
         let completed = false
         const setup = vault
           .setup('secret', 'value', { executablePath: executable.path })
@@ -232,10 +297,10 @@ describe('@vaultkeeper/wasm SDK', () => {
             }
             return published
           },
-          async lockTrustManifest(path: string): Promise<() => void> {
-            const release = await lockManifest(path)
+          async lockTrustManifest(path: string): ReturnType<typeof lockManifest> {
+            const lock = await lockManifest(path)
             lockedPaths.push(path)
-            return release
+            return lock
           },
         },
         { skipDoctor: true },

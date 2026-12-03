@@ -124,7 +124,7 @@ describe.skipIf(RUST_BINARY === null || process.platform === 'win32')(
           config: TRUST_ONLY_CONFIG,
           configDir: aliasConfigDir,
         })
-        const release = await lockTrustManifest(
+        const { release } = await lockTrustManifest(
           path.join(canonicalConfigDir, 'trust-manifest.json.lock'),
         )
         let approvalCompleted = false

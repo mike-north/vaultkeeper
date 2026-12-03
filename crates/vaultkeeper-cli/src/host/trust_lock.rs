@@ -1,3 +1,5 @@
+//! Native ownership and cleanup for the process-shared trust-manifest lock.
+
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -20,7 +22,8 @@ impl Drop for TrustLock {
     }
 }
 
-pub(super) async fn acquire(path: &Path, nonce: &str) -> Result<TrustLock, VaultError> {
+/// Acquire the lock and report the resolved directory that it protects.
+pub(super) async fn acquire(path: &Path, nonce: &str) -> Result<(PathBuf, TrustLock), VaultError> {
     acquire_at(path, nonce)
         .await
         .map_err(|error| VaultError::Filesystem {
@@ -41,32 +44,44 @@ impl Drop for Candidate {
     }
 }
 
-async fn acquire_at(path: &Path, nonce: &str) -> io::Result<TrustLock> {
+async fn acquire_at(path: &Path, nonce: &str) -> io::Result<(PathBuf, TrustLock)> {
     if !is_nonce(nonce) {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
             "invalid trust lock nonce",
         ));
     }
+    let filename = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "missing trust lock filename"))?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    super::create_dir_all_secure(parent)?;
+    // Resolve before staging or waiting. The candidate and release guard
+    // must keep addressing this directory even if the original alias moves.
+    let directory = fs::canonicalize(parent)?;
+    let path = directory.join(filename);
     let owner = format!("{}-{nonce}", std::process::id());
     let candidate = path.with_extension(format!("lock.{owner}"));
-    if let Some(parent) = path.parent() {
-        super::create_dir_all_secure(parent)?;
-    }
     fs::create_dir(&candidate)?;
     let candidate = Candidate(candidate, owner);
     fs::File::create_new(candidate.0.join(&candidate.1))?;
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        match fs::rename(&candidate.0, path) {
+        match fs::rename(&candidate.0, &path) {
             Ok(()) => {
-                return Ok(TrustLock {
-                    path: path.to_path_buf(),
-                    owner: candidate.1.clone(),
-                });
+                return Ok((
+                    directory,
+                    TrustLock {
+                        path,
+                        owner: candidate.1.clone(),
+                    },
+                ));
             }
             Err(error) if is_contention(&error) && Instant::now() < deadline => {
-                recover(path)?;
+                recover(&path)?;
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             Err(error) => return Err(error),

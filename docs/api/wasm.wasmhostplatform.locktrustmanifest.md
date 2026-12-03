@@ -4,12 +4,15 @@
 
 ## WasmHostPlatform.lockTrustManifest() method
 
-Acquire exclusive access to the trust manifest at the supplied lock path. Return a synchronous release function. Hosts sharing a config directory must use the same interprocess protocol. The default Node host coordinates with both CLIs and the TypeScript SDK.
+Acquire exclusive access to the trust manifest at the supplied lock path. Return the resolved directory containing the acquired lock and a synchronous release function. Resolve aliases before waiting and use that directory for lock acquisition and release. The caller uses it for all manifest I/O in the transaction.
 
 **Signature:**
 
 ```typescript
-lockTrustManifest?(lockPath: string): Promise<() => void>;
+lockTrustManifest?(lockPath: string): Promise<{
+        directory: string;
+        release: () => void;
+    }>;
 ```
 
 ## Parameters
@@ -48,9 +51,9 @@ string
 
 **Returns:**
 
-Promise&lt;() =&gt; void&gt;
+Promise&lt;{ directory: string; release: () =&gt; void; }&gt;
 
 ## Remarks
 
-A host without this capability cannot publish new trust approvals.
+Hosts sharing a config directory must use the same interprocess protocol. The default Node host coordinates with both CLIs and the TypeScript SDK. A host without this capability cannot publish new trust approvals.
 

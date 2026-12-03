@@ -307,11 +307,16 @@ fn validate_handle_id_shape(handle_id: &str) -> Result<(), JsValue> {
     })
 }
 
-struct JsTrustLock(Function);
+/// Owns the host's lock result so its synchronous release method can use the
+/// result object as its receiver.
+struct JsTrustLock {
+    acquired: JsValue,
+    release: Function,
+}
 
 impl Drop for JsTrustLock {
     fn drop(&mut self) {
-        let _ = self.0.call0(&JsValue::UNDEFINED);
+        let _ = self.release.call0(&self.acquired);
     }
 }
 
@@ -431,7 +436,7 @@ impl HostPlatform for JsHostPlatform {
         &self,
         path: &Path,
         _nonce: &str,
-    ) -> Result<Box<dyn Send>, VaultError> {
+    ) -> Result<(PathBuf, Box<dyn Send>), VaultError> {
         let lock = get_method(&self.host, "lockTrustManifest").map_err(|_| {
             VaultError::LockingNotSupported {
                 message: "Trust manifest locking is not supported by this WASM host".to_string(),
@@ -440,12 +445,20 @@ impl HostPlatform for JsHostPlatform {
         let promise = lock
             .call1(&self.host, &JsValue::from_str(&path.to_string_lossy()))
             .map_err(|e| fs_rejection_to_vault_error(&e, path, "lock"))?;
-        let release = JsFuture::from(Promise::from(promise))
+        let acquired = JsFuture::from(Promise::from(promise))
             .await
-            .map_err(|e| fs_rejection_to_vault_error(&e, path, "lock"))?
-            .dyn_into::<Function>()
+            .map_err(|e| fs_rejection_to_vault_error(&e, path, "lock"))?;
+        let release = get_method(&acquired, "release")
             .map_err(|_| js_err("lockTrustManifest must return a release function"))?;
-        Ok(Box::new(JsTrustLock(release)))
+        // Own the callback before validating the path so an invalid result
+        // still releases the host lock without starting manifest I/O.
+        let guard = JsTrustLock { acquired, release };
+        let directory = Reflect::get(&guard.acquired, &JsValue::from_str("directory"))
+            .ok()
+            .and_then(|value| value.as_string())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| js_err("lockTrustManifest must return the resolved directory"))?;
+        Ok((PathBuf::from(directory), Box::new(guard)))
     }
 
     async fn write_file_if_absent(

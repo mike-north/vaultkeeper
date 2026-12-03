@@ -223,7 +223,7 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
       }
     },
 
-    async lockTrustManifest(lockPath: string): Promise<() => void> {
+    async lockTrustManifest(lockPath: string): ReturnType<typeof lockTrustManifest> {
       const dir = dirname(lockPath)
       try {
         await mkdir(dir, { recursive: true })

@@ -1,8 +1,12 @@
+/** Filesystem paths and error propagation for trust-manifest transactions. */
+
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import * as path from 'node:path'
 
 vi.mock('../../../../vaultkeeper-wasm/host/trust-lock.js', () => ({
-  lockTrustManifest: vi.fn(() => Promise.resolve(() => undefined)),
+  lockTrustManifest: vi.fn((lockPath: string) =>
+    Promise.resolve({ directory: path.dirname(lockPath), release: vi.fn() }),
+  ),
 }))
 
 vi.mock('node:fs/promises', () => ({
@@ -15,6 +19,7 @@ vi.mock('node:fs/promises', () => ({
 }))
 
 import * as fs from 'node:fs/promises'
+import { lockTrustManifest } from '../../../../vaultkeeper-wasm/host/trust-lock.js'
 import { loadManifest, saveManifest } from '../../../src/identity/manifest.js'
 import { FilesystemError } from '../../../src/errors.js'
 
@@ -79,6 +84,22 @@ describe('loadManifest (errno propagation)', () => {
 describe('saveManifest (errno propagation)', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+  })
+
+  it('reads, stages, and publishes in the directory returned by the lock', async () => {
+    const directory = path.resolve('/directory-protected-by-lock')
+    const manifestPath = path.join(directory, 'trust-manifest.json')
+    const release = vi.fn()
+    vi.mocked(lockTrustManifest).mockResolvedValueOnce({ directory, release })
+    mockFs.readFile.mockRejectedValueOnce(fsError('ENOENT', 'manifest does not exist'))
+
+    await saveManifest('/fake', new Map())
+
+    const temporaryPath = mockFs.writeFile.mock.calls[0]?.[0]
+    expect(typeof temporaryPath === 'string' && path.dirname(temporaryPath)).toBe(directory)
+    expect(mockFs.readFile).toHaveBeenCalledWith(manifestPath, 'utf8')
+    expect(mockFs.rename).toHaveBeenCalledWith(temporaryPath, manifestPath)
+    expect(release).toHaveBeenCalledOnce()
   })
 
   it('reports a directory creation failure at the config directory', async () => {

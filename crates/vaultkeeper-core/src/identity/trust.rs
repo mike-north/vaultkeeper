@@ -8,9 +8,7 @@
 //! If the hash changes on a subsequent call a `tofu_conflict` is signalled.
 
 use super::hash::hash_executable;
-use super::manifest::{
-    add_trusted_hash, is_trusted, load_manifest, lock_manifest, publish_manifest,
-};
+use super::manifest::{LockedManifest, add_trusted_hash, is_trusted, load_manifest};
 use super::types::{IdentityInfo, TrustOptions, TrustVerificationResult};
 use crate::backend::HostPlatform;
 use crate::errors::VaultError;
@@ -63,8 +61,8 @@ impl PendingTrust {
     ///
     /// Verification and commit are not atomic — another process can write to the
     /// manifest in between (e.g. approving a different executable, or the same
-    /// one). To avoid clobbering that concurrent write, this reloads the manifest
-    /// from disk immediately before saving and re-classifies the staged
+    /// one). Under the writer lock, this reloads the manifest in the locked
+    /// directory and re-classifies the staged
     /// `(namespace, hash)` entry against the *current* state, rather than
     /// persisting a snapshot captured back in [`verify_trust_pending`] (issue
     /// #209):
@@ -82,8 +80,8 @@ impl PendingTrust {
     ///   before.
     pub async fn commit(&self, host: &dyn HostPlatform) -> Result<(), VaultError> {
         if let Some((namespace, hash)) = &self.pending_write {
-            let _lock = lock_manifest(host).await?;
-            let current = load_manifest(host).await?;
+            let mut locked = LockedManifest::acquire(host).await?;
+            let current = locked.load().await?;
             match current.get(namespace) {
                 Some(existing) if existing.hashes.iter().any(|h| h == hash) => {
                     return Ok(());
@@ -103,7 +101,7 @@ impl PendingTrust {
                 _ => {}
             }
             let merged = add_trusted_hash(&current, namespace, hash);
-            publish_manifest(host, &merged).await?;
+            locked.publish(&merged).await?;
         }
         Ok(())
     }
@@ -353,8 +351,11 @@ mod tests {
             &self,
             _path: &Path,
             _nonce: &str,
-        ) -> Result<Box<dyn Send>, VaultError> {
-            Ok(Box::new(self.trust_lock.clone().lock_owned().await))
+        ) -> Result<(PathBuf, Box<dyn Send>), VaultError> {
+            Ok((
+                self.config_dir.clone(),
+                Box::new(self.trust_lock.clone().lock_owned().await),
+            ))
         }
 
         async fn rename_file(&self, from: &Path, to: &Path) -> Result<(), VaultError> {

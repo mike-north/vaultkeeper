@@ -137,17 +137,17 @@ async function withManifestLock<T>(
     throw toFilesystemError(err, 'trust-manifest directory', configDir, 'create')
   }
   const lockPath = path.join(dir, MANIFEST_FILENAME + '.lock')
-  let release: () => void
+  let lock: Awaited<ReturnType<typeof lockTrustManifest>>
   try {
-    release = await lockTrustManifest(lockPath)
+    lock = await lockTrustManifest(lockPath)
   } catch (err) {
     throw toFilesystemError(err, 'trust manifest', lockPath, 'lock')
   }
 
   try {
-    return await operation(dir)
+    return await operation(lock.directory)
   } finally {
-    release()
+    lock.release()
   }
 }
 

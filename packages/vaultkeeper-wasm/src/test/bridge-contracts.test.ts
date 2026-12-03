@@ -734,6 +734,36 @@ describe('WasmVaultKeeper handle-based entry points reject a malformed handleId 
 })
 
 describe('trust manifest locking', () => {
+  it('releases a host lock that reports no directory and refuses to publish', async () => {
+    await withTempConfigDir(async (dir) => {
+      const bindings = await import('../../wasm/vaultkeeper_wasm.js')
+      const executablePath = join(dir, 'app')
+      await writeFile(executablePath, 'executable')
+      let released = false
+      const host = {
+        ...createNodeHost(dir),
+        lockTrustManifest: () =>
+          Promise.resolve({
+            directory: '',
+            release() {
+              released = this.directory === ''
+            },
+          }),
+      }
+      const vault = await bindings.createVaultKeeper(host, { skipDoctor: true })
+      try {
+        await assert.rejects(
+          () => vault.setup('s', 'v', { executablePath }),
+          (error: unknown) => mapWasmError(error) instanceof VaultError,
+        )
+        assert.equal(released, true)
+        await assert.rejects(readFile(join(dir, 'trust-manifest.json')), { code: 'ENOENT' })
+      } finally {
+        vault.free()
+      }
+    })
+  })
+
   it('a host without locking rejects new approvals and allows previously trusted hashes', async () => {
     await withTempConfigDir(async (dir) => {
       const bindings = await import('../../wasm/vaultkeeper_wasm.js')
