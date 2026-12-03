@@ -20,7 +20,7 @@ import {
   chmod,
 } from 'node:fs/promises'
 import { homedir, platform as osPlatform } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, sep } from 'node:path'
 import { LockingNotSupportedError } from './errors.js'
 import type { ExecOptions, HttpFetchRequest, HttpFetchResponse, WasmHostPlatform } from './types.js'
 
@@ -149,8 +149,8 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
     async writeFileIfAbsent(path: string, content: Uint8Array, mode: number): Promise<boolean> {
       const dir = dirname(path)
       // Keep private siblings within the same path budget as short store filenames.
-      let temp = join(dir, `.vk-${randomBytes(9).toString('base64url')}`)
-      let file: Awaited<ReturnType<typeof open>>
+      let temp = `${dir}${sep}.vk-${randomBytes(9).toString('base64url')}`
+      let file: Awaited<ReturnType<typeof open>> | undefined
       try {
         await mkdir(dir, { recursive: true, mode: 0o700 })
         try {
@@ -158,9 +158,11 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
         } catch (err) {
           if (!isErrnoException(err) || err.code !== 'ENAMETOOLONG') throw err
           // Match the four-byte .key filename budget near a path limit.
-          // Exclusive creation makes collisions safe; retry with a fresh name.
-          for (;;) {
-            temp = join(dir, `.${randomBytes(2).toString('hex').slice(0, 3)}`)
+          // Visit each candidate once, starting at a random offset.
+          const start = randomBytes(2).readUInt16BE() % 4096
+          for (let i = 0; i < 4096; i++) {
+            const suffix = ((start + i) % 4096).toString(16).padStart(3, '0')
+            temp = `${dir}${sep}.${suffix}`
             if (temp.toLowerCase() === path.toLowerCase()) continue
             try {
               file = await open(temp, 'wx', mode)
@@ -169,6 +171,7 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
               if (!isErrnoException(shortErr) || shortErr.code !== 'EEXIST') throw shortErr
             }
           }
+          if (!file) throw new HostFilesystemError('No staging names available', path, 'EEXIST')
         }
       } catch (err) {
         throw toHostFilesystemError(err, path)

@@ -13,7 +13,7 @@
 import { describe, it } from 'node:test'
 import * as assert from 'node:assert/strict'
 import { promises } from 'node:fs'
-import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, rm, symlink } from 'node:fs/promises'
 import { createRequire, syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -157,6 +157,65 @@ describe('@vaultkeeper/wasm SDK', () => {
       assert.equal(typeof secondPublished, 'boolean')
       assert.notEqual(firstPublished, secondPublished)
       assert.deepEqual(await readFile(file), firstPublished ? firstContent : secondContent)
+    })
+  })
+
+  it(
+    'stores and reopens through a symlink followed by ..',
+    { skip: process.platform === 'win32' },
+    async () => {
+      await withTempDir(async (root) => {
+        const target = join(root, 'target')
+        await mkdir(join(target, 'child'), { recursive: true })
+        await symlink(join(target, 'child'), join(root, 'link'))
+        const initial = await createTestVault(target)
+        initial.dispose()
+        const configPath = `${root}/link/..`
+        const vault = await VaultKeeper.create({ skipDoctor: true }, configPath)
+        try {
+          await vault.store('example', 'value')
+        } finally {
+          vault.dispose()
+        }
+        const reopened = await VaultKeeper.create({ skipDoctor: true }, configPath)
+        try {
+          assert.equal(await reopened.retrieve('example'), 'value')
+        } finally {
+          reopened.dispose()
+        }
+      })
+    },
+  )
+
+  it('fails after exhausting short staging names', { timeout: 10000 }, async (t) => {
+    await withTempDir(async (dir) => {
+      const names = new Set<string>()
+      const open = t.mock.method(promises, 'open', (...args: Parameters<typeof promises.open>) => {
+        const path = String(args[0])
+        const name = path.slice(dir.length + 1)
+        if (name.startsWith('.vk-')) {
+          return Promise.reject(new FilesystemError('path too long', path, 'write', 'ENAMETOOLONG'))
+        }
+        assert.ok(!names.has(name), `repeated candidate ${name}`)
+        names.add(name)
+        return Promise.reject(new FilesystemError('occupied', path, 'write', 'EEXIST'))
+      })
+      syncBuiltinESMExports()
+      try {
+        const path = join(dir, '.key')
+        const host = createNodeHost(dir)
+        const writeFileIfAbsent = host.writeFileIfAbsent?.bind(host)
+        assert.ok(writeFileIfAbsent)
+        await assert.rejects(writeFileIfAbsent(path, Buffer.from('key'), 0o600), {
+          name: 'HostFilesystemError',
+          code: 'EEXIST',
+          path,
+        })
+        assert.equal(names.size, 4096)
+      } finally {
+        open.mock.restore()
+        syncBuiltinESMExports()
+      }
     })
   })
 
