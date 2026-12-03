@@ -20,7 +20,7 @@ import {
   chmod,
 } from 'node:fs/promises'
 import { homedir, platform as osPlatform } from 'node:os'
-import { dirname, join, sep } from 'node:path'
+import { basename, dirname, join, sep } from 'node:path'
 import { LockingNotSupportedError } from './errors.js'
 import type { ExecOptions, HttpFetchRequest, HttpFetchResponse, WasmHostPlatform } from './types.js'
 
@@ -163,7 +163,7 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
           for (let i = 0; i < 4096; i++) {
             const suffix = ((start + i) % 4096).toString(16).padStart(3, '0')
             temp = `${dir}${sep}.${suffix}`
-            if (temp.toLowerCase() === path.toLowerCase()) continue
+            if (`.${suffix}`.toLowerCase() === basename(path).toLowerCase()) continue
             try {
               file = await open(temp, 'wx', mode)
               break
