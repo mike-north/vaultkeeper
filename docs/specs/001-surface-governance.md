@@ -264,8 +264,12 @@ whether membership is intentional.
   with an identity mismatch for a different hash in the same namespace.
   Explicit approval appends the hash while retaining previously approved hashes.
   Rust hosts implement `HostPlatform::lock_trust_manifest` and atomically rename
-  files. `identity::manifest::approve_manifest_hash` is the Rust entry point
-  for explicit approval. Custom WASM hosts implement the optional
+  files. Rust callers can explicitly approve one hash with
+  `identity::manifest::approve_manifest_hash` or supply a batch of approvals to
+  `identity::manifest::save_manifest`. Batch saves merge into the current
+  manifest under the lock. Existing namespaces retain their stored tier and
+  hash order, new namespaces take the supplied tier, and omitted entries or
+  hashes have no effect. Custom WASM hosts implement the optional
   `WasmHostPlatform.lockTrustManifest` method and return a synchronous
   release function. They must coordinate with all writers sharing their config
   directory. Hosts without locking return a locking-not-supported error when

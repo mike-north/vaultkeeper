@@ -59,13 +59,32 @@ pub async fn load_manifest(host: &dyn HostPlatform) -> Result<TrustManifest, Vau
     Ok(manifest)
 }
 
-/// Save the trust manifest to the config directory.
+/// Merge a batch of explicit approvals into the current trust manifest under its writer lock.
+///
+/// For existing namespaces, keep the stored tier and append only hashes that are
+/// new, in input order. New namespaces take the supplied tier. Omitted entries
+/// and hashes have no effect. First-use verification uses a separate commit
+/// path that checks for conflicts under the lock.
 pub async fn save_manifest(
     host: &dyn HostPlatform,
-    manifest: &TrustManifest,
+    approvals: &TrustManifest,
 ) -> Result<(), VaultError> {
     let _lock = lock_manifest(host).await?;
-    publish_manifest(host, manifest).await
+    let mut current = load_manifest(host).await?;
+    for (namespace, incoming) in approvals {
+        let entry = current
+            .entry(namespace.clone())
+            .or_insert_with(|| TrustManifestEntry {
+                hashes: Vec::new(),
+                trust_tier: incoming.trust_tier,
+            });
+        for hash in &incoming.hashes {
+            if !entry.hashes.contains(hash) {
+                entry.hashes.push(hash.clone());
+            }
+        }
+    }
+    publish_manifest(host, &current).await
 }
 
 /// Record an explicit approval while preserving previously approved hashes.

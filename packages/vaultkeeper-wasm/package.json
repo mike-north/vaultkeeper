@@ -42,7 +42,6 @@
   "keywords": [
     "vaultkeeper",
     "wasm",
-    "host/trust-lock.js",
     "secret",
     "security"
   ],

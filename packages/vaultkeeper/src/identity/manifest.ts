@@ -152,13 +152,28 @@ async function withManifestLock<T>(
 }
 
 /**
- * Persist `manifest` to `configDir`, creating the directory if necessary.
- * @throws {@link FilesystemError} If the directory cannot be created or the
- *   manifest file cannot be written.
+ * Merge a batch of explicit approvals under the manifest's writer lock.
+ * Existing namespaces retain their tier and hash order. A new namespace uses
+ * the supplied tier. Omitted entries and hashes have no effect.
+ * @throws {@link FilesystemError} If the directory cannot be created, the lock
+ *   cannot be acquired, or the manifest cannot be read or written.
  * @internal
  */
-export async function saveManifest(configDir: string, manifest: TrustManifest): Promise<void> {
-  await withManifestLock(configDir, (dir) => publishManifest(dir, manifest))
+export async function saveManifest(configDir: string, approvals: TrustManifest): Promise<void> {
+  await updateManifest(configDir, (current) => {
+    const updated = new Map(current)
+    for (const [namespace, incoming] of approvals) {
+      const existing = current.get(namespace)
+      const hashes = [...(existing?.hashes ?? [])]
+      for (const hash of incoming.hashes) {
+        if (!hashes.includes(hash)) {
+          hashes.push(hash)
+        }
+      }
+      updated.set(namespace, { hashes, trustTier: existing?.trustTier ?? incoming.trustTier })
+    }
+    return updated
+  })
 }
 
 async function publishManifest(configDir: string, manifest: TrustManifest): Promise<void> {

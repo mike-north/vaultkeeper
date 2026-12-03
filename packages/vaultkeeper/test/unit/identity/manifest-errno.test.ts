@@ -94,6 +94,7 @@ describe('saveManifest (errno propagation)', () => {
   })
 
   it('should preserve the errno code and cause on a write failure', async () => {
+    mockFs.readFile.mockRejectedValueOnce(fsError('ENOENT', 'manifest does not exist'))
     const noSpaceError = fsError('ENOSPC', 'no space left on device')
     mockFs.writeFile.mockRejectedValueOnce(noSpaceError)
 
@@ -113,6 +114,7 @@ describe('saveManifest (errno propagation)', () => {
   })
 
   it('cleans up the unpublished file and preserves the rename failure', async () => {
+    mockFs.readFile.mockRejectedValueOnce(fsError('ENOENT', 'manifest does not exist'))
     const renameError = fsError('EACCES', 'permission denied')
     mockFs.writeFile.mockResolvedValueOnce(undefined)
     mockFs.rename.mockRejectedValueOnce(renameError)
