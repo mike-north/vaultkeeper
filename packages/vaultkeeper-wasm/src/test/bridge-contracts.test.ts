@@ -785,6 +785,23 @@ describe('persistent keys on the WASM host bridge', () => {
       assert.ok(files.has(join(dir, 'keys.enc')))
     })
   })
+  it('keeps a LockingNotSupportedError from a custom publisher typed', async () => {
+    await withTempConfigDir(async (dir) => {
+      const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+      const host = createNodeHost(dir)
+      const custom = {
+        ...host,
+        publishFileIfAbsent(): Promise<boolean> {
+          return Promise.reject(new LockingNotSupportedError('no create-if-absent here'))
+        },
+      }
+      await assert.rejects(
+        createVaultKeeper(custom, { skipDoctor: true }),
+        (error: unknown) => mapWasmError(error) instanceof LockingNotSupportedError,
+      )
+      await assert.rejects(lstat(join(dir, '.keys.wrap')), { code: 'ENOENT' })
+    })
+  })
   it('publishes owner-readable files under a restrictive umask', async () => {
     if (process.platform === 'win32') return
     await withTempConfigDir(async (dir) => {

@@ -179,6 +179,21 @@ fn read_fs_rejection(rejected: &JsValue) -> (Option<String>, String, Option<Stri
     (code, message, path)
 }
 
+/// Map a rejected `writeFileIfAbsent` / `publishFileIfAbsent` promise. Both
+/// honor the JS host's typed capability signal (matched by `name`, so it works
+/// across realms); every other rejection is a filesystem failure.
+fn publication_rejection_to_vault_error(e: &JsValue, path: &Path) -> VaultError {
+    let name = Reflect::get(e, &JsValue::from_str("name"))
+        .ok()
+        .and_then(|value| value.as_string());
+    if name.as_deref() == Some("LockingNotSupportedError") {
+        let (_, message, _) = read_fs_rejection(e);
+        VaultError::LockingNotSupported { message }
+    } else {
+        fs_rejection_to_vault_error(e, path, "write")
+    }
+}
+
 /// Convert a rejected `readFile`/`writeFile`/`deleteFile`/`fileExists`
 /// promise into a typed `VaultError::Filesystem`, mirroring the native
 /// host's classification (`crates/vaultkeeper-cli/src/host.rs`): every fs
@@ -519,18 +534,7 @@ impl HostPlatform for JsHostPlatform {
             Err(err) => Err(err),
         };
         js_content.fill(0, 0, js_content.length());
-        let result = result.map_err(|e| {
-            // Honor the JS host's typed capability signal across realms.
-            let name = Reflect::get(&e, &JsValue::from_str("name"))
-                .ok()
-                .and_then(|value| value.as_string());
-            if name.as_deref() == Some("LockingNotSupportedError") {
-                let (_, message, _) = read_fs_rejection(&e);
-                VaultError::LockingNotSupported { message }
-            } else {
-                fs_rejection_to_vault_error(&e, path, "write")
-            }
-        })?;
+        let result = result.map_err(|e| publication_rejection_to_vault_error(&e, path))?;
         result
             .as_bool()
             .ok_or_else(|| js_err("writeFileIfAbsent must resolve to a boolean"))
@@ -598,7 +602,7 @@ impl HostPlatform for JsHostPlatform {
         };
         bytes.fill(0, 0, bytes.length());
         result
-            .map_err(|e| fs_rejection_to_vault_error(&e, path, "write"))?
+            .map_err(|e| publication_rejection_to_vault_error(&e, path))?
             .as_bool()
             .ok_or_else(|| js_err("publishFileIfAbsent() result is not a boolean"))
     }
