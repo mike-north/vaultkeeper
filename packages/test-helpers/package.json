@@ -30,7 +30,7 @@
     "README.md"
   ],
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=24.7.0"
   },
   "scripts": {
     "build": "tsup",
@@ -49,7 +49,7 @@
     "access": "public"
   },
   "peerDependencies": {
-    "vaultkeeper": ">=0.6.0 <1"
+    "vaultkeeper": ">=0.9.0 <1"
   },
   "devDependencies": {
     "vaultkeeper": "workspace:*",

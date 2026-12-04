@@ -32,7 +32,7 @@ use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use base64ct::{Base64, Encoding};
 use hkdf::Hkdf;
-use sha2::Sha384;
+use sha2::{Sha256, Sha384};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::file::hex_encode;
@@ -57,6 +57,12 @@ const GCM_TAG_BYTES: usize = 16;
 /// never collide, since they are sealed under cryptographically unrelated
 /// keys, not merely different directories.
 const HKDF_INFO: &[u8] = b"vaultkeeper-core/backend/file/signing-key/v2";
+
+/// HKDF label of the pre-ML-DSA seal key (HKDF-SHA256), which sealed the
+/// classical Ed25519 signing keys of earlier versions. Used only by
+/// [`is_legacy_envelope`] to recognise such an entry and refuse it with
+/// replacement guidance. Nothing is ever sealed or signed under it.
+const LEGACY_HKDF_INFO_V1: &[u8] = b"vaultkeeper-core/backend/file/signing-key/v1";
 
 fn signing_dir(host: &dyn HostPlatform) -> PathBuf {
     host.config_dir().join(SIGNING_DIR)
@@ -175,6 +181,38 @@ async fn get_signing_seal_key(host: &dyn HostPlatform) -> Result<Vec<u8>, VaultE
     Ok(seal_key)
 }
 
+/// Whether `envelope` was sealed under the pre-ML-DSA (v1, HKDF-SHA256) seal
+/// key, i.e. it holds a classical Ed25519 key from an earlier version.
+///
+/// The decrypted plaintext is dropped (and zeroized) at once and never
+/// parsed: this only classifies the entry so it can be refused with
+/// guidance instead of a bare decryption error.
+async fn is_legacy_envelope(host: &dyn HostPlatform, envelope: &str) -> bool {
+    let wrap_path = host.config_dir().join(KEY_WRAP_FILE);
+    let Ok(mut wrap_key) =
+        get_or_create_wrap_key(host, &wrap_path, WrapKeyPublication::RequireAtomic).await
+    else {
+        return false;
+    };
+    let hk = Hkdf::<Sha256>::new(None, &wrap_key);
+    wrap_key.zeroize();
+    let mut legacy_key = vec![0u8; GCM_KEY_BYTES];
+    let derived = hk.expand(LEGACY_HKDF_INFO_V1, &mut legacy_key).is_ok();
+    let is_legacy = derived && decrypt_gcm(&legacy_key, envelope).is_ok();
+    legacy_key.zeroize();
+    is_legacy
+}
+
+fn unsupported_key_error(id: &str) -> VaultError {
+    VaultError::InvalidKeyMaterial {
+        message: format!(
+            "The stored signing key for \"{id}\" is not a valid ML-DSA-87 private key. It may be \
+             corrupt or tampered, or it may be a classical (Ed25519) key from an earlier \
+             version, which is no longer supported: delete it and create a new key."
+        ),
+    }
+}
+
 /// Load and decrypt the PKCS#8 private key for `id`, or
 /// [`VaultError::SigningKeyNotFound`] when no signing key exists under `id`.
 async fn load_signing_key(host: &dyn HostPlatform, id: &str) -> Result<SigningKey, VaultError> {
@@ -205,18 +243,20 @@ async fn load_signing_key(host: &dyn HostPlatform, id: &str) -> Result<SigningKe
     let mut seal_key = get_signing_seal_key(host).await?;
     let pem = decrypt_gcm(&seal_key, &envelope);
     seal_key.zeroize();
-    let pem: Zeroizing<String> = pem.map_err(|e| VaultError::Decryption {
-        message: format!("Failed to decrypt signing key: {e}"),
-        path: path.display().to_string(),
-    })?;
+    let pem: Zeroizing<String> = match pem {
+        Ok(pem) => pem,
+        Err(_) if is_legacy_envelope(host, &envelope).await => {
+            return Err(unsupported_key_error(id));
+        }
+        Err(e) => {
+            return Err(VaultError::Decryption {
+                message: format!("Failed to decrypt signing key: {e}"),
+                path: path.display().to_string(),
+            });
+        }
+    };
 
-    ml_dsa::parse_private_key_pem(&pem).map_err(|_| VaultError::InvalidKeyMaterial {
-        message: format!(
-            "The stored signing key for \"{id}\" is not a valid ML-DSA-87 private key. It may be \
-             corrupt or tampered, or it may be a classical (Ed25519) key from an earlier \
-             version, which is no longer supported: delete it and create a new key."
-        ),
-    })
+    ml_dsa::parse_private_key_pem(&pem).map_err(|_| unsupported_key_error(id))
 }
 
 /// Enroll a new ML-DSA-87 signing keypair under `id`.
@@ -749,6 +789,45 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, VaultError::Decryption { .. }));
+    }
+
+    #[tokio::test]
+    async fn legacy_ed25519_entry_is_refused_with_replacement_guidance() {
+        // Seal an entry exactly as earlier versions did: HKDF-SHA256 under
+        // the v1 label, holding an Ed25519 PKCS#8 PEM.
+        const ED25519_PKCS8_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
+             MC4CAQAwBQYDK2VwBCIEIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f\n\
+             -----END PRIVATE KEY-----\n";
+        let host = TestHost::new();
+        let wrap_path = host.config_dir().join(KEY_WRAP_FILE);
+        let wrap_key = get_or_create_wrap_key(&host, &wrap_path, WrapKeyPublication::RequireAtomic)
+            .await
+            .unwrap();
+        let mut legacy_key = vec![0u8; GCM_KEY_BYTES];
+        Hkdf::<Sha256>::new(None, &wrap_key)
+            .expand(LEGACY_HKDF_INFO_V1, &mut legacy_key)
+            .unwrap();
+        let envelope = encrypt_gcm(&legacy_key, ED25519_PKCS8_PEM).unwrap();
+        let path = signing_key_path(&host, "legacy");
+        host.write_file(&path, envelope.as_bytes(), 0o600)
+            .await
+            .unwrap();
+
+        for err in [
+            get_public_key(&host, "legacy").await.unwrap_err(),
+            sign_with_key(&host, "legacy", b"data").await.unwrap_err(),
+        ] {
+            match err {
+                VaultError::InvalidKeyMaterial { message } => {
+                    assert!(message.contains("Ed25519"), "{message}");
+                    assert!(
+                        message.contains("delete it and create a new key"),
+                        "{message}"
+                    );
+                }
+                other => panic!("expected InvalidKeyMaterial, got {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]
