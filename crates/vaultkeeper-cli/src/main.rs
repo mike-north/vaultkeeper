@@ -3,6 +3,7 @@
 //! Matches the command surface and output format of the TypeScript CLI.
 
 mod host;
+mod usage;
 
 use clap::{ArgGroup, Parser, Subcommand};
 use host::NativeHostPlatform;
@@ -305,8 +306,8 @@ async fn main() {
             Commands::DevMode { path, enable } => cmd_dev_mode(&path, enable).await,
             Commands::Config { action } => cmd_config(action).await,
             Commands::Backend { action } => cmd_backend(action).await,
-            Commands::RotateKey => cmd_rotate_key().await,
-            Commands::RevokeKey => cmd_revoke_key().await,
+            Commands::RotateKey => cmd_change_key(make_host().as_ref(), KeyChange::Rotate).await,
+            Commands::RevokeKey => cmd_change_key(make_host().as_ref(), KeyChange::Revoke).await,
             Commands::Profile { action } => cmd_profile(action).await,
             Commands::Session { action } => cmd_session(action).await,
         },
@@ -763,6 +764,42 @@ async fn cmd_run_token(
     // depth, not the only guard).
     if claims.kty == Some(vaultkeeper_core::ClaimsKind::SigningKey) {
         stderr_diag("Error: token does not authorize a secret value");
+        return 1;
+    }
+
+    // Validate the --set overlay before spending a use: a deterministic
+    // user error (an unreadable config or an --as/--set collision) must not
+    // burn a finite-use token's budget. The overlay is built again below
+    // once the secret has been read.
+    if !set_entries.is_empty() {
+        let cfg = match vaultkeeper_core::config::load_config(host.as_ref()).await {
+            Ok(c) => c,
+            Err(e) => {
+                vault.release_handle(&handle);
+                stderr_diag(&format!("Error: {e}"));
+                return 1;
+            }
+        };
+        let defaults =
+            vaultkeeper_core::profile::ProfileDefaults::from_vault_defaults(&cfg.defaults);
+        let empty_profile = vaultkeeper_core::profile::LoadedProfile {
+            version: 1,
+            name: "run --token".to_string(),
+            entries: Vec::new(),
+        };
+        let plan = apply_set_overlay(empty_profile, &set_entries, &defaults);
+        if let Err(e) = vaultkeeper_core::run::check_as_var_collision(as_var, &plan) {
+            vault.release_handle(&handle);
+            stderr_diag(&format!("Error: {e}"));
+            return 1;
+        }
+    }
+
+    // Reserve the durable budget before the process-local handle can expose
+    // its secret.
+    if let Err(e) = usage::reserve(host.as_ref(), token, &claims, vault.key_manager_mut()).await {
+        vault.release_handle(&handle);
+        stderr_diag(&format!("Error: Failed to authorize token: {e}"));
         return 1;
     }
 
@@ -1378,39 +1415,23 @@ fn write_config_file(path: &PathBuf, json: &str) -> Result<(), String> {
     Ok(())
 }
 
-async fn cmd_rotate_key() -> i32 {
-    let host = make_host();
-
-    let mut vault = match vaultkeeper_core::VaultKeeper::init(
-        host.as_ref(),
-        Some(vaultkeeper_core::vault::VaultKeeperOptions {
-            skip_doctor: true,
-            ..Default::default()
-        }),
-    )
-    .await
-    {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("Error: {e}");
-            return 1;
-        }
-    };
-
-    if let Err(e) = vault.rotate_key(host.as_ref()).await {
-        eprintln!("Error: {e}");
-        return 1;
-    }
-
-    println!("Key rotated successfully.");
-    0
+/// Native operations that change which encryption keys can admit JWE tokens.
+enum KeyChange {
+    Rotate,
+    Revoke,
 }
 
-async fn cmd_revoke_key() -> i32 {
-    let host = make_host();
-
+/// Apply an encryption-key change in the selected native config directory.
+async fn cmd_change_key(host: &NativeHostPlatform, change: KeyChange) -> i32 {
+    let _key_lock = match usage::lock_key_changes(host.config_dir()).await {
+        Ok(lock) => lock,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return 1;
+        }
+    };
     let mut vault = match vaultkeeper_core::VaultKeeper::init(
-        host.as_ref(),
+        host,
         Some(vaultkeeper_core::vault::VaultKeeperOptions {
             skip_doctor: true,
             ..Default::default()
@@ -1425,12 +1446,16 @@ async fn cmd_revoke_key() -> i32 {
         }
     };
 
-    if let Err(e) = vault.revoke_key(host.as_ref()).await {
+    let (result, confirmation) = match change {
+        KeyChange::Rotate => (vault.rotate_key(host).await, "Key rotated successfully."),
+        KeyChange::Revoke => (vault.revoke_key(host).await, "Key revoked successfully."),
+    };
+    if let Err(e) = result {
         eprintln!("Error: {e}");
         return 1;
     }
 
-    println!("Key revoked successfully.");
+    println!("{confirmation}");
     0
 }
 
