@@ -623,15 +623,37 @@ const REVOCATION_LOCK_FILE: &str = "keys.enc.lock";
 /// abandoned lock look artificially fresh for up to the size of the step,
 /// delaying takeover. This is self-healing, not a stuck state — once real
 /// time passes `LOCK_STALE_AFTER_MS` again, the existing bounded retry
-/// (`LOCK_MAX_ATTEMPTS`) takes the lock over exactly as it would have
+/// (`LOCK_WAIT_BUDGET_MS`) takes the lock over exactly as it would have
 /// without the clock step.
 const LOCK_STALE_AFTER_MS: u128 = 30_000;
 
-/// Bounded retry count for lock acquisition. Each attempt either succeeds,
-/// hits genuine contention from a still-live holder (retried after a brief
-/// pause), or hits a stale lock (taken over immediately, then retried) — this
-/// bounds the total wait so acquisition fails loudly rather than looping
-/// forever if something keeps re-contending.
+/// Wall-clock budget (native hosts) for acquiring the lock. Each attempt
+/// either succeeds, hits genuine contention from a still-live holder
+/// (retried after a jittered back-off pause), or hits a stale lock (taken
+/// over, then retried at once). This bounds the total wait so acquisition
+/// fails loudly rather than looping forever if something keeps re-contending.
+///
+/// The budget is measured in elapsed time, not attempts: how long a waiter
+/// needs depends on how many writers are queued and how long each holds the
+/// lock, and on a loaded CI runner or a slow filesystem (antivirus, slow
+/// `fsync`) each critical section can take tens of milliseconds. An attempt
+/// count turned that into an effective budget that shrank exactly when the
+/// machine was slowest. 10s is ample for many queued writers while staying
+/// well below [`LOCK_STALE_AFTER_MS`], so a still-running holder is never
+/// treated as abandoned just because waiters gave up first.
+#[cfg(not(target_arch = "wasm32"))]
+const LOCK_WAIT_BUDGET_MS: u64 = 10_000;
+
+// Waiters must give up before they would ever treat a live holder as dead.
+#[cfg(not(target_arch = "wasm32"))]
+const _: () = assert!((LOCK_WAIT_BUDGET_MS as u128) < LOCK_STALE_AFTER_MS);
+
+/// Attempt cap used instead of a wall-clock budget on wasm32, where
+/// [`pause_before_retry`] never pauses (see its doc comment) and there is no
+/// monotonic clock in this crate's dependency set. No wasm host implements
+/// lock contention today, so this is a backstop against a tight infinite
+/// loop rather than a tuned wait.
+#[cfg(target_arch = "wasm32")]
 const LOCK_MAX_ATTEMPTS: u32 = 50;
 
 /// RAII guard for the revocation-state lock, returned by [`acquire_lock`].
@@ -698,7 +720,9 @@ impl Drop for LockGuard<'_> {
 }
 
 /// Attempt to take over `lock_path` if the lock file currently there is
-/// older than [`LOCK_STALE_AFTER_MS`]. A malformed or unreadable marker is
+/// older than [`LOCK_STALE_AFTER_MS`]. Returns `true` when the stale lock is
+/// gone (deleted here, or already removed by someone else), so the caller
+/// can retry at once instead of pausing. A malformed or unreadable marker is
 /// treated as *not* stale (never taken over) — this only ever recovers a
 /// lock this module itself created (whose content is always a plain decimal
 /// millisecond timestamp), never guesses at an unrecognized file.
@@ -725,42 +749,43 @@ impl Drop for LockGuard<'_> {
 /// entire staleness-check-plus-earlier-read window. See
 /// `take_over_if_stale_never_deletes_a_lock_recreated_between_its_reads` for
 /// the regression test that exercises exactly this interleaving.
-async fn take_over_if_stale(host: &dyn HostPlatform, lock_path: &Path) {
+async fn take_over_if_stale(host: &dyn HostPlatform, lock_path: &Path) -> bool {
     let Ok(existing) = host.read_file(lock_path).await else {
-        return;
+        return false;
     };
     let Ok(existing_str) = String::from_utf8(existing.clone()) else {
-        return;
+        return false;
     };
     let Ok(created_at_ms) = existing_str.trim().parse::<u128>() else {
-        return;
+        return false;
     };
     if time::now_millis().saturating_sub(created_at_ms) <= LOCK_STALE_AFTER_MS {
-        return;
+        return false;
     }
 
     // Re-verify immediately before deleting — see the doc comment above.
     let Ok(current) = host.read_file(lock_path).await else {
         // Already gone: a concurrent takeover or a normal release beat us
-        // to it. Nothing to delete.
-        return;
+        // to it. Nothing to delete, but the lock is free to retry now.
+        return true;
     };
     if current != existing {
         // The marker changed since we decided it was stale — a concurrent
         // acquirer already took over (or the original holder released and
         // someone else acquired). This is no longer the stale lock we
         // observed, so it must not be deleted.
-        return;
+        return false;
     }
 
     // Best-effort: if a concurrent release/takeover removes it in the
     // instant between this check and the delete call itself, this simply
     // no-ops — there is nothing left to distinguish at that point.
     let _ = host.delete_file(lock_path).await;
+    true
 }
 
-/// Base delay for [`pause_before_retry`]: the pause after the first
-/// contended attempt. Later pauses back off exponentially from here up to
+/// Base delay for [`pause_before_retry`]: the ceiling of the pause after
+/// the first contended attempt. Later ceilings double up to
 /// [`RETRY_PAUSE_MAX_MS`] (see [`retry_pause_ms`]). Only meaningful (and only
 /// referenced) on the non-wasm32 implementation below — the wasm32 one never
 /// pauses (see its doc comment) — so this is `cfg`-gated the same way to
@@ -770,24 +795,46 @@ const RETRY_PAUSE_MS: u64 = 2;
 
 /// Upper bound on a single [`pause_before_retry`] delay.
 ///
-/// A fixed 2ms pause gave [`LOCK_MAX_ATTEMPTS`] a total budget of only
-/// ~100ms, which many genuinely concurrent writers on a loaded machine (CI
-/// runners in particular) can exhaust while every holder is still making
-/// progress, so acquisition failed spuriously with a lock timeout. Backing
-/// off to this cap gives the same attempt count a total budget of roughly
-/// 1.5s — still far below [`LOCK_STALE_AFTER_MS`], so a dead holder is never
-/// waited out by retrying alone.
+/// Kept small because the critical sections this lock guards are a handful
+/// of small file I/O calls: a long pause mostly leaves the lock idle while
+/// every waiter sleeps. The total wait is bounded separately, by elapsed
+/// time ([`LOCK_WAIT_BUDGET_MS`]), so this cap only trades wake-ups against
+/// idle lock time and does not shrink how long a waiter is willing to wait.
 #[cfg(not(target_arch = "wasm32"))]
-const RETRY_PAUSE_MAX_MS: u64 = 32;
+const RETRY_PAUSE_MAX_MS: u64 = 16;
 
-/// Delay before retry number `attempt` (0-based): `RETRY_PAUSE_MS` doubled
-/// per attempt, capped at [`RETRY_PAUSE_MAX_MS`].
+/// Delay before retry number `attempt` (0-based), using "equal jitter": the
+/// ceiling is `RETRY_PAUSE_MS` doubled per attempt and capped at
+/// [`RETRY_PAUSE_MAX_MS`], and the pause is drawn uniformly from
+/// `[ceiling / 2, ceiling]` using `random`.
+///
+/// Without jitter, writers that start together follow the same schedule,
+/// wake in a burst, one wins, and the rest sleep again in lockstep, leaving
+/// the lock idle for most of each pause. Keeping the lower half of the
+/// ceiling as a floor stops jitter from collapsing pauses towards zero and
+/// busy-spinning.
 #[cfg(not(target_arch = "wasm32"))]
-fn retry_pause_ms(attempt: u32) -> u64 {
-    // Clamp the shift first: a large shift would push the bits out and wrap
-    // to 0 (or overflow) rather than saturate. 2ms << 16 is already far above
-    // the cap.
-    (RETRY_PAUSE_MS << attempt.min(16)).min(RETRY_PAUSE_MAX_MS)
+fn retry_pause_ms(attempt: u32, random: u64) -> u64 {
+    // Clamp the shift amount first: shifting a u64 by 64 or more panics in
+    // debug builds (and masks the shift amount in release). 2 << 16 is
+    // already far above the cap, so clamping there loses nothing.
+    let ceiling = (RETRY_PAUSE_MS << attempt.min(16)).min(RETRY_PAUSE_MAX_MS);
+    let floor = ceiling / 2;
+    floor + random % (ceiling - floor + 1)
+}
+
+/// A uniformly random `u64` for retry jitter. Falls back to `u64::MAX`
+/// (the top of the jitter range, so no jitter rather than a shorter pause)
+/// if the OS random source fails — jitter is a throughput optimisation, not
+/// a correctness or security property, so a failure here must not fail the
+/// lock acquisition.
+#[cfg(not(target_arch = "wasm32"))]
+fn jitter_random() -> u64 {
+    let mut bytes = [0u8; 8];
+    match getrandom::fill(&mut bytes) {
+        Ok(()) => u64::from_le_bytes(bytes),
+        Err(_) => u64::MAX,
+    }
 }
 
 /// Pause briefly between lock-acquisition retries, without blocking the
@@ -811,7 +858,7 @@ fn retry_pause_ms(attempt: u32) -> u64 {
 /// the executor is free to run other work in the meantime — a small
 /// hand-rolled `Future` rather than a runtime-provided timer, since no async
 /// runtime is a real dependency of this crate. This only ever runs on actual
-/// lock contention (bounded by [`LOCK_MAX_ATTEMPTS`]), so the per-attempt
+/// lock contention (bounded by [`LOCK_WAIT_BUDGET_MS`]), so the per-attempt
 /// cost of a helper thread is acceptable.
 ///
 /// # WASM: no pause at all
@@ -827,7 +874,7 @@ fn retry_pause_ms(attempt: u32) -> u64 {
 /// `setTimeout`) instead of extending this function.
 #[cfg(not(target_arch = "wasm32"))]
 async fn pause_before_retry(attempt: u32) {
-    let pause_ms = retry_pause_ms(attempt);
+    let pause_ms = retry_pause_ms(attempt, jitter_random());
     use std::sync::{Arc, Mutex};
     use std::task::Waker;
 
@@ -879,6 +926,61 @@ async fn pause_before_retry(attempt: u32) {
 #[cfg(target_arch = "wasm32")]
 async fn pause_before_retry(_attempt: u32) {}
 
+/// Tracks how long [`acquire_lock_within`] has been waiting: elapsed
+/// monotonic time on native hosts, attempts on wasm32 (see
+/// [`LOCK_MAX_ATTEMPTS`]).
+struct LockWait {
+    #[cfg(not(target_arch = "wasm32"))]
+    started: std::time::Instant,
+    #[cfg(not(target_arch = "wasm32"))]
+    budget_ms: u64,
+    attempts: u32,
+}
+
+impl LockWait {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start(budget_ms: u64) -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            budget_ms,
+            attempts: 0,
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn start() -> Self {
+        Self { attempts: 0 }
+    }
+
+    fn record_attempt(&mut self) {
+        self.attempts = self.attempts.saturating_add(1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn exhausted(&self) -> bool {
+        self.started.elapsed() >= std::time::Duration::from_millis(self.budget_ms)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn exhausted(&self) -> bool {
+        self.attempts >= LOCK_MAX_ATTEMPTS
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn describe(&self) -> String {
+        format!(
+            "{} attempts over {}ms",
+            self.attempts,
+            self.started.elapsed().as_millis()
+        )
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn describe(&self) -> String {
+        format!("{} attempts", self.attempts)
+    }
+}
+
 /// Acquire the revocation-state lock, with bounded retry and stale-lock
 /// takeover.
 ///
@@ -887,9 +989,25 @@ async fn pause_before_retry(_attempt: u32) {}
 /// has `held: false` and releasing it is a no-op, so callers never need to
 /// branch on host support themselves.
 async fn acquire_lock(host: &dyn HostPlatform) -> Result<LockGuard<'_>, VaultError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let wait = LockWait::start(LOCK_WAIT_BUDGET_MS);
+    #[cfg(target_arch = "wasm32")]
+    let wait = LockWait::start();
+    acquire_lock_within(host, wait).await
+}
+
+/// [`acquire_lock`] with the wait bound supplied by the caller, so tests can
+/// exercise the timeout path with a short budget instead of the production
+/// [`LOCK_WAIT_BUDGET_MS`].
+async fn acquire_lock_within(
+    host: &dyn HostPlatform,
+    mut wait: LockWait,
+) -> Result<LockGuard<'_>, VaultError> {
     let lock_path = host.config_dir().join(REVOCATION_LOCK_FILE);
 
-    for attempt in 0..LOCK_MAX_ATTEMPTS {
+    loop {
+        let attempt = wait.attempts;
+        wait.record_attempt();
         let marker = time::now_millis().to_string();
         match host
             .try_create_lock_file(&lock_path, marker.as_bytes())
@@ -925,29 +1043,30 @@ async fn acquire_lock(host: &dyn HostPlatform) -> Result<LockGuard<'_>, VaultErr
                 ref code,
                 ..
             }) if permission == "lock" && code.as_deref() == Some("EEXIST") => {
-                take_over_if_stale(host, &lock_path).await;
-                if attempt + 1 == LOCK_MAX_ATTEMPTS {
+                let stale_lock_cleared = take_over_if_stale(host, &lock_path).await;
+                if wait.exhausted() {
                     return Err(VaultError::Filesystem {
                         message: format!(
-                            "Timed out waiting for the revocation-state lock at {} after {} \
-                             attempts",
+                            "Timed out waiting for the revocation-state lock at {} after {}",
                             lock_path.display(),
-                            LOCK_MAX_ATTEMPTS
+                            wait.describe()
                         ),
                         path: lock_path.display().to_string(),
                         permission: "lock".to_string(),
                         code: Some("EEXIST".to_string()),
                     });
                 }
-                pause_before_retry(attempt).await;
+                // A stale lock we just cleared is free now: retry at once
+                // rather than give waiters on a shorter pause a head start.
+                if !stale_lock_cleared {
+                    pause_before_retry(attempt).await;
+                }
             }
             // A genuine failure (not contention, not "unsupported") — e.g.
             // permission denied, disk full. Propagate rather than retry.
             Err(other) => return Err(other),
         }
     }
-
-    unreachable!("the loop above always returns before attempt reaches LOCK_MAX_ATTEMPTS")
 }
 
 /// Run `critical_section` (a lazily-constructed future — nothing inside it
@@ -2387,8 +2506,8 @@ mod tests {
     /// lock marker always reads back as freshly created (`now_millis()` on
     /// every read) so `take_over_if_stale` never considers it abandoned.
     /// Used by
-    /// [`acquire_lock_times_out_after_lock_max_attempts_when_contention_never_clears`]
-    /// to exercise the `attempt + 1 == LOCK_MAX_ATTEMPTS` branch — every
+    /// [`acquire_lock_times_out_when_contention_never_clears`]
+    /// to exercise the timeout branch — every
     /// other contention test in this module resolves via a successful
     /// retry or a stale-lock takeover, so that timeout arm otherwise has no
     /// coverage.
@@ -2453,23 +2572,34 @@ mod tests {
     }
 
     /// Regression test for a coverage gap in `acquire_lock`'s bounded-retry
-    /// loop: the `attempt + 1 == LOCK_MAX_ATTEMPTS` timeout branch (never
-    /// resolving via a successful retry or a stale-lock takeover) had zero
-    /// test coverage. Uses [`AlwaysContendedFreshHost`], whose lock is both
-    /// permanently contended and permanently "fresh", to force every one of
-    /// `LOCK_MAX_ATTEMPTS` attempts to hit contention and run out.
+    /// loop: the timeout branch (never resolving via a successful retry or a
+    /// stale-lock takeover) had zero test coverage. Uses
+    /// [`AlwaysContendedFreshHost`], whose lock is both permanently contended
+    /// and permanently "fresh", so every attempt hits contention until the
+    /// wait budget runs out.
     ///
-    /// Bounded by construction: `pause_before_retry` backs off from
-    /// `RETRY_PAUSE_MS` (2ms) to `RETRY_PAUSE_MAX_MS` (32ms), so
-    /// `LOCK_MAX_ATTEMPTS` (50) attempts cost roughly 1.5s total, without
-    /// touching any production constant or adding a sleep here.
+    /// Uses a short injected budget rather than the production
+    /// `LOCK_WAIT_BUDGET_MS`, so the test stays fast, and checks that the
+    /// timeout is driven by elapsed time: it fires no earlier than the budget
+    /// and not long after it.
     #[tokio::test]
-    async fn acquire_lock_times_out_after_lock_max_attempts_when_contention_never_clears() {
+    async fn acquire_lock_times_out_when_contention_never_clears() {
+        const BUDGET_MS: u64 = 150;
         let host = AlwaysContendedFreshHost {
             config_dir: PathBuf::from("/test/config"),
         };
 
-        let result = acquire_lock(&host).await;
+        let start = std::time::Instant::now();
+        let result = acquire_lock_within(&host, LockWait::start(BUDGET_MS)).await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(BUDGET_MS),
+            "timed out after {elapsed:?}, before the {BUDGET_MS}ms budget"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(BUDGET_MS + 2_000),
+            "timed out after {elapsed:?}, far past the {BUDGET_MS}ms budget"
+        );
         let err = match result {
             Err(err) => err,
             Ok(_) => panic!("expected acquire_lock to time out, not succeed"),
@@ -2487,8 +2617,8 @@ mod tests {
         );
         if let VaultError::Filesystem { ref message, .. } = err {
             assert!(
-                message.contains("Timed out waiting"),
-                "expected the timeout message, got {message:?}"
+                message.contains("Timed out waiting") && message.contains("attempts over"),
+                "expected the timeout message with attempts and elapsed time, got {message:?}"
             );
         }
     }
@@ -2794,6 +2924,7 @@ mod tests {
         let start = std::time::Instant::now();
         tokio::join!(pause_before_retry(0), pause_before_retry(0));
         let elapsed = start.elapsed();
+        // A single pause is at most RETRY_PAUSE_MS (the first ceiling).
 
         assert!(
             elapsed < std::time::Duration::from_millis(RETRY_PAUSE_MS * 3),
@@ -2802,29 +2933,82 @@ mod tests {
         );
     }
 
-    /// The retry pause backs off exponentially from `RETRY_PAUSE_MS` and
-    /// stays at `RETRY_PAUSE_MAX_MS`, including for attempt numbers large
-    /// enough to overflow a plain shift. The whole schedule must also give
-    /// concurrent writers a total budget well above the old fixed ~100ms
-    /// (which many concurrent writers on a loaded CI runner exhausted) while
-    /// staying far below the stale-lock threshold.
+    /// The retry pause ceiling backs off exponentially from `RETRY_PAUSE_MS`
+    /// and stays at `RETRY_PAUSE_MAX_MS`, including for attempt numbers that
+    /// would overflow an unclamped shift; the jittered pause always falls in
+    /// `[ceiling / 2, ceiling]`, so jitter never collapses a pause to zero.
     #[test]
-    fn retry_pause_backs_off_exponentially_up_to_the_cap() {
-        let schedule: Vec<u64> = (0..8).map(retry_pause_ms).collect();
-        assert_eq!(schedule, vec![2, 4, 8, 16, 32, 32, 32, 32]);
-        assert_eq!(retry_pause_ms(63), RETRY_PAUSE_MAX_MS);
-        assert_eq!(retry_pause_ms(64), RETRY_PAUSE_MAX_MS);
-        assert_eq!(retry_pause_ms(u32::MAX), RETRY_PAUSE_MAX_MS);
+    fn retry_pause_uses_equal_jitter_under_an_exponential_ceiling() {
+        let ceilings: Vec<u64> = (0..8)
+            .map(|a| (RETRY_PAUSE_MS << a).min(RETRY_PAUSE_MAX_MS))
+            .collect();
+        assert_eq!(ceilings, vec![2, 4, 8, 16, 16, 16, 16, 16]);
 
-        let total_ms: u64 = (0..LOCK_MAX_ATTEMPTS - 1).map(retry_pause_ms).sum();
-        assert!(
-            total_ms >= 1_000,
-            "total retry budget {total_ms}ms is too small"
+        for attempt in [0u32, 1, 2, 3, 4, 5, 16, 63, 64, u32::MAX] {
+            let ceiling = (RETRY_PAUSE_MS << attempt.min(16)).min(RETRY_PAUSE_MAX_MS);
+            let mut seen_floor = false;
+            let mut seen_ceiling = false;
+            for random in 0..64u64 {
+                let pause = retry_pause_ms(attempt, random);
+                assert!(
+                    (ceiling / 2..=ceiling).contains(&pause),
+                    "attempt {attempt}: pause {pause}ms outside [{}, {ceiling}]",
+                    ceiling / 2
+                );
+                seen_floor |= pause == ceiling / 2;
+                seen_ceiling |= pause == ceiling;
+            }
+            assert!(
+                seen_floor && seen_ceiling,
+                "attempt {attempt}: jitter range not covered"
+            );
+        }
+        assert_eq!(retry_pause_ms(0, 0), RETRY_PAUSE_MS / 2);
+        assert_eq!(retry_pause_ms(u32::MAX, 0), RETRY_PAUSE_MAX_MS / 2);
+        assert_eq!(
+            retry_pause_ms(u32::MAX, RETRY_PAUSE_MAX_MS / 2),
+            RETRY_PAUSE_MAX_MS
         );
-        assert!(
-            u128::from(total_ms) < LOCK_STALE_AFTER_MS,
-            "total retry budget {total_ms}ms must stay below the stale-lock threshold"
-        );
+    }
+
+    /// The flake this budget fixes was driven by slow critical sections, not
+    /// by the number of writers: 24 writers that each hold the lock for
+    /// ~20ms (a slow filesystem or loaded CI runner) need ~0.5s of
+    /// serialized lock time, which the old attempt-count budget (~100ms)
+    /// could not cover. Every writer must get the lock, and no two may ever
+    /// hold it at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn many_writers_with_slow_critical_sections_all_acquire_the_lock() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const N: usize = 24;
+        const HOLD_MS: u64 = 20;
+
+        let host = Arc::new(TestHost::new());
+        let holders = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+
+        let mut tasks = Vec::with_capacity(N);
+        for _ in 0..N {
+            let host = Arc::clone(&host);
+            let holders = Arc::clone(&holders);
+            let completed = Arc::clone(&completed);
+            tasks.push(tokio::spawn(async move {
+                with_revocation_lock(host.as_ref(), async {
+                    let concurrent = holders.fetch_add(1, Ordering::SeqCst) + 1;
+                    assert_eq!(concurrent, 1, "two writers held the lock at once");
+                    tokio::time::sleep(std::time::Duration::from_millis(HOLD_MS)).await;
+                    holders.fetch_sub(1, Ordering::SeqCst);
+                    completed.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+                .await
+                .expect("every writer must acquire the lock within the wait budget");
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert_eq!(completed.load(Ordering::SeqCst), N);
     }
 
     /// Issue #322 AC: two genuinely overlapping mutators — real OS threads,
