@@ -170,6 +170,35 @@ fn make_staging_dir_private(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Follow a destination symlink chain, as a plain `open` of the path would,
+/// so the staged file is published beside the real target and the link
+/// survives. Anyone who can plant a link in the storage directory already
+/// controls it. A dangling final link names the file to create.
+#[cfg(unix)]
+fn resolve_write_target(path: &Path) -> std::io::Result<PathBuf> {
+    use std::io::ErrorKind;
+
+    let mut current = path.to_path_buf();
+    // Match the kernel's limit on symlink traversal (ELOOP).
+    for _ in 0..40 {
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                let target = std::fs::read_link(&current)?;
+                // `Path::join` keeps `..` components, so the kernel resolves
+                // them relative to the link's directory exactly as open would.
+                current = match current.parent() {
+                    Some(parent) if target.is_relative() => parent.join(target),
+                    _ => target,
+                };
+            }
+            Ok(_) => return Ok(current),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(current),
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::from_raw_os_error(libc::ELOOP))
+}
+
 /// Publish a complete file with its requested permissions already in effect.
 #[cfg(unix)]
 fn write_file_secure_unix(path: &Path, content: &[u8], mode: u32) -> std::io::Result<()> {
@@ -177,6 +206,9 @@ fn write_file_secure_unix(path: &Path, content: &[u8], mode: u32) -> std::io::Re
     use std::io::{Error, ErrorKind, Write};
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    let path = resolve_write_target(path)?;
+    let path = path.as_path();
 
     // Rename checks directory access. Also require write access to any
     // existing regular file, without following links or blocking on a FIFO.
@@ -197,14 +229,12 @@ fn write_file_secure_unix(path: &Path, content: &[u8], mode: u32) -> std::io::Re
     }
 
     // Stage on the same filesystem for atomic rename. Exclusive creation gives
-    // concurrent writers distinct inodes, including after PID reuse.
+    // concurrent writers distinct inodes, including after PID reuse. A short
+    // name keeps the stage within the path budget of short key filenames.
     static WRITE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let (staging, mut file, staging_dir) = loop {
         let sequence = WRITE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let sibling = path.with_file_name(format!(
-            ".vaultkeeper-write-{}-{sequence}",
-            std::process::id()
-        ));
+        let sibling = path.with_file_name(format!(".w{:x}-{sequence:x}", std::process::id()));
         if sibling == path {
             continue;
         }
@@ -221,7 +251,7 @@ fn write_file_secure_unix(path: &Path, content: &[u8], mode: u32) -> std::io::Re
                 let _ = fs::remove_dir(sibling);
                 return Err(err);
             }
-            (sibling.join("contents"), Some(sibling))
+            (sibling.join("c"), Some(sibling))
         };
         #[cfg(not(target_os = "macos"))]
         let (staging, staging_dir): (_, Option<PathBuf>) = (sibling, None);
@@ -266,6 +296,9 @@ fn write_file_secure_unix(path: &Path, content: &[u8], mode: u32) -> std::io::Re
             }
         }
         file.write_all(&content[first_len..])?;
+        // Make the bytes durable before the rename can publish them, so a
+        // crash cannot leave the destination naming an empty or short file.
+        file.sync_all()?;
         // Readers holding an older inode can only see the previous bytes.
         fs::rename(&staging, path)
     })();
@@ -820,9 +853,9 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn secure_write_replaces_legacy_inode_and_rejects_symlinks() {
+    async fn secure_write_replaces_legacy_inode() {
         use std::io::Read;
-        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
         let host = NativeHostPlatform::new(dir.path().to_path_buf());
@@ -830,12 +863,6 @@ mod tests {
         fs::write(&target, b"old").unwrap();
         fs::set_permissions(&target, fs::Permissions::from_mode(0o666)).unwrap();
         let mut previous = fs::File::open(&target).unwrap();
-        let link = dir.path().join("link");
-        symlink(&target, &link).unwrap();
-        assert!(matches!(
-            host.write_file(&link, b"unexpected", 0o600).await,
-            Err(VaultError::Filesystem { .. })
-        ));
         host.write_file(&target, b"replacement", 0o600)
             .await
             .unwrap();
@@ -847,6 +874,110 @@ mod tests {
         let mut bytes = Vec::new();
         previous.read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes, b"old");
+    }
+
+    /// A symlinked destination (for example a dotfile-managed config.json)
+    /// is written through, as a plain open would: the bytes land at the link
+    /// target, the link survives, and the staged file is published beside the
+    /// target so old descriptors still see only the previous bytes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn secure_write_follows_destination_symlinks() {
+        use std::io::Read;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let real_dir = dir.path().join("dotfiles");
+        let vault_dir = dir.path().join("vault");
+        fs::create_dir(&real_dir).unwrap();
+        fs::create_dir(&vault_dir).unwrap();
+        let host = NativeHostPlatform::new(vault_dir.clone());
+
+        // Relative link through a second link, both to an existing file.
+        let target = real_dir.join("config.json");
+        fs::write(&target, b"old").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        let mut previous = fs::File::open(&target).unwrap();
+        symlink("../dotfiles/config.json", vault_dir.join("hop")).unwrap();
+        let link = vault_dir.join("config.json");
+        symlink("hop", &link).unwrap();
+        host.write_file(&link, b"replacement", 0o600).await.unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"replacement");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let mut bytes = Vec::new();
+        previous.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"old");
+
+        // A dangling link names the file to create.
+        let dangling = vault_dir.join("profile.json");
+        symlink(real_dir.join("new.json"), &dangling).unwrap();
+        host.write_file(&dangling, b"created", 0o600).await.unwrap();
+        assert!(
+            fs::symlink_metadata(&dangling)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(real_dir.join("new.json")).unwrap(), b"created");
+
+        // No staging entries are left beside either the link or the target.
+        let mut names: Vec<_> = fs::read_dir(&vault_dir)
+            .unwrap()
+            .chain(fs::read_dir(&real_dir).unwrap())
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "config.json",
+                "config.json",
+                "hop",
+                "new.json",
+                "profile.json"
+            ]
+        );
+
+        // A symlink loop still fails rather than spinning.
+        let looped = vault_dir.join("loop");
+        symlink("loop", &looped).unwrap();
+        assert!(matches!(
+            host.write_file(&looped, b"x", 0o600).await,
+            Err(VaultError::Filesystem { .. })
+        ));
+    }
+
+    /// The staging name must fit wherever a short key filename does: a
+    /// storage directory with only 16 bytes to spare under `PATH_MAX` worked
+    /// before staging was introduced and must keep working.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn secure_write_fits_long_storage_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        // PATH_MAX counts the terminating NUL; leave room for "/" plus a
+        // 16-byte entry name (`.w` + pid + `-` + counter, or `.w…/c` on macOS).
+        let budget = usize::try_from(libc::PATH_MAX).unwrap() - 1 - 1 - 16;
+        let mut storage = dir.path().to_path_buf();
+        while storage.as_os_str().len() < budget {
+            let remaining = budget - storage.as_os_str().len() - 1;
+            storage.push("d".repeat(remaining.clamp(1, 200)));
+        }
+        assert_eq!(storage.as_os_str().len(), budget);
+        fs::create_dir_all(&storage).unwrap();
+        let host = NativeHostPlatform::new(storage.clone());
+        let key = storage.join(".key");
+        host.write_file(&key, &[7; 32], 0o600).await.unwrap();
+        assert_eq!(fs::read(&key).unwrap(), [7; 32]);
+        assert_eq!(fs::read_dir(&storage).unwrap().count(), 1);
     }
 
     #[cfg(unix)]
@@ -988,15 +1119,9 @@ mod tests {
                     path.file_name()
                         .unwrap()
                         .to_string_lossy()
-                        .starts_with(".vaultkeeper-write-")
+                        .starts_with(".w")
                 })
-                .map(|path| {
-                    if path.is_dir() {
-                        path.join("contents")
-                    } else {
-                        path
-                    }
-                })
+                .map(|path| if path.is_dir() { path.join("c") } else { path })
                 .find(|path| *path != existing && fs::metadata(path).is_ok_and(|m| m.len() > 0));
             if let Some(path) = staging {
                 break Some(path);

@@ -2,6 +2,7 @@ import * as assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import {
   chmod,
+  lstat,
   mkdir,
   mkdtemp,
   open,
@@ -14,7 +15,7 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { createNodeHost } from '../node-host.js'
@@ -31,31 +32,96 @@ async function withStorage(run: (directory: string) => Promise<void>): Promise<v
   }
 }
 
+await test('legacy descriptors see only old bytes', unixOnly, async () => {
+  await withStorage(async (directory) => {
+    const host = createNodeHost(directory)
+    const target = join(directory, 'key')
+    await writeFile(target, 'old')
+    await chmod(target, 0o666)
+    const previous = await open(target, 'r')
+    try {
+      await host.writeFile(target, Buffer.from('replacement'), 0o600)
+      assert.equal(await readFile(target, 'utf8'), 'replacement')
+      assert.equal((await stat(target)).mode & 0o777, 0o600)
+      assert.equal(await previous.readFile('utf8'), 'old')
+    } finally {
+      await previous.close()
+    }
+  })
+})
+
 await test(
-  'legacy descriptors see only old bytes and symlinks are rejected',
+  'symlinked destinations are written through and the link survives',
   unixOnly,
   async () => {
     await withStorage(async (directory) => {
-      const host = createNodeHost(directory)
-      const target = join(directory, 'key')
-      const link = join(directory, 'link')
-      await writeFile(target, 'old')
-      await chmod(target, 0o666)
-      await symlink(target, link)
+      const dotfiles = join(directory, 'dotfiles')
+      const vault = join(directory, 'vault')
+      await mkdir(dotfiles)
+      await mkdir(vault)
+      const host = createNodeHost(vault)
+
+      // Relative link through a second link, both to an existing file.
+      const target = join(dotfiles, 'config.json')
+      await writeFile(target, 'old', { mode: 0o644 })
       const previous = await open(target, 'r')
       try {
-        await assert.rejects(host.writeFile(link, Buffer.from('unexpected'), 0o600), {
-          name: 'HostFilesystemError',
-          path: link,
-        })
-        assert.equal((await stat(target)).mode & 0o777, 0o666)
-        await host.writeFile(target, Buffer.from('replacement'), 0o600)
+        await symlink('../dotfiles/config.json', join(vault, 'hop'))
+        const link = join(vault, 'config.json')
+        await symlink('hop', link)
+        await host.writeFile(link, Buffer.from('replacement'), 0o600)
+        assert.ok((await lstat(link)).isSymbolicLink())
         assert.equal(await readFile(target, 'utf8'), 'replacement')
         assert.equal((await stat(target)).mode & 0o777, 0o600)
         assert.equal(await previous.readFile('utf8'), 'old')
       } finally {
         await previous.close()
       }
+
+      // A dangling link names the file to create.
+      const dangling = join(vault, 'profile.json')
+      await symlink(join(dotfiles, 'new.json'), dangling)
+      await host.writeFile(dangling, Buffer.from('created'), 0o600)
+      assert.ok((await lstat(dangling)).isSymbolicLink())
+      assert.equal(await readFile(join(dotfiles, 'new.json'), 'utf8'), 'created')
+
+      // No staging entries are left beside either the link or the target.
+      assert.deepEqual((await readdir(vault)).sort(), ['config.json', 'hop', 'profile.json'])
+      assert.deepEqual((await readdir(dotfiles)).sort(), ['config.json', 'new.json'])
+
+      // A symlink loop still fails rather than spinning.
+      const looped = join(vault, 'loop')
+      await symlink('loop', looped)
+      await assert.rejects(host.writeFile(looped, Buffer.from('x'), 0o600), {
+        name: 'HostFilesystemError',
+        code: 'ELOOP',
+      })
+    })
+  },
+)
+
+await test(
+  'staging names fit within the path budget of short key filenames',
+  unixOnly,
+  async () => {
+    await withStorage(async (directory) => {
+      // PATH_MAX counts the terminating NUL. Leave room for "/" plus the stage:
+      // `.vk-` and 12 base64url characters, plus `/c` inside the macOS staging
+      // directory. A directory this long worked before staging was introduced.
+      const pathMax = process.platform === 'darwin' ? 1024 : 4096
+      const spare = process.platform === 'darwin' ? 18 : 16
+      const budget = pathMax - 1 - 1 - spare
+      let storage = directory
+      while (storage.length < budget) {
+        storage = join(storage, 'd'.repeat(Math.min(200, Math.max(1, budget - storage.length - 1))))
+      }
+      assert.equal(storage.length, budget)
+      await mkdir(storage, { recursive: true })
+      const host = createNodeHost(storage)
+      const key = join(storage, '.key')
+      await host.writeFile(key, Buffer.alloc(32, 7), 0o600)
+      assert.deepEqual(await readFile(key), Buffer.alloc(32, 7))
+      assert.deepEqual(await readdir(storage), ['.key'])
     })
   },
 )
@@ -162,18 +228,26 @@ await test(
         if (isMac) {
           await grantInheritedRead(directory)
         }
-        // Isolate the key's mode from recursive creation of its storage directory.
-        await mkdir(join(directory, 'file'), { mode: 0o700 })
+        // Under a fully restrictive umask a freshly created `file/` would be
+        // 0o000 and unusable by a non-root owner, so pre-create it there. Under
+        // a permissive umask the host must create it owner-only itself.
+        if (umask === 0o777) {
+          await mkdir(join(directory, 'file'), { mode: 0o700 })
+        }
         const child = storeWithNodePermissions(await realpath(directory), isMac, umask)
         assert.ifError(child.error)
         assert.equal(child.status, 0, child.stderr)
+        assert.equal((await stat(join(directory, 'file'))).mode & 0o777, 0o700)
         for (const path of [join(directory, '.keys.wrap'), join(directory, 'file', '.key')]) {
           const metadata = await stat(path)
           assert.equal(metadata.size, 32)
           assert.equal(metadata.mode & 0o777, 0o600)
-          if (isMac) {
-            assert.doesNotMatch(aclListing(path), /\n\s*\d+:/u)
-          }
+        }
+        // Only `writeFile`-published keys are staged in an ACL-free directory.
+        // `.keys.wrap` is published by `writeFileIfAbsent`, which relies on its
+        // 0o600 creation mode alone, so it may carry an inherited ACL entry.
+        if (isMac) {
+          assert.doesNotMatch(aclListing(join(directory, 'file', '.key')), /\n\s*\d+:/u)
         }
       })
     }
@@ -191,7 +265,15 @@ await test(
       assert.equal(child.status, 1, child.stderr)
       assert.match(child.stderr, /FilesystemError/u)
       assert.match(child.stderr, /ERR_ACCESS_DENIED/u)
-      assert.deepEqual(await readdir(directory), [])
+      // Files published by `writeFileIfAbsent` (such as `.keys.wrap`) need no
+      // child process and may exist. What must hold is that no `writeFile`
+      // key was published and no staging entry was left behind.
+      await assert.rejects(stat(join(directory, 'file', '.key')), { code: 'ENOENT' })
+      const entries = await readdir(directory, { recursive: true })
+      assert.deepEqual(
+        entries.filter((entry) => basename(entry).startsWith('.vk-')),
+        [],
+      )
     })
   },
 )
@@ -267,13 +349,11 @@ await test('failed or interrupted key writes leave the destination intact', unix
       const existing = join(physical, 'existing-key')
       assert.equal((await stat(existing)).mode & 0o777, 0o600)
       assert.equal(await readFile(existing, 'utf8'), 'old fixture')
-      const staging = (await readdir(physical)).filter((entry) =>
-        entry.startsWith('.vaultkeeper-write-'),
-      )
+      const staging = (await readdir(physical)).filter((entry) => entry.startsWith('.vk-'))
       assert.equal(staging.length, scenario === 'interrupt' ? 1 : 0)
       for (const entry of staging) {
         const stage = join(physical, entry)
-        const stagedFile = (await stat(stage)).isDirectory() ? join(stage, 'contents') : stage
+        const stagedFile = (await stat(stage)).isDirectory() ? join(stage, 'c') : stage
         const metadata = await stat(stagedFile)
         assert.equal(metadata.size, 1)
         assert.equal(metadata.mode & 0o777, 0o600)

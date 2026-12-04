@@ -6,7 +6,7 @@
  */
 
 import { execFile } from 'node:child_process'
-import { randomBytes, randomUUID } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
 import { constants } from 'node:fs'
 import {
   access,
@@ -17,6 +17,7 @@ import {
   open,
   readdir,
   readFile,
+  readlink,
   rename,
   rmdir,
   unlink,
@@ -120,10 +121,55 @@ async function applyStagingMode(file: FileHandle, staging: string, mode: number)
 }
 
 /**
+ * Make staged bytes durable before a rename can publish them, so a crash
+ * cannot leave the destination naming an empty or short file. Node's
+ * permission model disables fsync entirely; the write then proceeds with the
+ * rename's ordinary (non-durable) atomicity rather than failing every write.
+ */
+async function syncStagedFile(file: FileHandle): Promise<void> {
+  try {
+    await file.sync()
+  } catch (err) {
+    if (!isErrnoException(err) || err.code !== 'ERR_ACCESS_DENIED') throw err
+  }
+}
+
+/**
+ * Follow a destination symlink chain, as a plain open of the path would, so
+ * the staged file is published beside the real target and the link survives.
+ * Anyone who can plant a link in the storage directory already controls it.
+ * A dangling final link names the file to create.
+ */
+async function resolveWriteTarget(path: string): Promise<string> {
+  let current = path
+  // Match the kernel's limit on symlink traversal (ELOOP).
+  for (let hop = 0; hop < 40; hop++) {
+    let isLink: boolean
+    try {
+      isLink = (await lstat(current)).isSymbolicLink()
+    } catch (err) {
+      if (isErrnoException(err) && err.code === 'ENOENT') return current
+      throw err
+    }
+    if (!isLink) return current
+    const target = await readlink(current)
+    // Concatenate rather than join so the kernel resolves `..` relative to
+    // the link's directory exactly as open would.
+    current = isAbsolute(target) ? target : `${dirname(current)}/${target}`
+  }
+  throw new HostFilesystemError('Too many levels of symbolic links', path, 'ELOOP')
+}
+
+/**
  * Publish complete bytes from a fresh inode with the requested permissions.
  * Readers holding the previous inode can only see the previous contents.
  */
-async function writeFileSecureUnix(path: string, content: Uint8Array, mode: number): Promise<void> {
+async function writeFileSecureUnix(
+  requested: string,
+  content: Uint8Array,
+  mode: number,
+): Promise<void> {
+  const path = await resolveWriteTarget(requested)
   // Preserve the existing destination's write-access check without following
   // symlinks or blocking on a FIFO.
   const previous = await open(
@@ -143,14 +189,15 @@ async function writeFileSecureUnix(path: string, content: Uint8Array, mode: numb
     }
   }
 
+  // A short name keeps the stage within the path budget of short key filenames.
   let name: string
   do {
-    name = `.vaultkeeper-write-${randomUUID()}`
+    name = `.vk-${randomBytes(9).toString('base64url')}`
   } while (name === basename(path))
   // Keep the kernel's resolution of parent components such as symlink/..
   const sibling = `${dirname(path)}/${name}`
   const stagingDir = osPlatform() === 'darwin' ? sibling : undefined
-  const staging = stagingDir === undefined ? sibling : `${stagingDir}/contents`
+  const staging = stagingDir === undefined ? sibling : `${stagingDir}/c`
   if (stagingDir !== undefined) {
     await mkdir(stagingDir, { mode: 0o700 })
   }
@@ -163,6 +210,7 @@ async function writeFileSecureUnix(path: string, content: Uint8Array, mode: numb
       try {
         await applyStagingMode(file, staging, mode)
         await file.writeFile(content)
+        await syncStagedFile(file)
       } catch (err) {
         await file.close().catch(() => undefined)
         throw err
@@ -246,7 +294,7 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
       const dir = dirname(path)
       if (dir && dir !== '.') {
         try {
-          await mkdir(dir, { recursive: true })
+          await mkdir(dir, { recursive: true, mode: 0o700 })
         } catch (err) {
           throw toHostFilesystemError(err, dir)
         }
