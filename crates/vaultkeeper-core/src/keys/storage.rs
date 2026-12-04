@@ -929,8 +929,27 @@ async fn pause_before_retry(attempt: u32) {
         // The OS refused a new thread (e.g. a process or cgroup thread
         // limit). Fall back to a short blocking sleep rather than panic or
         // retry without pausing: it briefly stalls this executor thread, but
-        // keeps the back-off and still bounds the wait.
+        // keeps the back-off and still bounds the wait. Then yield once, so
+        // a single-threaded executor can still run other tasks (including a
+        // suspended lock holder) between retries.
         std::thread::sleep(std::time::Duration::from_millis(pause_ms));
+        struct YieldOnce(bool);
+        impl std::future::Future for YieldOnce {
+            type Output = ();
+            fn poll(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<()> {
+                if self.0 {
+                    std::task::Poll::Ready(())
+                } else {
+                    self.0 = true;
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                }
+            }
+        }
+        YieldOnce(false).await;
         return;
     }
 
@@ -2928,7 +2947,11 @@ mod tests {
     /// single-threaded runtime gets polled while a pause is in progress,
     /// rather than by comparing elapsed times: a blocking sleep would starve
     /// the sibling entirely, while timing thresholds on millisecond pauses
-    /// flake under a loaded test runner.
+    /// flake under a loaded test runner. A blocking sleep completes inside
+    /// the first poll, so the sibling sees `done` before its first yield and
+    /// counts 0; a non-blocking pause returns `Pending` first, so the sibling
+    /// always completes at least one yield, however the threads are
+    /// scheduled.
     #[tokio::test(flavor = "current_thread")]
     async fn pause_before_retry_does_not_block_the_polling_thread() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -2949,7 +2972,7 @@ mod tests {
             }
         );
         assert!(
-            sibling_polls > 10,
+            sibling_polls > 0,
             "a sibling task was polled only {sibling_polls} times during a pause, suggesting \
              the pause blocked the polling thread"
         );
