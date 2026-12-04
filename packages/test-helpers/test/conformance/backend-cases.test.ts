@@ -190,11 +190,11 @@ async function runCase(backend: InMemoryBackend, testCase: BackendConformanceCas
         break
       }
       case 'generateSigningKey':
-        await backend.generateSigningKey(step.id, 'EdDSA')
+        await backend.generateSigningKey(step.id, 'ML-DSA-87')
         break
       case 'expectGenerateSigningKeyAlreadyExists': {
         await expectRejectsWithName(
-          backend.generateSigningKey(step.id, 'EdDSA'),
+          backend.generateSigningKey(step.id, 'ML-DSA-87'),
           'SigningKeyAlreadyExistsError',
           step.op,
           step.id,

@@ -19,7 +19,7 @@ use vaultkeeper_core::backend::{
     ListableBackend, PresenceCapableBackend, SecretBackend, SigningBackend,
 };
 use vaultkeeper_core::errors::VaultError;
-use vaultkeeper_core::signing::ed25519::{parse_public_key_pem, verify};
+use vaultkeeper_core::signing::ml_dsa::{parse_public_key_pem, verify};
 use vaultkeeper_core::types::SigningAlgorithm;
 
 /// Run a single [`BackendConformanceCase`] against a fresh `InMemoryBackend`,
@@ -104,12 +104,12 @@ async fn run_case(case: &BackendConformanceCase) -> Result<(), String> {
                 }
             }
             BackendStep::GenerateSigningKey { id } => backend
-                .generate_signing_key(id, SigningAlgorithm::EdDsa)
+                .generate_signing_key(id, SigningAlgorithm::MlDsa87)
                 .await
                 .map_err(|e| format!("generate_signing_key({id:?}) failed: {e}"))?,
             BackendStep::ExpectGenerateSigningKeyAlreadyExists { id } => {
                 match backend
-                    .generate_signing_key(id, SigningAlgorithm::EdDsa)
+                    .generate_signing_key(id, SigningAlgorithm::MlDsa87)
                     .await
                 {
                     Err(VaultError::SigningKeyAlreadyExists { .. }) => {}

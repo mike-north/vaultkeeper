@@ -194,7 +194,7 @@ impl HandleId {
 
     /// A short, non-reversible fingerprint of this id, safe to include in
     /// error messages, logs, or telemetry: `"hid_"` followed by the first 8
-    /// hex characters of the id's SHA-256 digest. Two different handle ids
+    /// hex characters of the id's SHA-384 digest. Two different handle ids
     /// fingerprint differently with overwhelming probability, so log lines
     /// can still be correlated against each other, but — unlike a truncated
     /// prefix of the id itself — the fingerprint cannot be reversed or

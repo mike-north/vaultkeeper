@@ -4,7 +4,7 @@
 
 ## ExecutableTrustStatus.hash property
 
-SHA-256 hex digest of the executable's current contents.
+SHA-384 hex digest of the executable's current contents.
 
 **Signature:**
 

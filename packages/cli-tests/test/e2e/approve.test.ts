@@ -1,7 +1,7 @@
 /**
  * UATs for the approve command — the real CLI subprocess contract.
  *
- * approve records a script's SHA-256 in the TOFU trust manifest
+ * approve records a script's SHA-384 in the TOFU trust manifest
  * (trust-manifest.json) under the isolated config dir.
  *
  * @see https://github.com/mike-north/vaultkeeper/issues/57
@@ -13,9 +13,9 @@ import { describe, it, expect, afterEach } from 'vitest'
 import { createCliTestEnv } from '@vaultkeeper/cli-test-helpers'
 import type { CliTestEnv } from '@vaultkeeper/cli-test-helpers'
 
-/** Independent SHA-256 reference (the spec) — not the implementation under test. */
-function sha256Hex(bytes: string): string {
-  return crypto.createHash('sha256').update(bytes).digest('hex')
+/** Independent SHA-384 reference (the spec) — not the implementation under test. */
+function sha384Hex(bytes: string): string {
+  return crypto.createHash('sha384').update(bytes).digest('hex')
 }
 
 interface RawManifest {
@@ -77,7 +77,7 @@ describe('approve command', () => {
   })
 
   // Criterion 1 + Criterion 7 (approve writes the manifest file):
-  it('writes the script SHA-256 into trust-manifest.json', async () => {
+  it('writes the script SHA-384 into trust-manifest.json', async () => {
     env = await createCliTestEnv()
     const contents = '#!/bin/sh\necho deploy\n'
     const script = path.join(env.configDir, 'deploy.sh')
@@ -89,7 +89,7 @@ describe('approve command', () => {
     const manifest = await readManifest(env.configDir)
     const entry = manifest.entries[path.resolve(script)]
     expect(entry).toBeDefined()
-    expect(entry?.hashes).toEqual([sha256Hex(contents)])
+    expect(entry?.hashes).toEqual([sha384Hex(contents)])
   })
 
   // Criterion 1: idempotent — twice exits 0 both times, one entry, one hash.
@@ -106,7 +106,7 @@ describe('approve command', () => {
 
     const manifest = await readManifest(env.configDir)
     const entry = manifest.entries[path.resolve(script)]
-    expect(entry?.hashes).toEqual([sha256Hex(contents)])
+    expect(entry?.hashes).toEqual([sha384Hex(contents)])
   })
 
   // Criterion 2: nonexistent path exits non-zero, error names the path.

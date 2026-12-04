@@ -184,7 +184,7 @@ describe('file backend without hard links', () => {
         .mockImplementation(actual.link)
       const backend = new FileBackend(dir)
       const result: unknown = await backend
-        .generateSigningKey('signing-key:test', 'EdDSA')
+        .generateSigningKey('signing-key:test', 'ML-DSA-87')
         .catch((error: unknown) => error)
       expect(result).toBeInstanceOf(FilesystemError)
       expect(result).toMatchObject({ code: 'ENOTSUP' })

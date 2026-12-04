@@ -1610,7 +1610,7 @@ mod mint_signing_lease_tests {
         ) -> Result<crate::types::SigningPublicKey, VaultError> {
             Ok(crate::types::SigningPublicKey {
                 public_key_pem: "PEM".to_string(),
-                algorithm: SigningAlgorithm::EdDsa,
+                algorithm: SigningAlgorithm::MlDsa87,
                 kid: format!("kid-for-{id}"),
             })
         }

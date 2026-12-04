@@ -966,7 +966,7 @@ mod tests {
         let backend = FileBackend::new(host);
 
         backend
-            .generate_signing_key("cli-signing-key", SigningAlgorithm::EdDsa)
+            .generate_signing_key("cli-signing-key", SigningAlgorithm::MlDsa87)
             .await
             .unwrap();
 
@@ -990,7 +990,7 @@ mod tests {
         let enroll = |barrier: Arc<Barrier>, backend: FileBackend| async move {
             barrier.wait().await;
             backend
-                .generate_signing_key("release", SigningAlgorithm::EdDsa)
+                .generate_signing_key("release", SigningAlgorithm::MlDsa87)
                 .await?;
             backend.get_public_key("release").await
         };
@@ -1032,7 +1032,7 @@ mod tests {
         let open = || FileBackend::new(Arc::new(NativeHostPlatform::new(dir.path().to_path_buf())));
         let enroll = |backend: FileBackend, label: &'static str| async move {
             backend
-                .generate_signing_key(label, SigningAlgorithm::EdDsa)
+                .generate_signing_key(label, SigningAlgorithm::MlDsa87)
                 .await
                 .unwrap();
             backend.get_public_key(label).await.unwrap().kid
@@ -1088,7 +1088,7 @@ mod tests {
 
         let backend = FileBackend::new(host);
         backend
-            .generate_signing_key("a", SigningAlgorithm::EdDsa)
+            .generate_signing_key("a", SigningAlgorithm::MlDsa87)
             .await
             .unwrap();
         assert!(fs::read(&key_path).unwrap() == candidate);
@@ -1556,7 +1556,7 @@ mod tests {
     // `SecretToolBackend`. This exercises `SecretToolBackend`'s actual
     // argv-build (`store --label <label> -- vaultkeeper-id <id>`),
     // stdin-routing (the secret goes over stdin, never argv), stdout-parse
-    // (trailing-newline stripping), and error-classify (`SecretNotFound`
+    // (exact preservation of piped output), and error-classify (`SecretNotFound`
     // via exit code) path against a real subprocess end to end.
     #[cfg(unix)]
     mod stub_tool_secret_tool_ac2 {
@@ -1672,9 +1672,10 @@ mod tests {
             let id = "ac2-round-trip";
             assert!(!backend.exists(id).await.unwrap());
 
-            backend.store(id, "s3cret-value").await.unwrap();
+            let value = "s3cret-value \t\r\n";
+            backend.store(id, value).await.unwrap();
             assert!(backend.exists(id).await.unwrap());
-            assert_eq!(backend.retrieve(id).await.unwrap(), "s3cret-value");
+            assert_eq!(backend.retrieve(id).await.unwrap(), value);
 
             backend.delete(id).await.unwrap();
             assert!(!backend.exists(id).await.unwrap());
