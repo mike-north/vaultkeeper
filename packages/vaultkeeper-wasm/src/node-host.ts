@@ -246,8 +246,16 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
 
     async readFile(path: string): Promise<Uint8Array> {
       try {
-        const buf = await readFile(path)
-        return new Uint8Array(buf)
+        const first = await readFile(path)
+        // The core opens an existing key for a write with a plain read. A
+        // linker's file can appear after a rename-fallback writer found it
+        // absent under `.vkl`; that writer then renames over it. While `.vkl`
+        // is held, wait for it and read again rather than hand back bytes
+        // (a key something is about to be sealed under) that will be replaced.
+        const dir = dirname(path)
+        if (!(await renameFallbackMayBeActive(dir))) return new Uint8Array(first)
+        first.fill(0)
+        return new Uint8Array(await withPublicationLock(dir, () => readFile(path)))
       } catch (err) {
         throw toHostFilesystemError(err, path)
       }

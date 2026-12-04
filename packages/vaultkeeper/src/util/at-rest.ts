@@ -20,7 +20,7 @@ import * as crypto from 'node:crypto'
 import * as path from 'node:path'
 import { toFilesystemError, DecryptionError } from '../errors.js'
 
-import { hasErrorCode, publishFile } from './publish-file.js'
+import { hasErrorCode, publishFile, settleExistingFile } from './publish-file.js'
 
 const GCM_IV_BYTES = 12
 const GCM_KEY_BYTES = 32
@@ -110,6 +110,22 @@ async function readKeyIfPresent(keyPath: string): Promise<Buffer | undefined> {
   throw new DecryptionError('Invalid key material: expected 32 bytes', keyPath)
 }
 
+/**
+ * Read a key a writer is about to seal under. A present key may be a linker's
+ * file that a pending rename-fallback writer will replace, so it is confirmed
+ * once `.vkl` settles before anything is sealed under it.
+ */
+async function readKeyForWrite(keyPath: string): Promise<Buffer | undefined> {
+  const key = await readKeyIfPresent(keyPath)
+  if (key === undefined) return undefined
+  return settleExistingFile(
+    keyPath,
+    key,
+    () => readKeyIfPresent(keyPath),
+    (stale) => stale?.fill(0),
+  )
+}
+
 /** Enrollment requires a no-replace publisher with hard-link support. @internal */
 export type WrapKeyPublication = 'ordinary' | 'atomic'
 
@@ -188,7 +204,7 @@ export async function openWrapKeyUnlessSealed(
   let reason: string
   let malformed: boolean
   try {
-    const existing = await readKeyIfPresent(keyPath)
+    const existing = await readKeyForWrite(keyPath)
     if (existing !== undefined) return existing
     reason = 'Missing key material'
     malformed = false
@@ -203,7 +219,7 @@ export async function openWrapKeyUnlessSealed(
   }
   // A concurrent writer may have created or repaired the key, then sealed its
   // first record under it, since the read above.
-  const raced = await readKeyIfPresent(keyPath).catch(() => undefined)
+  const raced = await readKeyForWrite(keyPath).catch(() => undefined)
   if (raced !== undefined) return raced
   throw new DecryptionError(
     `${reason}. Refusing to ${malformed ? 'replace it' : 'create a new key'} because sealed ` +

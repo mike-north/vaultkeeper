@@ -504,6 +504,41 @@ describe('@vaultkeeper/wasm SDK', () => {
     })
   })
 
+  // The core opens an existing key for a write with a plain read. While a
+  // renamer that found the key absent still holds `.vkl`, the key it reads
+  // (a linker's) is about to be replaced: the read must wait and re-read.
+  it('a read waits for a pending rename and returns the renamed file', async () => {
+    await withTempDir(async (dir) => {
+      const host = createNodeHost(dir)
+      const destination = join(dir, '.key')
+      await writeFile(destination, Buffer.from([1]))
+      let entered = (): void => undefined
+      const holding = new Promise<void>((resolve) => {
+        entered = resolve
+      })
+      let release = (): void => undefined
+      const released = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      const renamer = withPublicationLock(dir, async () => {
+        entered()
+        await released
+        await writeFile(join(dir, 'renamed'), Buffer.from([2]))
+        await rename(join(dir, 'renamed'), destination)
+      })
+      await holding
+      let settled = false
+      const read = host.readFile(destination).finally(() => {
+        settled = true
+      })
+      await sleep(100)
+      assert.equal(settled, false)
+      release()
+      await renamer
+      assert.deepEqual(await read, new Uint8Array([2]))
+    })
+  })
+
   it(
     'does not block on a FIFO planted as the publication lock owner marker',
     { skip: process.platform === 'win32' },

@@ -5,6 +5,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { openWrapKeyUnlessSealed } from '../../../src/util/at-rest.js'
 import { publishFile } from '../../../src/util/publish-file.js'
 import {
   PublicationLockTimeoutError,
@@ -195,5 +196,49 @@ describe('publication lock', () => {
     await holder
     await expect(linker).resolves.toBe(true)
     expect(await fs.readFile(destination, 'utf8')).toBe('linker')
+  })
+
+  // A renamer R holding `.vkl` found the key absent; a linker then published
+  // K_L. A writer that reads K_L through the read-first path must not seal
+  // under it, because R's rename is about to replace it with K_R.
+  it('a writer that reads an existing key waits for a pending rename and re-reads', async () => {
+    const keyPath = path.join(dir, '.key')
+    const linked = Buffer.alloc(32, 1)
+    const renamed = Buffer.alloc(32, 2)
+    await fs.writeFile(keyPath, linked)
+    let entered = (): void => undefined
+    const holding = new Promise<void>((resolve) => {
+      entered = resolve
+    })
+    let release = (): void => undefined
+    const released = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const renamer = withPublicationLock(dir, async () => {
+      entered()
+      await released
+      await fs.writeFile(path.join(dir, 'renamed'), renamed)
+      await fs.rename(path.join(dir, 'renamed'), keyPath)
+    })
+    await holding
+    let settled = false
+    const writer = openWrapKeyUnlessSealed(keyPath, 'ordinary', `${keyPath}.r`, {
+      dirs: [dir],
+    }).finally(() => {
+      settled = true
+    })
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    expect(settled).toBe(false)
+    release()
+    await renamer
+    expect(await writer).toEqual(renamed)
+  })
+
+  it('a writer reading an existing key does not wait when no rename is pending', async () => {
+    const keyPath = path.join(dir, '.key')
+    const key = Buffer.alloc(32, 3)
+    await fs.writeFile(keyPath, key)
+    await fs.writeFile(path.join(dir, '.vkl'), 'not a lock')
+    expect(await openWrapKeyUnlessSealed(keyPath, 'ordinary', `${keyPath}.r`, {})).toEqual(key)
   })
 })
