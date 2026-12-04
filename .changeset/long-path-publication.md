@@ -3,4 +3,4 @@
 '@vaultkeeper/wasm': patch
 ---
 
-Initialize persistent keys in long vault paths without child-process permission when the lock paths fit the filesystem limit. Keep application preloads out of the filesystem helper when a lock path requires relative I/O.
+Initialize owner-only persistent keys under Node's permission model, including with a restrictive umask and long vault paths that fit the publication lock. Keep application preloads out of the filesystem helper when a lock path requires relative I/O.

@@ -53,8 +53,16 @@ export async function publishFile(
     stage = opened.stage
     errorPath = stage
     try {
-      // Restore owner access filtered by umask before writing key material.
-      if (platform() !== 'win32') await opened.file.chmod(0o600)
+      if (platform() !== 'win32') {
+        // Restore owner access before writing key material. Node's permission
+        // model disables descriptor-based chmod. Path-based chmod relies on the
+        // vault directory's integrity, just like linking or renaming the stage.
+        if (Object.hasOwn(process, 'permission')) {
+          await fs.chmod(opened.stage, 0o600)
+        } else {
+          await opened.file.chmod(0o600)
+        }
+      }
       await opened.file.writeFile(content)
     } catch (error) {
       await opened.file.close().catch(() => undefined)

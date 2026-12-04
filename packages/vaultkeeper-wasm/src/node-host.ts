@@ -93,7 +93,16 @@ async function writePublicationStage(
   mode: number,
 ): Promise<void> {
   try {
-    if (osPlatform() !== 'win32') await stage.file.chmod(mode)
+    if (osPlatform() !== 'win32') {
+      // Restore owner access before writing. Node's permission model disables
+      // descriptor-based chmod. Path-based chmod relies on the vault directory's
+      // integrity, just like linking or renaming the stage.
+      if (Object.hasOwn(process, 'permission')) {
+        await chmod(stage.path, mode)
+      } else {
+        await stage.file.chmod(mode)
+      }
+    }
     await stage.file.writeFile(content)
   } finally {
     await stage.file.close()

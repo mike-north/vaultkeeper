@@ -403,11 +403,14 @@ const REVOCATION_LOCK_FILE: &str = "keys.enc.lock";
 /// without the clock step.
 const LOCK_STALE_AFTER_MS: u128 = 30_000;
 
-/// Bounded retry count for lock acquisition. Each attempt either succeeds,
-/// hits genuine contention from a still-live holder (retried after a brief
-/// pause), or hits a stale lock (taken over immediately, then retried) — this
-/// bounds the total wait so acquisition fails loudly rather than looping
-/// forever if something keeps re-contending.
+/// Native callers give queued disk writers time to finish before returning a
+/// typed contention error. At the native retry interval, the pauses total
+/// just under one second, with filesystem operations adding their own latency.
+#[cfg(not(target_arch = "wasm32"))]
+const LOCK_MAX_ATTEMPTS: u32 = 100;
+
+/// Keep the existing immediate retry limit on WASM, which has no native timer.
+#[cfg(target_arch = "wasm32")]
 const LOCK_MAX_ATTEMPTS: u32 = 50;
 
 /// RAII guard for the revocation-state lock, returned by [`acquire_lock`].
@@ -535,13 +538,11 @@ async fn take_over_if_stale(host: &dyn HostPlatform, lock_path: &Path) {
     let _ = host.delete_file(lock_path).await;
 }
 
-/// How long [`pause_before_retry`] waits between contention retries. Only
-/// meaningful (and only referenced) on the non-wasm32 implementation below
-/// — the wasm32 one never pauses (see its doc comment) — so this is
-/// `cfg`-gated the same way to avoid an unused-constant warning on that
-/// target.
+/// Native retry interval. Each collision starts a short-lived timer thread,
+/// so space attempts out to limit filesystem probes and timer churn while
+/// other writers are committing state.
 #[cfg(not(target_arch = "wasm32"))]
-const RETRY_PAUSE_MS: u64 = 2;
+const RETRY_PAUSE_MS: u64 = 10;
 
 /// Pause briefly between lock-acquisition retries, without blocking the
 /// calling OS/executor thread.
@@ -2241,22 +2242,15 @@ mod tests {
         );
     }
 
-    /// Host double whose lock is permanently contended
-    /// (`try_create_lock_file` unconditionally reports `EEXIST`) and whose
-    /// lock marker always reads back as freshly created (`now_millis()` on
-    /// every read) so `take_over_if_stale` never considers it abandoned.
-    /// Used by
-    /// [`acquire_lock_times_out_after_lock_max_attempts_when_contention_never_clears`]
-    /// to exercise the `attempt + 1 == LOCK_MAX_ATTEMPTS` branch — every
-    /// other contention test in this module resolves via a successful
-    /// retry or a stale-lock takeover, so that timeout arm otherwise has no
-    /// coverage.
-    struct AlwaysContendedFreshHost {
+    /// A live lock that remains busy indefinitely or releases after a prescribed
+    /// number of collisions, independently of wall-clock and executor timing.
+    struct ContendedFreshHost {
         config_dir: PathBuf,
+        remaining_collisions: Mutex<Option<usize>>,
     }
 
     #[async_trait::async_trait]
-    impl HostPlatform for AlwaysContendedFreshHost {
+    impl HostPlatform for ContendedFreshHost {
         async fn exec(
             &self,
             _cmd: &str,
@@ -2296,6 +2290,12 @@ mod tests {
             path: &Path,
             _content: &[u8],
         ) -> Result<(), VaultError> {
+            if let Some(remaining) = self.remaining_collisions.lock().unwrap().as_mut() {
+                if *remaining == 0 {
+                    return Ok(());
+                }
+                *remaining -= 1;
+            }
             Err(VaultError::Filesystem {
                 message: format!("Lock contention: {} is already held", path.display()),
                 path: path.display().to_string(),
@@ -2311,21 +2311,35 @@ mod tests {
         }
     }
 
+    /// A live owner may keep colliding with a native acquirer for the entire
+    /// former 50-attempt window before releasing the lock.
+    #[tokio::test]
+    async fn acquire_lock_survives_sustained_native_contention() {
+        let host = ContendedFreshHost {
+            config_dir: PathBuf::from("/test/config"),
+            remaining_collisions: Mutex::new(Some(50)),
+        };
+
+        let guard = acquire_lock(&host)
+            .await
+            .expect("live owner released the lock");
+        assert!(guard.held);
+        guard.release().await;
+    }
+
     /// Regression test for a coverage gap in `acquire_lock`'s bounded-retry
     /// loop: the `attempt + 1 == LOCK_MAX_ATTEMPTS` timeout branch (never
     /// resolving via a successful retry or a stale-lock takeover) had zero
-    /// test coverage. Uses [`AlwaysContendedFreshHost`], whose lock is both
+    /// test coverage. Uses [`ContendedFreshHost`], whose lock is both
     /// permanently contended and permanently "fresh", to force every one of
     /// `LOCK_MAX_ATTEMPTS` attempts to hit contention and run out.
     ///
-    /// Fast by construction: `pause_before_retry`'s per-attempt delay is
-    /// `RETRY_PAUSE_MS` (2ms, see that constant), so `LOCK_MAX_ATTEMPTS`
-    /// (50) attempts cost roughly 100ms total — comfortably sub-second,
-    /// without touching either production constant or adding a sleep here.
+    /// This exercises the real retry budget without ever abandoning the live lock.
     #[tokio::test]
     async fn acquire_lock_times_out_after_lock_max_attempts_when_contention_never_clears() {
-        let host = AlwaysContendedFreshHost {
+        let host = ContendedFreshHost {
             config_dir: PathBuf::from("/test/config"),
+            remaining_collisions: Mutex::new(None),
         };
 
         let result = acquire_lock(&host).await;

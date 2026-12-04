@@ -20,7 +20,7 @@ function directoryAtByteLength(base: string, targetLength: number): string {
 /** Open the real published entry point and read a stored record through a fresh instance. */
 const roundTrip = `
   import assert from 'node:assert/strict'
-  import { readdir } from 'node:fs/promises'
+  import { readdir, stat } from 'node:fs/promises'
   import { join } from 'node:path'
   const [entry, dir, sdk, policy] = process.argv.slice(2)
   if (policy === 'permission') {
@@ -32,7 +32,10 @@ const roundTrip = `
   const open = () => sdk === 'wasm'
     ? VaultKeeper.create({ skipDoctor: true }, dir)
     : VaultKeeper.init({ configDir: dir, skipDoctor: true })
-  const first = await open()
+  // First initialization must restore owner-read access within the filesystem grant.
+  // The record round trip uses the application's original umask.
+  const originalUmask = policy === 'permission' ? process.umask(0o400) : process.umask()
+  const first = await open().finally(() => process.umask(originalUmask))
   await first.store('x', 'fixture')
   first.dispose?.()
   const reopened = await open()
@@ -47,6 +50,9 @@ const roundTrip = `
   assert.deepEqual((await readdir(dir)).sort(), ['.keys.wrap', 'file', 'keys.enc'])
   const records = sdk === 'wasm' ? ['.keep', '.key', '78.enc'] : ['.key', '78.enc']
   assert.deepEqual((await readdir(join(dir, 'file'))).sort(), records)
+  for (const file of ['.keys.wrap', 'keys.enc', 'file/.key']) {
+    assert.equal((await stat(join(dir, file))).mode & 0o777, 0o600, file)
+  }
 `
 
 /** Node 20 used the original flag spelling before the permission model stabilized. */
