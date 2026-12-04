@@ -539,6 +539,37 @@ describe('@vaultkeeper/wasm SDK', () => {
     })
   })
 
+  // Only key reads wait for `.vkl`. A lock that cannot be reclaimed must not
+  // stall every other read in the vault directory.
+  it('a non-key read does not wait for a held publication lock', async () => {
+    await withTempDir(async (dir) => {
+      const host = createNodeHost(dir)
+      const entry = join(dir, 'entry.enc')
+      await writeFile(entry, Buffer.from([7]))
+      let entered = (): void => undefined
+      const holding = new Promise<void>((resolve) => {
+        entered = resolve
+      })
+      let release = (): void => undefined
+      const released = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      const holder = withPublicationLock(dir, async () => {
+        entered()
+        await released
+      })
+      await holding
+      try {
+        const started = Date.now()
+        assert.deepEqual(await host.readFile(entry), new Uint8Array([7]))
+        assert.ok(Date.now() - started < 1_000)
+      } finally {
+        release()
+        await holder
+      }
+    })
+  })
+
   it(
     'does not block on a FIFO planted as the publication lock owner marker',
     { skip: process.platform === 'win32' },

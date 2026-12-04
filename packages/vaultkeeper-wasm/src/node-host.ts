@@ -129,6 +129,18 @@ function toHostFilesystemError(err: unknown, path: string): HostFilesystemError 
 }
 
 /**
+ * Key and repair-candidate names the core publishes with `publishFileIfAbsent`
+ * and then reads to seal records under. Only reads of these wait for a pending
+ * rename fallback; every other read returns at once.
+ */
+const SETTLED_KEY_FILES: ReadonlySet<string> = new Set([
+  '.key',
+  '.k.r',
+  '.keys.wrap',
+  '.keys.wrap.r',
+])
+
+/**
  * Whether a writer may be inside the `.vkl`-guarded rename fallback. Only a
  * directory can be a lock; anything uninspectable is treated as one.
  */
@@ -252,6 +264,9 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
         // absent under `.vkl`; that writer then renames over it. While `.vkl`
         // is held, wait for it and read again rather than hand back bytes
         // (a key something is about to be sealed under) that will be replaced.
+        // Only key files wait: a `.vkl` that cannot be reclaimed must not
+        // stall every other read in the directory.
+        if (!SETTLED_KEY_FILES.has(basename(path))) return new Uint8Array(first)
         const dir = dirname(path)
         if (!(await renameFallbackMayBeActive(dir))) return new Uint8Array(first)
         first.fill(0)

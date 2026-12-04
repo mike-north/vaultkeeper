@@ -419,7 +419,9 @@ adopts the file in place; a writer that found the
 destination present returns only after any such pending rename has landed, so
 it never reads a file that is about to be replaced. In the TS library and the
 WASM Node host, a writer that reads an existing key before sealing a record
-under it likewise re-reads that key once a held `.vkl` settles; the Rust core's
+under it likewise re-reads that key once a held `.vkl` settles (the WASM host
+does this only for the key and repair-candidate files `.key`, `.k.r`,
+`.keys.wrap` and `.keys.wrap.r`; other reads never wait); the Rust core's
 read-first path does not yet wait (a known limit, tracked as a follow-up).
 Seeing `.vkl` free after the link attempt makes this final: a renamer that checked before the
 destination appeared held `.vkl` until it renamed, and a renamer that checks
