@@ -403,67 +403,95 @@ test('the reconciliation entry point recognizes a full rerun of the separate doc
   )
 })
 
-test('the workflow provides the original push and checks out the validated source to publish', () => {
-  const workflow = readFileSync(
-    new URL('../.github/workflows/release.yml', import.meta.url),
-    'utf8',
-  )
-  assert.match(workflow, /run: node scripts\/release-reconciliation\.mjs >> "\$GITHUB_OUTPUT"/)
-  assert.match(workflow, /PUSH_BEFORE: \$\{\{ github\.event\.before \}\}/)
-  assert.match(workflow, /source: \$\{\{ steps\.release-state\.outputs\.source \}\}/)
-  const releaseJob = workflow.split('\n  release:\n')[1]?.split('\n  publish-crates:\n')[0]
-  assert.match(
-    releaseJob,
-    /uses: actions\/checkout@v4\n\s+with:\n\s+ref: \$\{\{ github\.sha \}\}\n(?:\s+#[^\n]*\n)*\s+fetch-depth: 0/,
-  )
-  const publishJob = workflow.split('\n  publish-crates:\n')[1]
-  assert.match(
-    publishJob,
-    /uses: actions\/checkout@v4\n\s+with:\n\s+ref: \$\{\{ needs\.release\.outputs\.source \}\}/,
-  )
-  assert.match(workflow, /core-missing: \$\{\{ steps\.release-state\.outputs\.core-missing \}\}/)
-  assert.match(workflow, /cli-missing: \$\{\{ steps\.release-state\.outputs\.cli-missing \}\}/)
-  assert.ok(
-    publishJob.includes(
-      "\n    if: ${{ !cancelled() && needs.rust.result == 'success' && needs.ci.result == 'success' && needs.release.outputs.source != '' && (needs.release.outputs.core-missing == 'true' || needs.release.outputs.cli-missing == 'true') }}\n",
-    ),
-    'publish-crates must run after a failed release job, but only with passing rust and ci',
-  )
-  assert.match(
-    workflow,
-    /name: Publish vaultkeeper-core\n\s+if: needs\.release\.outputs\.core-missing == 'true'/,
-  )
-  assert.match(
-    workflow,
-    /name: Publish vaultkeeper-cli[^\n]*\n\s+if: needs\.release\.outputs\.cli-missing == 'true'/,
-  )
-})
-
 function workflowText() {
   return readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8')
 }
 
-function jobText(workflow, name, next) {
+// Job order in release.yml: validate, rust, ci, release, crates-state, publish-crates.
+const jobOrder = ['validate', 'rust', 'ci', 'release', 'crates-state', 'publish-crates']
+
+function jobText(workflow, name) {
+  const next = jobOrder[jobOrder.indexOf(name) + 1]
   const body = workflow.split(`\n  ${name}:\n`)[1]
-  return next ? body?.split(`\n  ${next}:\n`)[0] : body
+  assert.ok(body, `missing job ${name}`)
+  return next ? body.split(`\n  ${next}:\n`)[0] : body
+}
+
+// Comments may mention a permission or environment; only the YAML that remains grants one.
+function withoutComments(text) {
+  return text.replace(/^\s*#.*\n?/gm, '')
 }
 
 function stepText(job, name) {
   return job.split(`- name: ${name}\n`)[1]?.split('\n      - ')[0]
 }
 
+// Job-level keys sit at four spaces; step keys are deeper.
+function jobKey(job, key) {
+  return new RegExp(`^    ${key}:(.*)$`, 'm').exec(job)?.[1]?.trim()
+}
+
+test('the workflow checks out the validated source to publish', () => {
+  const workflow = workflowText()
+  const state = jobText(workflow, 'crates-state')
+  assert.match(state, /run: node scripts\/release-reconciliation\.mjs >> "\$GITHUB_OUTPUT"/)
+  assert.match(state, /PUSH_BEFORE: \$\{\{ github\.event\.before \}\}/)
+  assert.match(state, /source: \$\{\{ steps\.release-state\.outputs\.source \}\}/)
+  assert.match(state, /core-missing: \$\{\{ steps\.release-state\.outputs\.core-missing \}\}/)
+  assert.match(state, /cli-missing: \$\{\{ steps\.release-state\.outputs\.cli-missing \}\}/)
+  assert.match(
+    state,
+    /uses: actions\/checkout@v4\n\s+with:\n\s+ref: \$\{\{ github\.sha \}\}\n(?:\s+#[^\n]*\n)*\s+fetch-depth: 0/,
+  )
+  const publishJob = jobText(workflow, 'publish-crates')
+  assert.match(
+    publishJob,
+    /uses: actions\/checkout@v4\n\s+with:\n\s+ref: \$\{\{ needs\.crates-state\.outputs\.source \}\}/,
+  )
+  assert.equal(jobKey(publishJob, 'needs'), '[rust, ci, crates-state]')
+  assert.equal(
+    jobKey(publishJob, 'if'),
+    "${{ !cancelled() && needs.rust.result == 'success' && needs.ci.result == 'success' && needs.crates-state.result == 'success' && needs.crates-state.outputs.source != '' && (needs.crates-state.outputs.core-missing == 'true' || needs.crates-state.outputs.cli-missing == 'true') }}",
+    'publish-crates must run after a failed release job, but only with passing rust, ci, and crates-state',
+  )
+  assert.match(
+    publishJob,
+    /name: Publish vaultkeeper-core\n\s+if: needs\.crates-state\.outputs\.core-missing == 'true'/,
+  )
+  assert.match(
+    publishJob,
+    /name: Publish vaultkeeper-cli[^\n]*\n\s+if: needs\.crates-state\.outputs\.cli-missing == 'true'/,
+  )
+})
+
 test('crates release state is computed even when changeset publish failed after WASM published', () => {
-  const releaseJob = jobText(workflowText(), 'release', 'publish-crates')
-  const state = stepText(releaseJob, 'Determine crates release state')
+  const workflow = workflowText()
+  const releaseJob = jobText(workflow, 'release')
+  assert.match(releaseJob, /uses: changesets\/action@v1\n\s+id: changesets\n/)
+  assert.match(releaseJob, /changesets-outcome: \$\{\{ steps\.changesets\.outcome \}\}/)
+  assert.match(
+    releaseJob,
+    /published-packages: \$\{\{ steps\.changesets\.outputs\.publishedPackages \}\}/,
+  )
+  const stateJob = jobText(workflow, 'crates-state')
+  assert.equal(jobKey(stateJob, 'needs'), '[validate, rust, ci, release]')
+  // No implicit success() gate on push (release may fail after WASM publishes), but Changesets
+  // must have run; on dispatch, release must be skipped and every validation job passed.
+  assert.equal(
+    jobKey(stateJob, 'if'),
+    "${{ !cancelled() && needs.validate.result == 'success' && needs.rust.result == 'success' && needs.ci.result == 'success' && ((github.event_name == 'push' && needs.release.result != 'skipped' && (needs.release.outputs.changesets-outcome == 'success' || needs.release.outputs.changesets-outcome == 'failure')) || (github.event_name == 'workflow_dispatch' && needs.release.result == 'skipped')) }}",
+  )
+  const state = stepText(stateJob, 'Determine crates release state')
   assert.ok(state, 'missing release-state step')
   assert.match(state, /^\s+id: release-state\n/)
-  assert.ok(
-    state.includes(
-      "\n        if: ${{ !cancelled() && (steps.changesets.outcome != 'skipped' || (github.event_name == 'workflow_dispatch' && success())) }}\n",
-    ),
-    'release-state must not carry the implicit success() gate on push runs',
-  )
-  assert.match(releaseJob, /uses: changesets\/action@v1\n\s+id: changesets\n/)
+  assert.match(state, /PUBLISHED_PACKAGES: \$\{\{ needs\.release\.outputs\.published-packages \}\}/)
+})
+
+test('the crates release state job is read-only and outside every environment', () => {
+  const stateJob = jobText(workflowText(), 'crates-state')
+  assert.match(stateJob, /\n    permissions:\n      contents: read\n    outputs:\n/)
+  assert.equal(jobKey(stateJob, 'environment'), undefined)
+  assert.doesNotMatch(withoutComments(stateJob), /environment:|id-token|: write|secrets\./)
 })
 
 test('publish-crates is read-only and builds the verified source', () => {
@@ -473,13 +501,104 @@ test('publish-crates is read-only and builds the verified source', () => {
   assert.match(publishJob, /CARGO_REGISTRY_TOKEN: \$\{\{ secrets\.CARGO_TOKEN \}\}/)
 })
 
-test('a manual recovery dispatch never runs install, build, or Changesets', () => {
+test('the workflow grants no write access by default; only release writes', () => {
+  const workflow = workflowText()
+  const header = workflow.split('\njobs:\n')[0]
+  assert.match(header, /\npermissions:\n  contents: read\n(?:\n|#)/)
+  assert.doesNotMatch(withoutComments(header), /write/)
+  for (const name of jobOrder) {
+    const job = jobText(workflow, name)
+    if (name === 'release') {
+      assert.match(job, /\n    permissions:\n      contents: write\n/)
+      continue
+    }
+    assert.doesNotMatch(withoutComments(job), /: write\b/, `${name} must not grant write access`)
+  }
+})
+
+test('the dispatched release commit is validated before any job builds it', () => {
+  const workflow = workflowText()
+  const validate = jobText(workflow, 'validate')
+  assert.equal(jobKey(validate, 'needs'), undefined)
+  assert.match(validate, /\n    permissions:\n      contents: read\n/)
+  assert.match(validate, /commit: \$\{\{ steps\.bounds\.outputs\.commit \}\}/)
+  assert.match(
+    validate,
+    /uses: actions\/checkout@v4\n\s+with:\n\s+ref: \$\{\{ github\.sha \}\}\n(?:\s+#[^\n]*\n)*\s+fetch-depth: 0\n/,
+  )
+  const bounds = stepText(validate, 'Resolve release commit')
+  assert.match(bounds, /^\s+id: bounds\n/)
+  assert.match(bounds, /RELEASE_COMMIT: \$\{\{ inputs\.release-commit \}\}/)
+  assert.match(
+    bounds,
+    /run: node scripts\/release-reconciliation\.mjs --commit >> "\$GITHUB_OUTPUT"/,
+  )
+  assert.match(jobKey(jobText(workflow, 'rust'), 'needs'), /^(validate|\[validate\b.*\])$/)
+  assert.match(jobKey(jobText(workflow, 'ci'), 'needs'), /^\[validate, rust\]$/)
+  for (const job of ['rust', 'ci']) {
+    assert.match(
+      jobText(workflow, job),
+      /uses: actions\/checkout@v4\n\s+with:\n\s+ref: \$\{\{ needs\.validate\.outputs\.commit \}\}\n/,
+    )
+  }
+  // The raw input is only ever passed to the validation script through the environment.
+  const inputUses = workflow
+    .split('\n')
+    .filter((line) => line.includes('inputs.') && !line.trim().startsWith('#'))
+  assert.ok(inputUses.length > 0)
+  for (const line of inputUses) {
+    assert.match(line, /^\s+RELEASE_COMMIT: \$\{\{ inputs\.release-commit \}\}$/)
+  }
+  // Every checkout names a trusted ref: main's own SHA, the validated commit, or verified source.
+  const refs = [
+    ...workflow.matchAll(/uses: actions\/checkout@v4\n(?:\s+with:\n\s+ref: ([^\n]+)\n)?/g),
+  ]
+  assert.deepEqual(
+    refs.map((match) => match[1]),
+    [
+      '${{ github.sha }}',
+      '${{ needs.validate.outputs.commit }}',
+      '${{ needs.validate.outputs.commit }}',
+      undefined,
+      '${{ github.sha }}',
+      '${{ needs.crates-state.outputs.source }}',
+    ],
+  )
+})
+
+test('a manual recovery never saves caches or fails on newer Clippy lints', () => {
+  const workflow = workflowText()
+  const rustCaches = [...workflow.matchAll(/uses: Swatinem\/rust-cache@v2\n([^\n]*\n[^\n]*\n)?/g)]
+  assert.equal(rustCaches.length, 2)
+  for (const [, withBlock] of rustCaches) {
+    assert.match(
+      withBlock ?? '',
+      /^\s+with:\n\s+save-if: \$\{\{ github\.event_name == 'push' \}\}\n$/,
+    )
+  }
+  const setupNodes = [
+    ...workflow.matchAll(/uses: actions\/setup-node@v\d+\n\s+with:\n((?:\s{10}[^\n]*\n)+)/g),
+  ]
+  assert.ok(setupNodes.length >= 3)
+  for (const [, withBlock] of setupNodes) {
+    const cache = /^\s+(?:cache|package-manager-cache): ([^\n]+)$/m.exec(withBlock)?.[1]
+    if (cache === undefined || cache === 'false') continue
+    assert.equal(cache, "${{ github.event_name == 'push' && 'pnpm' || '' }}")
+  }
+  const clippy = stepText(jobText(workflow, 'rust'), 'Clippy')
+  assert.match(clippy, /^\s+if: github\.event_name == 'push'\n\s+run: cargo clippy /)
+  assert.match(stepText(jobText(workflow, 'rust'), 'Test'), /^\s+run: cargo test\n?$/)
+})
+
+test('a manual recovery dispatch never runs install, build, Changesets, or npm-publish', () => {
   const workflow = workflowText()
   assert.match(
     workflow,
     /\n  workflow_dispatch:\n    inputs:\n      release-commit:\n[^\n]*\n        required: true\n        type: string\n/,
   )
-  const releaseJob = jobText(workflow, 'release', 'publish-crates')
+  const releaseJob = jobText(workflow, 'release')
+  assert.equal(jobKey(releaseJob, 'if'), "github.event_name == 'push'")
+  assert.equal(jobKey(releaseJob, 'environment'), 'npm-publish')
   assert.match(
     releaseJob,
     /- if: github\.event_name == 'push'\n\s+run: pnpm install --frozen-lockfile\n/,
@@ -498,17 +617,14 @@ test('a manual recovery dispatch never runs install, build, or Changesets', () =
     )
     .filter((step) => !step.includes("if: github.event_name == 'push'"))
   assert.deepEqual(ungated, [])
-  const state = stepText(releaseJob, 'Determine crates release state')
+  // Only the release job may enter npm-publish or mint an OIDC token.
+  for (const name of jobOrder.filter((job) => job !== 'release')) {
+    assert.doesNotMatch(withoutComments(jobText(workflow, name)), /npm-publish|id-token/, name)
+  }
+  const state = stepText(jobText(workflow, 'crates-state'), 'Determine crates release state')
   assert.match(state, /RELEASE_COMMIT: \$\{\{ inputs\.release-commit \}\}/)
   // The input reaches the script only through the environment, never the shell text.
   assert.doesNotMatch(state.split('run:')[1] ?? '', /inputs\./)
-  for (const job of ['rust', 'ci']) {
-    const next = job === 'rust' ? 'ci' : 'release'
-    assert.match(
-      jobText(workflow, job, next),
-      /uses: actions\/checkout@v4\n\s+with:\n\s+ref: \$\{\{ inputs\.release-commit \|\| github\.sha \}\}/,
-    )
-  }
 })
 
 test('skipped publications with a version change or fresh WASM publish emit a warning', async (t) => {
@@ -724,4 +840,48 @@ test('the entry point recovers a stuck release by dispatch, publishing only from
   )
   // npm evidence for a different commit than the dispatched release is rejected outright.
   assert.throws(() => reconciliationOutput({ ...dispatch, source: laterCommit }))
+})
+
+test('the validate entry point prints only a verified release commit', (t) => {
+  const fixture = releaseFixture(t, { laterTip: true })
+  const script = fileURLToPath(new URL('./release-reconciliation.mjs', import.meta.url))
+  // Any registry access would mean validation reached past releaseBounds.
+  const registryMock = join(fixture.cwd, 'registry.mjs')
+  writeFileSync(registryMock, `globalThis.fetch = async () => { throw new TypeError('network') }`)
+  const run = (env) =>
+    spawnSync(process.execPath, ['--import', registryMock, script, '--commit'], {
+      cwd: fixture.cwd,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        GITHUB_REF: 'refs/heads/main',
+        GITHUB_SHA: fixture.laterCommit,
+        PUSH_BEFORE: '',
+        RELEASE_COMMIT: '',
+        PUBLISHED_PACKAGES: '[]',
+        GITHUB_RUN_ATTEMPT: '1',
+        ...env,
+      },
+    })
+  const push = run({ GITHUB_EVENT_NAME: 'push', PUSH_BEFORE: fixture.before })
+  assert.equal(push.status, 0, push.stderr)
+  assert.equal(push.stdout, `commit=${fixture.laterCommit}\n`)
+  const dispatch = run({
+    GITHUB_EVENT_NAME: 'workflow_dispatch',
+    RELEASE_COMMIT: fixture.releaseCommit,
+  })
+  assert.equal(dispatch.status, 0, dispatch.stderr)
+  assert.equal(dispatch.stdout, `commit=${fixture.releaseCommit}\n`)
+  for (const releaseCommit of ['f'.repeat(40), fixture.releaseCommit.slice(0, 7), '']) {
+    const rejected = run({ GITHUB_EVENT_NAME: 'workflow_dispatch', RELEASE_COMMIT: releaseCommit })
+    assert.notEqual(rejected.status, 0)
+    assert.equal(rejected.stdout, '')
+  }
+  const offMain = run({
+    GITHUB_EVENT_NAME: 'workflow_dispatch',
+    GITHUB_REF: 'refs/heads/other',
+    RELEASE_COMMIT: fixture.releaseCommit,
+  })
+  assert.notEqual(offMain.status, 0)
+  assert.equal(offMain.stdout, '')
 })

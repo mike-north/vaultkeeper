@@ -20,34 +20,70 @@ on:
         required: true
         type: string
 
+# Every job is read-only unless it grants itself more. Only `release` (Changesets + npm) writes.
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
+  # Resolves the commit the build and test jobs check out. A manual recovery's input is
+  # untrusted until releaseBounds proves it is a full SHA on main's first-parent history, so it
+  # is read only here, from main's own checkout and script, never by a job that builds code.
+  validate:
+    name: Validate release commit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.bounds.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          # releaseBounds walks main's first-parent history to find the release commit.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Resolve release commit
+        id: bounds
+        env:
+          RELEASE_COMMIT: ${{ inputs.release-commit }}
+        run: node scripts/release-reconciliation.mjs --commit >> "$GITHUB_OUTPUT"
+
   rust:
     name: Rust Build & Test
+    needs: validate
     runs-on: ubuntu-latest
     steps:
       # A manual recovery validates the release commit it will publish; a push validates its tip.
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.release-commit || github.sha }}
+          ref: ${{ needs.validate.outputs.commit }}
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
 
+      # Only a push saves caches; a manual recovery restores but never writes main's caches.
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name == 'push' }}
 
       - name: Format
         run: cargo fmt --check
 
+      # A recovery builds an older commit with today's stable toolchain. New lints must not
+      # block it; the commit already passed Clippy when it merged, and tests still run.
       - name: Clippy
+        if: github.event_name == 'push'
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Test
@@ -65,7 +101,7 @@ jobs:
 
   ci:
     name: Build & Check (Node ${{ matrix.node-version }})
-    needs: rust
+    needs: [validate, rust]
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -73,14 +109,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.release-commit || github.sha }}
+          ref: ${{ needs.validate.outputs.commit }}
+          persist-credentials: false
 
       - uses: pnpm/action-setup@v4
 
+      # setup-node has no restore-only mode, so a manual recovery skips the pnpm cache entirely.
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node-version }}
-          cache: pnpm
+          cache: ${{ github.event_name == 'push' && 'pnpm' || '' }}
 
       - run: pnpm install --frozen-lockfile
 
@@ -117,9 +155,11 @@ jobs:
       - name: Test (including conformance and TS-version matrix)
         run: pnpm test
 
+  # Changesets version PR and npm publish. A manual recovery never enters npm-publish.
   release:
     name: Release
     needs: ci
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     environment: npm-publish
     permissions:
@@ -127,15 +167,11 @@ jobs:
       pull-requests: write
       id-token: write
     outputs:
-      source: ${{ steps.release-state.outputs.source }}
-      core-missing: ${{ steps.release-state.outputs.core-missing }}
-      cli-missing: ${{ steps.release-state.outputs.cli-missing }}
+      # Kept even when a later package fails: crates-state decides from verified npm evidence.
+      changesets-outcome: ${{ steps.changesets.outcome }}
+      published-packages: ${{ steps.changesets.outputs.publishedPackages }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          # The original push base and npm source can both precede the tip's parent.
-          fetch-depth: 0
 
       - uses: pnpm/action-setup@v4
 
@@ -172,25 +208,51 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      # Runs even when Changesets failed: `changeset publish` can fail on a later package after
-      # @vaultkeeper/wasm is already on npm (the 0.5.0 release), and crates must still follow.
-      # The script independently verifies the npm publication and its source before any crate
-      # is scheduled. It is skipped when Changesets never ran (an earlier step failed).
+  # Decides which crates are missing, outside npm-publish and with read access only.
+  # On a push it runs even when Changesets failed: `changeset publish` can fail on a later
+  # package after @vaultkeeper/wasm is already on npm (the 0.5.0 release), and crates must still
+  # follow. It is skipped when Changesets never ran (an earlier release step failed). On a manual
+  # recovery `release` is skipped and this job runs once validate, rust, and ci have passed.
+  # The script independently verifies the npm publication and its source before any crate is
+  # scheduled.
+  crates-state:
+    name: Determine crates release state
+    needs: [validate, rust, ci, release]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.rust.result == 'success' && needs.ci.result == 'success' && ((github.event_name == 'push' && needs.release.result != 'skipped' && (needs.release.outputs.changesets-outcome == 'success' || needs.release.outputs.changesets-outcome == 'failure')) || (github.event_name == 'workflow_dispatch' && needs.release.result == 'skipped')) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      source: ${{ steps.release-state.outputs.source }}
+      core-missing: ${{ steps.release-state.outputs.core-missing }}
+      cli-missing: ${{ steps.release-state.outputs.cli-missing }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          # The original push base and npm source can both precede the tip's parent.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
       - name: Determine crates release state
         id: release-state
-        if: ${{ !cancelled() && (steps.changesets.outcome != 'skipped' || (github.event_name == 'workflow_dispatch' && success())) }}
         env:
           PUSH_BEFORE: ${{ github.event.before }}
           RELEASE_COMMIT: ${{ inputs.release-commit }}
-          PUBLISHED_PACKAGES: ${{ steps.changesets.outputs.publishedPackages }}
+          PUBLISHED_PACKAGES: ${{ needs.release.outputs.published-packages }}
         run: node scripts/release-reconciliation.mjs >> "$GITHUB_OUTPUT"
 
   publish-crates:
     name: Publish to crates.io
-    needs: [rust, ci, release]
-    # `release` may have failed after the WASM npm publish; its verified outputs still decide.
-    # rust and ci must have passed, and an empty source means nothing was verified.
-    if: ${{ !cancelled() && needs.rust.result == 'success' && needs.ci.result == 'success' && needs.release.outputs.source != '' && (needs.release.outputs.core-missing == 'true' || needs.release.outputs.cli-missing == 'true') }}
+    needs: [rust, ci, crates-state]
+    # `release` may have failed after the WASM npm publish; crates-state's verified outputs
+    # still decide. rust, ci, and crates-state must have passed, and an empty source means
+    # nothing was verified.
+    if: ${{ !cancelled() && needs.rust.result == 'success' && needs.ci.result == 'success' && needs.crates-state.result == 'success' && needs.crates-state.outputs.source != '' && (needs.crates-state.outputs.core-missing == 'true' || needs.crates-state.outputs.cli-missing == 'true') }}
     runs-on: ubuntu-latest
     environment: crates-publish
     # cargo publish authenticates with the CARGO_TOKEN secret, not OIDC, so read access suffices.
@@ -202,11 +264,13 @@ jobs:
       # push, a later push that published a pending bump, or main's tip on a manual recovery.
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.release.outputs.source }}
+          ref: ${{ needs.crates-state.outputs.source }}
 
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name == 'push' }}
 
       # Only vaultkeeper-core can be pre-verified here. Packaging
       # vaultkeeper-cli requires vaultkeeper-core to already exist on the
@@ -219,12 +283,12 @@ jobs:
       # own publish step below, which retries to absorb index propagation
       # after core is published.
       - name: Verify vaultkeeper-core packaging
-        if: needs.release.outputs.core-missing == 'true'
+        if: needs.crates-state.outputs.core-missing == 'true'
         run: |
           cargo package -p vaultkeeper-core --no-verify
 
       - name: Publish vaultkeeper-core
-        if: needs.release.outputs.core-missing == 'true'
+        if: needs.crates-state.outputs.core-missing == 'true'
         run: |
           set +e
           OUTPUT=$(cargo publish -p vaultkeeper-core --no-verify 2>&1)
@@ -246,7 +310,7 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_TOKEN }}
 
       - name: Publish vaultkeeper-cli (with retry for index propagation)
-        if: needs.release.outputs.cli-missing == 'true'
+        if: needs.crates-state.outputs.cli-missing == 'true'
         run: |
           attempts=0
           max_attempts=6

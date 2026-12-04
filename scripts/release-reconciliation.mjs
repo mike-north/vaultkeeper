@@ -307,6 +307,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     releaseCommit,
     attempt,
   })
+  // `--commit` only validates the event and prints the commit for the validate job, so the
+  // build and test jobs never check out an unverified dispatch input.
+  if (process.argv.includes('--commit')) {
+    process.stdout.write(`commit=${commit}\n`)
+    process.exit(0)
+  }
   const { missing, source } = await missingCrates({
     before,
     commit,
