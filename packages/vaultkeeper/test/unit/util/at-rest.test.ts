@@ -5,29 +5,41 @@ import { DecryptionError } from '../../../src/errors.js'
 
 const KEY = crypto.randomBytes(32)
 
+/** Observe native decipher output without replacing the cryptographic operation. */
+function spyOnDecipherUpdates() {
+  const decipher = crypto.createDecipheriv('aes-256-gcm', KEY, Buffer.alloc(12))
+  const prototype = Reflect.getPrototypeOf(decipher)
+  if (prototype === null || !('update' in prototype) || prototype.update !== decipher.update) {
+    return expect.unreachable('Expected the native decipher update method on its prototype')
+  }
+  return vi.spyOn(prototype, 'update')
+}
+
 describe('encryptGcm / decryptGcm', () => {
   it('round-trips plaintext through encrypt then decrypt', () => {
     const encrypted = encryptGcm(KEY, 'hunter2')
     expect(decryptGcm(KEY, encrypted, '/entries/a.enc')).toBe('hunter2')
   })
 
-  it('zeroes the mutable plaintext buffer after converting a retrieved value to a string', () => {
+  it('zeroes both the decipher output and the buffer converted to a string', () => {
     const plaintext = 'plaintext-zeroize-sentinel'
     const encrypted = encryptGcm(KEY, plaintext)
-    const fillSpy = vi.spyOn(Buffer.prototype, 'fill')
+    const update = spyOnDecipherUpdates()
+    const toString = vi.spyOn(Buffer.prototype, 'toString')
 
     try {
-      expect(decryptGcm(KEY, encrypted, '/entries/a.enc')).toBe(plaintext)
-      const plaintextBuffers = fillSpy.mock.contexts.filter(
-        (context): context is Buffer =>
-          Buffer.isBuffer(context) && context.length === plaintext.length,
+      const retrieved = decryptGcm(KEY, encrypted, '/entries/a.enc')
+      // Observe the actual buffers so an omitted wipe cannot escape the assertion.
+      const converted = toString.mock.contexts.find(
+        (_buffer, index) => toString.mock.results.at(index)?.value === plaintext,
       )
-      expect(plaintextBuffers.length).toBeGreaterThan(0)
-      for (const buffer of plaintextBuffers) {
-        expect(buffer).toEqual(Buffer.alloc(plaintext.length))
-      }
+      const cleared = Buffer.alloc(plaintext.length)
+      expect(retrieved).toBe(plaintext)
+      expect(update.mock.results).toEqual([{ type: 'return', value: cleared }])
+      expect(converted).toEqual(cleared)
     } finally {
-      fillSpy.mockRestore()
+      toString.mockRestore()
+      update.mockRestore()
     }
   })
 
@@ -60,28 +72,31 @@ describe('encryptGcm / decryptGcm', () => {
     }
   })
 
-  it('throws a typed DecryptionError for a tampered auth tag', () => {
-    const encrypted = encryptGcm(KEY, 'hunter2')
-    const parts = encrypted.split(':')
-    const ciphertext = parts[2] ?? ''
-    // Flip a byte in the ciphertext so GCM authentication fails.
-    const bytes = Buffer.from(ciphertext, 'base64')
-    bytes[0] = (bytes[0] ?? 0) ^ 0xff
-    const tampered = [parts[0], parts[1], bytes.toString('base64')].join(':')
+  it('zeroes the decipher output and throws a typed DecryptionError for a tampered auth tag', () => {
+    const plaintext = 'plaintext-with-tampered-tag'
+    const [iv, tag, ciphertext] = encryptGcm(KEY, plaintext).split(':')
+    // Changing only the tag lets the real decipher produce plaintext before final rejects it.
+    const tagBytes = Buffer.from(tag ?? '', 'base64')
+    tagBytes[0] = (tagBytes[0] ?? 0) ^ 0xff
+    const tampered = [iv, tagBytes.toString('base64'), ciphertext].join(':')
+    const update = spyOnDecipherUpdates()
 
-    // Regression (review thread 3591176966): decipher.final()'s native crypto
-    // Error on GCM auth-tag failure must be wrapped — the documented
-    // @throws {DecryptionError} contract has to hold on the auth-failure
-    // path, not just the malformed-envelope paths.
-    let caught: unknown
     try {
-      decryptGcm(KEY, tampered, '/entries/a.enc')
-    } catch (err) {
-      caught = err
-    }
-    expect(caught).toBeInstanceOf(DecryptionError)
-    if (caught instanceof DecryptionError) {
-      expect(caught.path).toBe('/entries/a.enc')
+      let caught: unknown
+      try {
+        decryptGcm(KEY, tampered, '/entries/a.enc')
+      } catch (err) {
+        caught = err
+      }
+      expect(caught).toBeInstanceOf(DecryptionError)
+      if (caught instanceof DecryptionError) {
+        expect(caught.path).toBe('/entries/a.enc')
+      }
+      expect(update.mock.results).toEqual([
+        { type: 'return', value: Buffer.alloc(plaintext.length) },
+      ])
+    } finally {
+      update.mockRestore()
     }
   })
 })

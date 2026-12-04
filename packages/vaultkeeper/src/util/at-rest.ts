@@ -108,7 +108,9 @@ function decryptGcmBuffer(key: Buffer, encoded: string, path: string): Buffer {
       authTagLength: GCM_TAG_LENGTH_BITS / 8,
     })
     decipher.setAuthTag(authTag)
-    plaintextChunks.push(decipher.update(ciphertext), decipher.final())
+    // Track unauthenticated plaintext before final() can reject the envelope.
+    plaintextChunks.push(decipher.update(ciphertext))
+    plaintextChunks.push(decipher.final())
     return Buffer.concat(plaintextChunks)
   } catch (err) {
     // Wrap every native crypto failure so the documented
