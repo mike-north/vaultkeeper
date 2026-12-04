@@ -2,6 +2,7 @@ import * as assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import {
   chmod,
+  lchown,
   lstat,
   mkdir,
   mkdtemp,
@@ -14,9 +15,10 @@ import {
   symlink,
   writeFile,
 } from 'node:fs/promises'
+import type { FileHandle } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
-import { test } from 'node:test'
+import { mock, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { createNodeHost } from '../node-host.js'
 
@@ -96,6 +98,100 @@ await test(
         name: 'HostFilesystemError',
         code: 'ELOOP',
       })
+    })
+  },
+)
+
+await test(
+  "another user's symlink in a sticky world-writable directory is not followed",
+  unixOnly,
+  async () => {
+    await withStorage(async (directory) => {
+      const shared = join(directory, 'shared')
+      const victimDir = join(directory, 'victim')
+      await mkdir(shared)
+      await mkdir(victimDir)
+      await chmod(shared, 0o1777)
+      const victim = join(victimDir, 'important')
+      await writeFile(victim, 'keep')
+      const link = join(shared, 'config.json')
+      await symlink(victim, link)
+      const host = createNodeHost(shared)
+      // Make the link foreign: really when root, else by impersonating another user.
+      const realGeteuid = process.geteuid
+      const euid = realGeteuid?.() ?? 0
+      if (euid === 0) {
+        await lchown(link, 4242, 4242)
+      } else {
+        process.geteuid = () => euid + 1
+      }
+      try {
+        await assert.rejects(host.writeFile(link, Buffer.from('clobber'), 0o600), (err) => {
+          assert.ok(err instanceof Error)
+          assert.equal(err.name, 'HostFilesystemError')
+          assert.ok(err.message.includes(link), err.message)
+          assert.ok('code' in err && err.code === 'EACCES')
+          return true
+        })
+        assert.equal(await readFile(victim, 'utf8'), 'keep')
+        assert.ok((await lstat(link)).isSymbolicLink())
+        assert.deepEqual(await readdir(shared), ['config.json'])
+        assert.deepEqual(await readdir(victimDir), ['important'])
+
+        // Outside a sticky world-writable directory, the link is followed.
+        await chmod(shared, 0o777)
+        await host.writeFile(link, Buffer.from('followed'), 0o600)
+        assert.equal(await readFile(victim, 'utf8'), 'followed')
+      } finally {
+        if (realGeteuid !== undefined) process.geteuid = realGeteuid
+      }
+
+      // A link owned by the writer is followed even in a sticky directory.
+      await chmod(shared, 0o1777)
+      if (euid === 0) await lchown(link, 0, 0)
+      await host.writeFile(link, Buffer.from('own link'), 0o600)
+      assert.equal(await readFile(victim, 'utf8'), 'own link')
+    })
+  },
+)
+
+function isFileHandle(value: object | null): value is FileHandle {
+  return value !== null && 'sync' in value
+}
+
+await test(
+  'filesystems that reject fsync still publish, other fsync errors fail',
+  unixOnly,
+  async () => {
+    await withStorage(async (directory) => {
+      const host = createNodeHost(directory)
+      const target = join(directory, 'key')
+      await host.writeFile(target, Buffer.from('old'), 0o600)
+      const sample = await open(target, 'r')
+      const prototype = Reflect.getPrototypeOf(sample)
+      await sample.close()
+      assert.ok(isFileHandle(prototype))
+      try {
+        for (const code of ['EINVAL', 'ENOSYS', 'ENOTSUP', 'EOPNOTSUPP', 'ERR_ACCESS_DENIED']) {
+          mock.method(prototype, 'sync', () =>
+            Promise.reject(Object.assign(new Error('fsync rejected'), { code })),
+          )
+          await host.writeFile(target, Buffer.from(code), 0o600)
+          assert.equal(await readFile(target, 'utf8'), code)
+          mock.restoreAll()
+        }
+        mock.method(prototype, 'sync', () =>
+          Promise.reject(Object.assign(new Error('i/o error'), { code: 'EIO' })),
+        )
+        await assert.rejects(host.writeFile(target, Buffer.from('lost'), 0o600), {
+          name: 'HostFilesystemError',
+          code: 'EIO',
+        })
+        assert.equal(await readFile(target, 'utf8'), 'ERR_ACCESS_DENIED')
+        assert.deepEqual(await readdir(directory), ['key'])
+      } finally {
+        mock.restoreAll()
+      }
     })
   },
 )

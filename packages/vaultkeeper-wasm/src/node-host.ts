@@ -20,6 +20,7 @@ import {
   readlink,
   rename,
   rmdir,
+  stat,
   unlink,
   writeFile,
 } from 'node:fs/promises'
@@ -122,37 +123,71 @@ async function applyStagingMode(file: FileHandle, staging: string, mode: number)
 }
 
 /**
+ * fsync failures that mean the flush is unavailable rather than failed:
+ * Node's permission model disables fsync, and some FUSE and network
+ * filesystems reject it. The rename is still atomic there, just not durable
+ * across a crash.
+ */
+const FSYNC_UNAVAILABLE = new Set([
+  'ERR_ACCESS_DENIED',
+  'EINVAL',
+  'ENOSYS',
+  'ENOTSUP',
+  'EOPNOTSUPP',
+])
+
+/**
  * Make staged bytes durable before a rename can publish them, so a crash
- * cannot leave the destination naming an empty or short file. Node's
- * permission model disables fsync entirely; the write then proceeds with the
- * rename's ordinary (non-durable) atomicity rather than failing every write.
+ * cannot leave the destination naming an empty or short file.
  */
 async function syncStagedFile(file: FileHandle): Promise<void> {
   try {
     await file.sync()
   } catch (err) {
-    if (!isErrnoException(err) || err.code !== 'ERR_ACCESS_DENIED') throw err
+    if (!isErrnoException(err) || err.code === undefined || !FSYNC_UNAVAILABLE.has(err.code)) {
+      throw err
+    }
+  }
+}
+
+/**
+ * Apply Linux's `fs.protected_symlinks` rule to a hop followed in user space,
+ * since `rename` never follows the final link and so the kernel cannot. A
+ * link owned by the writer or root is trusted. Any other link is refused when
+ * it sits in a sticky, world-writable directory such as `/tmp`, where another
+ * user could have planted it to redirect the write.
+ */
+async function checkSymlinkHop(link: string, owner: number): Promise<void> {
+  if (owner === 0 || owner === process.geteuid?.()) return
+  const parentMode = (await stat(dirname(link))).mode
+  if ((parentMode & 0o1000) !== 0 && (parentMode & 0o002) !== 0) {
+    throw new HostFilesystemError(
+      `Refusing to follow symlink ${link} owned by another user in a sticky world-writable directory`,
+      link,
+      'EACCES',
+    )
   }
 }
 
 /**
  * Follow a destination symlink chain, as a plain open of the path would, so
  * the staged file is published beside the real target and the link survives.
- * Anyone who can plant a link in the storage directory already controls it.
- * A dangling final link names the file to create.
+ * Each hop is subject to {@link checkSymlinkHop}. A dangling final link names
+ * the file to create.
  */
 async function resolveWriteTarget(path: string): Promise<string> {
   let current = path
   // Match the kernel's limit on symlink traversal (ELOOP).
   for (let hop = 0; hop < 40; hop++) {
-    let isLink: boolean
+    let metadata: Awaited<ReturnType<typeof lstat>>
     try {
-      isLink = (await lstat(current)).isSymbolicLink()
+      metadata = await lstat(current)
     } catch (err) {
       if (isErrnoException(err) && err.code === 'ENOENT') return current
       throw err
     }
-    if (!isLink) return current
+    if (!metadata.isSymbolicLink()) return current
+    await checkSymlinkHop(current, metadata.uid)
     const target = await readlink(current)
     // Concatenate rather than join so the kernel resolves `..` relative to
     // the link's directory exactly as open would.
