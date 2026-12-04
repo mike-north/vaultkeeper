@@ -15,7 +15,7 @@ declare class InMemoryBackend implements ListableBackend, SigningBackend, Presen
 
 ## Remarks
 
-This backend stores secrets in a plain `Map` and has no external dependencies. It is suitable for unit, integration, and e2e tests. It also implements `SigningBackend` (real in-memory Ed25519 keys — the private key never leaves the backend) and `PresenceCapableBackend` (reports no presence by default), and offers deterministic per-operation fault injection via [InMemoryBackend.injectFault()](./test-helpers.inmemorybackend.injectfault.md) for exercising a consumer's error-handling paths without hardware.
+This backend stores secrets in a plain `Map` and has no external dependencies. It is suitable for unit, integration, and e2e tests. It also implements `SigningBackend` (real in-memory ML-DSA-87 keys — the private key never leaves the backend) and `PresenceCapableBackend` (reports no presence by default), and offers deterministic per-operation fault injection via [InMemoryBackend.injectFault()](./test-helpers.inmemorybackend.injectfault.md) for exercising a consumer's error-handling paths without hardware.
 
 ## Properties
 
