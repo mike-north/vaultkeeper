@@ -13,10 +13,10 @@
 import { describe, it } from 'node:test'
 import * as assert from 'node:assert/strict'
 import { promises } from 'node:fs'
-import { mkdir, mkdtemp, readdir, rm, symlink } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readdir, rm, symlink } from 'node:fs/promises'
 import { createRequire, syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { chmod, readFile, writeFile } from 'node:fs/promises'
 import { createCipheriv, createHash, randomBytes } from 'node:crypto'
 import {
@@ -427,6 +427,9 @@ describe('@vaultkeeper/wasm SDK', () => {
 
   it('stores and reopens a short entry at the macOS path boundary', async (t) => {
     await withTempDir(async (root) => {
+      assert.ok(Buffer.byteLength(root) <= 1000, 'temporary root is too long to pad')
+      const seed = await createTestVault(root)
+      seed.dispose()
       let dir = root
       while (Buffer.byteLength(dir) < 1002) {
         const remaining = 1002 - Buffer.byteLength(dir) - 1
@@ -435,13 +438,30 @@ describe('@vaultkeeper/wasm SDK', () => {
       }
       await mkdir(dir, { recursive: true })
       assert.equal(Buffer.byteLength(dir), 1002)
+      await copyFile(join(root, '.keys.wrap'), join(dir, '.keys.wrap'))
+      await copyFile(join(root, 'keys.enc'), join(dir, 'keys.enc'))
+      const keyPath = join(dir, 'file', '.key')
+      await assert.rejects(promises.access(keyPath), { code: 'ENOENT' })
       const realOpen = promises.open.bind(promises)
+      const realLink = promises.link.bind(promises)
+      const published: string[] = []
       const open = t.mock.method(promises, 'open', async (...args: Parameters<typeof realOpen>) => {
         if (Buffer.byteLength(String(args[0])) >= 1024) {
           throw new FilesystemError('path too long', String(args[0]), 'write', 'ENAMETOOLONG')
         }
         return realOpen(...args)
       })
+      const link = t.mock.method(
+        promises,
+        'link',
+        async (
+          source: Parameters<typeof realLink>[0],
+          destination: Parameters<typeof realLink>[1],
+        ) => {
+          await realLink(source, destination)
+          if (String(destination) === keyPath) published.push(String(source))
+        },
+      )
       syncBuiltinESMExports()
       try {
         const vault = await createTestVault(dir)
@@ -459,8 +479,12 @@ describe('@vaultkeeper/wasm SDK', () => {
         assert.ok(
           open.mock.calls.some(({ arguments: args }) => Buffer.byteLength(String(args[0])) >= 1024),
         )
+        assert.equal(published.length, 1)
+        assert.equal(dirname(published[0] ?? ''), join(dir, 'file'))
+        assert.match(basename(published[0] ?? ''), /^\.[0-9a-f]{3}$/)
       } finally {
         open.mock.restore()
+        link.mock.restore()
         syncBuiltinESMExports()
       }
     })
