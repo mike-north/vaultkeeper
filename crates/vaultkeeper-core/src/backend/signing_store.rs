@@ -18,19 +18,11 @@
 //! collision: they are sealed under unrelated derived keys and live under
 //! unrelated directories.
 //!
-//! Mirrors [`super::file::FileBackend`]'s `aes-gcm` + `base64ct` envelope
-//! discipline exactly: `iv:authTag:ciphertext` (each part base64), atomic
-//! atomic no-replace publication via [`HostPlatform::write_file_if_absent`]. Kept
-//! self-contained (its own `encrypt_gcm`/`decrypt_gcm`, mirroring
-//! `crate::keys::storage`'s documented rationale) rather than reaching into
-//! `file.rs`'s private helpers, which keeps this module's on-disk contract
-//! independently reviewable.
+//! The shared at-rest codec seals each PEM before atomic no-replace
+//! publication via [`HostPlatform::write_file_if_absent`].
 
 use std::path::PathBuf;
 
-use aes_gcm::aead::Aead;
-use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
-use base64ct::{Base64, Encoding};
 use ed25519_dalek::SigningKey;
 use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
 use ed25519_dalek::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey};
@@ -44,14 +36,13 @@ use crate::errors::VaultError;
 use crate::keys::storage::{KEY_WRAP_FILE, WrapKeyPublication, get_or_create_wrap_key};
 use crate::signing::ed25519::{kid_for_verifying_key, sign as ed25519_sign};
 use crate::types::{SigningAlgorithm, SigningPublicKey};
+use crate::util::at_rest::{self, EnvelopeError};
 
 /// Subdirectory (of the host config dir) holding sealed signing-key private
 /// material. Distinct from `file/` (secrets) and `keys.enc`/`.keys.wrap`
 /// (vault key state).
 const SIGNING_DIR: &str = "signing";
-const GCM_IV_BYTES: usize = 12;
 const GCM_KEY_BYTES: usize = 32;
-const GCM_TAG_BYTES: usize = 16;
 
 /// Distinct HKDF namespace label for the signing-key seal key. Any other
 /// purpose that in the future also derives a key from `.keys.wrap` must use
@@ -70,86 +61,26 @@ fn signing_key_path(host: &dyn HostPlatform, id: &str) -> PathBuf {
     signing_dir(host).join(format!("{safe_id}.enc"))
 }
 
-// ---------------------------------------------------------------------------
-// AES-256-GCM envelope (iv:authTag:ciphertext, base64) — mirrors
-// `backend::file`'s envelope byte-for-byte.
-// ---------------------------------------------------------------------------
-
-fn encrypt_gcm(key: &[u8], plaintext: &str) -> Result<String, VaultError> {
-    let cipher = Aes256Gcm::new_from_slice(key)
-        .map_err(|e| VaultError::Other(format!("Invalid signing seal key: {e}")))?;
-
-    let mut iv = [0u8; GCM_IV_BYTES];
-    getrandom::fill(&mut iv)
-        .map_err(|e| VaultError::Other(format!("Failed to generate IV: {e}")))?;
-    let nonce = Nonce::from_slice(&iv);
-
-    let ciphertext_with_tag = cipher
-        .encrypt(nonce, plaintext.as_bytes())
-        .map_err(|e| VaultError::Other(format!("Encryption failed: {e}")))?;
-
-    let tag_start = ciphertext_with_tag.len() - GCM_TAG_BYTES;
-    let ciphertext = &ciphertext_with_tag[..tag_start];
-    let auth_tag = &ciphertext_with_tag[tag_start..];
-
-    Ok(format!(
-        "{}:{}:{}",
-        Base64::encode_string(&iv),
-        Base64::encode_string(auth_tag),
-        Base64::encode_string(ciphertext),
-    ))
+fn signing_envelope_error(err: EnvelopeError) -> VaultError {
+    let message = match err {
+        EnvelopeError::InvalidKey(err) => format!("Invalid signing seal key: {err}"),
+        EnvelopeError::InvalidFormat => {
+            "Invalid encrypted signing-key file format: expected iv:authTag:ciphertext".to_string()
+        }
+        err => err.to_string(),
+    };
+    VaultError::Other(message)
 }
 
 fn decrypt_gcm(key: &[u8], encoded: &str) -> Result<Zeroizing<String>, VaultError> {
-    let parts: Vec<&str> = encoded.split(':').collect();
-    if parts.len() != 3 {
-        return Err(VaultError::Other(
-            "Invalid encrypted signing-key file format: expected iv:authTag:ciphertext".to_string(),
-        ));
-    }
-
-    let iv = Base64::decode_vec(parts[0])
-        .map_err(|e| VaultError::Other(format!("Invalid IV base64: {e}")))?;
-    if iv.len() != GCM_IV_BYTES {
-        return Err(VaultError::Other(format!(
-            "AES-GCM IV must be {GCM_IV_BYTES} bytes, got {}",
-            iv.len()
-        )));
-    }
-    let auth_tag = Base64::decode_vec(parts[1])
-        .map_err(|e| VaultError::Other(format!("Invalid auth tag base64: {e}")))?;
-    if auth_tag.len() != GCM_TAG_BYTES {
-        return Err(VaultError::Other(format!(
-            "AES-GCM auth tag must be {GCM_TAG_BYTES} bytes, got {}",
-            auth_tag.len()
-        )));
-    }
-    let ciphertext = Base64::decode_vec(parts[2])
-        .map_err(|e| VaultError::Other(format!("Invalid ciphertext base64: {e}")))?;
-
-    let cipher = Aes256Gcm::new_from_slice(key)
-        .map_err(|e| VaultError::Other(format!("Invalid signing seal key: {e}")))?;
-    let nonce = Nonce::from_slice(&iv);
-
-    let mut combined = ciphertext;
-    combined.extend_from_slice(&auth_tag);
-
-    let mut plaintext = cipher
-        .decrypt(nonce, combined.as_slice())
-        .map_err(|e| VaultError::Other(format!("Decryption failed: {e}")))?;
-
+    let plaintext = at_rest::decrypt(key, encoded).map_err(signing_envelope_error)?;
     match String::from_utf8(plaintext) {
-        Ok(s) => Ok(Zeroizing::new(s)),
-        Err(e) => {
-            // The decrypted bytes are private key material (or, on a
-            // corrupt/tampered envelope, whatever GCM happened to decrypt to
-            // — still sensitive enough to treat the same way) even though
-            // they failed UTF-8 validation. `FromUtf8Error` owns those bytes;
-            // recover and zeroize them before the error is dropped rather
-            // than leaving them to a plain `Vec<u8>` drop.
-            let message = format!("Decrypted data is not valid UTF-8: {}", e.utf8_error());
-            plaintext = e.into_bytes();
-            plaintext.zeroize();
+        Ok(pem) => Ok(Zeroizing::new(pem)),
+        Err(err) => {
+            // FromUtf8Error owns the authenticated private bytes. Clear them
+            // before dropping the error.
+            let message = format!("Decrypted data is not valid UTF-8: {}", err.utf8_error());
+            err.into_bytes().zeroize();
             Err(VaultError::Other(message))
         }
     }
@@ -264,9 +195,9 @@ pub(crate) async fn generate_signing_key(
         .map_err(|e| VaultError::Other(format!("Failed to encode signing key: {e}")))?;
 
     let mut seal_key = get_signing_seal_key(host).await?;
-    let envelope = encrypt_gcm(&seal_key, &pem);
+    let envelope = at_rest::encrypt(&seal_key, pem.as_bytes());
     seal_key.zeroize();
-    let envelope = envelope?;
+    let envelope = envelope.map_err(signing_envelope_error)?;
 
     if host
         .write_file_if_absent(&path, envelope.as_bytes(), 0o600)
@@ -322,6 +253,7 @@ pub(crate) async fn sign_with_key(
 mod tests {
     use super::*;
     use crate::backend::{ExecOptions, ExecOutput, Platform};
+    use base64ct::{Base64, Encoding};
     use std::collections::{HashMap, HashSet};
     use std::path::Path;
     use std::sync::Mutex;
@@ -760,6 +692,26 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, VaultError::Decryption { .. }));
+    }
+
+    #[tokio::test]
+    async fn authenticated_non_utf8_signing_key_returns_decryption_error() {
+        let host = TestHost::new();
+        let id = "invalid-utf8";
+        let path = signing_key_path(&host, id);
+        let seal_key = Zeroizing::new(get_signing_seal_key(&host).await.unwrap());
+        let envelope = at_rest::encrypt(&seal_key, &[0xff]).unwrap();
+        host.write_file(&path, envelope.as_bytes(), 0o600)
+            .await
+            .unwrap();
+
+        let err = sign_with_key(&host, id, b"data").await.unwrap_err();
+        assert!(matches!(
+            err,
+            VaultError::Decryption { message, path: error_path }
+                if error_path == path.display().to_string()
+                    && message.contains("Decrypted data is not valid UTF-8")
+        ));
     }
 
     #[tokio::test]

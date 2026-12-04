@@ -14,13 +14,14 @@ import {
   mkdir,
   readdir,
   readFile,
+  realpath,
   rename,
   unlink,
   writeFile,
   chmod,
 } from 'node:fs/promises'
 import { homedir, platform as osPlatform } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join, sep } from 'node:path'
 import { LockingNotSupportedError } from './errors.js'
 import type { ExecOptions, HttpFetchRequest, HttpFetchResponse, WasmHostPlatform } from './types.js'
 
@@ -149,11 +150,42 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
     async writeFileIfAbsent(path: string, content: Uint8Array, mode: number): Promise<boolean> {
       const dir = dirname(path)
       // Keep private siblings within the same path budget as short store filenames.
-      const temp = join(dir, `.vk-${randomBytes(9).toString('base64url')}`)
-      let file: Awaited<ReturnType<typeof open>>
+      let temp = `${dir}${sep}.vk-${randomBytes(9).toString('base64url')}`
+      let file: Awaited<ReturnType<typeof open>> | undefined
       try {
         await mkdir(dir, { recursive: true, mode: 0o700 })
-        file = await open(temp, 'wx', mode)
+        try {
+          file = await open(temp, 'wx', mode)
+        } catch (err) {
+          if (!isErrnoException(err) || err.code !== 'ENAMETOOLONG') throw err
+          // Match the four-byte .key filename budget near a path limit.
+          // Visit each candidate once, starting at a random offset.
+          const start = randomBytes(2).readUInt16BE() % 4096
+          let stagingDir = dir
+          let resolvedParent = false
+          for (let i = 0; i < 4096; i++) {
+            const name = `.${((start + i) % 4096).toString(16).padStart(3, '0')}`
+            if (name.toLowerCase() === basename(path).toLowerCase()) continue
+            temp = `${stagingDir}${sep}${name}`
+            try {
+              file = await open(temp, 'wx', mode)
+              break
+            } catch (shortErr) {
+              if (
+                isErrnoException(shortErr) &&
+                shortErr.code === 'ENAMETOOLONG' &&
+                !resolvedParent
+              ) {
+                stagingDir = await realpath(dir)
+                resolvedParent = true
+                i--
+                continue
+              }
+              if (!isErrnoException(shortErr) || shortErr.code !== 'EEXIST') throw shortErr
+            }
+          }
+          if (!file) throw new HostFilesystemError('No available staging filename', path, 'EEXIST')
+        }
       } catch (err) {
         throw toHostFilesystemError(err, path)
       }

@@ -11,15 +11,13 @@ use crate::backend::signing_store;
 use crate::backend::types::{HostPlatform, ListableBackend, SecretBackend, SigningBackend};
 use crate::errors::VaultError;
 use crate::types::{SigningAlgorithm, SigningPublicKey};
-use aes_gcm::aead::Aead;
-use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
-use base64ct::{Base64, Encoding};
+use crate::util::at_rest;
 use std::fmt::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use zeroize::Zeroizing;
 
 const KEY_FILE: &str = ".key";
-const GCM_IV_BYTES: usize = 12;
 const GCM_KEY_BYTES: usize = 32;
 
 /// Encrypted file fallback backend.
@@ -57,101 +55,50 @@ impl FileBackend {
     async fn get_or_create_key(&self) -> Result<Vec<u8>, VaultError> {
         let key_path = self.storage_dir().join(KEY_FILE);
 
-        match self.host.read_file(&key_path).await {
-            Ok(data) if data.len() == GCM_KEY_BYTES => Ok(data),
-            Ok(data) => Err(VaultError::Other(format!(
+        let key = match self.host.read_file(&key_path).await {
+            Ok(data) => data,
+            Err(read_err) => match self.host.file_exists(&key_path).await {
+                Ok(false) => self.create_key(&key_path).await?,
+                // A peer may publish between the read and the probe. If the
+                // retry also fails, preserve the original read error.
+                Ok(true) => self.host.read_file(&key_path).await.map_err(|_| read_err)?,
+                Err(_) => return Err(read_err),
+            },
+        };
+        if key.len() != GCM_KEY_BYTES {
+            return Err(VaultError::Other(format!(
                 "Key file has wrong length: expected {GCM_KEY_BYTES}, got {}",
-                data.len()
-            ))),
-            Err(read_err) => {
-                // Only create a new key if the key file does not exist.
-                // Transient read failures (permissions, IO errors) should be surfaced.
-                match self.host.file_exists(&key_path).await {
-                    Ok(false) => {
-                        // File doesn't exist — generate a new key
-                        let mut key = vec![0u8; GCM_KEY_BYTES];
-                        getrandom::fill(&mut key).map_err(|e| {
-                            VaultError::Other(format!("Failed to generate key: {e}"))
-                        })?;
-                        self.host.write_file(&key_path, &key, 0o600).await?;
-                        Ok(key)
-                    }
-                    // Whether the exists-probe found the key file or itself
-                    // failed, the definitive signal is the original read
-                    // failure — the probe is only a best-effort disambiguation
-                    // step and a probe failure must not mask or replace it.
-                    Ok(true) | Err(_) => Err(read_err),
+                key.len()
+            )));
+        }
+        Ok(key)
+    }
+
+    async fn create_key(&self, key_path: &Path) -> Result<Vec<u8>, VaultError> {
+        let mut key = Zeroizing::new(vec![0u8; GCM_KEY_BYTES]);
+        getrandom::fill(&mut key)
+            .map_err(|e| VaultError::Other(format!("Failed to generate key: {e}")))?;
+
+        match self.host.write_file_if_absent(key_path, &key, 0o600).await {
+            Ok(true) => Ok(std::mem::take(&mut *key)),
+            Ok(false) => self.host.read_file(key_path).await,
+            Err(VaultError::LockingNotSupported { .. }) => {
+                // Legacy hosts keep sequential first-use support. Callers must
+                // serialize initialization when the host cannot publish atomically.
+                if self.host.file_exists(key_path).await? {
+                    return self.host.read_file(key_path).await;
                 }
+                self.host.write_file(key_path, &key, 0o600).await?;
+                Ok(std::mem::take(&mut *key))
             }
+            Err(err) => Err(err),
         }
     }
 }
 
-fn encrypt_gcm(key: &[u8], plaintext: &str) -> Result<String, VaultError> {
-    let cipher = Aes256Gcm::new_from_slice(key)
-        .map_err(|e| VaultError::Other(format!("Invalid key: {e}")))?;
-
-    let mut iv = [0u8; GCM_IV_BYTES];
-    getrandom::fill(&mut iv)
-        .map_err(|e| VaultError::Other(format!("Failed to generate IV: {e}")))?;
-    let nonce = Nonce::from_slice(&iv);
-
-    let ciphertext_with_tag = cipher
-        .encrypt(nonce, plaintext.as_bytes())
-        .map_err(|e| VaultError::Other(format!("Encryption failed: {e}")))?;
-
-    // aes-gcm appends the 16-byte auth tag to the ciphertext
-    let tag_start = ciphertext_with_tag.len() - 16;
-    let ciphertext = &ciphertext_with_tag[..tag_start];
-    let auth_tag = &ciphertext_with_tag[tag_start..];
-
-    Ok(format!(
-        "{}:{}:{}",
-        Base64::encode_string(&iv),
-        Base64::encode_string(auth_tag),
-        Base64::encode_string(ciphertext),
-    ))
-}
-
-fn decrypt_gcm(key: &[u8], encoded: &str) -> Result<String, VaultError> {
-    let parts: Vec<&str> = encoded.split(':').collect();
-    if parts.len() != 3 {
-        return Err(VaultError::Other(
-            "Invalid encrypted file format: expected iv:authTag:ciphertext".to_string(),
-        ));
-    }
-
-    let iv = Base64::decode_vec(parts[0])
-        .map_err(|e| VaultError::Other(format!("Invalid IV base64: {e}")))?;
-    if iv.len() != GCM_IV_BYTES {
-        return Err(VaultError::Other(format!(
-            "AES-GCM IV must be {} bytes, got {}",
-            GCM_IV_BYTES,
-            iv.len()
-        )));
-    }
-    let auth_tag = Base64::decode_vec(parts[1])
-        .map_err(|e| VaultError::Other(format!("Invalid auth tag base64: {e}")))?;
-    if auth_tag.len() != 16 {
-        return Err(VaultError::Other(format!(
-            "AES-GCM auth tag must be 16 bytes, got {}",
-            auth_tag.len()
-        )));
-    }
-    let ciphertext = Base64::decode_vec(parts[2])
-        .map_err(|e| VaultError::Other(format!("Invalid ciphertext base64: {e}")))?;
-
-    let cipher = Aes256Gcm::new_from_slice(key)
-        .map_err(|e| VaultError::Other(format!("Invalid key: {e}")))?;
-    let nonce = Nonce::from_slice(&iv);
-
-    // Reconstruct the ciphertext+tag format that aes-gcm expects
-    let mut combined = ciphertext;
-    combined.extend_from_slice(&auth_tag);
-
-    let plaintext = cipher
-        .decrypt(nonce, combined.as_slice())
-        .map_err(|e| VaultError::Other(format!("Decryption failed: {e}")))?;
+fn decrypt_secret(key: &[u8], encoded: &str) -> Result<String, VaultError> {
+    let plaintext =
+        at_rest::decrypt(key, encoded).map_err(|err| VaultError::Other(err.to_string()))?;
 
     String::from_utf8(plaintext)
         .map_err(|e| VaultError::Other(format!("Decrypted data is not valid UTF-8: {e}")))
@@ -199,7 +146,8 @@ impl SecretBackend for FileBackend {
     async fn store(&self, id: &str, secret: &str) -> Result<(), VaultError> {
         self.ensure_storage_dir().await?;
         let key = self.get_or_create_key().await?;
-        let encrypted = encrypt_gcm(&key, secret)?;
+        let encrypted = at_rest::encrypt(&key, secret.as_bytes())
+            .map_err(|err| VaultError::Other(err.to_string()))?;
         let entry_path = self.entry_path(id);
         self.host
             .write_file(&entry_path, encrypted.as_bytes(), 0o600)
@@ -241,7 +189,7 @@ impl SecretBackend for FileBackend {
         })?;
 
         let key = self.get_or_create_key().await?;
-        decrypt_gcm(&key, &encoded).map_err(|e| VaultError::Decryption {
+        decrypt_secret(&key, &encoded).map_err(|e| VaultError::Decryption {
             message: format!("Failed to decrypt secret: {e}"),
             path: entry_path.display().to_string(),
         })
@@ -324,57 +272,6 @@ impl ListableBackend for FileBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
-
-    #[test]
-    fn encrypt_decrypt_round_trip() {
-        let mut key = [0u8; 32];
-        getrandom::fill(&mut key).unwrap();
-        let encrypted = encrypt_gcm(&key, "hello secret").unwrap();
-        let decrypted = decrypt_gcm(&key, &encrypted).unwrap();
-        assert_eq!(decrypted, "hello secret");
-    }
-
-    #[test]
-    fn decrypt_with_wrong_key_fails() {
-        let mut key1 = [0u8; 32];
-        let mut key2 = [0u8; 32];
-        getrandom::fill(&mut key1).unwrap();
-        getrandom::fill(&mut key2).unwrap();
-        let encrypted = encrypt_gcm(&key1, "secret").unwrap();
-        assert!(decrypt_gcm(&key2, &encrypted).is_err());
-    }
-
-    #[test]
-    fn decrypt_invalid_format_fails() {
-        let key = [0u8; 32];
-        assert!(decrypt_gcm(&key, "not:enough").is_err());
-        assert!(decrypt_gcm(&key, "single").is_err());
-    }
-
-    #[test]
-    fn decrypt_rejects_wrong_iv_length() {
-        let key = [0u8; 32];
-        // IV too short (base64 of 4 bytes instead of 12)
-        let short_iv = Base64::encode_string(&[0u8; 4]);
-        let tag = Base64::encode_string(&[0u8; 16]);
-        let ct = Base64::encode_string(b"data");
-        let encoded = format!("{short_iv}:{tag}:{ct}");
-        let err = decrypt_gcm(&key, &encoded).unwrap_err();
-        assert!(err.to_string().contains("IV must be"));
-    }
-
-    #[test]
-    fn decrypt_rejects_wrong_tag_length() {
-        let key = [0u8; 32];
-        // Tag too short (8 bytes instead of 16)
-        let iv = Base64::encode_string(&[0u8; GCM_IV_BYTES]);
-        let short_tag = Base64::encode_string(&[0u8; 8]);
-        let ct = Base64::encode_string(b"data");
-        let encoded = format!("{iv}:{short_tag}:{ct}");
-        let err = decrypt_gcm(&key, &encoded).unwrap_err();
-        assert!(err.to_string().contains("auth tag must be 16 bytes"));
-    }
 
     #[test]
     fn hex_round_trip() {
@@ -392,6 +289,7 @@ mod tests {
     use crate::backend::{ExecOptions, ExecOutput, Platform};
     use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;
+    use tokio::sync::Barrier;
 
     /// Test double for `HostPlatform` that can simulate permission failures
     /// distinct from "file does not exist": paths added to `deny_read` /
@@ -406,6 +304,8 @@ mod tests {
         deny_read: Mutex<HashSet<PathBuf>>,
         deny_delete: Mutex<HashSet<PathBuf>>,
         deny_exists: Mutex<HashSet<PathBuf>>,
+        absent_key_probe: Option<Barrier>,
+        atomic_publication: bool,
     }
 
     #[async_trait::async_trait]
@@ -458,6 +358,11 @@ mod tests {
         ) -> Result<bool, VaultError> {
             use std::collections::hash_map::Entry;
 
+            if !self.atomic_publication {
+                return Err(VaultError::LockingNotSupported {
+                    message: "Atomic file creation unavailable".to_string(),
+                });
+            }
             match self.files.lock().unwrap().entry(path.to_path_buf()) {
                 Entry::Occupied(_) => Ok(false),
                 Entry::Vacant(entry) => {
@@ -479,7 +384,14 @@ mod tests {
                     code: None,
                 });
             }
-            Ok(self.files.lock().unwrap().contains_key(path))
+            let exists = self.files.lock().unwrap().contains_key(path);
+            if !exists
+                && path.ends_with(KEY_FILE)
+                && let Some(barrier) = &self.absent_key_probe
+            {
+                barrier.wait().await;
+            }
+            Ok(exists)
         }
         async fn delete_file(&self, path: &Path) -> Result<(), VaultError> {
             if self.deny_delete.lock().unwrap().contains(path) {
@@ -520,13 +432,21 @@ mod tests {
     }
 
     fn make_test_host() -> Arc<TestHost> {
-        Arc::new(TestHost {
-            files: Mutex::new(HashMap::new()),
-            config_dir: PathBuf::from("/test/config"),
-            deny_read: Mutex::new(HashSet::new()),
-            deny_delete: Mutex::new(HashSet::new()),
-            deny_exists: Mutex::new(HashSet::new()),
-        })
+        Arc::new(TestHost::new())
+    }
+
+    impl TestHost {
+        fn new() -> Self {
+            Self {
+                files: Mutex::new(HashMap::new()),
+                config_dir: PathBuf::from("/test/config"),
+                deny_read: Mutex::new(HashSet::new()),
+                deny_delete: Mutex::new(HashSet::new()),
+                deny_exists: Mutex::new(HashSet::new()),
+                absent_key_probe: None,
+                atomic_publication: true,
+            }
+        }
     }
 
     #[tokio::test]
@@ -540,6 +460,68 @@ mod tests {
 
         let retrieved = backend.retrieve("my-key").await.unwrap();
         assert_eq!(retrieved, "my-secret");
+    }
+
+    #[tokio::test]
+    async fn concurrent_first_stores_share_the_published_key() {
+        let host = Arc::new(TestHost {
+            absent_key_probe: Some(Barrier::new(2)),
+            ..TestHost::new()
+        });
+        let first = FileBackend::new(host.clone());
+        let second = FileBackend::new(host.clone());
+
+        // Both stores observe that .key is absent before either can publish it.
+        let (first_result, second_result) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(
+                    first.store("first", "first-value"),
+                    second.store("second", "second-value"),
+                )
+            })
+            .await
+            .expect("both stores must reach the first-key probe");
+        first_result.unwrap();
+        second_result.unwrap();
+        drop((first, second));
+
+        let reopened = FileBackend::new(host);
+        assert_eq!(reopened.retrieve("first").await.unwrap(), "first-value");
+        assert_eq!(reopened.retrieve("second").await.unwrap(), "second-value");
+    }
+
+    #[tokio::test]
+    async fn sequential_stores_work_without_atomic_publication() {
+        let host = Arc::new(TestHost {
+            atomic_publication: false,
+            ..TestHost::new()
+        });
+        let backend = FileBackend::new(host.clone());
+        backend.store("first", "first-value").await.unwrap();
+
+        let reopened = FileBackend::new(host);
+        reopened.store("second", "second-value").await.unwrap();
+        assert_eq!(reopened.retrieve("first").await.unwrap(), "first-value");
+        assert_eq!(reopened.retrieve("second").await.unwrap(), "second-value");
+    }
+
+    #[tokio::test]
+    async fn store_rejects_a_wrong_length_key_without_replacing_it() {
+        let host = make_test_host();
+        let backend = FileBackend::new(host.clone());
+        let key_path = backend.storage_dir().join(KEY_FILE);
+        let invalid_key = [0u8; 8];
+        host.write_file(&key_path, &invalid_key, 0o600)
+            .await
+            .unwrap();
+
+        let err = backend.store("first", "value").await.unwrap_err();
+        assert!(matches!(
+            err,
+            VaultError::Other(ref message) if message == "Key file has wrong length: expected 32, got 8"
+        ));
+        assert_eq!(host.read_file(&key_path).await.unwrap(), invalid_key);
+        assert!(!backend.exists("first").await.unwrap());
     }
 
     #[tokio::test]

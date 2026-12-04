@@ -21,15 +21,14 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use aes_gcm::aead::Aead;
-use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
-use base64ct::{Base64, Base64UrlUnpadded, Encoding};
+use base64ct::{Base64UrlUnpadded, Encoding};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 use crate::backend::HostPlatform;
 use crate::errors::VaultError;
 use crate::keys::types::{JtiEntry, KeyMaterial, KeyStateSnapshot, RevocationState};
+use crate::util::at_rest::{self, EnvelopeError};
 use crate::util::time;
 
 const KEY_STATE_FILE: &str = "keys.enc";
@@ -38,9 +37,7 @@ const KEY_STATE_FILE: &str = "keys.enc";
 /// HKDF-derive its own seal key from the same material (see that module's
 /// docs) without duplicating the filename literal.
 pub(crate) const KEY_WRAP_FILE: &str = ".keys.wrap";
-const GCM_IV_BYTES: usize = 12;
 const GCM_KEY_BYTES: usize = 32;
-const GCM_TAG_BYTES: usize = 16;
 
 /// Base64 (de)serialization for a `Vec<u8>` field, matching the TS
 /// implementation's `Buffer.toString('base64')` / `Buffer.from(_, 'base64')`.
@@ -143,67 +140,6 @@ fn deserialize_key(raw: RawKeyMaterial) -> Option<KeyMaterial> {
         key: raw.key,
         created_at,
     })
-}
-
-// ---------------------------------------------------------------------------
-// AES-256-GCM envelope (iv:authTag:ciphertext, base64) — same shape as
-// `backend::file` and the TS `util/at-rest.ts`, kept self-contained here so
-// this module has no dependency on sibling modules under active parallel
-// development.
-// ---------------------------------------------------------------------------
-
-fn encrypt_gcm(key: &[u8], plaintext: &str) -> Result<String, VaultError> {
-    let cipher = Aes256Gcm::new_from_slice(key)
-        .map_err(|e| VaultError::Other(format!("Invalid wrap key: {e}")))?;
-
-    let mut iv = [0u8; GCM_IV_BYTES];
-    getrandom::fill(&mut iv)
-        .map_err(|e| VaultError::Other(format!("Failed to generate IV: {e}")))?;
-    let nonce = Nonce::from_slice(&iv);
-
-    let ciphertext_with_tag = cipher
-        .encrypt(nonce, plaintext.as_bytes())
-        .map_err(|e| VaultError::Other(format!("Encryption failed: {e}")))?;
-
-    let tag_start = ciphertext_with_tag.len() - GCM_TAG_BYTES;
-    let ciphertext = &ciphertext_with_tag[..tag_start];
-    let auth_tag = &ciphertext_with_tag[tag_start..];
-
-    Ok(format!(
-        "{}:{}:{}",
-        Base64::encode_string(&iv),
-        Base64::encode_string(auth_tag),
-        Base64::encode_string(ciphertext),
-    ))
-}
-
-/// Decrypt an `iv:authTag:ciphertext` envelope. Returns `None` on any
-/// malformation or authentication failure — callers treat that as "no
-/// recoverable state" rather than a hard error (a tampered envelope, or a
-/// wrap key that no longer matches, is not distinguishable from corruption).
-fn decrypt_gcm(key: &[u8], encoded: &str) -> Option<String> {
-    let parts: Vec<&str> = encoded.split(':').collect();
-    if parts.len() != 3 {
-        return None;
-    }
-    let iv = Base64::decode_vec(parts[0]).ok()?;
-    if iv.len() != GCM_IV_BYTES {
-        return None;
-    }
-    let auth_tag = Base64::decode_vec(parts[1]).ok()?;
-    if auth_tag.len() != GCM_TAG_BYTES {
-        return None;
-    }
-    let ciphertext = Base64::decode_vec(parts[2]).ok()?;
-
-    let cipher = Aes256Gcm::new_from_slice(key).ok()?;
-    let nonce = Nonce::from_slice(&iv);
-
-    let mut combined = ciphertext;
-    combined.extend_from_slice(&auth_tag);
-
-    let plaintext = cipher.decrypt(nonce, combined.as_slice()).ok()?;
-    String::from_utf8(plaintext).ok()
 }
 
 /// Signing must select a single wrapping key across concurrent writers.
@@ -444,7 +380,9 @@ async fn try_load_raw(host: &dyn HostPlatform) -> Result<RawLoad, VaultError> {
     let mut wrap_key =
         get_or_create_wrap_key(host, &wrap_path, WrapKeyPublication::AllowSequential).await?;
 
-    let json = decrypt_gcm(&wrap_key, &envelope);
+    let json = at_rest::decrypt(&wrap_key, &envelope)
+        .ok()
+        .and_then(|plaintext| String::from_utf8(plaintext).ok());
     wrap_key.zeroize();
     let Some(json) = json else {
         return Ok(RawLoad::Corrupt);
@@ -1129,9 +1067,14 @@ async fn write_raw_state(
 
     let json = serde_json::to_string(&raw)
         .map_err(|e| VaultError::Other(format!("Failed to serialize key state: {e}")))?;
-    let envelope = encrypt_gcm(&wrap_key, &json);
+    let envelope = at_rest::encrypt(&wrap_key, json.as_bytes());
     wrap_key.zeroize();
-    let envelope = envelope?;
+    let envelope = envelope.map_err(|err| {
+        VaultError::Other(match err {
+            EnvelopeError::InvalidKey(err) => format!("Invalid wrap key: {err}"),
+            err => err.to_string(),
+        })
+    })?;
 
     let state_path = host.config_dir().join(KEY_STATE_FILE);
     let mut suffix = [0u8; 4];
@@ -1274,6 +1217,7 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> Option<i64> {
 mod tests {
     use super::*;
     use crate::backend::{ExecOptions, ExecOutput, Platform};
+    use base64ct::Base64;
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
