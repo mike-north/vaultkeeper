@@ -334,25 +334,11 @@ describe('KeychainBackend', () => {
       ])
     })
 
-    it('creates a value too large for one command line through a placeholder', async () => {
-      mockKeychain()
-      const large = '🔐'.repeat(1024)
-      await backend.store('my-secret', large)
-      await expect(backend.retrieve('my-secret')).resolves.toBe(large)
-      const create = mockExecCommandFull.mock.calls.find(([, args]) => args[0] === '-i')
-      expect(create?.[2]?.stdin).toBe(
-        'add-generic-password -a "vaultkeeper" -s "vaultkeeper:my-secret" -w ""\n',
-      )
-    })
-
-    it('removes the placeholder if filling a large new value fails', async () => {
-      const keychain = mockKeychain()
-      keychain.setOwnerUnavailable(true)
-      await expect(backend.store('my-secret', '🔐'.repeat(1024))).rejects.toThrow(ExecError)
-      keychain.setOwnerUnavailable(false)
-      await expect(backend.retrieve('my-secret')).rejects.toThrow(SecretNotFoundError)
-      expect(mockExecCommandFull).toHaveBeenCalledWith('security', [
-        'delete-generic-password',
+    it('rejects an oversized creation after lookup and before writing', async () => {
+      mockExecCommandFull.mockResolvedValueOnce(makeResult(44))
+      await expect(backend.store('my-secret', '🔐'.repeat(1024))).rejects.toThrow(/line limit/i)
+      expect(mockExecCommandFull).toHaveBeenCalledExactlyOnceWith('security', [
+        'find-generic-password',
         '-a',
         'vaultkeeper',
         '-s',

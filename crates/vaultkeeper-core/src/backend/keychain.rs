@@ -311,11 +311,6 @@ impl KeychainBackend {
     }
 
     /// Add a new item after a confirmed miss. The default keychain rejects duplicate creates.
-    ///
-    /// A value too large for one interactive command line is created as an empty
-    /// placeholder, then filled through the same native update path used for
-    /// replacements. If filling it fails, the placeholder is deleted so no empty
-    /// credential is left behind.
     async fn add_new(
         &self,
         service: &str,
@@ -325,16 +320,9 @@ impl KeychainBackend {
         let service_token = Self::quote_for_interactive_stream(service);
         let prefix = format!("add-generic-password -a \"{ACCOUNT}\" -s {service_token} -w \"");
         let suffix = "\"\n";
-        let fixed_bytes = prefix.len() + suffix.len() - 1;
-        check_command_size(fixed_bytes)?;
-        let fits_inline =
-            fixed_bytes.saturating_add(encoded_bytes) <= MAX_INTERACTIVE_COMMAND_BYTES;
+        check_command_size(prefix.len() + encoded_bytes + suffix.len() - 1)?;
         self.confirm_missing(service).await?;
-        let encoded = Zeroizing::new(if fits_inline {
-            Base64::encode_string(secret.as_bytes())
-        } else {
-            String::new()
-        });
+        let encoded = Zeroizing::new(Base64::encode_string(secret.as_bytes()));
         let script = interactive_script(&prefix, &encoded, suffix);
         let mut output = self
             .host
@@ -365,33 +353,7 @@ impl KeychainBackend {
         };
         output.stdout.zeroize();
         output.stderr.zeroize();
-        result?;
-        if fits_inline {
-            return Ok(());
-        }
-        let filled = match self.store_target(service).await {
-            Ok(Some(path)) => {
-                self.update_existing(&path, service, secret, encoded_bytes)
-                    .await
-            }
-            Ok(None) => Err(VaultError::Exec {
-                message: "Failed to identify the keychain containing the item".to_owned(),
-                command: "security".to_owned(),
-            }),
-            Err(error) => Err(error),
-        };
-        if filled.is_err() {
-            // Best effort: the fill error is what the caller needs to see.
-            let _ = self
-                .host
-                .exec(
-                    "security",
-                    &["delete-generic-password", "-a", ACCOUNT, "-s", service],
-                    ExecOptions::default(),
-                )
-                .await;
-        }
-        filled
+        result
     }
 
     /// Parse a `security dump-keychain` attribute line for the
@@ -1120,60 +1082,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oversized_service_metadata_fails_before_writing() {
+    async fn oversized_creates_fail_after_lookup_and_before_writing() {
         let host = TestHost::new();
         let backend = KeychainBackend::new(host.clone());
         backend.store("id", "prior").await.unwrap();
-        let before = host.calls.lock().unwrap().len();
-        assert!(matches!(
-            backend.store(&"a".repeat(300_000), "value").await,
-            Err(VaultError::Exec { .. })
-        ));
-        assert_eq!(host.calls.lock().unwrap().len(), before);
-        assert_eq!(backend.retrieve("id").await.unwrap(), "prior");
-    }
-
-    #[tokio::test]
-    async fn creation_can_exceed_the_interactive_command_limit_via_a_placeholder() {
-        let host = TestHost::new();
-        let backend = KeychainBackend::new(host.clone());
-        let large = "🔐".repeat(1024);
-
-        backend.store("new-id", &large).await.unwrap();
-        assert_eq!(backend.retrieve("new-id").await.unwrap(), large);
-        let calls = host.calls.lock().unwrap();
-        let create = calls
-            .iter()
-            .find(|call| call.args.first().map(String::as_str) == Some("-i"))
-            .expect("a create through security -i");
-        assert_eq!(
-            create.stdin.as_deref(),
-            Some(
-                &b"add-generic-password -a \"vaultkeeper\" -s \"vaultkeeper:new-id\" -w \"\"\n"[..]
-            ),
-            "a large value is created as an empty placeholder, then filled by the update runner"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_placeholder_whose_fill_fails_is_removed() {
-        use std::sync::atomic::Ordering::Relaxed;
-        let host = TestHost::new();
-        let backend = KeychainBackend::new(host.clone());
-        host.owner_unavailable.store(true, Relaxed);
-
         assert!(matches!(
             backend.store("new-id", &"🔐".repeat(1024)).await,
             Err(VaultError::Exec { .. })
         ));
-        assert!(
-            !host
-                .entries
-                .lock()
-                .unwrap()
-                .contains_key("vaultkeeper:new-id"),
-            "no empty placeholder may be left behind"
-        );
+        assert!(matches!(
+            backend.store(&"a".repeat(300_000), "value").await,
+            Err(VaultError::Exec { .. })
+        ));
+        {
+            let calls = host.calls.lock().unwrap();
+            assert_eq!(calls.len(), 4);
+            assert_eq!(calls[3].args[0], "find-generic-password");
+            assert_eq!(calls[3].args[4], "vaultkeeper:new-id");
+        }
+        assert_eq!(backend.retrieve("id").await.unwrap(), "prior");
     }
 
     #[tokio::test]

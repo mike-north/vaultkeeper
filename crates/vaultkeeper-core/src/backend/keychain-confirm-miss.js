@@ -23,9 +23,6 @@ function run(args) {
   var account = args[1];
   var serviceSize = $(service).lengthOfBytesUsingEncoding($.NSUTF8StringEncoding);
   var errSecItemNotFound = -25300;
-  // A search-list entry whose keychain file no longer exists cannot hold the item;
-  // security(1) skips it too, so it must not block every create.
-  var errSecNoSuchKeychain = -25294;
   var searchList = Ref();
   var status = $.SecKeychainCopySearchList(searchList);
   if (status !== 0) return status;
@@ -35,7 +32,6 @@ function run(args) {
     for (var i = 0; i < count; i++) {
       var keychain = $.CFArrayGetValueAtIndex(searchList[0], i);
       status = readable(keychain);
-      if (status === errSecNoSuchKeychain) continue;
       if (status !== 0) return status;
       // Scope the metadata query to one keychain so another keychain cannot mask its error.
       status = $.SecKeychainFindGenericPassword(keychain, serviceSize, service, account.length, account, null, null, null);

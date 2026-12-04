@@ -445,20 +445,6 @@ async fn keychain_backend_conformance_against_real_security_binary() {
         "expected SecretNotFound deleting a missing entry, got {delete_err:?}"
     );
 
-    // A new value too large for one `security -i` command line (about 4 KB
-    // of base64) is created as a placeholder, then filled by the update
-    // runner.
-    let large = "large-🔐-value\n".repeat(300);
-    backend
-        .store(&name, &large)
-        .await
-        .expect("a large new value must be created");
-    assert_eq!(backend.retrieve(&name).await.unwrap(), large);
-    backend
-        .delete(&name)
-        .await
-        .expect("delete must succeed for the large entry");
-
     drop(ephemeral);
 }
 
