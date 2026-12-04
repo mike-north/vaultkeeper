@@ -553,7 +553,6 @@ impl HostPlatform for JsHostPlatform {
         if self.platform == Platform::Windows {
             // Hosts return backslash-separated paths; see `windows_canonical`.
             return Ok(Some(PathBuf::from(crate::path_bridge::windows_canonical(
-                &path.to_string_lossy(),
                 &resolved,
             ))));
         }

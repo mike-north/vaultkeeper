@@ -8,7 +8,10 @@
 //!   `<iv>:<authTag>:<ciphertext>`
 
 use crate::backend::signing_store;
-use crate::backend::types::{HostPlatform, ListableBackend, SecretBackend, SigningBackend};
+use crate::backend::types::{
+    HostPlatform, ListableBackend, Platform, SecretBackend, SigningBackend,
+};
+
 use crate::errors::VaultError;
 use crate::types::{SigningAlgorithm, SigningPublicKey};
 use aes_gcm::aead::Aead;
@@ -161,11 +164,13 @@ impl FileBackend {
             });
         };
         let signing_path = signing_store::signing_dir(self.host.as_ref());
-        let signing = if requested == signing_path {
+        let signing = if self.same_location(&requested, &signing_path) {
             SigningOverlap::Shared
         } else {
             match self.host.canonicalize_path(&signing_path).await {
-                Ok(Some(resolved)) if resolved == directory => SigningOverlap::Shared,
+                Ok(Some(resolved)) if self.same_location(&resolved, &directory) => {
+                    SigningOverlap::Shared
+                }
                 Ok(Some(_)) => SigningOverlap::Separate,
                 Ok(None) | Err(_) => SigningOverlap::Unresolved,
             }
@@ -263,8 +268,10 @@ impl FileBackend {
         {
             // Outside the live signing directory, and with no repair pending,
             // only a positive signing-domain proof reserves the name. That
-            // proof never decrypts secret ciphertext, so classifying a store
-            // does not materialize every secret's plaintext. A former signing
+            // proof never decrypts secret ciphertext, so classifying a healthy
+            // store does not materialize every secret's plaintext; only when
+            // the signing wrapping key is unreadable does the fallback below
+            // decrypt the entry under the store's own key. A former signing
             // target can still hold identities that become active again if
             // the alias is restored; authenticate without creating or
             // repairing key state during a secret operation.
@@ -372,16 +379,30 @@ impl FileBackend {
         let Some(resolved) = self.host.canonicalize_path(path).await? else {
             return Ok(());
         };
-        if resolved == path {
+        if self.same_location(&resolved, path) {
             return Ok(());
         }
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             return Err(unaliased_entry_error(path));
         };
         match self.host.canonicalize_path(parent).await? {
-            Some(parent) if parent.join(name) == resolved => Ok(()),
+            Some(parent) if self.same_location(&parent.join(name), &resolved) => Ok(()),
             _ => Err(unaliased_entry_error(path)),
         }
+    }
+
+    /// Whether two spellings name the same location on this host.
+    ///
+    /// Windows file systems ignore ASCII case and accept either separator,
+    /// and wasm32 joins with `/` under a backslash-spelled config directory,
+    /// so one directory can be spelled `C:\cfg\signing`, `C:\cfg/signing`,
+    /// or `c:/CFG/signing`. Other platforms compare paths exactly.
+    fn same_location(&self, a: &Path, b: &Path) -> bool {
+        if self.host.platform() != Platform::Windows {
+            return a == b;
+        }
+        let fold = |path: &Path| path.to_string_lossy().replace('\\', "/");
+        fold(a).eq_ignore_ascii_case(&fold(b))
     }
 
     /// Publish a complete file by renaming a private sibling over `path`.
@@ -887,6 +908,9 @@ mod tests {
         deny_canonicalize: Mutex<HashSet<PathBuf>>,
         /// Listed entries whose link target is missing, as a dangling link is.
         dangling: Mutex<HashSet<PathBuf>>,
+        platform: Platform,
+        /// Links and junctions: a path that resolves somewhere else.
+        aliases: Mutex<HashMap<PathBuf, PathBuf>>,
     }
 
     #[async_trait::async_trait]
@@ -981,7 +1005,20 @@ mod tests {
                     code: None,
                 });
             }
-            Ok(Some(path.to_path_buf()))
+            let resolved = self
+                .aliases
+                .lock()
+                .unwrap()
+                .get(path)
+                .cloned()
+                .unwrap_or_else(|| path.to_path_buf());
+            if self.platform == Platform::Windows {
+                // As the wasm bridge reports a Windows host's `realpath`.
+                return Ok(Some(PathBuf::from(
+                    resolved.to_string_lossy().replace('\\', "/"),
+                )));
+            }
+            Ok(Some(resolved))
         }
         async fn delete_file(&self, path: &Path) -> Result<(), VaultError> {
             if self.deny_delete.lock().unwrap().contains(path) {
@@ -1014,7 +1051,7 @@ mod tests {
                 .collect())
         }
         fn platform(&self) -> Platform {
-            Platform::Linux
+            self.platform
         }
         fn config_dir(&self) -> &Path {
             &self.config_dir
@@ -1022,9 +1059,15 @@ mod tests {
     }
 
     fn make_test_host() -> Arc<TestHost> {
+        make_host_on(Platform::Linux, "/test/config")
+    }
+
+    fn make_host_on(platform: Platform, config_dir: &str) -> Arc<TestHost> {
         Arc::new(TestHost {
+            platform,
+            aliases: Mutex::new(HashMap::new()),
             files: Mutex::new(HashMap::new()),
-            config_dir: PathBuf::from("/test/config"),
+            config_dir: PathBuf::from(config_dir),
             supports_canonicalize: Mutex::new(true),
             deny_read: Mutex::new(HashSet::new()),
             deny_delete: Mutex::new(HashSet::new()),
@@ -1402,6 +1445,83 @@ mod tests {
         let after = backend.get_public_key("shared").await.unwrap();
         assert_eq!(before.public_key_pem, after.public_key_pem);
         backend.sign_with_key("shared", b"message").await.unwrap();
+    }
+
+    /// Under wasm32 on Windows the core spells the signing directory
+    /// `C:\cfg/signing`. A configured spelling of that same directory, with
+    /// backslashes, other letter case, or through a junction, must still be
+    /// recognized as the signing directory.
+    #[tokio::test]
+    async fn windows_spellings_of_the_signing_directory_are_shared() {
+        for configured in [
+            r"C:\cfg\signing",
+            r"c:\CFG\Signing",
+            r"C:\link",
+            r"c:\cfg\SIGNING",
+        ] {
+            let host = make_host_on(Platform::Windows, r"C:\cfg");
+            host.aliases.lock().unwrap().extend([
+                (PathBuf::from(r"C:\link"), PathBuf::from(r"C:\cfg\signing")),
+                (
+                    PathBuf::from(r"c:\CFG\Signing"),
+                    PathBuf::from(r"C:\cfg\signing"),
+                ),
+            ]);
+            let mut config = crate::config::default_config();
+            config.backends[0].path = Some(configured.to_string());
+            let backend = FileBackend::from_config(host, &config).unwrap();
+            let layout = backend.storage_layout().await.unwrap();
+            assert!(
+                layout.signing == SigningOverlap::Shared,
+                "{configured} must share the signing directory"
+            );
+        }
+
+        let host = make_host_on(Platform::Windows, r"C:\cfg");
+        let mut config = crate::config::default_config();
+        config.backends[0].path = Some(r"C:\cfg\secrets".to_string());
+        let backend = FileBackend::from_config(host, &config).unwrap();
+        let layout = backend.storage_layout().await.unwrap();
+        assert!(layout.signing == SigningOverlap::Separate);
+    }
+
+    /// Normalized Windows canonical paths must still accept a legitimate
+    /// entry, including one whose requested spelling differs in case from
+    /// its resolved parent, and still reject an aliased one.
+    #[tokio::test]
+    async fn windows_alias_check_accepts_entries_and_rejects_links() {
+        let host = make_host_on(Platform::Windows, r"C:\cfg");
+        host.aliases.lock().unwrap().extend([
+            (
+                PathBuf::from(r"c:\CFG\secrets"),
+                PathBuf::from(r"C:\cfg\secrets"),
+            ),
+            (
+                PathBuf::from(r"c:\CFG\secrets/linked.enc"),
+                PathBuf::from(r"C:\cfg\.keys.wrap"),
+            ),
+        ]);
+        let mut config = crate::config::default_config();
+        config.backends[0].path = Some(r"c:\CFG\secrets".to_string());
+        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        backend
+            .ensure_unaliased(Path::new(r"c:\CFG\secrets/missing.enc"))
+            .await
+            .unwrap();
+        backend
+            .ensure_unaliased(Path::new(r"C:\cfg\secrets/missing.enc"))
+            .await
+            .unwrap();
+        assert!(
+            backend
+                .ensure_unaliased(Path::new(r"c:\CFG\secrets/linked.enc"))
+                .await
+                .is_err()
+        );
+
+        backend.store("alpha", "secret").await.unwrap();
+        assert_eq!(backend.retrieve("alpha").await.unwrap(), "secret");
+        assert_eq!(backend.list().await.unwrap(), ["alpha"]);
     }
 
     /// A secret created before its directory becomes the signing target keeps
