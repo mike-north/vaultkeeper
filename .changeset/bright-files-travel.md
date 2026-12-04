@@ -15,9 +15,13 @@ File-store entries and key files that are symbolic links are now refused instead
 entries are written by renaming a new file into place, so a link planted in a configured directory
 cannot redirect a secret write onto signing state elsewhere.
 Native CLI and WASM users who had `backends[].path` set were previously storing secrets in the
-default `<configDir>/file` directory, which is no longer read for them; move the `*.enc` files and
-the `.key` file from `<configDir>/file` into the configured directory (while it has no `.key` of
-its own) to keep them, or remove `path` to keep using the default store.
+default `<configDir>/file` directory, which is no longer read for them. To keep them while the
+configured directory has no `.key` of its own, copy `.key` from `<configDir>/file` into it, then
+move each `<hex-id>.enc` there under the secret-only name `<hex-id>.sec`, never replacing an
+existing file (for example with `mv -n`): a configured directory can hold native signing identities
+under the `.enc` name. Alternatively, remove `path` to keep using the default store.
+Listing now keeps a leading U+FEFF in secret IDs, and when the signing wrapping key cannot be read,
+secrets that authenticate under the store's own key remain usable.
 Custom WASM hosts that do not implement `canonicalizePath` now fail with `ENOTSUP` for an explicit
 `backends[].path`, and once `.keys.wrap` exists they write new entries in the implicit default store
 with the `.sec` suffix, which older releases cannot read.
