@@ -630,7 +630,7 @@ const LOCK_STALE_AFTER_MS: u128 = 30_000;
 /// Wall-clock budget (native hosts) for acquiring the lock. Each attempt
 /// either succeeds, hits genuine contention from a still-live holder
 /// (retried after a jittered back-off pause), or hits a stale lock (taken
-/// over, then retried at once). This bounds the total wait so acquisition
+/// over, then retried after the same pause). This bounds the total wait so acquisition
 /// fails loudly rather than looping forever if something keeps re-contending.
 ///
 /// The budget is measured in elapsed time, not attempts: how long a waiter
@@ -915,7 +915,7 @@ async fn pause_before_retry(attempt: u32) {
         waker: None,
     }));
     let thread_state = Arc::clone(&state);
-    std::thread::spawn(move || {
+    let spawned = std::thread::Builder::new().spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(pause_ms));
         let mut state = thread_state
             .lock()
@@ -925,6 +925,14 @@ async fn pause_before_retry(attempt: u32) {
             waker.wake();
         }
     });
+    if spawned.is_err() {
+        // The OS refused a new thread (e.g. a process or cgroup thread
+        // limit). Fall back to a short blocking sleep rather than panic or
+        // retry without pausing: it briefly stalls this executor thread, but
+        // keeps the back-off and still bounds the wait.
+        std::thread::sleep(std::time::Duration::from_millis(pause_ms));
+        return;
+    }
 
     Sleep(state).await;
 }
@@ -1052,7 +1060,9 @@ async fn acquire_lock_within(
                 if wait.exhausted() {
                     return Err(VaultError::Filesystem {
                         message: format!(
-                            "Timed out waiting for the revocation-state lock at {} after {}",
+                            "Timed out waiting for the revocation-state lock at {} after {}. \
+                             Another vaultkeeper process may be holding it; if none is running, \
+                             the lock was abandoned and can be deleted",
                             lock_path.display(),
                             wait.describe()
                         ),
@@ -2985,9 +2995,9 @@ mod tests {
 
     /// The flake this budget fixes was driven by slow critical sections, not
     /// by the number of writers: 24 writers that each hold the lock for
-    /// ~20ms (a slow filesystem or loaded CI runner) need ~0.5s of
-    /// serialized lock time, which the old attempt-count budget (~100ms)
-    /// could not cover. Every writer must get the lock, and no two may ever
+    /// ~40ms (a slow filesystem or loaded CI runner) need ~1s of serialized
+    /// lock time, more than either the original ~100ms budget or a
+    /// 50-attempt back-off schedule (~0.6s of pauses) could cover. Every writer must get the lock, and no two may ever
     /// hold it at once.
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
     async fn many_writers_with_slow_critical_sections_all_acquire_the_lock() {
