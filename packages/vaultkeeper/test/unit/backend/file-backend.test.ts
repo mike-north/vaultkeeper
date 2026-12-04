@@ -134,7 +134,9 @@ describe('FileBackend', () => {
       mockFs.mkdir.mockResolvedValue(undefined)
       // Return a valid 32-byte key buffer when key file exists
       const keyBuffer = Buffer.alloc(32, 0xcd)
-      mockFs.readFile.mockResolvedValueOnce(keyBuffer) // key exists
+      mockFs.readFile
+        .mockResolvedValueOnce(keyBuffer) // key exists
+        .mockResolvedValueOnce(keyBuffer) // read again once .vkl is seen free
       mockFs.writeFile.mockResolvedValueOnce(undefined) // write encrypted file
 
       await backend.store('my-secret', 'secret-value')
@@ -148,7 +150,9 @@ describe('FileBackend', () => {
       const customBackend = new FileBackend(customDir)
       mockFs.mkdir.mockResolvedValue(undefined)
       const keyBuffer = Buffer.alloc(32, 0xcd)
-      mockFs.readFile.mockResolvedValueOnce(keyBuffer) // key exists
+      mockFs.readFile
+        .mockResolvedValueOnce(keyBuffer) // key exists
+        .mockResolvedValueOnce(keyBuffer) // read again once .vkl is seen free
       mockFs.writeFile.mockResolvedValueOnce(undefined) // write encrypted file
 
       await customBackend.store('my-secret', 'secret-value')
@@ -169,7 +173,9 @@ describe('FileBackend', () => {
     it('should surface an EACCES write failure as a typed FilesystemError', async () => {
       mockFs.mkdir.mockResolvedValueOnce(undefined)
       const keyBuffer = Buffer.alloc(32, 0xcd)
-      mockFs.readFile.mockResolvedValueOnce(keyBuffer) // key exists
+      mockFs.readFile
+        .mockResolvedValueOnce(keyBuffer) // key exists
+        .mockResolvedValueOnce(keyBuffer) // read again once .vkl is seen free
       const permError = Object.assign(new Error('permission denied'), { code: 'EACCES' })
       mockFs.writeFile.mockRejectedValueOnce(permError)
 
@@ -194,7 +200,9 @@ describe('FileBackend', () => {
     it('should preserve the errno code and cause on an EACCES write failure', async () => {
       mockFs.mkdir.mockResolvedValueOnce(undefined)
       const keyBuffer = Buffer.alloc(32, 0xcd)
-      mockFs.readFile.mockResolvedValueOnce(keyBuffer) // key exists
+      mockFs.readFile
+        .mockResolvedValueOnce(keyBuffer) // key exists
+        .mockResolvedValueOnce(keyBuffer) // read again once .vkl is seen free
       const permError = Object.assign(new Error('permission denied'), { code: 'EACCES' })
       mockFs.writeFile.mockRejectedValueOnce(permError)
 
@@ -218,7 +226,9 @@ describe('FileBackend', () => {
     it('should preserve the ENOSPC errno code and cause on a write failure (non-permission errno)', async () => {
       mockFs.mkdir.mockResolvedValueOnce(undefined)
       const keyBuffer = Buffer.alloc(32, 0xcd)
-      mockFs.readFile.mockResolvedValueOnce(keyBuffer) // key exists
+      mockFs.readFile
+        .mockResolvedValueOnce(keyBuffer) // key exists
+        .mockResolvedValueOnce(keyBuffer) // read again once .vkl is seen free
       const noSpaceError = Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
       mockFs.writeFile.mockRejectedValueOnce(noSpaceError)
 
