@@ -311,6 +311,34 @@ test('a same-version push cannot treat separate Cargo and WASM version changes a
   assert.deepEqual(urls, [])
 })
 
+test('a version-changing push cannot treat a Cargo-only then WASM-only bump as synchronized', async (t) => {
+  // One push spans both halves: 0.4.0/0.4.0 -> 0.5.0/0.4.0 -> 0.5.0/0.5.0.
+  const fixture = releaseFixture(t, { laterTip: true, splitBump: true })
+  const fresh = registry()
+  const warnings = []
+  const publishedPackages = [{ name: '@vaultkeeper/wasm', version: '0.5.0' }]
+  assert.deepEqual(
+    await missingCrates({
+      ...fixture,
+      request: fresh.request,
+      publishedPackages,
+      warn: (message) => warnings.push(message),
+    }),
+    noRelease,
+  )
+  assert.deepEqual(fresh.urls, [])
+  assert.match(warnings.join('\n'), /no commit in this push bumps Cargo and @vaultkeeper\/wasm/)
+  // Npm evidence naming a commit inside the push cannot stand in for a synchronized bump either.
+  for (const gitHead of [fixture.releaseCommit, fixture.commit]) {
+    const rerun = registry({ gitHead })
+    assert.deepEqual(
+      await missingCrates({ ...fixture, request: rerun.request, rerun: true, warn: () => {} }),
+      noRelease,
+    )
+    assert.deepEqual(rerun.urls, [])
+  }
+})
+
 test('an unrelated npm publication cannot authorize publishing crates', async (t) => {
   const fixture = releaseFixture(t)
   const { request, urls } = registry({ npmStatus: 404 })
@@ -499,6 +527,18 @@ test('publish-crates is read-only and builds the verified source', () => {
   assert.match(publishJob, /\n    permissions:\n      contents: read\n    steps:\n/)
   assert.doesNotMatch(publishJob, /id-token|contents: write|pull-requests/)
   assert.match(publishJob, /CARGO_REGISTRY_TOKEN: \$\{\{ secrets\.CARGO_TOKEN \}\}/)
+})
+
+test('a push cannot replace a queued manual recovery, and pushes still run one at a time', () => {
+  const header = workflowText().split('\njobs:\n')[0]
+  const concurrency = /\nconcurrency:\n((?: {2}.*\n)+)/.exec(header)?.[1]
+  assert.ok(concurrency, 'missing workflow-level concurrency')
+  // The event name separates dispatch from push groups; every push shares one group on main.
+  assert.match(
+    concurrency,
+    /^ {2}group: \$\{\{ github\.workflow \}\}-\$\{\{ github\.event_name \}\}-\$\{\{ github\.ref \}\}$/m,
+  )
+  assert.match(concurrency, /^ {2}cancel-in-progress: false$/m)
 })
 
 test('the workflow grants no write access by default; only release writes', () => {

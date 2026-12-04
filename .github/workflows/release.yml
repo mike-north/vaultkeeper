@@ -24,8 +24,11 @@ on:
 permissions:
   contents: read
 
+# Pushes share one group and run one at a time. A manual recovery gets its own group: GitHub keeps
+# only one pending run per group, so a shared group would let a later push replace a queued
+# recovery dispatch.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:

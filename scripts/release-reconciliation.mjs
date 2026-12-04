@@ -64,6 +64,33 @@ function hasEarlierSynchronizedBump(before, version, cwd) {
   return false
 }
 
+// A version-changing push may hold several commits. Comparing only its endpoints would accept a
+// Cargo-only bump followed by a WASM-only bump, so require one first-parent commit in the push
+// that moves both versions to the release version together, as the version script does.
+function hasSynchronizedBumpInPush(before, commit, version, cwd) {
+  const pushed = execFileSync('git', ['rev-list', '--first-parent', `${before}..${commit}`], {
+    cwd,
+    encoding: 'utf8',
+  })
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+  // A revision missing either manifest cannot be one side of a synchronized transition.
+  const versionsOrNull = (revision) => {
+    try {
+      return versionsAt(revision, cwd)
+    } catch {
+      return null
+    }
+  }
+  return pushed.some((revision) => {
+    const next = versionsOrNull(revision)
+    if (next?.cargo !== version || next.wasm !== version) return false
+    const parent = versionsOrNull(`${revision}^1`)
+    return parent !== null && parent.cargo !== version && parent.wasm !== version
+  })
+}
+
 // Missing versions are a normal release state. Other registry failures must stop publication.
 async function registryResponse(url, request) {
   const response = await request(url, {
@@ -206,6 +233,8 @@ export async function missingCrates({
     if (!hasEarlierSynchronizedBump(before, version, cwd)) {
       return skip(`no synchronized Cargo and ${wasmName} bump to ${version} precedes this push`)
     }
+  } else if (!hasSynchronizedBumpInPush(before, commit, version, cwd)) {
+    return skip(`no commit in this push bumps Cargo and ${wasmName} to ${version} together`)
   }
 
   // A fresh Changesets publish used the checked-out push tip and may precede npm replication.
