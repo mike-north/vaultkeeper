@@ -41,6 +41,7 @@ import {
   decryptGcm,
   authenticateGcm,
   getOrCreateWrapKey,
+  replaceFile,
   writeFileIfAbsent,
 } from '../util/at-rest.js'
 import { getDefaultConfigDir } from '../config.js'
@@ -153,6 +154,70 @@ function decodeEntryId(encodedId: string): string | undefined {
   }
 }
 
+function isMissing(err: unknown): boolean {
+  return err instanceof Error && 'code' in err && err.code === 'ENOENT'
+}
+
+/** A file store entry that is a link or a special file is never followed. */
+function notRegularFileError(entryPath: string, resource: string): FilesystemError {
+  return new FilesystemError(
+    `Refusing to use ${resource} at ${entryPath}: it is not a regular file in the store directory`,
+    entryPath,
+    'read',
+    Object.assign(new Error('Not a regular file'), { code: 'ELOOP' }),
+  )
+}
+
+function isNotRegularFileError(err: unknown): boolean {
+  return err instanceof FilesystemError && err.code === 'ELOOP'
+}
+
+/**
+ * Whether a regular file exists at `entryPath`, without following a link.
+ *
+ * @remarks
+ * Whoever can write a configured storage directory could otherwise plant a
+ * link that makes a secret operation read or replace a file elsewhere, such
+ * as a native signing identity or wrapping key in the config directory.
+ */
+async function regularEntryExists(entryPath: string, resource: string): Promise<boolean> {
+  let stats: Awaited<ReturnType<typeof fs.lstat>>
+  try {
+    stats = await fs.lstat(entryPath)
+  } catch (err) {
+    if (isMissing(err)) return false
+    throw toFilesystemError(err, resource, entryPath, 'read')
+  }
+  if (!stats.isFile()) throw notRegularFileError(entryPath, resource)
+  return true
+}
+
+/**
+ * Read a regular file, or return `undefined` when it is absent. A link or
+ * special file is refused instead of followed. Writes never go through an
+ * entry either: they are published by rename (see {@link replaceFile}).
+ */
+async function readRegularEntry(entryPath: string, resource: string): Promise<Buffer | undefined> {
+  if (!(await regularEntryExists(entryPath, resource))) return undefined
+  try {
+    return await fs.readFile(entryPath)
+  } catch (err) {
+    if (isMissing(err)) return undefined
+    throw toFilesystemError(err, resource, entryPath, 'read')
+  }
+}
+
+/** Remove a directory entry, reporting whether this call removed it. */
+async function unlinkIfPresent(entryPath: string): Promise<boolean> {
+  try {
+    await fs.unlink(entryPath)
+    return true
+  } catch (err) {
+    if (isMissing(err)) return false
+    throw toFilesystemError(err, 'secret file', entryPath, 'delete')
+  }
+}
+
 async function ensureStorageDir(storageDir: string): Promise<void> {
   try {
     await fs.mkdir(storageDir, { recursive: true, mode: 0o700 })
@@ -176,6 +241,9 @@ async function getOrCreateKey(
   storageDir: string,
   publication: WrapKeyPublication = 'sequential-fallback',
 ): Promise<Buffer> {
+  // Creation publishes by hard link, which never writes through a link, but
+  // reading an existing key would follow one.
+  await regularEntryExists(path.join(storageDir, KEY_FILE), 'encryption key')
   return getOrCreateWrapKey(
     path.join(storageDir, KEY_FILE),
     publication,
@@ -236,53 +304,40 @@ export class FileBackend implements ListableBackend, SigningBackend {
   async store(id: string, secret: string): Promise<void> {
     const storageDir = this.#storageDir
     await ensureStorageDir(storageDir)
-    const key = await getOrCreateKey(storageDir)
     const secretOnlyPath = getEntryPath(storageDir, id, SECRET_ONLY_SUFFIX)
     let entryPath = getEntryPath(storageDir, id, SECRET_SUFFIX)
-    try {
-      await fs.access(secretOnlyPath)
+    if (await regularEntryExists(secretOnlyPath, 'secret file')) {
       // Preserve the namespace chosen by the Rust backend when updating a
       // cross-runtime entry; creating a second `.enc` entry would make the
       // older `.sec` value continue to win on reads.
       entryPath = secretOnlyPath
-    } catch (err) {
-      if (!(err instanceof Error && 'code' in err && err.code === 'ENOENT')) {
-        throw toFilesystemError(err, 'secret file', secretOnlyPath, 'read')
-      }
-      const establishedPath = getEntryPath(storageDir, id, SECRET_SUFFIX)
-      let encoded: string | undefined
-      try {
-        encoded = await fs.readFile(establishedPath, 'utf8')
-      } catch (readErr) {
-        if (!(readErr instanceof Error && 'code' in readErr && readErr.code === 'ENOENT')) {
-          throw toFilesystemError(readErr, 'secret file', establishedPath, 'read')
-        }
-      }
-      if (encoded === undefined) {
+    } else {
+      const existing = await readRegularEntry(entryPath, 'secret file')
+      if (existing === undefined) {
         // In the live signing directory the established filename is reserved
         // for native signing enrollment, which may publish it concurrently.
         if (await this.#sharesSigningDirectory(storageDir)) {
           entryPath = secretOnlyPath
         }
       } else if (
-        !(await this.#authenticateSecretEntry(storageDir, encoded, establishedPath)) &&
-        ((await this.#isNativeSigningEnvelope(encoded)) ||
-          (await this.#sharesSigningDirectory(storageDir)) ||
-          (await this.#repairCandidateMayExist()))
+        (await this.#classifyEstablished(storageDir, existing.toString('utf8'), entryPath)) ===
+        'reserved'
       ) {
-        // A native signing identity owns the established filename, or it may
-        // (shared signing directory, or a pending `.keys.wrap.r` repair whose
-        // key could own the ciphertext). Select the cross-runtime secret-only
-        // namespace instead of overwriting it.
+        // A native signing identity owns the established filename, or may own
+        // it. Select the cross-runtime secret-only namespace instead.
         entryPath = secretOnlyPath
       }
     }
-    const encrypted = encryptGcm(key, secret)
+    const key = await getOrCreateKey(storageDir)
+    let encrypted: string
     try {
-      await fs.writeFile(entryPath, encrypted, { mode: 0o600 })
-    } catch (err) {
-      throw toFilesystemError(err, 'secret file', entryPath, 'write')
+      encrypted = encryptGcm(key, secret)
+    } finally {
+      key.fill(0)
     }
+    // Rename replaces a link planted at the entry name instead of writing
+    // through it.
+    await replaceFile(entryPath, encrypted, 'secret file')
   }
 
   /**
@@ -292,33 +347,17 @@ export class FileBackend implements ListableBackend, SigningBackend {
    */
   async #tryRetrieveFrom(storageDir: string, id: string): Promise<string | undefined> {
     for (const entryPath of getEntryPaths(storageDir, id)) {
-      let encoded: string
-      try {
-        encoded = await fs.readFile(entryPath, 'utf8')
-      } catch (err) {
-        if (err instanceof Error && 'code' in err && err.code === 'ENOENT') {
-          continue
-        }
-        throw toFilesystemError(err, 'secret file', entryPath, 'read')
+      const data = await readRegularEntry(entryPath, 'secret file')
+      if (data === undefined) {
+        continue
       }
-
-      if (entryPath.endsWith(SECRET_SUFFIX)) {
-        if (await this.#authenticateSecretEntry(storageDir, encoded, entryPath)) {
-          const key = await getOrCreateKey(storageDir)
-          try {
-            return decryptGcm(key, encoded, entryPath)
-          } catch (err) {
-            throw new DecryptionError(
-              `Failed to decrypt secret: ${err instanceof Error ? err.message : String(err)}`,
-              entryPath,
-            )
-          } finally {
-            key.fill(0)
-          }
-        }
-        if (await this.#isNativeSigningEnvelope(encoded)) {
-          continue
-        }
+      const encoded = data.toString('utf8')
+      if (
+        entryPath.endsWith(SECRET_SUFFIX) &&
+        (await this.#classifyEstablished(storageDir, encoded, entryPath)) === 'reserved'
+      ) {
+        // Not a secret: return not-found before any key state is created.
+        continue
       }
 
       const key = await getOrCreateKey(storageDir)
@@ -329,6 +368,8 @@ export class FileBackend implements ListableBackend, SigningBackend {
           `Failed to decrypt secret: ${err instanceof Error ? err.message : String(err)}`,
           entryPath,
         )
+      } finally {
+        key.fill(0)
       }
     }
     return undefined
@@ -364,93 +405,42 @@ export class FileBackend implements ListableBackend, SigningBackend {
     throw new SecretNotFoundError(`Secret not found in file store: ${id}`)
   }
 
-  /** Delete every authenticated secret filename while preserving signing data. */
+  /** Delete every secret filename for `id` while preserving signing data. */
   async #tryDeleteFrom(storageDir: string, id: string): Promise<boolean> {
-    let deleted = false
     const [secretOnlyPath, establishedPath] = getEntryPaths(storageDir, id)
     if (secretOnlyPath === undefined || establishedPath === undefined) {
       throw new FilesystemError('File backend entry namespaces are incomplete.', storageDir, 'read')
     }
 
-    let secretOnlyExists = false
-    try {
-      await fs.access(secretOnlyPath)
-      secretOnlyExists = true
-    } catch (err) {
-      if (!(err instanceof Error && 'code' in err && err.code === 'ENOENT')) {
-        throw toFilesystemError(err, 'secret file', secretOnlyPath, 'read')
+    const secretOnlyExists = await regularEntryExists(secretOnlyPath, 'secret file')
+    const established = await readRegularEntry(establishedPath, 'secret file')
+    let deleted = false
+    if (established !== undefined) {
+      const encoded = established.toString('utf8')
+      if ((await this.#classifyEstablished(storageDir, encoded, establishedPath)) !== 'reserved') {
+        // An authenticated secret, or a damaged one with no possible signing
+        // owner. A write under the previous layout could leave two versions:
+        // delete the older copy first so a failed delete preserves the current
+        // value and a successful one cannot expose a stale value.
+        deleted = await unlinkIfPresent(establishedPath)
+      } else if (
+        secretOnlyExists &&
+        !(await this.#isNativeSigningEnvelope(encoded)) &&
+        !(await this.#sharesSigningDirectory(storageDir))
+      ) {
+        // A pending `.keys.wrap.r` repair may own the older ciphertext, or it
+        // may be a secret that becomes readable again once repair completes.
+        // Preserve the current `.sec` value and fail closed rather than
+        // reporting a deletion that could later resurrect a stale value.
+        throw new DecryptionError('Failed to authenticate secret before deletion.', establishedPath)
       }
-    }
-
-    let encoded: string
-    try {
-      encoded = await fs.readFile(establishedPath, 'utf8')
-    } catch (err) {
-      if (err instanceof Error && 'code' in err && err.code === 'ENOENT') {
-        if (!secretOnlyExists) {
-          return false
-        }
-        try {
-          await fs.unlink(secretOnlyPath)
-          return true
-        } catch (unlinkError) {
-          if (
-            unlinkError instanceof Error &&
-            'code' in unlinkError &&
-            unlinkError.code === 'ENOENT'
-          ) {
-            return false
-          }
-          throw toFilesystemError(unlinkError, 'secret file', secretOnlyPath, 'delete')
-        }
-      }
-      throw toFilesystemError(err, 'secret file', establishedPath, 'read')
-    }
-
-    if (await this.#authenticateSecretEntry(storageDir, encoded, establishedPath)) {
-      try {
-        await fs.unlink(establishedPath)
-        deleted = true
-      } catch (err) {
-        if (!(err instanceof Error && 'code' in err && err.code === 'ENOENT')) {
-          throw toFilesystemError(err, 'secret file', establishedPath, 'delete')
-        }
-      }
-    } else if (await this.#isNativeSigningEnvelope(encoded)) {
-      // A native signing identity owns the established filename; keep it.
-    } else if (await this.#sharesSigningDirectory(storageDir)) {
-      // In the live signing directory an unauthenticated established entry is
-      // reserved for signing recovery by layout; only `.sec` is ours.
-    } else if (secretOnlyExists) {
-      // The older filename may become readable again when key repair or a
-      // transient access fault clears. Preserve the current `.sec` value and
-      // fail closed rather than reporting deletion that can later resurrect it.
-      throw new DecryptionError('Failed to authenticate secret before deletion.', establishedPath)
-    } else if (!(await this.#repairCandidateMayExist())) {
-      // A corrupt secret with no newer copy: deleting it is the recovery path.
-      try {
-        await fs.unlink(establishedPath)
-        return true
-      } catch (err) {
-        if (err instanceof Error && 'code' in err && err.code === 'ENOENT') {
-          return false
-        }
-        throw toFilesystemError(err, 'secret file', establishedPath, 'delete')
-      }
+      // Otherwise the established name belongs, or may belong, to signing.
     }
 
     if (!secretOnlyExists) {
       return deleted
     }
-    try {
-      await fs.unlink(secretOnlyPath)
-      return true
-    } catch (err) {
-      if (err instanceof Error && 'code' in err && err.code === 'ENOENT') {
-        return true
-      }
-      throw toFilesystemError(err, 'secret file', secretOnlyPath, 'delete')
-    }
+    return (await unlinkIfPresent(secretOnlyPath)) || deleted
   }
 
   async exists(id: string): Promise<boolean> {
@@ -466,24 +456,33 @@ export class FileBackend implements ListableBackend, SigningBackend {
   async #entryExists(storageDir: string, id: string): Promise<boolean> {
     const secretOnlyPath = getEntryPath(storageDir, id, SECRET_ONLY_SUFFIX)
     try {
-      await fs.access(secretOnlyPath)
-      return true
-    } catch {
+      if (await regularEntryExists(secretOnlyPath, 'secret file')) {
+        return true
+      }
+    } catch (err) {
+      if (isNotRegularFileError(err)) throw err
       // Continue to the established namespace. Retrieval remains the
       // operation that preserves detailed secret-file diagnostics.
     }
 
     const establishedPath = getEntryPath(storageDir, id, SECRET_SUFFIX)
-    let encoded: string
+    let established: Buffer | undefined
     try {
-      encoded = await fs.readFile(establishedPath, 'utf8')
-    } catch {
+      established = await readRegularEntry(establishedPath, 'secret file')
+    } catch (err) {
+      if (isNotRegularFileError(err)) throw err
       return false
     }
-    if (await this.#authenticateSecretEntry(storageDir, encoded, establishedPath)) {
-      return true
+    if (established === undefined) {
+      return false
     }
-    return !(await this.#isNativeSigningEnvelope(encoded))
+    return (
+      (await this.#classifyEstablished(
+        storageDir,
+        established.toString('utf8'),
+        establishedPath,
+      )) !== 'reserved'
+    )
   }
 
   async list(): Promise<string[]> {
@@ -510,29 +509,63 @@ export class FileBackend implements ListableBackend, SigningBackend {
       const suffix = [SECRET_ONLY_SUFFIX, SECRET_SUFFIX].find((candidate) =>
         entry.endsWith(candidate),
       )
-      if (suffix !== undefined) {
-        if (suffix === SECRET_SUFFIX) {
-          const entryPath = path.join(storageDir, entry)
-          let encoded: string
-          try {
-            encoded = await fs.readFile(entryPath, 'utf8')
-          } catch {
-            // Preserve list's established best-effort contract when an entry
-            // disappears or becomes unreadable during directory traversal.
-            continue
-          }
-          const authenticated = await this.#authenticateSecretEntry(storageDir, encoded, entryPath)
-          if (!authenticated && (await this.#isNativeSigningEnvelope(encoded))) {
+      if (suffix === undefined) {
+        continue
+      }
+      // Listing is best-effort per entry: an entry that disappears, cannot be
+      // read, is a link, or whose ownership cannot be decided is omitted.
+      const entryPath = path.join(storageDir, entry)
+      try {
+        if (suffix === SECRET_ONLY_SUFFIX) {
+          if (!(await regularEntryExists(entryPath, 'secret file'))) continue
+        } else {
+          const established = await readRegularEntry(entryPath, 'secret file')
+          if (
+            established === undefined ||
+            (await this.#classifyEstablished(
+              storageDir,
+              established.toString('utf8'),
+              entryPath,
+            )) === 'reserved'
+          ) {
             continue
           }
         }
-        const id = decodeEntryId(entry.slice(0, -suffix.length))
-        if (id !== undefined) {
-          ids.add(id)
-        }
+      } catch {
+        continue
+      }
+      const id = decodeEntryId(entry.slice(0, -suffix.length))
+      if (id !== undefined) {
+        ids.add(id)
       }
     }
     return Array.from(ids)
+  }
+
+  /**
+   * Decide who owns an established `.enc` entry. Mirrors Rust's
+   * `classify_legacy`: an envelope that authenticates under the store's own
+   * key is a secret. Otherwise it is not a secret when it authenticates as a
+   * native signing identity, when the store is the live signing directory, or
+   * while a `.keys.wrap.r` repair candidate may own its ciphertext. Any other
+   * envelope is a damaged secret, retaining ordinary corruption semantics.
+   */
+  async #classifyEstablished(
+    storageDir: string,
+    encoded: string,
+    entryPath: string,
+  ): Promise<'secret' | 'damaged-secret' | 'reserved'> {
+    if (await this.#authenticateSecretEntry(storageDir, encoded, entryPath)) {
+      return 'secret'
+    }
+    if (
+      (await this.#isNativeSigningEnvelope(encoded)) ||
+      (await this.#sharesSigningDirectory(storageDir)) ||
+      (await this.#repairCandidateMayExist())
+    ) {
+      return 'reserved'
+    }
+    return 'damaged-secret'
   }
 
   /** Authenticate an envelope with the directory's existing secret key only. */
@@ -542,17 +575,15 @@ export class FileBackend implements ListableBackend, SigningBackend {
     entryPath: string,
   ): Promise<boolean> {
     const keyPath = path.join(storageDir, KEY_FILE)
-    let key: Buffer
+    let key: Buffer | undefined
     try {
-      key = await fs.readFile(keyPath)
+      key = await readRegularEntry(keyPath, 'encryption key')
     } catch (err) {
-      if (err instanceof Error && 'code' in err && err.code === 'ENOENT') {
-        return false
-      }
-      throw toFilesystemError(err, 'encryption key', keyPath, 'read')
+      // A linked key cannot authenticate anything as belonging to this store.
+      if (isNotRegularFileError(err)) return false
+      throw err
     }
-
-    if (!Buffer.isBuffer(key)) {
+    if (key === undefined || !Buffer.isBuffer(key)) {
       return false
     }
 

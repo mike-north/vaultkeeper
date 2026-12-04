@@ -1,22 +1,32 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import * as path from 'node:path'
 import * as os from 'node:os'
+import { statSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+
+/** Content written to each private stage, keyed by the stage path. */
+const staged = vi.hoisted(() => new Map<string, unknown>())
 
 vi.mock('node:fs/promises', () => ({
   mkdir: vi.fn(),
   access: vi.fn(),
   unlink: vi.fn(() => Promise.resolve(undefined)),
-  open: vi.fn(() =>
+  open: vi.fn((stage: string) =>
     Promise.resolve({
-      writeFile: vi.fn(() => Promise.resolve(undefined)),
+      writeFile: vi.fn((content: unknown) => {
+        staged.set(stage, content)
+        return Promise.resolve(undefined)
+      }),
       chmod: vi.fn(() => Promise.resolve(undefined)),
       close: vi.fn(() => Promise.resolve(undefined)),
     }),
   ),
   link: vi.fn(() => Promise.resolve(undefined)),
+  lstat: vi.fn(),
   readFile: vi.fn(),
   realpath: vi.fn((target: string) => Promise.resolve(target)),
   readdir: vi.fn(),
+  rename: vi.fn(() => Promise.resolve(undefined)),
   writeFile: vi.fn(),
 }))
 
@@ -28,6 +38,37 @@ import { encryptGcm } from '../../../src/util/at-rest.js'
 
 const mockFs = vi.mocked(fs)
 
+/** Genuine regular-file metadata for the modeled entries. */
+const regularFile = statSync(fileURLToPath(import.meta.url))
+
+function noFile(): Error {
+  return Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+}
+
+/**
+ * Model the files a test cares about by path: `undefined` is absent, an
+ * `Error` exists but fails to read, and anything else is its content.
+ */
+function mockFiles(resolve: (filePath: string) => string | Buffer | Error | undefined): void {
+  mockFs.lstat.mockImplementation((target) =>
+    resolve(String(target)) === undefined ? Promise.reject(noFile()) : Promise.resolve(regularFile),
+  )
+  mockFs.readFile.mockImplementation((target) => {
+    const content = resolve(typeof target === 'string' ? target : '')
+    if (content === undefined) return Promise.reject(noFile())
+    if (content instanceof Error) return Promise.reject(content)
+    return Promise.resolve(content)
+  })
+}
+
+/** The entry published by rename, with the content staged for it. */
+function publishedEntry(): { dest: string; content: unknown } | undefined {
+  const call = mockFs.rename.mock.calls.find(([, dest]) => /\.(?:enc|sec)$/u.test(String(dest)))
+  if (call === undefined) return undefined
+  const [stage, dest] = call
+  return { dest: String(dest), content: staged.get(String(stage)) }
+}
+
 /** The new (issue #99) default storage dir: `<configDir>/file`. */
 const defaultStorageDir = path.join(getDefaultConfigDir(), 'file')
 
@@ -37,6 +78,8 @@ describe('FileBackend', () => {
   beforeEach(() => {
     backend = new FileBackend()
     vi.clearAllMocks()
+    staged.clear()
+    mockFiles(() => undefined)
     const noFileError = Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
     // The secret-only namespace is absent unless a test explicitly models a
     // Rust-written entry. Default mocks must preserve ordinary `.enc` behavior.
@@ -96,9 +139,6 @@ describe('FileBackend', () => {
 
     it('should create storage directory and write the encrypted file', async () => {
       mockFs.mkdir.mockResolvedValue(undefined)
-      const noFileError = Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
-      mockFs.readFile.mockRejectedValueOnce(noFileError) // key not found
-      mockFs.writeFile.mockResolvedValueOnce(undefined) // write encrypted file
 
       await backend.store('my-secret', 'secret-value')
 
@@ -117,11 +157,13 @@ describe('FileBackend', () => {
       expect(mockFs.open).toHaveBeenCalledWith(stage, 'wx', 0o600)
       expect(mockFs.link).toHaveBeenCalledWith(stage, keyPath)
       expect(mockFs.unlink).toHaveBeenCalledWith(stage)
-      expect(mockFs.writeFile).toHaveBeenCalledTimes(1)
-      const encryptedWriteCall = mockFs.writeFile.mock.calls[0]
-      expect(encryptedWriteCall?.[0]).toEqual(expect.stringContaining('.enc'))
+      // The entry is published by renaming a private stage over it, never
+      // written in place (a planted link would be written through).
+      expect(mockFs.writeFile).not.toHaveBeenCalled()
+      const entry = publishedEntry()
+      expect(entry?.dest).toEqual(expect.stringContaining('.enc'))
       // Stored value is a base64:base64:base64 string (iv:authTag:ciphertext)
-      expect(encryptedWriteCall?.[1]).toEqual(
+      expect(entry?.content).toEqual(
         expect.stringMatching(/^[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]*$/),
       )
     })
@@ -130,12 +172,12 @@ describe('FileBackend', () => {
       mockFs.mkdir.mockResolvedValue(undefined)
       // Return a valid 32-byte key buffer when key file exists
       const keyBuffer = Buffer.alloc(32, 0xcd)
-      mockFs.readFile.mockResolvedValueOnce(keyBuffer) // key exists
-      mockFs.writeFile.mockResolvedValueOnce(undefined) // write encrypted file
+      mockFiles((filePath) => (filePath.endsWith('.key') ? keyBuffer : undefined))
 
       await backend.store('my-secret', 'secret-value')
 
-      expect(mockFs.writeFile).toHaveBeenCalledTimes(1)
+      expect(mockFs.link).not.toHaveBeenCalled()
+      expect(mockFs.rename).toHaveBeenCalledTimes(1)
     })
 
     // Regression: issue #60 — BackendConfig.path was silently ignored.
@@ -144,8 +186,7 @@ describe('FileBackend', () => {
       const customBackend = new FileBackend(customDir)
       mockFs.mkdir.mockResolvedValue(undefined)
       const keyBuffer = Buffer.alloc(32, 0xcd)
-      mockFs.readFile.mockResolvedValueOnce(keyBuffer) // key exists
-      mockFs.writeFile.mockResolvedValueOnce(undefined) // write encrypted file
+      mockFiles((filePath) => (filePath.endsWith('.key') ? keyBuffer : undefined))
 
       await customBackend.store('my-secret', 'secret-value')
 
@@ -153,8 +194,7 @@ describe('FileBackend', () => {
         customDir,
         expect.objectContaining({ recursive: true }),
       )
-      const encryptedWriteCall = mockFs.writeFile.mock.calls[0]
-      expect(encryptedWriteCall?.[0]).toEqual(expect.stringContaining(customDir))
+      expect(publishedEntry()?.dest).toEqual(expect.stringContaining(customDir))
       // Default config-dir-relative location must never be touched.
       expect(mockFs.mkdir).not.toHaveBeenCalledWith(defaultStorageDir, expect.anything())
     })
@@ -165,9 +205,9 @@ describe('FileBackend', () => {
     it('should surface an EACCES write failure as a typed FilesystemError', async () => {
       mockFs.mkdir.mockResolvedValueOnce(undefined)
       const keyBuffer = Buffer.alloc(32, 0xcd)
-      mockFs.readFile.mockResolvedValueOnce(keyBuffer) // key exists
+      mockFiles((filePath) => (filePath.endsWith('.key') ? keyBuffer : undefined))
       const permError = Object.assign(new Error('permission denied'), { code: 'EACCES' })
-      mockFs.writeFile.mockRejectedValueOnce(permError)
+      mockFs.rename.mockRejectedValueOnce(permError)
 
       let caught: unknown
       try {
@@ -190,9 +230,9 @@ describe('FileBackend', () => {
     it('should preserve the errno code and cause on an EACCES write failure', async () => {
       mockFs.mkdir.mockResolvedValueOnce(undefined)
       const keyBuffer = Buffer.alloc(32, 0xcd)
-      mockFs.readFile.mockResolvedValueOnce(keyBuffer) // key exists
+      mockFiles((filePath) => (filePath.endsWith('.key') ? keyBuffer : undefined))
       const permError = Object.assign(new Error('permission denied'), { code: 'EACCES' })
-      mockFs.writeFile.mockRejectedValueOnce(permError)
+      mockFs.rename.mockRejectedValueOnce(permError)
 
       let caught: unknown
       try {
@@ -214,9 +254,9 @@ describe('FileBackend', () => {
     it('should preserve the ENOSPC errno code and cause on a write failure (non-permission errno)', async () => {
       mockFs.mkdir.mockResolvedValueOnce(undefined)
       const keyBuffer = Buffer.alloc(32, 0xcd)
-      mockFs.readFile.mockResolvedValueOnce(keyBuffer) // key exists
+      mockFiles((filePath) => (filePath.endsWith('.key') ? keyBuffer : undefined))
       const noSpaceError = Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
-      mockFs.writeFile.mockRejectedValueOnce(noSpaceError)
+      mockFs.rename.mockRejectedValueOnce(noSpaceError)
 
       let caught: unknown
       try {
@@ -240,7 +280,7 @@ describe('FileBackend', () => {
     it('should surface an EACCES failure reading the wrapping key file as a typed FilesystemError', async () => {
       mockFs.mkdir.mockResolvedValueOnce(undefined)
       const permError = Object.assign(new Error('permission denied'), { code: 'EACCES' })
-      mockFs.readFile.mockRejectedValueOnce(permError) // key file read fails
+      mockFiles((filePath) => (filePath.endsWith('.key') ? permError : undefined))
 
       let caught: unknown
       try {
@@ -268,6 +308,7 @@ describe('FileBackend', () => {
       // No explicit storageDir/configDir → legacy fallback is active.
       legacyBackend = new FileBackend()
       vi.clearAllMocks()
+      mockFiles(() => undefined)
     })
 
     it('retrieve falls back to the legacy location when absent from the new default', async () => {
@@ -283,44 +324,31 @@ describe('FileBackend', () => {
         encrypted.toString('base64'),
       ].join(':')
 
-      const noFileError = Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
-      mockFs.readFile.mockImplementation((target) => {
-        const filePath = typeof target === 'string' ? target : ''
-        if (filePath.startsWith(defaultStorageDir)) {
-          return Promise.reject(noFileError)
-        }
-        if (filePath.endsWith('.sec')) {
-          return Promise.reject(noFileError)
+      mockFiles((filePath) => {
+        if (filePath.startsWith(defaultStorageDir) || filePath.endsWith('.sec')) {
+          return undefined
         }
         if (filePath.endsWith('.enc')) {
-          return Promise.resolve(encoded)
+          return encoded
         }
-        return Promise.resolve(Buffer.from(key))
+        return filePath.endsWith('.key') ? Buffer.from(key) : undefined
       })
 
       const result = await legacyBackend.retrieve('legacy-secret')
       expect(result).toBe('legacy-value')
-      expect(mockFs.readFile).toHaveBeenCalledWith(
-        expect.stringContaining(legacyStorageDir),
-        'utf8',
-      )
+      expect(mockFs.readFile).toHaveBeenCalledWith(expect.stringContaining(legacyStorageDir))
     })
 
     it('retrieve throws SecretNotFoundError when the secret exists in neither location', async () => {
-      const noFileError = Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
-      mockFs.readFile.mockRejectedValue(noFileError)
-
       await expect(legacyBackend.retrieve('missing')).rejects.toBeInstanceOf(SecretNotFoundError)
     })
 
     it('does not consult the legacy location when an explicit path is configured', async () => {
       const explicitBackend = new FileBackend(path.join(path.sep, 'explicit', 'dir'))
-      const noFileError = Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
-      mockFs.readFile.mockRejectedValue(noFileError)
 
       await expect(explicitBackend.retrieve('missing')).rejects.toBeInstanceOf(SecretNotFoundError)
       // Only the explicit dir was consulted — never the legacy dir.
-      for (const call of mockFs.readFile.mock.calls) {
+      for (const call of [...mockFs.readFile.mock.calls, ...mockFs.lstat.mock.calls]) {
         const target = call[0]
         const filePath = typeof target === 'string' ? target : ''
         expect(filePath).not.toContain(legacyStorageDir)
@@ -346,18 +374,17 @@ describe('FileBackend', () => {
       ].join(':')
 
       mockFs.mkdir.mockResolvedValue(undefined)
-      // readFile for entry (called first in retrieve)
-      mockFs.readFile.mockResolvedValueOnce(encoded) // entry file
-      mockFs.readFile.mockResolvedValueOnce(key) // key file
+      mockFiles((filePath) => {
+        if (filePath.endsWith('.enc')) return encoded
+        // A fresh copy per read: the backend zeroes key buffers after use.
+        return filePath.endsWith('.key') ? Buffer.from(key) : undefined
+      })
 
       const result = await backend.retrieve('my-secret')
       expect(result).toBe('my-secret-value')
     })
 
     it('should throw SecretNotFoundError when file does not exist', async () => {
-      const noFileError = Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
-      mockFs.readFile.mockRejectedValueOnce(noFileError)
-
       await expect(backend.retrieve('missing')).rejects.toBeInstanceOf(SecretNotFoundError)
     })
 
@@ -366,12 +393,12 @@ describe('FileBackend', () => {
       mockFs.mkdir.mockResolvedValue(undefined)
       const badEncoded = 'AAAA:BBBB:CCCC' // wrong base64 format for GCM
       const keyBuffer = Buffer.alloc(32, 0x01)
-      mockFs.readFile.mockResolvedValueOnce(badEncoded)
-      mockFs.readFile.mockResolvedValueOnce(keyBuffer)
+      mockFiles((filePath) => {
+        if (filePath.endsWith('.enc')) return badEncoded
+        return filePath.endsWith('.key') ? keyBuffer : undefined
+      })
 
       await expect(backend.retrieve('corrupted')).rejects.toBeInstanceOf(DecryptionError)
-      mockFs.readFile.mockResolvedValueOnce(badEncoded)
-      mockFs.readFile.mockResolvedValueOnce(keyBuffer)
       await expect(backend.retrieve('corrupted')).rejects.toThrow('Failed to decrypt secret')
     })
 
@@ -381,7 +408,7 @@ describe('FileBackend', () => {
     it('should surface an EACCES read failure as a typed FilesystemError', async () => {
       mockFs.mkdir.mockResolvedValueOnce(undefined)
       const permError = Object.assign(new Error('permission denied'), { code: 'EACCES' })
-      mockFs.readFile.mockRejectedValueOnce(permError)
+      mockFiles((filePath) => (filePath.endsWith('.enc') ? permError : undefined))
 
       let caught: unknown
       try {
@@ -407,9 +434,11 @@ describe('FileBackend', () => {
     it('should surface an EACCES failure reading the wrapping key file as a typed FilesystemError', async () => {
       mockFs.mkdir.mockResolvedValueOnce(undefined)
       const permError = Object.assign(new Error('permission denied'), { code: 'EACCES' })
-      // First readFile call (entry) succeeds; second (key file) fails.
-      mockFs.readFile.mockResolvedValueOnce('AAAA:BBBB:CCCC')
-      mockFs.readFile.mockRejectedValueOnce(permError)
+      // The entry is readable; the key file fails.
+      mockFiles((filePath) => {
+        if (filePath.endsWith('.enc')) return 'AAAA:BBBB:CCCC'
+        return filePath.endsWith('.key') ? permError : undefined
+      })
 
       let caught: unknown
       try {
@@ -428,17 +457,23 @@ describe('FileBackend', () => {
   })
 
   describe('delete', () => {
+    /** An authenticated established entry wherever `present` holds. */
+    function mockExistingSecret(present: (filePath: string) => boolean = () => true): void {
+      const key = Buffer.alloc(32, 0x7c)
+      const encoded = encryptGcm(key, 'stored')
+      mockFiles((filePath) => {
+        if (!present(filePath)) return undefined
+        if (filePath.endsWith('.enc')) return encoded
+        return filePath.endsWith('.key') ? Buffer.from(key) : undefined
+      })
+    }
+
     it('should unlink the encrypted file', async () => {
-      const noFileError = Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
       const key = Buffer.alloc(32, 0x7a)
       const encoded = encryptGcm(key, 'delete-me')
-      mockFs.unlink.mockRejectedValueOnce(noFileError).mockResolvedValueOnce(undefined)
-      mockFs.readFile.mockImplementation((target) => {
-        const filePath = typeof target === 'string' ? target : ''
-        if (filePath.endsWith('.enc')) {
-          return Promise.resolve(encoded)
-        }
-        return Promise.resolve(Buffer.from(key))
+      mockFiles((filePath) => {
+        if (filePath.endsWith('.enc')) return encoded
+        return filePath.endsWith('.key') ? Buffer.from(key) : undefined
       })
 
       await backend.delete('my-secret')
@@ -447,9 +482,6 @@ describe('FileBackend', () => {
     })
 
     it('should throw SecretNotFoundError when file does not exist', async () => {
-      const noFileError = Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
-      mockFs.unlink.mockRejectedValue(noFileError)
-
       await expect(backend.delete('missing')).rejects.toBeInstanceOf(SecretNotFoundError)
     })
 
@@ -457,8 +489,10 @@ describe('FileBackend', () => {
       const customDir = path.join(path.sep, 'custom', 'delete-order')
       const customBackend = new FileBackend(customDir)
       const readError = Object.assign(new Error('permission denied'), { code: 'EACCES' })
-      mockFs.access.mockResolvedValueOnce(undefined)
-      mockFs.readFile.mockRejectedValueOnce(readError)
+      mockFiles((filePath) => {
+        if (filePath.endsWith('.sec')) return 'current'
+        return filePath.endsWith('.enc') ? readError : undefined
+      })
 
       await expect(customBackend.delete('shared')).rejects.toBeInstanceOf(FilesystemError)
 
@@ -470,6 +504,7 @@ describe('FileBackend', () => {
     // VaultError subclass.
     it('should rethrow non-ENOENT filesystem errors as a typed FilesystemError', async () => {
       const permError = Object.assign(new Error('EPERM'), { code: 'EPERM' })
+      mockExistingSecret()
       mockFs.unlink.mockRejectedValueOnce(permError)
 
       let caught: unknown
@@ -494,6 +529,7 @@ describe('FileBackend', () => {
     // write secret file..." for what was actually a delete. Must say delete.
     it('should describe a non-ENOENT unlink failure as a delete, not a write', async () => {
       const permError = Object.assign(new Error('EPERM'), { code: 'EPERM' })
+      mockExistingSecret()
       mockFs.unlink.mockRejectedValueOnce(permError)
 
       let caught: unknown
@@ -514,12 +550,11 @@ describe('FileBackend', () => {
     // Same operation-label bug on the legacy-location delete path.
     it('should describe a non-ENOENT unlink failure on the legacy path as a delete', async () => {
       const legacyBackendForDelete = new FileBackend()
-      const noFileError = Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
       const permError = Object.assign(new Error('EPERM'), { code: 'EPERM' })
-      // Two unlink attempts in order: the primary path misses (ENOENT) so the
-      // delete falls through to the legacy path, which then fails with EPERM.
-      // Scope each rejection with *Once so neither leaks into later tests.
-      mockFs.unlink.mockRejectedValueOnce(noFileError).mockRejectedValueOnce(permError)
+      // The primary path has no entry, so the delete falls through to the
+      // legacy path, where unlinking fails with EPERM.
+      mockExistingSecret((filePath) => !filePath.startsWith(defaultStorageDir))
+      mockFs.unlink.mockRejectedValueOnce(permError)
 
       let caught: unknown
       try {
@@ -538,17 +573,13 @@ describe('FileBackend', () => {
 
   describe('exists', () => {
     it('should return true when encrypted file exists', async () => {
-      mockFs.access.mockResolvedValue(undefined)
+      mockFiles((filePath) => (filePath.endsWith('.sec') ? 'entry' : undefined))
 
       const result = await backend.exists('my-secret')
       expect(result).toBe(true)
     })
 
     it('should return false when encrypted file does not exist', async () => {
-      const noFileError = Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
-      mockFs.access.mockRejectedValue(noFileError)
-      mockFs.readFile.mockRejectedValue(noFileError)
-
       const result = await backend.exists('missing')
       expect(result).toBe(false)
     })
@@ -565,12 +596,9 @@ describe('FileBackend', () => {
         `${id2Hex}.enc`,
         '.key', // should be filtered out
       ])
-      mockFs.readFile.mockImplementation((target) => {
-        const filePath = typeof target === 'string' ? target : ''
-        if (filePath.endsWith('.enc')) {
-          return Promise.resolve(encoded)
-        }
-        return Promise.resolve(Buffer.from(key))
+      mockFiles((filePath) => {
+        if (filePath.endsWith('.enc')) return encoded
+        return filePath.endsWith('.key') ? Buffer.from(key) : undefined
       })
 
       const result = await backend.list()

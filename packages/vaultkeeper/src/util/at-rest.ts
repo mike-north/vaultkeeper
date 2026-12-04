@@ -234,6 +234,25 @@ export async function writeFileIfAbsent(
 }
 
 /**
+ * Replace `dest` with a complete private file by renaming a sibling over it.
+ *
+ * @remarks
+ * The rename replaces whatever directory entry `dest` names, including a
+ * symbolic or hard link, instead of writing through it to another file.
+ * @internal
+ */
+export async function replaceFile(
+  dest: string,
+  content: string | Buffer,
+  resource: string,
+): Promise<void> {
+  await withPrivateStage(dest, content, resource, async (temp) => {
+    await fs.rename(temp, dest)
+    return 'renamed'
+  })
+}
+
+/**
  * Read the 32-byte wrapping key at `keyPath`, generating and persisting a fresh
  * random one (mode `0o600`) when the file does not yet exist **or** holds a
  * value that is not exactly 32 bytes.
