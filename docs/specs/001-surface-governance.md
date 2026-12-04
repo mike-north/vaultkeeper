@@ -283,6 +283,29 @@ whether membership is intentional.
   exactly one of `executablePath`/`skipTrust` — a craft high point, keep as the pattern), `SetupOptionsBase`,
   `approveExecutable`, `checkExecutableTrust`, `setDevelopmentMode`, `ExecutableTrustStatus`,
   `ExecutableTrustRequiredError`, `IdentityMismatchError`.
+  Trust-manifest mutations serialize the read, approval check, and atomic publication
+  across the native CLI, TypeScript SDK and CLI, and Node WASM SDK (issue #389).
+  On POSIX, config directory aliases, including `..` after a symlink, use the
+  same manifest and lock as the directory reached by the filesystem. Each
+  transaction uses the directory resolved before waiting for the lock for
+  both the lock and the full manifest update, even if the alias is retargeted.
+  A second first-use commit succeeds idempotently for the same hash and fails
+  with an identity mismatch for a different hash in the same namespace.
+  Explicit approval appends the hash while retaining previously approved hashes.
+  Rust hosts implement `HostPlatform::lock_trust_manifest`, returning the
+  resolved directory and a guard that releases the lock on drop. They also
+  implement atomic file rename. Rust callers can explicitly approve one hash with
+  `identity::manifest::approve_manifest_hash` or supply a batch of approvals to
+  `identity::manifest::save_manifest`. Batch saves merge into the current
+  manifest under the lock. Existing namespaces retain their stored tier and
+  hash order, new namespaces take the supplied tier, and omitted entries or
+  hashes have no effect. Custom WASM hosts implement the optional
+  `WasmHostPlatform.lockTrustManifest` method and return the resolved directory
+  and a synchronous release function. They must coordinate with all writers
+  sharing their config directory. Hosts without locking return a
+  locking-not-supported error when publishing a new approval. The wrapping-key
+  publication primitive below is independent of this lock. Its sequential
+  fallback does not permit an unlocked trust-manifest update.
 - **Secrets & access tokens:** `store`, `delete`, `secretExists`, `authorize`, `getSecret`, `CapabilityToken`,
   `SecretAccessor`, `SecretTokenMap`, `AccessorConsumedError`, `SecretNotFoundError`.
   The TypeScript `authorize` shares volatile accounting for 10,000 finite-use tokens across vaults using the

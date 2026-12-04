@@ -249,9 +249,9 @@ Thrown when the encryption key used to create a JWE has been rotated out of the 
 
 </td><td>
 
-Thrown when the active host platform does not implement exclusive lock-file creation (`HostPlatform::try_create_lock_file` on the Rust side). This is the WASM/JS host bridge's own state as of issue \#322 — it has no locking primitive of its own to wire in yet — so any operation that depends on cross-process mutual exclusion instead falls back to the pre-existing sequential-ordering-only guarantee rather than actually blocking a concurrent writer.
+Signals that the active host cannot provide exclusive locking or atomic publication without replacement.
 
-Hosts also use this error when they cannot atomically publish a file without replacement. Ordinary wrapping-key storage can continue under its sequential contract when it receives this capability signal.
+Publishing a new trust approval requires `WasmHostPlatform.lockTrustManifest`<!-- -->. Ordinary wrapping-key storage can fall back to sequential initialization when `WasmHostPlatform.writeFileIfAbsent` is unavailable. Revocation-state updates on WASM retain their sequential-ordering guarantee.
 
 
 </td></tr>
