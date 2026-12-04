@@ -114,8 +114,9 @@ async function afterRenameFallbackSettles<T>(dir: string, decide: () => Promise<
  * {@link publishFile}. A linker's file can appear after a rename-fallback
  * writer found the destination absent under `.vkl`; that writer then renames
  * over it. So while `.vkl` is held, `first` may describe a file that is about
- * to be replaced: discard it, wait for the lock, and read again inside.
- * Otherwise `first` stands (see {@link afterRenameFallbackSettles}).
+ * to be replaced. It is always discarded: once `.vkl` is seen free the file
+ * is read again, and while `.vkl` is held the read happens inside the lock
+ * (see {@link afterRenameFallbackSettles}).
  */
 export async function settleExistingFile<T>(
   destination: string,
@@ -124,8 +125,11 @@ export async function settleExistingFile<T>(
   discard: (value: T) => void,
 ): Promise<T> {
   const dir = path.dirname(destination)
-  if (!(await renameFallbackMayBeActive(dir))) return first
+  // `first` was read before `.vkl` was checked, so a renamer may have replaced
+  // the file and released the lock in between. Only a read made after `.vkl`
+  // is seen free (or inside it) is final.
   discard(first)
+  if (!(await renameFallbackMayBeActive(dir))) return reread()
   try {
     return await withPublicationLock(dir, reread)
   } catch (error) {

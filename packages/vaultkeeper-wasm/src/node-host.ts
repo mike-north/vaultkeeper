@@ -267,9 +267,14 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
         // Only key files wait: a `.vkl` that cannot be reclaimed must not
         // stall every other read in the directory.
         if (!SETTLED_KEY_FILES.has(basename(path))) return new Uint8Array(first)
-        const dir = dirname(path)
-        if (!(await renameFallbackMayBeActive(dir))) return new Uint8Array(first)
+        // `first` was read before `.vkl` was checked; a renamer may have
+        // replaced the file and released the lock in between, so only a read
+        // made after `.vkl` is seen free (or inside it) is returned.
         first.fill(0)
+        const dir = dirname(path)
+        if (!(await renameFallbackMayBeActive(dir))) {
+          return new Uint8Array(await readFile(path))
+        }
         return new Uint8Array(await withPublicationLock(dir, () => readFile(path)))
       } catch (err) {
         throw toHostFilesystemError(err, path)

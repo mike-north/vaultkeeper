@@ -6,7 +6,7 @@ import * as path from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { openWrapKeyUnlessSealed } from '../../../src/util/at-rest.js'
-import { publishFile } from '../../../src/util/publish-file.js'
+import { publishFile, settleExistingFile } from '../../../src/util/publish-file.js'
 import {
   PublicationLockTimeoutError,
   retryPauseMs,
@@ -232,6 +232,26 @@ describe('publication lock', () => {
     release()
     await renamer
     expect(await writer).toEqual(renamed)
+  })
+
+  it('a key read before a rename finished is not returned once the lock is free', async () => {
+    // The renamer replaced the file and released `.vkl` between the caller's
+    // first read and its lock check: the stale first read must not stand.
+    const keyPath = path.join(dir, '.key')
+    const linked = Buffer.alloc(32, 1)
+    const renamed = Buffer.alloc(32, 2)
+    await fs.writeFile(keyPath, renamed)
+    const discarded: Buffer[] = []
+    const result = await settleExistingFile(
+      keyPath,
+      Buffer.from(linked),
+      () => fs.readFile(keyPath),
+      (stale) => {
+        discarded.push(stale)
+      },
+    )
+    expect(result).toEqual(renamed)
+    expect(discarded).toHaveLength(1)
   })
 
   it('a writer reading an existing key does not wait when no rename is pending', async () => {

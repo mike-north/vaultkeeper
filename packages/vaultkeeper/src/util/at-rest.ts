@@ -219,7 +219,12 @@ export async function openWrapKeyUnlessSealed(
   }
   // A concurrent writer may have created or repaired the key, then sealed its
   // first record under it, since the read above.
-  const raced = await readKeyForWrite(keyPath).catch(() => undefined)
+  const raced = await readKeyForWrite(keyPath).catch((error: unknown) => {
+    // A malformed key still refuses below; a lock or filesystem error must
+    // not turn into advice to delete records when the key may exist.
+    if (error instanceof DecryptionError) return undefined
+    throw error
+  })
   if (raced !== undefined) return raced
   throw new DecryptionError(
     `${reason}. Refusing to ${malformed ? 'replace it' : 'create a new key'} because sealed ` +
