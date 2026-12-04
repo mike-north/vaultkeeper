@@ -20,8 +20,8 @@ import {
   chmod,
 } from 'node:fs/promises'
 import { homedir, platform as osPlatform } from 'node:os'
-import { dirname, join } from 'node:path'
-import { LockingNotSupportedError } from './errors.js'
+import { basename, dirname, join, sep } from 'node:path'
+import { FilesystemError, LockingNotSupportedError } from './errors.js'
 import type { ExecOptions, HttpFetchRequest, HttpFetchResponse, WasmHostPlatform } from './types.js'
 
 /**
@@ -40,15 +40,10 @@ import type { ExecOptions, HttpFetchRequest, HttpFetchResponse, WasmHostPlatform
  * made with: `writeFile`'s `mkdir` sub-step can fail on a different, more
  * precise directory path than the file path it was nominally about.
  */
-class HostFilesystemError extends Error {
-  readonly path: string
-  readonly code: string | undefined
-
+class HostFilesystemError extends FilesystemError {
   constructor(message: string, path: string, code: string | undefined) {
-    super(message)
+    super(message, path, undefined, code)
     this.name = 'HostFilesystemError'
-    this.path = path
-    this.code = code
   }
 }
 
@@ -149,11 +144,42 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
     async writeFileIfAbsent(path: string, content: Uint8Array, mode: number): Promise<boolean> {
       const dir = dirname(path)
       // Keep private siblings within the same path budget as short store filenames.
-      const temp = join(dir, `.vk-${randomBytes(9).toString('base64url')}`)
-      let file: Awaited<ReturnType<typeof open>>
+      let temp = `${dir}${sep}.vk-${randomBytes(9).toString('base64url')}`
+      let file: Awaited<ReturnType<typeof open>> | undefined
       try {
         await mkdir(dir, { recursive: true, mode: 0o700 })
-        file = await open(temp, 'wx', mode)
+        try {
+          file = await open(temp, 'wx', mode)
+        } catch (err) {
+          if (!isErrnoException(err) || err.code !== 'ENAMETOOLONG') throw err
+          // Match the four-byte .key filename budget near a path limit.
+          // Visit each candidate once, starting at a random offset.
+          const start = randomBytes(2).readUInt16BE() % 4096
+          for (let i = 0; i < 4096; i++) {
+            const suffix = ((start + i) % 4096).toString(16).padStart(3, '0')
+            temp = `${dir}${sep}.${suffix}`
+            if (`.${suffix}`.toLowerCase() === basename(path).toLowerCase()) continue
+            try {
+              file = await open(temp, 'wx', mode)
+              break
+            } catch (shortErr) {
+              if (isErrnoException(shortErr) && shortErr.code === 'ENAMETOOLONG') {
+                throw new HostFilesystemError(
+                  'Storage path is too long for a safe temporary file name; use a shorter storage directory or set a shorter TMPDIR',
+                  path,
+                  'ENAMETOOLONG',
+                )
+              }
+              if (!isErrnoException(shortErr) || shortErr.code !== 'EEXIST') throw shortErr
+            }
+          }
+          if (!file)
+            throw new HostFilesystemError(
+              'No safe temporary file names available; use a shorter storage directory or set a shorter TMPDIR',
+              path,
+              'EEXIST',
+            )
+        }
       } catch (err) {
         throw toHostFilesystemError(err, path)
       }

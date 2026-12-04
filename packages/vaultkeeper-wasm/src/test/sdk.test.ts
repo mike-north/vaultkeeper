@@ -13,10 +13,10 @@
 import { describe, it } from 'node:test'
 import * as assert from 'node:assert/strict'
 import { promises } from 'node:fs'
-import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises'
-import { syncBuiltinESMExports } from 'node:module'
+import { copyFile, mkdir, mkdtemp, readdir, rm, symlink } from 'node:fs/promises'
+import { createRequire, syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, normalize } from 'node:path'
 import { chmod, readFile, writeFile } from 'node:fs/promises'
 import { createCipheriv, createHash, randomBytes } from 'node:crypto'
 import {
@@ -66,6 +66,24 @@ async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+}
+
+function pathAtBoundary(root: string, limit: number): string {
+  const budget = limit - Buffer.byteLength(root)
+  if (budget < 0 || budget === 1) {
+    throw new FilesystemError(
+      'Storage path is too long for a safe temporary file name; use a shorter storage directory or set a shorter TMPDIR',
+      root,
+      'write',
+      'ENAMETOOLONG',
+    )
+  }
+  let dir = root
+  while (Buffer.byteLength(dir) < limit) {
+    const remaining = limit - Buffer.byteLength(dir) - 1
+    dir = join(dir, 'a'.repeat(remaining === 201 ? 199 : Math.min(remaining, 200)))
+  }
+  return dir
 }
 
 async function createTestVault(dir: string): Promise<VaultKeeper> {
@@ -157,6 +175,266 @@ describe('@vaultkeeper/wasm SDK', () => {
       assert.equal(typeof secondPublished, 'boolean')
       assert.notEqual(firstPublished, secondPublished)
       assert.deepEqual(await readFile(file), firstPublished ? firstContent : secondContent)
+    })
+  })
+
+  it(
+    'stores and reopens through a symlink followed by ..',
+    { skip: process.platform === 'win32' },
+    async () => {
+      await withTempDir(async (root) => {
+        const target = join(root, 'target')
+        await mkdir(join(target, 'child'), { recursive: true })
+        await symlink(join(target, 'child'), join(root, 'link'))
+        const initial = await createTestVault(target)
+        initial.dispose()
+        const configPath = `${root}/link/..`
+        const vault = await VaultKeeper.create({ skipDoctor: true }, configPath)
+        try {
+          await vault.store('example', 'value')
+        } finally {
+          vault.dispose()
+        }
+        const reopened = await VaultKeeper.create({ skipDoctor: true }, configPath)
+        try {
+          assert.equal(await reopened.retrieve('example'), 'value')
+        } finally {
+          reopened.dispose()
+        }
+      })
+    },
+  )
+
+  it('fails after exhausting short staging names', { timeout: 10000 }, async (t) => {
+    await withTempDir(async (dir) => {
+      const names = new Set<string>()
+      const open = t.mock.method(promises, 'open', (...args: Parameters<typeof promises.open>) => {
+        const path = String(args[0])
+        const name = path.slice(dir.length + 1)
+        if (name.startsWith('.vk-')) {
+          return Promise.reject(new FilesystemError('path too long', path, 'write', 'ENAMETOOLONG'))
+        }
+        assert.ok(!names.has(name), `repeated candidate ${name}`)
+        names.add(name)
+        return Promise.reject(new FilesystemError('occupied', path, 'write', 'EEXIST'))
+      })
+      syncBuiltinESMExports()
+      try {
+        const path = join(dir, '.key')
+        const host = createNodeHost(dir)
+        const writeFileIfAbsent = host.writeFileIfAbsent?.bind(host)
+        assert.ok(writeFileIfAbsent)
+        await assert.rejects(writeFileIfAbsent(path, Buffer.from('key'), 0o600), {
+          name: 'HostFilesystemError',
+          code: 'EEXIST',
+          path,
+          message: /shorter storage directory or set a shorter TMPDIR/,
+        })
+        assert.equal(names.size, 4096)
+      } finally {
+        open.mock.restore()
+        syncBuiltinESMExports()
+      }
+    })
+  })
+
+  it('reports when even a short staging name is too long', { timeout: 1000 }, async (t) => {
+    await withTempDir(async (dir) => {
+      const open = t.mock.method(promises, 'open', (...args: Parameters<typeof promises.open>) =>
+        Promise.reject(
+          new FilesystemError('path too long', String(args[0]), 'write', 'ENAMETOOLONG'),
+        ),
+      )
+      syncBuiltinESMExports()
+      try {
+        const path = join(dir, '.key')
+        await assert.rejects(
+          createNodeHost(dir).writeFileIfAbsent?.(path, Buffer.from('key'), 0o600) ??
+            Promise.resolve(),
+          {
+            name: 'HostFilesystemError',
+            code: 'ENAMETOOLONG',
+            message:
+              /too long for a safe temporary file name.*shorter storage directory or set a shorter TMPDIR/,
+          },
+        )
+        assert.equal(open.mock.calls.length, 2)
+      } finally {
+        open.mock.restore()
+        syncBuiltinESMExports()
+      }
+    })
+  })
+
+  it('keeps short staging names distinct from .key under case folding', async (t) => {
+    await withTempDir(async (dir) => {
+      const realOpen = promises.open.bind(promises)
+      const open = t.mock.method(promises, 'open', async (...args: Parameters<typeof realOpen>) => {
+        const name = String(args[0]).slice(dir.length + 1)
+        if (name.startsWith('.vk-')) {
+          throw new FilesystemError('path too long', String(args[0]), 'write', 'ENAMETOOLONG')
+        }
+        assert.notEqual(name.toLowerCase(), '.key')
+        return realOpen(...args)
+      })
+      // These bytes encoded as base64url produced the alias `.keY`.
+      const crypto: unknown = createRequire(import.meta.url)('node:crypto')
+      function hasRandomBytes(value: unknown): value is { randomBytes: (size: number) => Buffer } {
+        return (
+          typeof value === 'object' &&
+          value !== null &&
+          'randomBytes' in value &&
+          value.randomBytes === randomBytes
+        )
+      }
+      assert.ok(hasRandomBytes(crypto))
+      const random = t.mock.method(crypto, 'randomBytes', (size: number) =>
+        Buffer.from(Array.from({ length: size }, (_, i) => [0x91, 0xe6][i % 2] ?? 0)),
+      )
+      syncBuiltinESMExports()
+      try {
+        const path = join(dir, '.key')
+        assert.equal(
+          await createNodeHost(dir).writeFileIfAbsent?.(path, Buffer.from('key'), 0o600),
+          true,
+        )
+        assert.equal(await readFile(path, 'utf8'), 'key')
+      } finally {
+        open.mock.restore()
+        random.mock.restore()
+        syncBuiltinESMExports()
+      }
+    })
+  })
+
+  it('does not stage over a forward-slash Windows destination', async (t) => {
+    await withTempDir(async (dir) => {
+      const pathModule: unknown = createRequire(import.meta.url)('node:path')
+      assert.ok(typeof pathModule === 'object' && pathModule !== null && 'sep' in pathModule)
+      const originalSep = Object.getOwnPropertyDescriptor(pathModule, 'sep')
+      assert.ok(originalSep)
+      Object.defineProperty(pathModule, 'sep', { ...originalSep, value: '\\' })
+
+      const crypto: unknown = createRequire(import.meta.url)('node:crypto')
+      function hasRandomBytes(value: unknown): value is { randomBytes: (size: number) => Buffer } {
+        return (
+          typeof value === 'object' &&
+          value !== null &&
+          'randomBytes' in value &&
+          value.randomBytes === randomBytes
+        )
+      }
+      assert.ok(hasRandomBytes(crypto))
+      const random = t.mock.method(crypto, 'randomBytes', (size: number) =>
+        Buffer.from(Array.from({ length: size }, (_, i) => [0x0a, 0xbc][i % 2] ?? 0)),
+      )
+      const realOpen = promises.open.bind(promises)
+      const realLink = promises.link.bind(promises)
+      const realUnlink = promises.unlink.bind(promises)
+      const normalize = (path: string): string => path.replaceAll('\\', '/')
+      const open = t.mock.method(promises, 'open', async (...args: Parameters<typeof realOpen>) => {
+        const candidate = String(args[0])
+        if (candidate.includes('.vk-')) {
+          throw new FilesystemError('path too long', candidate, 'write', 'ENAMETOOLONG')
+        }
+        assert.notEqual(normalize(candidate).toLowerCase(), `${dir}/.abc`.toLowerCase())
+        return realOpen(normalize(candidate), args[1], args[2])
+      })
+      const link = t.mock.method(
+        promises,
+        'link',
+        (existingPath: Parameters<typeof realLink>[0], newPath: Parameters<typeof realLink>[1]) =>
+          realLink(normalize(String(existingPath)), normalize(String(newPath))),
+      )
+      const unlink = t.mock.method(promises, 'unlink', (path: Parameters<typeof realUnlink>[0]) =>
+        realUnlink(normalize(String(path))),
+      )
+      syncBuiltinESMExports()
+      try {
+        const path = `${dir}/.AbC`
+        assert.equal(
+          await createNodeHost(dir).writeFileIfAbsent?.(path, Buffer.from('key'), 0o600),
+          true,
+        )
+        assert.equal(await readFile(path, 'utf8'), 'key')
+      } finally {
+        open.mock.restore()
+        link.mock.restore()
+        unlink.mock.restore()
+        random.mock.restore()
+        Object.defineProperty(pathModule, 'sep', originalSep)
+        syncBuiltinESMExports()
+      }
+    })
+  })
+
+  it('rejects a path budget too small for a component', { timeout: 10000 }, () => {
+    for (const length of [1001, 1003]) {
+      assert.throws(
+        () => pathAtBoundary('/' + 'a'.repeat(length - 1), 1002),
+        (err: unknown) => {
+          return (
+            err instanceof FilesystemError &&
+            err.code === 'ENAMETOOLONG' &&
+            err.message.includes('shorter storage directory or set a shorter TMPDIR')
+          )
+        },
+      )
+    }
+    const exact = '/' + 'a'.repeat(1001)
+    assert.equal(pathAtBoundary(exact, 1002), exact)
+  })
+
+  it('stores and reopens a short entry at the macOS path boundary', async (t) => {
+    await withTempDir(async (root) => {
+      const seed = await createTestVault(root)
+      seed.dispose()
+      const dir = pathAtBoundary(root, 1002)
+      await mkdir(dir, { recursive: true })
+      for (const name of ['.keys.wrap', 'keys.enc']) {
+        await copyFile(join(root, name), join(dir, name))
+      }
+      assert.equal(Buffer.byteLength(dir), 1002)
+      const keyPath = join(dir, 'file', '.key')
+      await assert.rejects(readFile(keyPath), { code: 'ENOENT' })
+      const realOpen = promises.open.bind(promises)
+      const realLink = promises.link.bind(promises)
+      const link = t.mock.method(promises, 'link', realLink)
+      const open = t.mock.method(promises, 'open', async (...args: Parameters<typeof realOpen>) => {
+        if (Buffer.byteLength(String(args[0])) >= 1024) {
+          throw new FilesystemError('path too long', String(args[0]), 'write', 'ENAMETOOLONG')
+        }
+        return realOpen(...args)
+      })
+      syncBuiltinESMExports()
+      try {
+        const vault = await createTestVault(dir)
+        try {
+          await vault.store('a', 'value')
+        } finally {
+          vault.dispose()
+        }
+        assert.ok(
+          link.mock.calls.some(
+            ({ arguments: args }) =>
+              normalize(String(args[1])) === normalize(keyPath) &&
+              /^\.[0-9a-f]{3}$/.test(String(args[0]).slice(-4)),
+          ),
+        )
+        const reopened = await createTestVault(dir)
+        try {
+          assert.equal(await reopened.retrieve('a'), 'value')
+        } finally {
+          reopened.dispose()
+        }
+        assert.ok(
+          open.mock.calls.some(({ arguments: args }) => Buffer.byteLength(String(args[0])) >= 1024),
+        )
+      } finally {
+        open.mock.restore()
+        link.mock.restore()
+        syncBuiltinESMExports()
+      }
     })
   })
 
@@ -330,11 +608,7 @@ describe('@vaultkeeper/wasm SDK', () => {
       { skip: process.platform !== 'darwin' },
       async () => {
         await withTempDir(async (dir) => {
-          let target = dir
-          while (Buffer.byteLength(target) < 990) {
-            const remaining = 989 - Buffer.byteLength(target)
-            target = join(target, 'a'.repeat(remaining === 201 ? 199 : Math.min(remaining, 200)))
-          }
+          const target = pathAtBoundary(dir, 990)
           assert.equal(Buffer.byteLength(target), 990)
           await mkdir(target, { recursive: true })
           const keyPath = join(target, '.keys.wrap')

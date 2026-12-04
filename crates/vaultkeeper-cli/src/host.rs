@@ -283,13 +283,41 @@ impl HostPlatform for NativeHostPlatform {
         }
         let _ = mode;
 
+        let mut short = false;
+        let mut short_attempts = 0;
         let (temp, mut file) = loop {
             let counter = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-            // A short sibling keeps staging within the wrapping-key path budget.
-            let temp = path.with_file_name(format!(".v{:x}-{counter:x}", std::process::id()));
+            let name = if short {
+                format!(".{:03x}", counter % 4096)
+            } else {
+                format!(".v{:x}-{counter:x}", std::process::id())
+            };
+            let temp = path.with_file_name(name);
+            if temp
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&path.to_string_lossy())
+            {
+                continue;
+            }
             match options.open(&temp) {
                 Ok(file) => break (temp, file),
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e)
+                    if e.kind() == ErrorKind::AlreadyExists
+                        && (!short || short_attempts < 4095) =>
+                {
+                    if short {
+                        short_attempts += 1;
+                    }
+                    continue;
+                }
+                #[cfg(unix)]
+                Err(e) if !short && e.raw_os_error() == Some(libc::ENAMETOOLONG) => {
+                    short = true;
+                }
+                #[cfg(windows)]
+                Err(e) if !short && e.raw_os_error() == Some(206) => {
+                    short = true;
+                }
                 Err(e) => return Err(error(e)),
             }
         };
