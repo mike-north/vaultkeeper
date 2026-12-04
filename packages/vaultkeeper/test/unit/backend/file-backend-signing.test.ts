@@ -248,7 +248,7 @@ describe('FileBackend signing contract', () => {
   })
 
   it('does not recreate a missing wrapping key while reading an enrolled signing key', async () => {
-    await backend.generateSigningKey(ID, 'EdDSA')
+    await backend.generateSigningKey(ID, 'ML-DSA-87')
     const keyPath = path.join(storageDir, '.key')
     await fs.unlink(keyPath)
 

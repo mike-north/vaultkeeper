@@ -506,10 +506,10 @@ mod tests {
     #[test]
     fn an_unreaped_local_owner_does_not_pin_native_publication() {
         use std::io::BufRead;
-        // `sh` backgrounds a child that exits at once, then becomes `sleep`,
-        // which never reaps it. The child stays a zombie until `sleep` ends.
+        // `sh` backgrounds a short-lived child, then becomes `sleep`, which never
+        // reaps it. The child outlives the `exec`, so `sh` cannot reap it first.
         let mut parent = std::process::Command::new("sh")
-            .args(["-c", "true & echo $!; exec sleep 30"])
+            .args(["-c", "sleep 0.2 & echo $!; exec sleep 30"])
             .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();

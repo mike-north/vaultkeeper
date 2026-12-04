@@ -62,10 +62,11 @@ function assertPermissionDeniedCode(code: string | undefined): void {
   )
 }
 
-/** Start a child that exits at once but stays unreaped (a zombie) until `stop` runs. */
+/** Start a child that exits shortly and stays unreaped (a zombie) until `stop` runs. */
 async function startUnreapedChild(): Promise<{ pid: number; startTime: string; stop: () => void }> {
-  // `sh` backgrounds a child that exits at once, then becomes `sleep`, which never reaps it.
-  const parent = spawn('sh', ['-c', 'true & echo $!; exec sleep 30'], {
+  // `sh` backgrounds a short-lived child, then becomes `sleep`, which never reaps it.
+  // The child outlives the `exec`, so `sh` itself cannot reap it first.
+  const parent = spawn('sh', ['-c', 'sleep 0.2 & echo $!; exec sleep 30'], {
     stdio: ['ignore', 'pipe', 'ignore'],
   })
   const pid = await new Promise<number>((resolve, reject) => {
