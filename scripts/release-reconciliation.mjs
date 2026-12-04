@@ -2,6 +2,7 @@
 // A later main push can publish WASM if it takes the pending bump run's place. In that case,
 // only the publishing push tip can authorize crates publication, including on a full rerun.
 // A crates.io index 404 or an exact version missing from a valid index entry permits publishing.
+// A manual workflow_dispatch names a stuck release commit and replays the same checks for it alone.
 import { execFileSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
 
@@ -147,6 +148,12 @@ function validateSource(source, { before, commit, version, cwd }) {
   }
 }
 
+// Surface a skipped publication as an annotation. stdout carries the step outputs, so write the
+// workflow command to stderr, which the Actions runner also scans for commands.
+function annotate(message) {
+  process.stderr.write(`::warning::${message}\n`)
+}
+
 // Return the crate names that still need publishing and the exact tree they must be built from.
 export async function missingCrates({
   before,
@@ -155,6 +162,7 @@ export async function missingCrates({
   rerun = false,
   cwd,
   request = fetch,
+  warn = annotate,
 }) {
   if (
     typeof before !== 'string' ||
@@ -169,18 +177,35 @@ export async function missingCrates({
 
   const { cargo: version, wasm } = versionsAt(commit, cwd)
   const previous = versionsAt(before, cwd)
-  if (wasm !== version) return noRelease
-
   const cargoChanged = previous.cargo !== version
-  const wasmChanged = previous.wasm !== version
-  if (cargoChanged !== wasmChanged) return noRelease
+  const wasmChanged = previous.wasm !== wasm
+  const fresh = publishedPackages.some(
+    (pkg) => pkg.name === wasmName && (pkg.version === version || pkg.version === wasm),
+  )
+  // An ordinary push (no version change, no fresh WASM publish) stays silent. Any other skip is
+  // a release that will not reach crates.io, so say why instead of leaving the job skipped.
+  const skip = (reason) => {
+    if (fresh || cargoChanged) {
+      warn(`Not publishing vaultkeeper crates for ${commit}: ${reason}`)
+    }
+    return noRelease
+  }
+  if (wasm !== version) {
+    return skip(`Cargo workspace version ${version} differs from ${wasmName} version ${wasm}`)
+  }
+  if (cargoChanged !== wasmChanged) {
+    return skip(
+      `the Cargo (${previous.cargo} -> ${version}) and ${wasmName} (${previous.wasm} -> ${wasm}) versions did not change together`,
+    )
+  }
 
-  const fresh = publishedPackages.some((pkg) => pkg.name === wasmName && pkg.version === version)
   // An ordinary first attempt with no version change or fresh WASM publish needs no lookup.
   // On a rerun the fresh Changesets output can be gone, so check for the exact npm source.
   if (!cargoChanged) {
     if (!fresh && !rerun) return noRelease
-    if (!hasEarlierSynchronizedBump(before, version, cwd)) return noRelease
+    if (!hasEarlierSynchronizedBump(before, version, cwd)) {
+      return skip(`no synchronized Cargo and ${wasmName} bump to ${version} precedes this push`)
+    }
   }
 
   // A fresh Changesets publish used the checked-out push tip and may precede npm replication.
@@ -189,7 +214,7 @@ export async function missingCrates({
     const url = `${npmRegistry}/${encodeURIComponent(wasmName)}/${encodeURIComponent(version)}`
     const response = await registryResponse(url, request)
     if (response.status === 404) {
-      return noRelease
+      return skip(`${wasmName}@${version} is not on npm`)
     }
     const metadata = await response.json()
     if (metadata.name !== wasmName || metadata.version !== version) {
@@ -199,7 +224,7 @@ export async function missingCrates({
     if (cargoChanged) {
       validateSource(source, { before, commit, version, cwd })
     } else if (source !== commit) {
-      return noRelease
+      return skip(`${wasmName}@${version} was published from ${source}, not this commit`)
     }
   }
 
@@ -220,18 +245,74 @@ export async function missingCrates({
   return { missing: results.filter((name) => name !== undefined), source }
 }
 
+// Resolve the push boundaries for the event that started the release workflow.
+// A push run evaluates exactly the pushed range. A manual recovery run names one release commit
+// on main's first-parent history and evaluates it as if it had been pushed on its own: `before`
+// is its first parent. It always looks npm up (there is no fresh Changesets output), and every
+// provenance and source check in missingCrates still applies to that range.
+export function releaseBounds({
+  eventName,
+  pushBefore,
+  githubSha,
+  ref,
+  releaseCommit,
+  attempt,
+  cwd,
+}) {
+  if (eventName === 'push') {
+    return { before: pushBefore, commit: githubSha, rerun: Number(attempt) > 1, dispatch: false }
+  }
+  if (eventName !== 'workflow_dispatch') {
+    throw new TypeError(`Unsupported release workflow event: ${eventName}`)
+  }
+  if (typeof releaseCommit !== 'string' || !commitSha.test(releaseCommit)) {
+    throw new TypeError('Manual crates recovery needs the full 40-character release commit SHA')
+  }
+  if (ref !== releaseRef) {
+    throw new TypeError(`Manual crates recovery must run from ${releaseRef}, not ${ref}`)
+  }
+  const mainHistory = execFileSync('git', ['rev-list', '--first-parent', githubSha], {
+    cwd,
+    encoding: 'utf8',
+  })
+    .trim()
+    .split('\n')
+  if (!mainHistory.includes(releaseCommit)) {
+    throw new TypeError(
+      `Release commit ${releaseCommit} is not on ${releaseRef}'s first-parent history`,
+    )
+  }
+  const before = execFileSync('git', ['rev-parse', '--verify', `${releaseCommit}^1`], {
+    cwd,
+    encoding: 'utf8',
+  }).trim()
+  return { before, commit: releaseCommit, rerun: true, dispatch: true }
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const {
-    PUSH_BEFORE: before,
-    GITHUB_SHA: commit,
+    GITHUB_EVENT_NAME: eventName,
+    PUSH_BEFORE: pushBefore,
+    GITHUB_SHA: githubSha,
+    GITHUB_REF: ref,
+    RELEASE_COMMIT: releaseCommit,
     PUBLISHED_PACKAGES: published,
     GITHUB_RUN_ATTEMPT: attempt,
   } = process.env
+  const { before, commit, rerun, dispatch } = releaseBounds({
+    eventName,
+    pushBefore,
+    githubSha,
+    ref,
+    releaseCommit,
+    attempt,
+  })
   const { missing, source } = await missingCrates({
     before,
     commit,
-    publishedPackages: JSON.parse(published || '[]'),
-    rerun: Number(attempt) > 1,
+    // A manual recovery never publishes npm, so no Changesets output can vouch for the source.
+    publishedPackages: dispatch ? [] : JSON.parse(published || '[]'),
+    rerun,
   })
   process.stdout.write(
     `source=${source ?? ''}\ncore-missing=${missing.includes('vaultkeeper-core')}\ncli-missing=${missing.includes('vaultkeeper-cli')}\n`,

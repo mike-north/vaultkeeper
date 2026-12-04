@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import { missingCrates } from './release-reconciliation.mjs'
+import { missingCrates, releaseBounds } from './release-reconciliation.mjs'
 
 const npmUrl = 'https://registry.npmjs.org/%40vaultkeeper%2Fwasm/0.5.0'
 const provenanceUrl = 'https://registry.npmjs.org/-/npm/v1/attestations/%40vaultkeeper%2Fwasm@0.5.0'
@@ -337,13 +337,27 @@ test('registry errors fail the release instead of scheduling a publish', async (
 })
 
 // Exercise the script with the same environment and output contract as the workflow step.
-function reconciliationOutput({ cwd, before, commit, source, attempt }) {
+function reconciliationOutput({
+  cwd,
+  before,
+  commit,
+  source,
+  attempt,
+  eventName = 'push',
+  ref = 'refs/heads/main',
+  releaseCommit = '',
+  published = '[]',
+  npmStatus = 200,
+}) {
   const registryMock = join(cwd, 'registry.mjs')
   writeFileSync(
     registryMock,
     `globalThis.fetch = async (url) => {
     if (url === ${JSON.stringify(npmUrl)}) {
-      return Response.json({ name: '@vaultkeeper/wasm', version: '0.5.0', gitHead: '${source}' })
+      return Response.json(
+        { name: '@vaultkeeper/wasm', version: '0.5.0', gitHead: '${source}' },
+        { status: ${npmStatus} },
+      )
     }
     if (url === ${JSON.stringify(coreUrl)}) {
       return Response.json({ name: 'vaultkeeper-core', vers: '0.5.0' })
@@ -356,11 +370,16 @@ function reconciliationOutput({ cwd, before, commit, source, attempt }) {
   return execFileSync(process.execPath, ['--import', registryMock, script], {
     cwd,
     encoding: 'utf8',
+    // Keep the warning annotations out of the asserted step outputs.
+    stdio: ['ignore', 'pipe', 'ignore'],
     env: {
       ...process.env,
+      GITHUB_EVENT_NAME: eventName,
+      GITHUB_REF: ref,
       GITHUB_SHA: commit,
       PUSH_BEFORE: before,
-      PUBLISHED_PACKAGES: '[]',
+      RELEASE_COMMIT: releaseCommit,
+      PUBLISHED_PACKAGES: published,
       GITHUB_RUN_ATTEMPT: attempt,
     },
   })
@@ -404,9 +423,11 @@ test('the workflow provides the original push and checks out the validated sourc
   )
   assert.match(workflow, /core-missing: \$\{\{ steps\.release-state\.outputs\.core-missing \}\}/)
   assert.match(workflow, /cli-missing: \$\{\{ steps\.release-state\.outputs\.cli-missing \}\}/)
-  assert.match(
-    workflow,
-    /publish-crates:\n[^\n]*\n[^\n]*\n    if: needs\.release\.outputs\.source != '' && \(needs\.release\.outputs\.core-missing == 'true' \|\| needs\.release\.outputs\.cli-missing == 'true'\)/,
+  assert.ok(
+    publishJob.includes(
+      "\n    if: ${{ !cancelled() && needs.rust.result == 'success' && needs.ci.result == 'success' && needs.release.outputs.source != '' && (needs.release.outputs.core-missing == 'true' || needs.release.outputs.cli-missing == 'true') }}\n",
+    ),
+    'publish-crates must run after a failed release job, but only with passing rust and ci',
   )
   assert.match(
     workflow,
@@ -416,4 +437,291 @@ test('the workflow provides the original push and checks out the validated sourc
     workflow,
     /name: Publish vaultkeeper-cli[^\n]*\n\s+if: needs\.release\.outputs\.cli-missing == 'true'/,
   )
+})
+
+function workflowText() {
+  return readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8')
+}
+
+function jobText(workflow, name, next) {
+  const body = workflow.split(`\n  ${name}:\n`)[1]
+  return next ? body?.split(`\n  ${next}:\n`)[0] : body
+}
+
+function stepText(job, name) {
+  return job.split(`- name: ${name}\n`)[1]?.split('\n      - ')[0]
+}
+
+test('crates release state is computed even when changeset publish failed after WASM published', () => {
+  const releaseJob = jobText(workflowText(), 'release', 'publish-crates')
+  const state = stepText(releaseJob, 'Determine crates release state')
+  assert.ok(state, 'missing release-state step')
+  assert.match(state, /^\s+id: release-state\n/)
+  assert.ok(
+    state.includes(
+      "\n        if: ${{ !cancelled() && (steps.changesets.outcome != 'skipped' || (github.event_name == 'workflow_dispatch' && success())) }}\n",
+    ),
+    'release-state must not carry the implicit success() gate on push runs',
+  )
+  assert.match(releaseJob, /uses: changesets\/action@v1\n\s+id: changesets\n/)
+})
+
+test('publish-crates is read-only and builds the verified source', () => {
+  const publishJob = jobText(workflowText(), 'publish-crates')
+  assert.match(publishJob, /\n    permissions:\n      contents: read\n    steps:\n/)
+  assert.doesNotMatch(publishJob, /id-token|contents: write|pull-requests/)
+  assert.match(publishJob, /CARGO_REGISTRY_TOKEN: \$\{\{ secrets\.CARGO_TOKEN \}\}/)
+})
+
+test('a manual recovery dispatch never runs install, build, or Changesets', () => {
+  const workflow = workflowText()
+  assert.match(
+    workflow,
+    /\n  workflow_dispatch:\n    inputs:\n      release-commit:\n[^\n]*\n        required: true\n        type: string\n/,
+  )
+  const releaseJob = jobText(workflow, 'release', 'publish-crates')
+  assert.match(
+    releaseJob,
+    /- if: github\.event_name == 'push'\n\s+run: pnpm install --frozen-lockfile\n/,
+  )
+  assert.match(releaseJob, /- if: github\.event_name == 'push'\n\s+run: pnpm build\n/)
+  assert.match(
+    releaseJob,
+    /uses: changesets\/action@v1\n\s+id: changesets\n\s+if: github\.event_name == 'push'\n/,
+  )
+  // Every step that can reach npm is gated to push.
+  const ungated = releaseJob
+    .split('\n      - ')
+    .map((step) => step.replace(/^\s*#.*$/gm, ''))
+    .filter((step) =>
+      /uses: changesets\/|run: [^\n]*(pnpm (install|build)|changeset|npm publish)/.test(step),
+    )
+    .filter((step) => !step.includes("if: github.event_name == 'push'"))
+  assert.deepEqual(ungated, [])
+  const state = stepText(releaseJob, 'Determine crates release state')
+  assert.match(state, /RELEASE_COMMIT: \$\{\{ inputs\.release-commit \}\}/)
+  // The input reaches the script only through the environment, never the shell text.
+  assert.doesNotMatch(state.split('run:')[1] ?? '', /inputs\./)
+  for (const job of ['rust', 'ci']) {
+    const next = job === 'rust' ? 'ci' : 'release'
+    assert.match(
+      jobText(workflow, job, next),
+      /uses: actions\/checkout@v4\n\s+with:\n\s+ref: \$\{\{ inputs\.release-commit \|\| github\.sha \}\}/,
+    )
+  }
+})
+
+test('skipped publications with a version change or fresh WASM publish emit a warning', async (t) => {
+  const cases = [
+    // Cargo moved without WASM.
+    [
+      releaseFixture(t, { wasm: '0.4.0' }),
+      {},
+      [],
+      /differs from @vaultkeeper\/wasm version 0\.4\.0/,
+    ],
+    // Cargo and WASM moved in separate commits within one push to a mismatched pair.
+    [
+      releaseFixture(t, { cargo: '0.5.0', wasm: '0.4.1' }),
+      {},
+      [{ name: '@vaultkeeper/wasm', version: '0.4.1' }],
+      /differs from/,
+    ],
+    // Fresh WASM on a same-version push without a synchronized bump behind it.
+    [
+      releaseFixture(t, { laterTip: true, splitBump: true }),
+      { useReleaseAsBefore: true },
+      [{ name: '@vaultkeeper/wasm', version: '0.5.0' }],
+      /no synchronized Cargo and @vaultkeeper\/wasm bump to 0\.5\.0/,
+    ],
+    // The bump was pushed but WASM never reached npm.
+    [releaseFixture(t), { npmStatus: 404 }, [], /@vaultkeeper\/wasm@0\.5\.0 is not on npm/],
+  ]
+  for (const [fixture, { useReleaseAsBefore, npmStatus }, publishedPackages, pattern] of cases) {
+    const warnings = []
+    const { request } = registry({ npmStatus })
+    const before = useReleaseAsBefore ? fixture.releaseCommit : fixture.before
+    assert.deepEqual(
+      await missingCrates({
+        ...fixture,
+        before,
+        request,
+        publishedPackages,
+        warn: (message) => warnings.push(message),
+      }),
+      noRelease,
+    )
+    assert.equal(warnings.length, 1, String(pattern))
+    assert.match(warnings[0], pattern)
+    assert.match(warnings[0], /^Not publishing vaultkeeper crates for [a-f0-9]{40}: /)
+  }
+})
+
+test('a separate Cargo version change records why crates were not published', async (t) => {
+  const fixture = releaseFixture(t, { laterTip: true, splitBump: true })
+  const warnings = []
+  // The push spans only the WASM half of a split bump.
+  const splitBefore = execFileSync('git', ['rev-parse', `${fixture.releaseCommit}^1`], {
+    cwd: fixture.cwd,
+    encoding: 'utf8',
+  }).trim()
+  const { request, urls } = registry()
+  assert.deepEqual(
+    await missingCrates({
+      ...fixture,
+      before: splitBefore,
+      request,
+      warn: (message) => warnings.push(message),
+    }),
+    noRelease,
+  )
+  assert.deepEqual(urls, [])
+  assert.equal(warnings.length, 0, 'a WASM-only change without a fresh publish is ordinary')
+
+  const fresh = [{ name: '@vaultkeeper/wasm', version: '0.5.0' }]
+  assert.deepEqual(
+    await missingCrates({
+      ...fixture,
+      before: splitBefore,
+      request,
+      publishedPackages: fresh,
+      warn: (message) => warnings.push(message),
+    }),
+    noRelease,
+  )
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /did not change together/)
+})
+
+test('an ordinary push without a version change or fresh publish stays silent', async (t) => {
+  const fixture = releaseFixture(t, { cargo: '0.4.0', laterTip: true })
+  const warnings = []
+  const { request, urls } = registry()
+  assert.deepEqual(
+    await missingCrates({
+      ...fixture,
+      before: fixture.releaseCommit,
+      request,
+      warn: (message) => warnings.push(message),
+    }),
+    noRelease,
+  )
+  assert.deepEqual(urls, [])
+  assert.deepEqual(warnings, [])
+})
+
+test('the entry point writes warnings to stderr so step outputs stay parseable', (t) => {
+  const fixture = releaseFixture(t)
+  const script = fileURLToPath(new URL('./release-reconciliation.mjs', import.meta.url))
+  const registryMock = join(fixture.cwd, 'registry.mjs')
+  writeFileSync(registryMock, `globalThis.fetch = async () => new Response(null, { status: 404 })`)
+  const result = spawnSync(process.execPath, ['--import', registryMock, script], {
+    cwd: fixture.cwd,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GITHUB_EVENT_NAME: 'push',
+      GITHUB_REF: 'refs/heads/main',
+      GITHUB_SHA: fixture.commit,
+      PUSH_BEFORE: fixture.before,
+      RELEASE_COMMIT: '',
+      PUBLISHED_PACKAGES: '[]',
+      GITHUB_RUN_ATTEMPT: '1',
+    },
+  })
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(result.stdout, 'source=\ncore-missing=false\ncli-missing=false\n')
+  assert.match(
+    result.stderr,
+    /^::warning::Not publishing vaultkeeper crates for [a-f0-9]{40}: @vaultkeeper\/wasm@0\.5\.0 is not on npm\n$/,
+  )
+})
+
+test('a manual recovery evaluates the release commit against its first parent', (t) => {
+  const fixture = releaseFixture(t, { laterTip: true })
+  const bounds = releaseBounds({
+    eventName: 'workflow_dispatch',
+    githubSha: fixture.laterCommit,
+    ref: 'refs/heads/main',
+    releaseCommit: fixture.releaseCommit,
+    pushBefore: '',
+    cwd: fixture.cwd,
+  })
+  assert.deepEqual(bounds, {
+    before: fixture.before,
+    commit: fixture.releaseCommit,
+    rerun: true,
+    dispatch: true,
+  })
+  assert.deepEqual(
+    releaseBounds({
+      eventName: 'push',
+      pushBefore: fixture.before,
+      githubSha: fixture.commit,
+      attempt: '2',
+      cwd: fixture.cwd,
+    }),
+    { before: fixture.before, commit: fixture.commit, rerun: true, dispatch: false },
+  )
+})
+
+test('a manual recovery rejects malformed, off-main, or unknown release commits', (t) => {
+  const fixture = releaseFixture(t)
+  const git = (...args) => execFileSync('git', args, { cwd: fixture.cwd, encoding: 'utf8' }).trim()
+  // A commit reachable only through a merged side branch is not on main's first-parent history.
+  git('checkout', '-q', '-b', 'side', fixture.before)
+  writeFileSync(join(fixture.cwd, 'side.txt'), 'side\n')
+  git('add', '.')
+  git('commit', '-q', '-m', 'Side')
+  const side = git('rev-parse', 'HEAD')
+  git('checkout', '-q', '-')
+  git('merge', '-q', '--no-ff', '-m', 'Merge side', 'side')
+  const tip = git('rev-parse', 'HEAD')
+  const dispatch = (overrides) =>
+    releaseBounds({
+      eventName: 'workflow_dispatch',
+      githubSha: tip,
+      ref: 'refs/heads/main',
+      releaseCommit: fixture.releaseCommit,
+      cwd: fixture.cwd,
+      ...overrides,
+    })
+  assert.equal(dispatch({}).commit, fixture.releaseCommit)
+  assert.throws(
+    () => dispatch({ releaseCommit: fixture.releaseCommit.slice(0, 7) }),
+    /40-character/,
+  )
+  assert.throws(() => dispatch({ releaseCommit: '' }), /40-character/)
+  assert.throws(() => dispatch({ releaseCommit: undefined }), /40-character/)
+  assert.throws(() => dispatch({ releaseCommit: 'main' }), /40-character/)
+  assert.throws(() => dispatch({ ref: 'refs/heads/other' }), /must run from refs\/heads\/main/)
+  assert.throws(() => dispatch({ releaseCommit: side }), /first-parent history/)
+  assert.throws(() => dispatch({ releaseCommit: 'f'.repeat(40) }), /first-parent history/)
+  assert.throws(() => releaseBounds({ eventName: 'pull_request' }), /Unsupported/)
+  assert.throws(() => releaseBounds({ eventName: undefined }), /Unsupported/)
+})
+
+test('the entry point recovers a stuck release by dispatch, publishing only from npm evidence', (t) => {
+  const fixture = releaseFixture(t, { laterTip: true })
+  const { releaseCommit, laterCommit } = fixture
+  // main has moved on past the release; the stale fresh-publish claim must be ignored.
+  const dispatch = {
+    ...fixture,
+    commit: laterCommit,
+    before: '',
+    eventName: 'workflow_dispatch',
+    releaseCommit,
+    attempt: '1',
+    published: JSON.stringify([{ name: '@vaultkeeper/wasm', version: '0.5.0' }]),
+  }
+  assert.equal(
+    reconciliationOutput({ ...dispatch, source: releaseCommit }),
+    `source=${releaseCommit}\ncore-missing=false\ncli-missing=true\n`,
+  )
+  assert.equal(
+    reconciliationOutput({ ...dispatch, source: releaseCommit, npmStatus: 404 }),
+    'source=\ncore-missing=false\ncli-missing=false\n',
+  )
+  // npm evidence for a different commit than the dispatched release is rejected outright.
+  assert.throws(() => reconciliationOutput({ ...dispatch, source: laterCommit }))
 })

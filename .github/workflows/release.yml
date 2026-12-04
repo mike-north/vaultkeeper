@@ -9,6 +9,16 @@ name: Release
 on:
   push:
     branches: [main]
+  # Manual crates-only recovery for a release whose npm publish succeeded but whose crates were
+  # never published (issue #397). Rerunning the original run replays that run's old workflow,
+  # and later pushes keep the same version, so neither can finish it. This trigger evaluates the
+  # named release commit as if it had been pushed alone and never runs Changesets or npm.
+  workflow_dispatch:
+    inputs:
+      release-commit:
+        description: Full 40-character SHA of the release commit on main whose crates are missing
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -23,7 +33,10 @@ jobs:
     name: Rust Build & Test
     runs-on: ubuntu-latest
     steps:
+      # A manual recovery validates the release commit it will publish; a push validates its tip.
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release-commit || github.sha }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -59,6 +72,8 @@ jobs:
         node-version: [24]
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release-commit || github.sha }}
 
       - uses: pnpm/action-setup@v4
 
@@ -140,32 +155,51 @@ jobs:
           echo "::notice::Before publishing a release that bumps a backend's underlying tool/OS/SDK dependency (security, the 1Password desktop app/op, ykman, secret-tool/gnome-keyring, powershell/Windows), run the shared conformance corpus against that backend's real adapter and record the outcome in the release notes, per docs/manual-tests/manual-residue-register.md (issue #312)."
           echo "See: docs/manual-tests/manual-residue-register.md"
 
-      - run: pnpm install --frozen-lockfile
+      # Install, build, and Changesets (version PR + npm publish) run only on a push to main.
+      # A manual recovery publishes crates only and must never touch npm.
+      - if: github.event_name == 'push'
+        run: pnpm install --frozen-lockfile
 
-      - run: pnpm build
+      - if: github.event_name == 'push'
+        run: pnpm build
 
       - uses: changesets/action@v1
         id: changesets
+        if: github.event_name == 'push'
         with:
           version: bash scripts/version.sh
           publish: pnpm exec changeset publish
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      # Runs even when Changesets failed: `changeset publish` can fail on a later package after
+      # @vaultkeeper/wasm is already on npm (the 0.5.0 release), and crates must still follow.
+      # The script independently verifies the npm publication and its source before any crate
+      # is scheduled. It is skipped when Changesets never ran (an earlier step failed).
       - name: Determine crates release state
         id: release-state
+        if: ${{ !cancelled() && (steps.changesets.outcome != 'skipped' || (github.event_name == 'workflow_dispatch' && success())) }}
         env:
           PUSH_BEFORE: ${{ github.event.before }}
+          RELEASE_COMMIT: ${{ inputs.release-commit }}
           PUBLISHED_PACKAGES: ${{ steps.changesets.outputs.publishedPackages }}
         run: node scripts/release-reconciliation.mjs >> "$GITHUB_OUTPUT"
 
   publish-crates:
     name: Publish to crates.io
     needs: [rust, ci, release]
-    if: needs.release.outputs.source != '' && (needs.release.outputs.core-missing == 'true' || needs.release.outputs.cli-missing == 'true')
+    # `release` may have failed after the WASM npm publish; its verified outputs still decide.
+    # rust and ci must have passed, and an empty source means nothing was verified.
+    if: ${{ !cancelled() && needs.rust.result == 'success' && needs.ci.result == 'success' && needs.release.outputs.source != '' && (needs.release.outputs.core-missing == 'true' || needs.release.outputs.cli-missing == 'true') }}
     runs-on: ubuntu-latest
     environment: crates-publish
+    # cargo publish authenticates with the CARGO_TOKEN secret, not OIDC, so read access suffices.
+    permissions:
+      contents: read
     steps:
+      # Build from the verified npm source commit, not github.sha. The crates must match the
+      # tree @vaultkeeper/wasm was published from; github.sha can be a later commit in the same
+      # push, a later push that published a pending bump, or main's tip on a manual recovery.
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.release.outputs.source }}
