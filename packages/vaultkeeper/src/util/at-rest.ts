@@ -331,6 +331,19 @@ export async function readRegularFile(
   }
 }
 
+/** Reads a key file, returning `undefined` when it does not exist. */
+type KeyFileReader = (filePath: string, resource: string) => Promise<Buffer | undefined>
+
+/** Read a key file the way {@link KeyManager} always has: following links. */
+async function readFollowingLinks(filePath: string, resource: string): Promise<Buffer | undefined> {
+  try {
+    return await fs.readFile(filePath)
+  } catch (err) {
+    if (err instanceof Error && 'code' in err && err.code === 'ENOENT') return undefined
+    throw toFilesystemError(err, resource, filePath, 'read')
+  }
+}
+
 /**
  * Read the 32-byte wrapping key at `keyPath`, generating and persisting a fresh
  * random one (mode `0o600`) when the file does not yet exist **or** holds a
@@ -352,21 +365,26 @@ export async function readRegularFile(
  * no-replace publication. Signing must use the atomic mode.
  * @param candidatePath - The selected repair candidate's stable sibling path.
  * The default suffix matches Rust for shared `.keys.wrap` repairs.
+ * @param options - `noFollow` reads the key and repair candidate without
+ * following a link (see {@link readRegularFile}). The file store sets it,
+ * because a writer of its directory could otherwise plant a link that copies
+ * another key into its own. The config directory's `.keys.wrap` is still read
+ * through links, as Rust reads it.
  * @internal
  */
 export async function getOrCreateWrapKey(
   keyPath: string,
   publication: WrapKeyPublication = 'sequential-fallback',
   candidatePath = `${keyPath}.r`,
+  options: { readonly noFollow?: boolean } = {},
 ): Promise<Buffer> {
-  // Neither the key nor the shared repair candidate is ever read through a
-  // link: a planted link could otherwise copy another key into this one.
-  const existing = await readRegularFile(keyPath, 'wrapping key file')
+  const read = options.noFollow === true ? readRegularFile : readFollowingLinks
+  const existing = await read(keyPath, 'wrapping key file')
 
   if (existing?.byteLength === GCM_KEY_BYTES) return existing
   if (existing !== undefined) {
     existing.fill(0)
-    return repairWrapKey(keyPath, candidatePath, publication)
+    return repairWrapKey(keyPath, candidatePath, publication, read)
   }
 
   const key = crypto.randomBytes(GCM_KEY_BYTES)
@@ -378,11 +396,11 @@ export async function getOrCreateWrapKey(
     if (!published) key.fill(0)
   }
 
-  return readValidWrapKey(keyPath)
+  return readValidWrapKey(keyPath, read)
 }
 
-async function readValidWrapKey(keyPath: string): Promise<Buffer> {
-  const key = await readRegularFile(keyPath, 'wrapping key file')
+async function readValidWrapKey(keyPath: string, read: KeyFileReader): Promise<Buffer> {
+  const key = await read(keyPath, 'wrapping key file')
   if (key === undefined) {
     throw toFilesystemError(
       Object.assign(new Error('No such file'), { code: 'ENOENT' }),
@@ -401,6 +419,7 @@ async function repairWrapKey(
   keyPath: string,
   candidatePath: string,
   publication: WrapKeyPublication,
+  read: KeyFileReader,
 ): Promise<Buffer> {
   let candidate: Buffer = crypto.randomBytes(GCM_KEY_BYTES)
   let returnCandidate = false
@@ -408,11 +427,11 @@ async function repairWrapKey(
     if (!(await writeFileIfAbsent(candidatePath, candidate, 'wrapping key repair', publication))) {
       candidate.fill(0)
       try {
-        candidate = await readValidWrapKey(candidatePath)
+        candidate = await readValidWrapKey(candidatePath, read)
       } catch (err) {
         // The selected candidate can disappear after a peer installs it.
         if (err instanceof FilesystemError && err.code === 'ENOENT') {
-          return await readValidWrapKey(keyPath)
+          return await readValidWrapKey(keyPath, read)
         }
         throw err
       }
@@ -420,7 +439,7 @@ async function repairWrapKey(
 
     let active: Buffer
     try {
-      active = await readValidWrapKey(keyPath)
+      active = await readValidWrapKey(keyPath, read)
     } catch (err) {
       if (!(err instanceof DecryptionError)) throw err
       await installWrapKeyRepair(keyPath, candidate)

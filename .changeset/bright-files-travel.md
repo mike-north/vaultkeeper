@@ -11,8 +11,9 @@ while preserving authenticated signing envelopes left in configured or implicit 
 Read, list, update, and delete the secret-only filenames emitted by the Rust file backend so
 configured stores remain interoperable between the WASM and TypeScript packages without exposing
 or deleting same-name native signing identities.
-File-store entries and key files that are symbolic links are now refused instead of followed, and
-entries are written by renaming a new file into place, so a link planted in a configured directory
+File-store entries and the file store's own key files that are symbolic links are now refused
+instead of followed (the config directory's `.keys.wrap` is still followed, as before), and entries
+are written by renaming a new file into place, so a link planted in a configured directory
 cannot redirect a secret write onto signing state elsewhere.
 Native CLI and WASM users who had `backends[].path` set were previously storing secrets in the
 default `<configDir>/file` directory, which is no longer read for them. To keep them while the

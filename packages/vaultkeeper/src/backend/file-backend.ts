@@ -250,6 +250,7 @@ async function getOrCreateKey(
     path.join(storageDir, KEY_FILE),
     publication,
     path.join(storageDir, KEY_REPAIR_FILE),
+    { noFollow: true },
   )
 }
 
