@@ -1,5 +1,7 @@
 //! Native host platform implementation using std::process and std::fs.
 
+mod trust_lock;
+
 use std::path::{Path, PathBuf};
 use vaultkeeper_core::backend::{ExecOptions, ExecOutput, HostPlatform, Platform};
 use vaultkeeper_core::errors::VaultError;
@@ -546,12 +548,20 @@ impl HostPlatform for NativeHostPlatform {
         }
     }
 
-    /// Real `O_EXCL`-based exclusive create, overriding the trait's
-    /// fail-closed default (see that method's doc comment in
-    /// `vaultkeeper-core`). `std::fs::OpenOptions::create_new(true)` maps to
-    /// `O_EXCL` on Unix and `CREATE_NEW` on Windows — both atomically fail
-    /// with "already exists" rather than racing a separate exists-check
-    /// against a subsequent create.
+    /// Acquire the trust-manifest lock shared with the TypeScript and WASM
+    /// hosts. The locked directory identifies where the caller may publish.
+    async fn lock_trust_manifest(
+        &self,
+        path: &Path,
+        nonce: &str,
+    ) -> Result<(PathBuf, Box<dyn Send>), VaultError> {
+        let (directory, guard) = trust_lock::acquire(path, nonce).await?;
+        Ok((directory, Box::new(guard)))
+    }
+
+    /// `create_new(true)` atomically claims the revocation-state lock file
+    /// using `O_EXCL` on Unix and `CREATE_NEW` on Windows. A competing
+    /// creator receives the typed contention signal.
     async fn try_create_lock_file(&self, path: &Path, content: &[u8]) -> Result<(), VaultError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| VaultError::Filesystem {
@@ -658,6 +668,79 @@ fn write_lock_file_contents(
 mod tests {
     use super::*;
     use std::fs;
+
+    /// Overlapping first-use commits must keep the target selected by their
+    /// locks even if the original config alias changes while one is queued.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn first_use_keeps_its_manifest_directory_when_config_alias_is_retargeted() {
+        use std::future::{Future, poll_fn};
+        use std::os::unix::fs::symlink;
+        use std::task::Poll;
+        use vaultkeeper_core::identity::manifest::{is_trusted, load_manifest};
+        use vaultkeeper_core::identity::trust::verify_trust_pending;
+
+        let root = tempfile::tempdir().unwrap();
+        let original = root.path().join("original");
+        let replacement = root.path().join("replacement");
+        let alias = root.path().join("config");
+        let next_alias = root.path().join("next-config");
+        fs::create_dir(&original).unwrap();
+        fs::create_dir(&replacement).unwrap();
+        symlink(&original, &alias).unwrap();
+        symlink(&replacement, &next_alias).unwrap();
+        let alias_host = NativeHostPlatform::new(alias.clone());
+        let original_host = NativeHostPlatform::new(original.clone());
+        let replacement_host = NativeHostPlatform::new(replacement);
+
+        let first = root.path().join("first-app");
+        let second = root.path().join("second-app");
+        fs::write(&first, b"first executable").unwrap();
+        fs::write(&second, b"second executable").unwrap();
+        let first_path = first.to_str().unwrap();
+        let second_path = second.to_str().unwrap();
+        let first = verify_trust_pending(&alias_host, first_path, None)
+            .await
+            .unwrap();
+        let second = verify_trust_pending(&replacement_host, second_path, None)
+            .await
+            .unwrap();
+
+        let original_lock = original_host
+            .lock_trust_manifest(
+                &original.join("trust-manifest.json.lock"),
+                "00000000-0000-4000-8000-000000000001",
+            )
+            .await
+            .unwrap();
+        let mut first_commit = std::pin::pin!(first.commit(&alias_host));
+        poll_fn(|cx| {
+            // The native lock stages its candidate before yielding to wait.
+            assert!(first_commit.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        fs::rename(next_alias, alias).unwrap();
+        second.commit(&replacement_host).await.unwrap();
+        drop(original_lock);
+        first_commit.await.unwrap();
+
+        let first_manifest = load_manifest(&original_host).await.unwrap();
+        let second_manifest = load_manifest(&replacement_host).await.unwrap();
+        assert_eq!(first_manifest.len(), 1);
+        assert!(is_trusted(
+            &first_manifest,
+            first_path,
+            &first.identity.hash
+        ));
+        assert_eq!(second_manifest.len(), 1);
+        assert!(is_trusted(
+            &second_manifest,
+            second_path,
+            &second.identity.hash
+        ));
+        assert_eq!(fs::read_dir(original).unwrap().count(), 1);
+    }
 
     /// Ordinary persistence can recover from a missing link primitive.
     /// A write-permission failure must still propagate to the caller.

@@ -82,6 +82,19 @@ inheriting an elevated default. Dry runs describe the plan without resolving.
 For `run` and `exec`, `--help` and `-h` before the `--` separator show Vaultkeeper help.
 After the separator, both flags pass unchanged to the child.
 
+**Finite-use JWE admission (issue #381).** Native `run --token` and its `exec` alias share one
+persistent budget per token ID and config directory. Each admission spends one use before
+the CLI can read its secret, including when the child subsequently fails to launch. Concurrent native
+invocations reserve uses atomically, and exhaustion is a typed operational failure. The launcher checks
+the persisted key state and token expiry after acquiring the per-token usage lock. Native `rotate-key`
+and `revoke-key` are ordered against the key-state check and durable usage commit. If the token's
+encryption key was revoked before that check, the launcher refuses the token without spending a use.
+A key still in rotation grace remains eligible for tokens that name it in their protected header.
+Unlimited tokens and `--dry-run` do not use the ledger. Keep the ledger with the keys in a trusted
+config tree.
+The TypeScript CLI uses the SDK's process-local accounting. Each TypeScript invocation starts with
+the full token budget, including when it shares key material with the native CLI.
+
 **In review / designed, not landed** (env-epic-spec.md §4, lease lane #298–#300) — rows tracked here so the
 grammar review covers them before they land:
 
@@ -142,11 +155,19 @@ output-formatter across the surface; its implementation lands as its own work it
 enters only via **stdin** (`secret store`) and leaves only via **stdout** (`lease issue` prints a lease, `run`
 injects into a child's environment). No command accepts a **raw secret** as a positional or flag value; `--set
 VAR=SECRET` on `run` is the one deliberate exception and is documented as such, marked UNREVIEWED in
-`--dry-run`. (Backend implementations honor the same rule downstream, e.g. keychain `secret store` via
-`security -i` stdin.) Lease tokens are a distinct case: they *do* travel as values — a `--token <JWE>` flag,
+`--dry-run`. (Backend implementations honor the same rule downstream, e.g. Keychain writes send
+credential data over stdin.) Lease tokens are a distinct case: they *do* travel as values — a `--token <JWE>` flag,
 a printed lease on stdout. This is unavoidable and permitted, because a lease is a scoped, expiring
 **capability**, not a raw secret; but it still warrants care — a lease authorizes use, so it must be handled
 deliberately and never logged casually.
+
+The macOS Keychain backend updates an existing credential in its owning keychain. A rejected
+update leaves the prior value in place. If the owning keychain or item becomes unavailable after
+lookup, the replacement fails without creating another item. Before creating, the backend must
+confirm the item is absent from every keychain in the search list. An unavailable keychain makes
+that check fail. Creating a new item uses one `security -i` input line, subject to the tool's byte
+limit, and rejects IDs containing a line break or NUL. The native TypeScript update path supports
+legacy IDs with line breaks and IDs that exceed the interactive creation limit.
 
 **G7 — Exit-code taxonomy.** `0` success; `1` a typed operational failure (the `VaultError` surface, §2.1);
 `2` reserved for clap usage errors; `run` **propagates the child's exit code**, and a signal-terminated
@@ -285,6 +306,29 @@ whether membership is intentional.
   exactly one of `executablePath`/`skipTrust` — a craft high point, keep as the pattern), `SetupOptionsBase`,
   `approveExecutable`, `checkExecutableTrust`, `setDevelopmentMode`, `ExecutableTrustStatus`,
   `ExecutableTrustRequiredError`, `IdentityMismatchError`.
+  Trust-manifest mutations serialize the read, approval check, and atomic publication
+  across the native CLI, TypeScript SDK and CLI, and Node WASM SDK (issue #389).
+  On POSIX, config directory aliases, including `..` after a symlink, use the
+  same manifest and lock as the directory reached by the filesystem. Each
+  transaction uses the directory resolved before waiting for the lock for
+  both the lock and the full manifest update, even if the alias is retargeted.
+  A second first-use commit succeeds idempotently for the same hash and fails
+  with an identity mismatch for a different hash in the same namespace.
+  Explicit approval appends the hash while retaining previously approved hashes.
+  Rust hosts implement `HostPlatform::lock_trust_manifest`, returning the
+  resolved directory and a guard that releases the lock on drop. They also
+  implement atomic file rename. Rust callers can explicitly approve one hash with
+  `identity::manifest::approve_manifest_hash` or supply a batch of approvals to
+  `identity::manifest::save_manifest`. Batch saves merge into the current
+  manifest under the lock. Existing namespaces retain their stored tier and
+  hash order, new namespaces take the supplied tier, and omitted entries or
+  hashes have no effect. Custom WASM hosts implement the optional
+  `WasmHostPlatform.lockTrustManifest` method and return the resolved directory
+  and a synchronous release function. They must coordinate with all writers
+  sharing their config directory. Hosts without locking return a
+  locking-not-supported error when publishing a new approval. The wrapping-key
+  publication primitive below is independent of this lock. Its sequential
+  fallback does not permit an unlocked trust-manifest update.
 - **Secrets & access tokens:** `store`, `delete`, `secretExists`, `authorize`, `getSecret`, `CapabilityToken`,
   `SecretAccessor`, `SecretTokenMap`, `AccessorConsumedError`, `SecretNotFoundError`.
   The TypeScript `authorize` shares volatile accounting for 10,000 finite-use tokens across vaults using the
