@@ -268,30 +268,48 @@ impl FileBackend {
             // target can still hold identities that become active again if
             // the alias is restored; authenticate without creating or
             // repairing key state during a secret operation.
-            return Ok(match envelope {
-                Some((envelope, _))
-                    if signing_store::authenticates_envelope(self.host.as_ref(), envelope)
-                        .await? =>
-                {
-                    LegacyEntry::Reserved
-                }
-                _ => LegacyEntry::Secret,
-            });
+            let Some((envelope, entry)) = envelope else {
+                return Ok(LegacyEntry::Secret);
+            };
+            return match signing_store::authenticates_envelope(self.host.as_ref(), envelope).await {
+                Ok(true) => Ok(LegacyEntry::Reserved),
+                Ok(false) => Ok(LegacyEntry::Secret),
+                // An unreadable signing wrapping key must not block healthy
+                // secrets: authenticating under the store's own key still
+                // proves ownership. Otherwise the signing error stands.
+                Err(error) => match self.authenticates_as_secret(path, &entry).await {
+                    Ok(true) => Ok(LegacyEntry::Secret),
+                    _ => Err(error),
+                },
+            };
         }
         // In the shared directory, or while a repair candidate may own the
         // ciphertext, only authentication with the secret store's own key
         // proves the entry is a secret.
-        let key_path = path.with_file_name(KEY_FILE);
         if let Some((_, entry)) = envelope
-            && self.ensure_unaliased(&key_path).await.is_ok()
-            && let Some(key) = self.read_if_present(&key_path).await?
+            && self.authenticates_as_secret(path, &entry).await?
         {
-            let key = Zeroizing::new(key);
-            if entry.decrypt(&key).is_ok() {
-                return Ok(LegacyEntry::Secret);
-            }
+            return Ok(LegacyEntry::Secret);
         }
         Ok(LegacyEntry::Reserved)
+    }
+
+    /// Whether `entry` authenticates under the existing key beside `path`.
+    /// Never creates or repairs key state.
+    async fn authenticates_as_secret(
+        &self,
+        path: &Path,
+        entry: &EncryptedEntry,
+    ) -> Result<bool, VaultError> {
+        let key_path = path.with_file_name(KEY_FILE);
+        if self.ensure_unaliased(&key_path).await.is_err() {
+            return Ok(false);
+        }
+        let Some(key) = self.read_if_present(&key_path).await? else {
+            return Ok(false);
+        };
+        let key = Zeroizing::new(key);
+        Ok(entry.decrypt(&key).is_ok())
     }
 
     /// Verify that an override can be resolved before creating its directory.
@@ -760,16 +778,17 @@ impl ListableBackend for FileBackend {
         let mut names = Vec::new();
         for filename in &filenames {
             let legacy = filename.ends_with(SECRET_SUFFIX);
+            let path = layout.directory.join(filename);
             if let Some(hex_name) = filename
                 .strip_suffix(SECRET_ONLY_SUFFIX)
                 .or_else(|| filename.strip_suffix(SECRET_SUFFIX))
                 && let Ok(bytes) = hex_decode(hex_name)
                 && let Ok(name) = String::from_utf8(bytes)
                 && !seen.contains(&name)
-                && self
-                    .ensure_unaliased(&layout.directory.join(filename))
-                    .await
-                    .is_ok()
+                && self.ensure_unaliased(&path).await.is_ok()
+                // A dangling link resolves to itself, so also require that a
+                // secret-only entry exists; established entries are read below.
+                && (legacy || self.host.file_exists(&path).await.unwrap_or(false))
                 && (!legacy || self.lists_legacy_entry(filename, &layout).await)
             {
                 seen.insert(name.clone());
@@ -866,6 +885,8 @@ mod tests {
         deny_delete: Mutex<HashSet<PathBuf>>,
         deny_exists: Mutex<HashSet<PathBuf>>,
         deny_canonicalize: Mutex<HashSet<PathBuf>>,
+        /// Listed entries whose link target is missing, as a dangling link is.
+        dangling: Mutex<HashSet<PathBuf>>,
     }
 
     #[async_trait::async_trait]
@@ -883,6 +904,9 @@ mod tests {
             })
         }
         async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
+            if self.dangling.lock().unwrap().contains(path) {
+                return Err(VaultError::Other(format!("Not found: {}", path.display())));
+            }
             if self.deny_read.lock().unwrap().contains(path) {
                 return Err(VaultError::Filesystem {
                     message: format!("Permission denied reading {}", path.display()),
@@ -938,6 +962,9 @@ mod tests {
                     permission: "read".to_string(),
                     code: None,
                 });
+            }
+            if self.dangling.lock().unwrap().contains(path) {
+                return Ok(false);
             }
             Ok(self.files.lock().unwrap().contains_key(path))
         }
@@ -1003,6 +1030,7 @@ mod tests {
             deny_delete: Mutex::new(HashSet::new()),
             deny_exists: Mutex::new(HashSet::new()),
             deny_canonicalize: Mutex::new(HashSet::new()),
+            dangling: Mutex::new(HashSet::new()),
         })
     }
 
@@ -1327,6 +1355,23 @@ mod tests {
         host.write_file(&storage.join("aéb.sec"), b"unrelated", 0o600)
             .await
             .unwrap();
+
+        assert_eq!(backend.list().await.unwrap(), ["alpha"]);
+    }
+
+    /// A dangling `.sec` link names no secret, so listing omits it (as the
+    /// TypeScript backend does) instead of reporting an ID that cannot be read.
+    #[tokio::test]
+    async fn file_backend_list_omits_dangling_secret_only_entry() {
+        let host = make_test_host();
+        let storage = host.config_dir.join("isolated");
+        let mut config = crate::config::default_config();
+        config.backends[0].path = Some(storage.display().to_string());
+        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        backend.store("alpha", "value").await.unwrap();
+        let dangling = storage.join(format!("{}.sec", hex_encode(b"ghost")));
+        host.write_file(&dangling, b"", 0o600).await.unwrap();
+        host.dangling.lock().unwrap().insert(dangling);
 
         assert_eq!(backend.list().await.unwrap(), ["alpha"]);
     }
@@ -1950,6 +1995,50 @@ mod tests {
         ));
         backend.delete("legacy").await.unwrap();
         assert!(!backend.exists("legacy").await.unwrap());
+    }
+
+    /// An unreadable signing wrapping key must not block a healthy secret that
+    /// authenticates under the store's own key, in either default or
+    /// configured stores. Ownership the secret key cannot prove still fails.
+    #[tokio::test]
+    async fn unreadable_wrapping_key_does_not_block_authenticated_secrets() {
+        for configured in [false, true] {
+            let host = make_test_host();
+            let storage = host
+                .config_dir
+                .join(if configured { "isolated" } else { "file" });
+            let mut config = crate::config::default_config();
+            if configured {
+                config.backends[0].path = Some(storage.display().to_string());
+            }
+            let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+            backend.store("healthy", "value").await.unwrap();
+            backend.store("damaged", "value").await.unwrap();
+            let damaged = storage.join(format!("{}.enc", hex_encode(b"damaged")));
+            let other_key = [7u8; GCM_KEY_BYTES];
+            let foreign = encrypt_gcm(&other_key, "x").unwrap();
+            host.write_file(&damaged, foreign.as_bytes(), 0o600)
+                .await
+                .unwrap();
+            let wrap_key = host.config_dir.join(".keys.wrap");
+            host.write_file(&wrap_key, &[42; GCM_KEY_BYTES], 0o600)
+                .await
+                .unwrap();
+            host.deny_read.lock().unwrap().insert(wrap_key);
+
+            assert_eq!(backend.retrieve("healthy").await.unwrap(), "value");
+            assert!(backend.exists("healthy").await.unwrap());
+            assert_eq!(backend.list().await.unwrap(), ["healthy"]);
+            backend.store("healthy", "updated").await.unwrap();
+            assert_eq!(backend.retrieve("healthy").await.unwrap(), "updated");
+            backend.delete("healthy").await.unwrap();
+            assert!(!backend.exists("healthy").await.unwrap());
+            // An entry the secret key cannot authenticate stays undecided.
+            assert!(matches!(
+                backend.retrieve("damaged").await.unwrap_err(),
+                VaultError::Filesystem { .. }
+            ));
+        }
     }
 
     /// AC1/AC2: `sign_with_key` on `FileBackend` produces a signature
