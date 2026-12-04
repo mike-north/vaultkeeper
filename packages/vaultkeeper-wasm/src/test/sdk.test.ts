@@ -13,13 +13,12 @@
 import { describe, it } from 'node:test'
 import * as assert from 'node:assert/strict'
 import { promises } from 'node:fs'
-import { mkdir, mkdtemp, readdir, rm, symlink } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readdir, rm, symlink } from 'node:fs/promises'
 import { createRequire, syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { chmod, readFile, writeFile } from 'node:fs/promises'
 import { createCipheriv, createHash, randomBytes } from 'node:crypto'
-import { spawnSync } from 'node:child_process'
 import {
   VaultKeeper,
   createNodeHost,
@@ -370,21 +369,6 @@ describe('@vaultkeeper/wasm SDK', () => {
   })
 
   it('rejects a path budget too small for a component', { timeout: 10000 }, () => {
-    if (process.env.VK_PATH_BUDGET_CHILD !== '1') {
-      assert.ok(process.argv[1])
-      const child = spawnSync(
-        process.execPath,
-        [
-          '--test',
-          '--test-name-pattern=rejects a path budget too small for a component',
-          process.argv[1],
-        ],
-        { env: { ...process.env, VK_PATH_BUDGET_CHILD: '1' }, timeout: 5000, encoding: 'utf8' },
-      )
-      assert.ifError(child.error)
-      assert.equal(child.status, 0, child.stdout + child.stderr)
-      return
-    }
     for (const length of [1001, 1003]) {
       assert.throws(
         () => pathAtBoundary('/' + 'a'.repeat(length - 1), 1002),
@@ -403,10 +387,19 @@ describe('@vaultkeeper/wasm SDK', () => {
 
   it('stores and reopens a short entry at the macOS path boundary', async (t) => {
     await withTempDir(async (root) => {
+      const seed = await createTestVault(root)
+      seed.dispose()
       const dir = pathAtBoundary(root, 1002)
       await mkdir(dir, { recursive: true })
+      for (const name of ['.keys.wrap', 'keys.enc']) {
+        await copyFile(join(root, name), join(dir, name))
+      }
       assert.equal(Buffer.byteLength(dir), 1002)
+      const keyPath = join(dir, 'file', '.key')
+      await assert.rejects(readFile(keyPath), { code: 'ENOENT' })
       const realOpen = promises.open.bind(promises)
+      const realLink = promises.link.bind(promises)
+      const link = t.mock.method(promises, 'link', realLink)
       const open = t.mock.method(promises, 'open', async (...args: Parameters<typeof realOpen>) => {
         if (Buffer.byteLength(String(args[0])) >= 1024) {
           throw new FilesystemError('path too long', String(args[0]), 'write', 'ENAMETOOLONG')
@@ -421,6 +414,12 @@ describe('@vaultkeeper/wasm SDK', () => {
         } finally {
           vault.dispose()
         }
+        assert.ok(
+          link.mock.calls.some(
+            ({ arguments: args }) =>
+              String(args[1]) === keyPath && /^\.[0-9a-f]{3}$/.test(String(args[0]).slice(-4)),
+          ),
+        )
         const reopened = await createTestVault(dir)
         try {
           assert.equal(await reopened.retrieve('a'), 'value')
@@ -432,6 +431,7 @@ describe('@vaultkeeper/wasm SDK', () => {
         )
       } finally {
         open.mock.restore()
+        link.mock.restore()
         syncBuiltinESMExports()
       }
     })
