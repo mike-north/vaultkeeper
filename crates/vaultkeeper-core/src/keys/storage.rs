@@ -639,12 +639,16 @@ const LOCK_STALE_AFTER_MS: u128 = 30_000;
 /// `fsync`) each critical section can take tens of milliseconds. An attempt
 /// count turned that into an effective budget that shrank exactly when the
 /// machine was slowest. 10s is ample for many queued writers while staying
-/// well below [`LOCK_STALE_AFTER_MS`], so a still-running holder is never
-/// treated as abandoned just because waiters gave up first.
+/// well below [`LOCK_STALE_AFTER_MS`]. Staleness is judged by the age of the
+/// holder's marker, not by how long a waiter has waited, so this budget has
+/// no effect on when a lock becomes eligible for takeover.
 #[cfg(not(target_arch = "wasm32"))]
 const LOCK_WAIT_BUDGET_MS: u64 = 10_000;
 
-// Waiters must give up before they would ever treat a live holder as dead.
+// Keep the wait budget well below the stale-lock threshold, so a waiter
+// queued behind a crashed holder times out (and reports it) rather than
+// spending most of its wait on a lock that only becomes eligible for
+// takeover much later.
 #[cfg(not(target_arch = "wasm32"))]
 const _: () = assert!((LOCK_WAIT_BUDGET_MS as u128) < LOCK_STALE_AFTER_MS);
 
@@ -720,9 +724,7 @@ impl Drop for LockGuard<'_> {
 }
 
 /// Attempt to take over `lock_path` if the lock file currently there is
-/// older than [`LOCK_STALE_AFTER_MS`]. Returns `true` when the stale lock is
-/// gone (deleted here, or already removed by someone else), so the caller
-/// can retry at once instead of pausing. A malformed or unreadable marker is
+/// older than [`LOCK_STALE_AFTER_MS`]. A malformed or unreadable marker is
 /// treated as *not* stale (never taken over) — this only ever recovers a
 /// lock this module itself created (whose content is always a plain decimal
 /// millisecond timestamp), never guesses at an unrecognized file.
@@ -749,39 +751,38 @@ impl Drop for LockGuard<'_> {
 /// entire staleness-check-plus-earlier-read window. See
 /// `take_over_if_stale_never_deletes_a_lock_recreated_between_its_reads` for
 /// the regression test that exercises exactly this interleaving.
-async fn take_over_if_stale(host: &dyn HostPlatform, lock_path: &Path) -> bool {
+async fn take_over_if_stale(host: &dyn HostPlatform, lock_path: &Path) {
     let Ok(existing) = host.read_file(lock_path).await else {
-        return false;
+        return;
     };
     let Ok(existing_str) = String::from_utf8(existing.clone()) else {
-        return false;
+        return;
     };
     let Ok(created_at_ms) = existing_str.trim().parse::<u128>() else {
-        return false;
+        return;
     };
     if time::now_millis().saturating_sub(created_at_ms) <= LOCK_STALE_AFTER_MS {
-        return false;
+        return;
     }
 
     // Re-verify immediately before deleting — see the doc comment above.
     let Ok(current) = host.read_file(lock_path).await else {
         // Already gone: a concurrent takeover or a normal release beat us
-        // to it. Nothing to delete, but the lock is free to retry now.
-        return true;
+        // to it. Nothing to delete.
+        return;
     };
     if current != existing {
         // The marker changed since we decided it was stale — a concurrent
         // acquirer already took over (or the original holder released and
         // someone else acquired). This is no longer the stale lock we
         // observed, so it must not be deleted.
-        return false;
+        return;
     }
 
     // Best-effort: if a concurrent release/takeover removes it in the
     // instant between this check and the delete call itself, this simply
     // no-ops — there is nothing left to distinguish at that point.
     let _ = host.delete_file(lock_path).await;
-    true
 }
 
 /// Base delay for [`pause_before_retry`]: the ceiling of the pause after
@@ -823,18 +824,22 @@ fn retry_pause_ms(attempt: u32, random: u64) -> u64 {
     floor + random % (ceiling - floor + 1)
 }
 
-/// A uniformly random `u64` for retry jitter. Falls back to `u64::MAX`
-/// (the top of the jitter range, so no jitter rather than a shorter pause)
-/// if the OS random source fails — jitter is a throughput optimisation, not
-/// a correctness or security property, so a failure here must not fail the
-/// lock acquisition.
+/// A random `u64` for retry jitter. Jitter is a throughput optimisation,
+/// not a correctness or security property, so a failure of the OS random
+/// source must not fail lock acquisition. It also must not fall back to a
+/// constant, which would put every waiter back in lockstep, so the fallback
+/// hashes the current time and thread id with a per-process random key.
 #[cfg(not(target_arch = "wasm32"))]
 fn jitter_random() -> u64 {
     let mut bytes = [0u8; 8];
-    match getrandom::fill(&mut bytes) {
-        Ok(()) => u64::from_le_bytes(bytes),
-        Err(_) => u64::MAX,
+    if getrandom::fill(&mut bytes).is_ok() {
+        return u64::from_le_bytes(bytes);
     }
+    use std::hash::{BuildHasher, Hash, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    std::time::Instant::now().hash(&mut hasher);
+    std::thread::current().id().hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Pause briefly between lock-acquisition retries, without blocking the
@@ -1043,7 +1048,7 @@ async fn acquire_lock_within(
                 ref code,
                 ..
             }) if permission == "lock" && code.as_deref() == Some("EEXIST") => {
-                let stale_lock_cleared = take_over_if_stale(host, &lock_path).await;
+                take_over_if_stale(host, &lock_path).await;
                 if wait.exhausted() {
                     return Err(VaultError::Filesystem {
                         message: format!(
@@ -1056,11 +1061,13 @@ async fn acquire_lock_within(
                         code: Some("EEXIST".to_string()),
                     });
                 }
-                // A stale lock we just cleared is free now: retry at once
-                // rather than give waiters on a shorter pause a head start.
-                if !stale_lock_cleared {
-                    pause_before_retry(attempt).await;
-                }
+                // Pause even after a stale-lock takeover. Retrying at once
+                // would land a fresh lock inside the window between a
+                // concurrent taker's confirmation read and its delete (see
+                // `take_over_if_stale`), making that race far more likely,
+                // and a stale lock that cannot be deleted would turn into a
+                // busy loop that never yields the executor thread.
+                pause_before_retry(attempt).await;
             }
             // A genuine failure (not contention, not "unsupported") — e.g.
             // permission denied, disk full. Propagate rather than retry.
@@ -2907,29 +2914,34 @@ mod tests {
     /// thread (all of them, on a single-threaded runtime) for the pause's
     /// duration, not just this lock's own contention loop.
     ///
-    /// Proven by timing, not by inspecting internals: two `pause_before_retry`
-    /// futures run concurrently (`tokio::join!`) on a deliberately
-    /// **single-threaded** runtime. A blocking implementation would
-    /// serialize them — the single worker thread can't poll the second
-    /// future until the first one's blocking sleep call returns — so total
-    /// elapsed time would be roughly double one pause. A genuinely
-    /// non-blocking implementation lets the executor poll both while
-    /// neither is actually occupying the thread, so elapsed time stays close
-    /// to a single pause. The threshold below (`< 3x` a single pause) is
-    /// comfortably below the `~2x` a blocking implementation would produce,
-    /// while generous enough to absorb ordinary CI scheduling jitter on a
-    /// tiny multi-millisecond duration.
+    /// Checked by counting how often a sibling task on the same
+    /// single-threaded runtime gets polled while a pause is in progress,
+    /// rather than by comparing elapsed times: a blocking sleep would starve
+    /// the sibling entirely, while timing thresholds on millisecond pauses
+    /// flake under a loaded test runner.
     #[tokio::test(flavor = "current_thread")]
     async fn pause_before_retry_does_not_block_the_polling_thread() {
-        let start = std::time::Instant::now();
-        tokio::join!(pause_before_retry(0), pause_before_retry(0));
-        let elapsed = start.elapsed();
-        // A single pause is at most RETRY_PAUSE_MS (the first ceiling).
-
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let done = AtomicBool::new(false);
+        let ((), sibling_polls) = tokio::join!(
+            async {
+                // A late attempt: the pause is at least RETRY_PAUSE_MAX_MS / 2.
+                pause_before_retry(16).await;
+                done.store(true, Ordering::SeqCst);
+            },
+            async {
+                let mut polls = 0u32;
+                while !done.load(Ordering::SeqCst) {
+                    tokio::task::yield_now().await;
+                    polls += 1;
+                }
+                polls
+            }
+        );
         assert!(
-            elapsed < std::time::Duration::from_millis(RETRY_PAUSE_MS * 3),
-            "two concurrent pauses took {elapsed:?}, suggesting they were serialized by a \
-             blocking sleep rather than run concurrently (single pause is {RETRY_PAUSE_MS}ms)"
+            sibling_polls > 10,
+            "a sibling task was polled only {sibling_polls} times during a pause, suggesting \
+             the pause blocked the polling thread"
         );
     }
 
@@ -2981,7 +2993,7 @@ mod tests {
     async fn many_writers_with_slow_critical_sections_all_acquire_the_lock() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         const N: usize = 24;
-        const HOLD_MS: u64 = 20;
+        const HOLD_MS: u64 = 40;
 
         let host = Arc::new(TestHost::new());
         let holders = Arc::new(AtomicUsize::new(0));
