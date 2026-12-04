@@ -89,13 +89,12 @@ function sameConfigDir(a: string, b: string): boolean {
 
 export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
   const configDir = configDirOverride ?? resolveConfigDir()
-  const legacyFileStoreCapability =
-    sameConfigDir(configDir, resolvePlatformConfigDir())
-      ? {
-          /** Return the retired store visible only to the machine-default SDK. */
-          legacyFileStoreDir: (): string => join(homedir(), '.vaultkeeper', 'file'),
-        }
-      : {}
+  const legacyFileStoreCapability = sameConfigDir(configDir, resolvePlatformConfigDir())
+    ? {
+        /** Return the retired store visible only to the machine-default SDK. */
+        legacyFileStoreDir: (): string => join(homedir(), '.vaultkeeper', 'file'),
+      }
+    : {}
 
   return {
     ...legacyFileStoreCapability,

@@ -295,8 +295,7 @@ export class FileBackend implements ListableBackend, SigningBackend {
     // Legacy fallback is migration behavior for the machine-default store,
     // not permission to cross a caller-selected config isolation boundary.
     this.#legacyStorageDir =
-      storageDir === undefined &&
-      sameConfigDir(resolvedConfigDir, getPlatformDefaultConfigDir())
+      storageDir === undefined && sameConfigDir(resolvedConfigDir, getPlatformDefaultConfigDir())
         ? legacyStorageDir()
         : undefined
     this.#signingDir = path.join(this.#storageDir, SIGNING_DIR_NAME)
