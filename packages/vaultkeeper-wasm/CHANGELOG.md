@@ -1,5 +1,43 @@
 # @vaultkeeper/wasm
 
+## 0.5.0
+
+### Minor Changes
+
+- [#456](https://github.com/mike-north/vaultkeeper/pull/456) [`bc6fafa`](https://github.com/mike-north/vaultkeeper/commit/bc6fafa03f8512c16bfbbfab9ec5a9258f325048) Thanks [@mike-north](https://github.com/mike-north)! - **Breaking:** signing is now post-quantum only. Signing keys and signatures use ML-DSA-87 (FIPS 204, the CNSA 2.0 signature parameter set). Ed25519 has been removed with no compatibility path.
+  - `SigningAlgorithm` is now `'ML-DSA-87'` (was `'EdDSA'`). The JWS `alg` header is `ML-DSA-87`. `verify()` returns `false` for any classical algorithm, including `EdDSA`.
+  - The CLI's `key create --type` value is now `ml-dsa-87` (was `ed25519`).
+  - A signing key's `kid` is now base64url(SHA-384(SPKI DER)), 64 characters (was SHA-256).
+  - Signing keys created by earlier versions are Ed25519. They are refused with `InvalidKeyMaterialError`. Delete them, create new keys, and redistribute the new public keys to verifiers.
+  - All packages now require Node.js 24.7 or newer, which provides ML-DSA in `node:crypto` and WebCrypto.
+  - The minimum supported TypeScript version for consumers is now 5.6.3 (was 5.0.4), the oldest version `@types/node` 24 supports.
+  - `@vaultkeeper/test-helpers` now requires `vaultkeeper` >=0.9.0 (the first ML-DSA release), and `vaultkeeper` requires `jose` ^6.1.0, the first release with ML-DSA support.
+
+- [#457](https://github.com/mike-north/vaultkeeper/pull/457) [`1680ef2`](https://github.com/mike-north/vaultkeeper/commit/1680ef2ccb5b97f5d658ac19afb8ad6c01466e0f) Thanks [@mike-north](https://github.com/mike-north)! - **Breaking:** every hash vaultkeeper computes is now SHA-384 (CNSA 2.0). SHA-256 has been removed with no compatibility path.
+  - Executable identity is a 96-character SHA-384 hex digest: `hashExecutable`, `ExecutableTrustStatus.hash`, the trust (TOFU) manifest and the token `exe` claim. Hashes in an existing trust manifest no longer match, so approve your executables again: `vaultkeeper approve --script <path>` with the npm CLI, or `vaultkeeper approve --path <path>` with the native CLI.
+  - The YubiKey backend now derives its encryption key with HKDF-SHA-384 and writes format version `2`. A secret stored by an earlier version (format `1`) is refused with a `DecryptionError` that says to delete it and store it again.
+  - The CLI's token cache file names now use SHA-384, so existing cached tokens are ignored and re-fetched.
+
+### Patch Changes
+
+- [#421](https://github.com/mike-north/vaultkeeper/pull/421) [`1634277`](https://github.com/mike-north/vaultkeeper/commit/1634277934d256e207a0a5fd086fc602bd1e1a12) Thanks [@mike-north](https://github.com/mike-north)! - Publish file-backed signing identities atomically without replacing an existing key. Concurrent first-time writers reuse the wrapping key selected by the filesystem, and a later writer can complete an interrupted wrapping-key repair using the selected key.
+
+  Ordinary storage continues to work on filesystems without hard links. The TypeScript SDK can initialize and repair wrapping keys in macOS config directories up to the 1,009-byte limit supported by key-state persistence. TypeScript, native Rust, and WASM use the same repair filename for shared wrapping keys.
+
+  The TypeScript file backend can also initialize and repair wrapping keys in ordinary secret storage directories up to 1,018 bytes on macOS when the secret filename fits.
+
+- [#408](https://github.com/mike-north/vaultkeeper/pull/408) [`2410202`](https://github.com/mike-north/vaultkeeper/commit/241020293f478f13d59794b9982e466bd48f1c8e) Thanks [@mike-north](https://github.com/mike-north)! - Preserve finite-use authorization budgets through expiry under capacity pressure, including signing leases. New finite-use authorizations fail closed when all accounting slots are live.
+
+  Scrub the decrypted secret value when authorization is refused, including when a retained finite-use budget is exhausted or the accounting table is full.
+
+  JWE expiry continues to advance after backward wall-clock adjustments, and issued handles honor the same cutoff as redemption.
+
+- [#429](https://github.com/mike-north/vaultkeeper/pull/429) [`f659e75`](https://github.com/mike-north/vaultkeeper/commit/f659e754bb20844e04aeb90ac4aec6d9566d2af5) Thanks [@mike-north](https://github.com/mike-north)! - Align JWE trust-tier claims across TypeScript and Rust. New tokens use string tiers; both runtimes accept legacy numeric tiers.
+
+  Reject non-integer numeric tier spellings consistently and avoid recording executable trust when token creation fails.
+
+- [#359](https://github.com/mike-north/vaultkeeper/pull/359) [`1bb8abb`](https://github.com/mike-north/vaultkeeper/commit/1bb8abb0f289d2037a5e23766e7e15e64984c9ad) Thanks [@mike-north](https://github.com/mike-north)! - Require verified executable identity at the requested trust tier when resolving elevated-trust profile secrets and leases.
+
 ## 0.4.0
 
 ### Minor Changes

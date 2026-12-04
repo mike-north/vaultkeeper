@@ -20,10 +20,10 @@ async function withTempFile(
 }
 
 describe('hashExecutable', () => {
-  it('produces a 64-character hex string for a non-empty file', async () => {
+  it('produces a 96-character hex string for a non-empty file', async () => {
     await withTempFile('hello world', async (filePath) => {
       const result = await hashExecutable(filePath)
-      expect(result).toMatch(/^[0-9a-f]{64}$/)
+      expect(result).toMatch(/^[0-9a-f]{96}$/)
     })
   })
 
@@ -48,8 +48,8 @@ describe('hashExecutable', () => {
   it('produces a valid hash for an empty file', async () => {
     await withTempFile('', async (filePath) => {
       const result = await hashExecutable(filePath)
-      // SHA-256 of empty input is well-known
-      expect(result).toBe('e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855')
+      // SHA-384 of empty input is well-known
+      expect(result).toBe('38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b')
     })
   })
 
@@ -59,7 +59,7 @@ describe('hashExecutable', () => {
       const first = await hashExecutable(filePath)
       const second = await hashExecutable(filePath)
       expect(first).toBe(second)
-      expect(first).toMatch(/^[0-9a-f]{64}$/)
+      expect(first).toMatch(/^[0-9a-f]{96}$/)
     })
   })
 

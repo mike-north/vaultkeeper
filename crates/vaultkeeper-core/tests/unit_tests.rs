@@ -1097,16 +1097,13 @@ mod vault_keeper {
             .is_some_and(|hashes| hashes.iter().any(|h| h.as_str() == Some(hash)))
     }
 
-    // SHA-256 hex digests of the fake executable bytes used by the trust tests,
-    // computed independently (`printf '<bytes>' | shasum -a 256`) so assertions
+    // SHA-384 hex digests of the fake executable bytes used by the trust tests,
+    // computed independently (`printf '<bytes>' | shasum -a 384`) so assertions
     // are spec-derived, not read back from the implementation.
-    // @see RFC 6234 (SHA-256)
-    const HASH_APP_BINARY_BYTES: &str =
-        "b6bfaadaaa3dc2d0024335b614af5360df7492b3f28dd7d5bb8c17019624cfc7";
-    const HASH_ORIGINAL_BYTES: &str =
-        "8e338be649868e7c9e053212037e4bb0965ba7653e81b974bab76578bd59c80a";
-    const HASH_TAMPERED_BYTES: &str =
-        "dd7046110708421cd0c00f2c1ebcb4e5b4c3790cbd821377e3b9bf0274f7c0ed";
+    // @see RFC 6234 (SHA-384)
+    const HASH_APP_BINARY_BYTES: &str = "1f4e171dc56b861391aa9aa8d15305646f144342e1a5d45e62403ec8ce3f954fe084f7d60dca47f3572f88cc5bde4711";
+    const HASH_ORIGINAL_BYTES: &str = "06e5205ffe4e1ae845f4296f8bb22ca1edc1d85d6c280b266d352658b814f9d6ea6405751ebf9699178233c4b07e977f";
+    const HASH_TAMPERED_BYTES: &str = "cbfaa62c90a6af8bdb1c3ac43de8b8169aecb13f91ee6db8fbf69fb990ba82b53a96bc2f1c9a9513cca0990a589da1da";
 
     /// #147: setup() with no options must not silently mint an unverified token —
     /// it requires an explicit executable-trust choice (missing-choice).
@@ -2102,22 +2099,21 @@ mod doctor_scoping {
 // ---------------------------------------------------------------------------
 
 mod signing {
-    use ed25519_dalek::SigningKey;
-    use ed25519_dalek::pkcs8::EncodePublicKey;
     use sha2::{Digest, Sha256};
     use std::collections::HashMap;
     use std::sync::Mutex;
 
     use vaultkeeper_core::backend::SigningBackend;
     use vaultkeeper_core::errors::VaultError;
-    use vaultkeeper_core::signing::ed25519::{
-        kid_for_verifying_key, parse_private_key_pem, parse_public_key_pem, sign as ed25519_sign,
+    use vaultkeeper_core::signing::ml_dsa::{
+        self, SigningKey, kid_for_verifying_key, parse_private_key_pem, parse_public_key_pem,
     };
     use vaultkeeper_core::signing::{create_detached_jws, verify_detached_jws};
     use vaultkeeper_core::types::{SigningAlgorithm, SigningPublicKey, VerifyRequest};
 
-    const TEST_PRIVATE_KEY_PEM: &str = include_str!("fixtures/signing/ed25519-test-key.pkcs8.pem");
-    const TEST_PUBLIC_KEY_PEM: &str = include_str!("fixtures/signing/ed25519-test-key.spki.pem");
+    const TEST_PRIVATE_KEY_PEM: &str =
+        include_str!("fixtures/signing/ml-dsa-87-test-key.pkcs8.pem");
+    const TEST_PUBLIC_KEY_PEM: &str = include_str!("fixtures/signing/ml-dsa-87-test-key.spki.pem");
     const VECTORS_JSON: &str = include_str!("fixtures/signing/vectors.json");
 
     #[derive(serde::Deserialize)]
@@ -2149,7 +2145,7 @@ mod signing {
     }
 
     /// A minimal [`SigningBackend`] test double: holds one or more
-    /// pre-loaded (or freshly minted) Ed25519 signing keys entirely
+    /// pre-loaded (or freshly minted) ML-DSA-87 signing keys entirely
     /// in-memory. Deliberately NOT a production backend (no persistence,
     /// non-cryptographic deterministic key derivation in
     /// `generate_signing_key`) — it exists solely to prove
@@ -2220,7 +2216,11 @@ mod signing {
             id: &str,
             algorithm: SigningAlgorithm,
         ) -> Result<(), VaultError> {
-            let SigningAlgorithm::EdDsa = algorithm;
+            if algorithm != SigningAlgorithm::MlDsa87 {
+                return Err(VaultError::Other(format!(
+                    "unsupported algorithm {algorithm}"
+                )));
+            }
             let mut keys = self.keys.lock().expect("lock poisoned");
             if keys.contains_key(id) {
                 return Err(VaultError::SigningKeyAlreadyExists {
@@ -2231,7 +2231,7 @@ mod signing {
             // Deterministic, non-cryptographic seed derivation — acceptable
             // ONLY because this is a test double, never a real backend.
             let seed: [u8; 32] = Sha256::digest(id.as_bytes()).into();
-            keys.insert(id.to_string(), SigningKey::from_bytes(&seed));
+            keys.insert(id.to_string(), SigningKey::from_seed(&seed.into()));
             Ok(())
         }
 
@@ -2241,13 +2241,11 @@ mod signing {
                 message: format!("signing key not found: {id}"),
                 id: id.to_string(),
             })?;
-            let verifying_key = signing_key.verifying_key();
+            let verifying_key = ml_dsa::verifying_key(signing_key);
             Ok(SigningPublicKey {
-                public_key_pem: verifying_key
-                    .to_public_key_pem(Default::default())
-                    .expect("encoding an in-memory key cannot fail")
-                    .to_string(),
-                algorithm: SigningAlgorithm::EdDsa,
+                public_key_pem: ml_dsa::public_key_to_pem(&verifying_key)
+                    .expect("encoding an in-memory key cannot fail"),
+                algorithm: SigningAlgorithm::MlDsa87,
                 kid: kid_for_verifying_key(&verifying_key),
             })
         }
@@ -2258,16 +2256,16 @@ mod signing {
                 message: format!("signing key not found: {id}"),
                 id: id.to_string(),
             })?;
-            Ok(ed25519_sign(signing_key, data))
+            Ok(ml_dsa::sign(signing_key, data))
         }
     }
 
-    // --- AC4: golden-vector byte-exact equality + cross-verification ---
+    // --- AC4: golden-vector header equality + cross-verification ---
 
     #[test]
     fn golden_vector_kid_is_the_real_derived_kid_not_an_arbitrary_label() {
         // Regression for a review finding on #237: the vectors' `kid` must be
-        // `base64url(sha256(spkiDer))` of the fixture public key (matching
+        // `base64url(sha384(spkiDer))` of the fixture public key (matching
         // `computeKid` in `packages/vaultkeeper/src/backend/file-backend.ts`
         // and the generator's own `computeKid`), not an arbitrary string —
         // otherwise the vectors don't exercise real kid derivation.
@@ -2285,26 +2283,106 @@ mod signing {
     /// The backend's own (opaque, caller-chosen) storage identifier for the
     /// fixture key — deliberately NOT equal to any vector's `kid`. `kid` is
     /// always derived from the public key material
-    /// (`base64url(sha256(spkiDer))`); the backend key id is a separate,
+    /// (`base64url(sha384(spkiDer))`); the backend key id is a separate,
     /// arbitrary lookup name. Using two different values here proves
     /// `create_detached_jws` doesn't conflate them.
     const FIXTURE_BACKEND_KEY_ID: &str = "vaultkeeper-test-key-1";
 
+    /// The fixture key's public half, as a backend would report it.
+    fn fixture_public_key() -> SigningPublicKey {
+        let verifying_key = parse_public_key_pem(TEST_PUBLIC_KEY_PEM).unwrap();
+        SigningPublicKey {
+            public_key_pem: TEST_PUBLIC_KEY_PEM.to_string(),
+            algorithm: SigningAlgorithm::MlDsa87,
+            kid: kid_for_verifying_key(&verifying_key),
+        }
+    }
+
+    /// ML-DSA signatures are not byte-reproducible across runtimes (Rust signs
+    /// with the FIPS 204 deterministic variant, Node with the hedged one), so
+    /// the byte-exact contract is the protected header; the signature itself
+    /// is checked by verifying the Rust output.
     #[tokio::test]
-    async fn create_detached_jws_matches_golden_vectors_byte_for_byte() {
+    async fn create_detached_jws_matches_golden_vector_headers_and_verifies() {
         let backend = FixtureSigningBackend::with_fixture_key(FIXTURE_BACKEND_KEY_ID);
+        let key = fixture_public_key();
 
         for vector in golden_vectors() {
             let payload = decode_base64(&vector.payload_base64);
-            let jws = create_detached_jws(&backend, &vector.kid, FIXTURE_BACKEND_KEY_ID, &payload)
+            let jws = create_detached_jws(&backend, &key, FIXTURE_BACKEND_KEY_ID, &payload)
                 .await
                 .unwrap_or_else(|e| panic!("vector '{}' failed to sign: {e}", vector.name));
             assert_eq!(
-                jws, vector.jws,
-                "vector '{}': Rust output must byte-exact match the jose-produced vector",
+                jws.split('.').next(),
+                vector.jws.split('.').next(),
+                "vector '{}': Rust protected header must byte-exact match the jose-produced vector",
+                vector.name
+            );
+            let request = VerifyRequest {
+                payload,
+                jws,
+                public_key: TEST_PUBLIC_KEY_PEM.to_string(),
+            };
+            assert!(
+                verify_detached_jws(&request).unwrap(),
+                "vector '{}': Rust output must verify",
                 vector.name
             );
         }
+    }
+
+    /// Rust-produced golden vectors (`rust-vectors.json`), consumed by the TS
+    /// suite's cross-verification test ("Rust signs, jose verifies"). Rust
+    /// signs ML-DSA deterministically, so this file is checked byte-for-byte.
+    /// Regenerate with `VK_REGENERATE_RUST_VECTORS=1 cargo test -p
+    /// vaultkeeper-core --test unit_tests rust_golden_vectors`.
+    #[tokio::test]
+    async fn rust_golden_vectors_match_committed_fixture() {
+        let backend = FixtureSigningBackend::with_fixture_key(FIXTURE_BACKEND_KEY_ID);
+        let key = fixture_public_key();
+        let mut vectors = Vec::new();
+        for vector in golden_vectors() {
+            let payload = decode_base64(&vector.payload_base64);
+            let jws = create_detached_jws(&backend, &key, FIXTURE_BACKEND_KEY_ID, &payload)
+                .await
+                .unwrap();
+            vectors.push(serde_json::json!({
+                "name": vector.name,
+                "kid": key.kid,
+                "payloadBase64": vector.payload_base64,
+                "jws": jws,
+            }));
+        }
+        let rendered = format!(
+            "{}\n",
+            serde_json::to_string_pretty(
+                &serde_json::json!({ "kid": key.kid, "vectors": vectors })
+            )
+            .unwrap()
+        );
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/signing/rust-vectors.json");
+        if std::env::var_os("VK_REGENERATE_RUST_VECTORS").is_some() {
+            std::fs::write(&path, &rendered).unwrap();
+        }
+        let committed = std::fs::read_to_string(&path).expect("rust-vectors.json must exist");
+        assert_eq!(
+            committed, rendered,
+            "rust-vectors.json is stale; regenerate with VK_REGENERATE_RUST_VECTORS=1"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_detached_jws_is_deterministic_in_rust() {
+        let backend = FixtureSigningBackend::with_fixture_key(FIXTURE_BACKEND_KEY_ID);
+        let key = fixture_public_key();
+        let a = create_detached_jws(&backend, &key, FIXTURE_BACKEND_KEY_ID, b"same")
+            .await
+            .unwrap();
+        let b = create_detached_jws(&backend, &key, FIXTURE_BACKEND_KEY_ID, b"same")
+            .await
+            .unwrap();
+        assert_eq!(a, b);
     }
 
     #[tokio::test]
@@ -2319,9 +2397,14 @@ mod signing {
             .unwrap();
         let payload = decode_base64(&vector.payload_base64);
 
-        let jws = create_detached_jws(&backend, &vector.kid, FIXTURE_BACKEND_KEY_ID, &payload)
-            .await
-            .unwrap();
+        let jws = create_detached_jws(
+            &backend,
+            &fixture_public_key(),
+            FIXTURE_BACKEND_KEY_ID,
+            &payload,
+        )
+        .await
+        .unwrap();
 
         // Decode the protected header and confirm it carries the derived
         // `kid`, NOT the unrelated backend storage id.
@@ -2402,21 +2485,26 @@ mod signing {
     }
 
     #[test]
-    fn verify_detached_jws_rejects_alg_not_eddsa() {
+    fn verify_detached_jws_rejects_classical_algs() {
         let vector = golden_vectors()
             .into_iter()
             .find(|v| v.name == "ascii")
             .unwrap();
         let payload = decode_base64(&vector.payload_base64);
-        let jws = jws_with_patched_header(&vector, |h| {
-            h.insert("alg".into(), serde_json::json!("RS256"));
-        });
-        let request = VerifyRequest {
-            payload,
-            jws,
-            public_key: TEST_PUBLIC_KEY_PEM.to_string(),
-        };
-        assert!(!verify_detached_jws(&request).unwrap());
+        for alg in ["RS256", "EdDSA", "Ed25519", "ES256"] {
+            let jws = jws_with_patched_header(&vector, |h| {
+                h.insert("alg".into(), serde_json::json!(alg));
+            });
+            let request = VerifyRequest {
+                payload: payload.clone(),
+                jws,
+                public_key: TEST_PUBLIC_KEY_PEM.to_string(),
+            };
+            assert!(
+                !verify_detached_jws(&request).unwrap(),
+                "{alg} must be refused"
+            );
+        }
     }
 
     #[test]
@@ -2458,11 +2546,11 @@ mod signing {
     fn signing_public_key_and_algorithm_serialize_matching_ts_contract() {
         let key = SigningPublicKey {
             public_key_pem: "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----\n".into(),
-            algorithm: SigningAlgorithm::EdDsa,
+            algorithm: SigningAlgorithm::MlDsa87,
             kid: "abc123".into(),
         };
         let json = serde_json::to_value(&key).unwrap();
-        assert_eq!(json["algorithm"], "EdDSA");
+        assert_eq!(json["algorithm"], "ML-DSA-87");
         assert!(json["publicKeyPem"].is_string());
         assert_eq!(json["kid"], "abc123");
     }
@@ -2475,17 +2563,17 @@ mod signing {
         // "k1" is the backend's own (opaque) storage id for the key — NOT
         // the JWS `kid`, which is always the public key's derived value
         // (mirrors `VaultKeeper.sign` calling
-        // `createDetachedJws(claims.kid, payload, (data) =>
+        // `createDetachedJws(claims, payload, (data) =>
         // backend.signWithKey(claims.backendRef, data))` in vault.ts).
         const BACKEND_KEY_ID: &str = "k1";
         backend
-            .generate_signing_key(BACKEND_KEY_ID, SigningAlgorithm::EdDsa)
+            .generate_signing_key(BACKEND_KEY_ID, SigningAlgorithm::MlDsa87)
             .await
             .unwrap();
         let public_key = backend.get_public_key(BACKEND_KEY_ID).await.unwrap();
         let verifying_key = parse_public_key_pem(&public_key.public_key_pem).unwrap();
 
-        let jws = create_detached_jws(&backend, &public_key.kid, BACKEND_KEY_ID, b"payload bytes")
+        let jws = create_detached_jws(&backend, &public_key, BACKEND_KEY_ID, b"payload bytes")
             .await
             .unwrap();
         let request = VerifyRequest {
@@ -2502,11 +2590,11 @@ mod signing {
     async fn signing_backend_rejects_duplicate_generate() {
         let backend = FixtureSigningBackend::new();
         backend
-            .generate_signing_key("k1", SigningAlgorithm::EdDsa)
+            .generate_signing_key("k1", SigningAlgorithm::MlDsa87)
             .await
             .unwrap();
         let err = backend
-            .generate_signing_key("k1", SigningAlgorithm::EdDsa)
+            .generate_signing_key("k1", SigningAlgorithm::MlDsa87)
             .await
             .unwrap_err();
         assert!(matches!(err, VaultError::SigningKeyAlreadyExists { .. }));
@@ -2522,7 +2610,7 @@ mod signing {
     #[tokio::test]
     async fn create_detached_jws_propagates_signing_key_not_found() {
         let backend = FixtureSigningBackend::new();
-        let err = create_detached_jws(&backend, "some-kid", "missing", b"data")
+        let err = create_detached_jws(&backend, &fixture_public_key(), "missing", b"data")
             .await
             .unwrap_err();
         assert!(matches!(err, VaultError::SigningKeyNotFound { .. }));

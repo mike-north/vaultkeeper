@@ -757,7 +757,7 @@ pub fn all_variants_for_parity_test() -> Vec<VaultError> {
         VaultError::InvalidAlgorithm {
             message: "invalid algorithm".into(),
             algorithm: "RS256".into(),
-            allowed: vec!["EdDSA".into()],
+            allowed: vec!["ML-DSA-87".into()],
         },
         VaultError::Setup {
             message: "setup failed".into(),

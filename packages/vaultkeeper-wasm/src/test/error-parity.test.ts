@@ -227,7 +227,7 @@ describe('error-taxonomy parity (issue #236)', () => {
     })
     expect('invalid-algorithm', InvalidAlgorithmError, (err) => {
       assert.equal(err.algorithm, 'RS256')
-      assert.deepEqual(err.allowed, ['EdDSA'])
+      assert.deepEqual(err.allowed, ['ML-DSA-87'])
     })
     expect('setup', SetupError, (err) => {
       assert.equal(err.dependency, 'openssl')

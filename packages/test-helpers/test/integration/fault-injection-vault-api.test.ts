@@ -38,7 +38,7 @@ describe('fault injection surfaces through the real VaultKeeper API', () => {
   })
 
   it('key-absent (signing key): VaultKeeper.exportPublicKey() throws SigningKeyNotFoundError', async () => {
-    await vault.keeper.createSigningKey('doc-signer', 'EdDSA')
+    await vault.keeper.createSigningKey('doc-signer', 'ML-DSA-87')
     vault.backend.injectFault('getPublicKey', 'key-absent')
     await expect(vault.keeper.exportPublicKey('doc-signer')).rejects.toBeInstanceOf(
       SigningKeyNotFoundError,
