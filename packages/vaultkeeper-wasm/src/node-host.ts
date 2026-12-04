@@ -21,7 +21,8 @@ import {
   chmod,
 } from 'node:fs/promises'
 import { homedir, platform as osPlatform } from 'node:os'
-import { dirname, join } from 'node:path'
+import { realpathSync } from 'node:fs'
+import { dirname, join, resolve as resolvePath } from 'node:path'
 import { LockingNotSupportedError } from './errors.js'
 import type { ExecOptions, HttpFetchRequest, HttpFetchResponse, WasmHostPlatform } from './types.js'
 
@@ -73,10 +74,23 @@ function toHostFilesystemError(err: unknown, path: string): HostFilesystemError 
  *
  * Override with `VAULTKEEPER_CONFIG_DIR` environment variable.
  */
+/** Compare config directories by identity (trailing slash, `.` segments, symlinks). */
+function sameConfigDir(a: string, b: string): boolean {
+  const canonical = (dir: string): string => {
+    const resolved = resolvePath(dir)
+    try {
+      return realpathSync(resolved)
+    } catch {
+      return resolved
+    }
+  }
+  return canonical(a) === canonical(b)
+}
+
 export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
   const configDir = configDirOverride ?? resolveConfigDir()
   const legacyFileStoreCapability =
-    configDir === resolvePlatformConfigDir()
+    sameConfigDir(configDir, resolvePlatformConfigDir())
       ? {
           /** Return the retired store visible only to the machine-default SDK. */
           legacyFileStoreDir: (): string => join(homedir(), '.vaultkeeper', 'file'),

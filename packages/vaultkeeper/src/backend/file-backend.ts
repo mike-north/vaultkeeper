@@ -20,6 +20,7 @@
  * record with the same ID.
  */
 
+import { realpathSync } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import * as os from 'node:os'
@@ -251,6 +252,23 @@ async function getOrCreateKey(
  *
  * @internal
  */
+/**
+ * Compare config directories by identity, not spelling: a trailing slash, a
+ * `.` segment or a symlink to the default directory is the same store. A
+ * directory that doesn't exist yet is compared by its resolved path.
+ */
+function sameConfigDir(a: string, b: string): boolean {
+  const canonical = (dir: string): string => {
+    const resolved = path.resolve(dir)
+    try {
+      return realpathSync(resolved)
+    } catch {
+      return resolved
+    }
+  }
+  return canonical(a) === canonical(b)
+}
+
 export class FileBackend implements ListableBackend, SigningBackend {
   readonly type = 'file'
   readonly displayName = 'Encrypted File Store'
@@ -277,7 +295,8 @@ export class FileBackend implements ListableBackend, SigningBackend {
     // Legacy fallback is migration behavior for the machine-default store,
     // not permission to cross a caller-selected config isolation boundary.
     this.#legacyStorageDir =
-      storageDir === undefined && resolvedConfigDir === getPlatformDefaultConfigDir()
+      storageDir === undefined &&
+      sameConfigDir(resolvedConfigDir, getPlatformDefaultConfigDir())
         ? legacyStorageDir()
         : undefined
     this.#signingDir = path.join(this.#storageDir, SIGNING_DIR_NAME)

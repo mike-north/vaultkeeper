@@ -14,7 +14,7 @@ pub struct NativeHostPlatform {
 impl NativeHostPlatform {
     /// Create a new native host platform.
     pub fn new(config_dir: PathBuf) -> Self {
-        let legacy_file_store_dir = if config_dir == Self::platform_default_config_dir() {
+        let legacy_file_store_dir = if same_dir(&config_dir, &Self::platform_default_config_dir()) {
             resolve_home_dir().map(|home| home.join(".vaultkeeper").join("file"))
         } else {
             None
@@ -51,6 +51,18 @@ impl NativeHostPlatform {
         let home = dirs_fallback();
         home.join(".config").join("vaultkeeper")
     }
+}
+
+/// Compare directories by identity: a trailing slash, `.` segments or a
+/// symlink to the same directory match. A directory that doesn't exist yet is
+/// compared by its absolute path.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let canonical = |dir: &Path| {
+        std::fs::canonicalize(dir)
+            .or_else(|_| std::path::absolute(dir))
+            .unwrap_or_else(|_| dir.to_path_buf())
+    };
+    canonical(a) == canonical(b)
 }
 
 fn dirs_fallback() -> PathBuf {
@@ -613,6 +625,27 @@ fn write_lock_file_contents(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn same_dir_matches_alternate_spellings_of_one_directory() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("vaultkeeper");
+        std::fs::create_dir(&real).unwrap();
+        let mut trailing = real.clone().into_os_string();
+        trailing.push("/");
+        assert!(same_dir(&real, Path::new(&trailing)));
+        assert!(same_dir(&real, &dir.path().join(".").join("vaultkeeper")));
+        #[cfg(unix)]
+        {
+            let alias = dir.path().join("alias");
+            std::os::unix::fs::symlink(&real, &alias).unwrap();
+            assert!(same_dir(&real, &alias));
+        }
+        assert!(!same_dir(&real, dir.path()));
+        // A directory that doesn't exist yet still compares by its path.
+        let missing = dir.path().join("missing");
+        assert!(same_dir(&missing, &dir.path().join(".").join("missing")));
+    }
 
     /// A caller-selected config directory is an isolation boundary and must
     /// never enroll the account's retired home store for deletion.

@@ -164,6 +164,34 @@ describe('BackendConfig.path plumbing (file backend)', () => {
     await expect(legacyBackend.retrieve('home-only')).resolves.toBe('must-survive-isolated-delete')
   })
 
+  it.each([
+    ['a trailing slash', (dir: string) => Promise.resolve(`${dir}/`)],
+    ['a dot segment', (dir: string) => Promise.resolve(path.join(dir, '..', '.', 'vaultkeeper'))],
+    [
+      'a symlink',
+      async (dir: string) => {
+        const alias = path.join(fakeHome, 'config-alias')
+        await fs.symlink(dir, alias)
+        return alias
+      },
+    ],
+  ])(
+    'treats the default config dir spelled with %s as the default store when deleting',
+    async (_label, spell) => {
+      await fs.mkdir(defaultConfigDir, { recursive: true })
+      const legacyBackend = new FileBackend(path.join(fakeHome, '.vaultkeeper', 'file'))
+      const current = new FileBackend(undefined, defaultConfigDir)
+      await current.store('aliased', 'current-value')
+      await legacyBackend.store('aliased', 'retired-value')
+
+      await new FileBackend(undefined, await spell(defaultConfigDir)).delete('aliased')
+
+      await expect(
+        new FileBackend(undefined, defaultConfigDir).retrieve('aliased'),
+      ).rejects.toBeInstanceOf(SecretNotFoundError)
+    },
+  )
+
   it('reads a secret from the legacy $HOME/.vaultkeeper/file location when absent from the new default (issue #99 back-compat)', async () => {
     // Simulate a secret written under the pre-#99 default before this fix
     // existed, using a fresh FileBackend pointed directly at the legacy dir.
