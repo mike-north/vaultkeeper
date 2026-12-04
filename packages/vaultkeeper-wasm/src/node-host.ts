@@ -21,7 +21,8 @@ import {
   chmod,
 } from 'node:fs/promises'
 import { homedir, platform as osPlatform } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
+import { lockTrustManifest } from '../host/trust-lock.js'
 import { LockingNotSupportedError } from './errors.js'
 import type { ExecOptions, HttpFetchRequest, HttpFetchResponse, WasmHostPlatform } from './types.js'
 
@@ -149,8 +150,10 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
 
     async writeFileIfAbsent(path: string, content: Uint8Array, mode: number): Promise<boolean> {
       const dir = dirname(path)
-      // Keep private siblings within the same path budget as short store filenames.
-      const temp = join(dir, `.vk-${randomBytes(9).toString('base64url')}`)
+      // Reuse the destination's parent spelling so symlink/.. follows the
+      // filesystem and a short path stays within its original path budget.
+      const parent = path.slice(0, path.lastIndexOf(basename(path)))
+      const temp = `${parent}.vk-${randomBytes(9).toString('base64url')}`
       let file: Awaited<ReturnType<typeof open>>
       try {
         await mkdir(dir, { recursive: true, mode: 0o700 })
@@ -230,6 +233,19 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
       }
     },
 
+    async lockTrustManifest(lockPath: string): ReturnType<typeof lockTrustManifest> {
+      const dir = dirname(lockPath)
+      try {
+        await mkdir(dir, { recursive: true })
+      } catch (err) {
+        throw toHostFilesystemError(err, dir)
+      }
+      try {
+        return await lockTrustManifest(lockPath)
+      } catch (err) {
+        throw toHostFilesystemError(err, lockPath)
+      }
+    },
     async renameFile(from: string, to: string): Promise<void> {
       try {
         await rename(from, to)

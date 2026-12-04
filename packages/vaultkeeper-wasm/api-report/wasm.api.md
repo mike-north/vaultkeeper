@@ -450,6 +450,10 @@ export interface WasmHostPlatform {
     httpFetch(request: HttpFetchRequest): Promise<HttpFetchResponse>;
     // (undocumented)
     listDir(path: string): Promise<string[]>;
+    lockTrustManifest?(lockPath: string): Promise<{
+        directory: string;
+        release: () => void;
+    }>;
     // (undocumented)
     platform(): string;
     promptApproval?(context: ApprovalContext): Promise<boolean>;

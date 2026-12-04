@@ -13,6 +13,7 @@
 import { describe, it } from 'node:test'
 import * as assert from 'node:assert/strict'
 import { createCipheriv, createHash, hkdfSync, randomBytes } from 'node:crypto'
+import { EventEmitter, once } from 'node:events'
 import { promises } from 'node:fs'
 import {
   chmod,
@@ -20,7 +21,9 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  rename,
   rm,
+  stat,
   symlink,
   unlink,
   writeFile,
@@ -28,6 +31,8 @@ import {
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setTimeout } from 'node:timers/promises'
+import { lockTrustManifest } from '../../host/trust-lock.js'
 import {
   VaultKeeper,
   createNodeHost,
@@ -150,6 +155,103 @@ async function readApprovedHashes(configDir: string, namespace: string): Promise
 }
 
 describe('@vaultkeeper/wasm SDK', () => {
+  it(
+    'keeps overlapping first-use commits in their locked directories when a config alias is retargeted',
+    { skip: process.platform === 'win32', timeout: 10_000 },
+    async () => {
+      await withTempDir(async (dir) => {
+        const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+        const original = join(dir, 'original')
+        const replacement = join(dir, 'replacement')
+        const alias = join(dir, 'config')
+        const nextAlias = join(dir, 'next-config')
+        await mkdir(original)
+        await mkdir(replacement)
+        await symlink(original, alias)
+        await symlink(replacement, nextAlias)
+        const first = await writeFakeExecutable(dir, 'first-app', 'first executable')
+        const second = await writeFakeExecutable(dir, 'second-app', 'second executable')
+
+        const gates = new EventEmitter()
+        const locked = once(gates, 'locked')
+        const host = createNodeHost(alias)
+        const lockManifest = host.lockTrustManifest?.bind(host)
+        assert.ok(lockManifest)
+        const aliasVault = await createVaultKeeper(
+          {
+            ...host,
+            async lockTrustManifest(path: string): ReturnType<typeof lockManifest> {
+              const lock = await lockManifest(path)
+              // Let the other first-use commit run while this lock is held
+              // and before the bridge can start reading the manifest.
+              const resume = once(gates, 'resume')
+              gates.emit('locked')
+              await resume
+              return lock
+            },
+          },
+          { skipDoctor: true },
+        )
+        const replacementVault = await VaultKeeper.create({ skipDoctor: true }, replacement)
+        const firstSetup = aliasVault.setup('s', 'v', { executablePath: first.path })
+        try {
+          await Promise.race([locked, firstSetup])
+          await rename(nextAlias, alias)
+          await replacementVault.setup('s', 'v', { executablePath: second.path })
+        } finally {
+          gates.emit('resume')
+          try {
+            await firstSetup
+          } finally {
+            aliasVault.free()
+            replacementVault.dispose()
+          }
+        }
+
+        assert.deepEqual(await readApprovedHashes(original, first.path), [first.hash])
+        assert.deepEqual(await readApprovedHashes(original, second.path), [])
+        assert.deepEqual(await readApprovedHashes(replacement, first.path), [])
+        assert.deepEqual(await readApprovedHashes(replacement, second.path), [second.hash])
+      })
+    },
+  )
+
+  it(
+    'publishes the wrapping key and waits for the actual manifest lock when the config path traverses a symlink',
+    { skip: process.platform === 'win32' },
+    async () => {
+      await withTempDir(async (dir) => {
+        const real = join(dir, 'real')
+        await mkdir(join(real, 'nested'), { recursive: true })
+        await mkdir(join(real, 'config'))
+        await symlink(join(real, 'nested'), join(dir, 'link'))
+        const vault = await VaultKeeper.create({ skipDoctor: true }, `${dir}/link/../config`)
+        const executable = await writeFakeExecutable(dir, 'executable', 'executable')
+        const { release } = await lockTrustManifest(
+          join(real, 'config', 'trust-manifest.json.lock'),
+        )
+        let completed = false
+        const setup = vault
+          .setup('secret', 'value', { executablePath: executable.path })
+          .then(() => {
+            completed = true
+          })
+        try {
+          await setTimeout(200)
+          assert.equal(completed, false, 'setup must wait for the canonical manifest lock')
+        } finally {
+          release()
+          await setup
+          vault.dispose()
+        }
+        assert.deepEqual(await readApprovedHashes(join(real, 'config'), executable.path), [
+          executable.hash,
+        ])
+        assert.ok((await stat(join(real, 'config', '.keys.wrap'))).isFile())
+        assert.ok(!(await readdir(dir)).includes('config'))
+      })
+    },
+  )
   it('creates a VaultKeeper instance', async () => {
     await withTempDir(async (dir) => {
       const vault = await createTestVault(dir)
@@ -177,13 +279,17 @@ describe('@vaultkeeper/wasm SDK', () => {
     })
   })
 
-  it('publishes the initial wrapping key through the WASM host bridge', async () => {
+  it('publishes the initial wrapping key and locks first-use trust through the same WASM host bridge', async () => {
     await withTempDir(async (dir) => {
       const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
       const host = createNodeHost(dir)
       const writeFileIfAbsent = host.writeFileIfAbsent?.bind(host)
+      const lockManifest = host.lockTrustManifest?.bind(host)
       assert.ok(writeFileIfAbsent)
+      assert.ok(lockManifest)
       const publishedPaths: string[] = []
+      const lockedPaths: string[] = []
+      const executable = await writeFakeExecutable(dir, 'app.bin', 'first-encounter-bytes')
 
       // Observe actual publication without retaining any wrapping-key bytes.
       const vault = await createVaultKeeper(
@@ -200,11 +306,19 @@ describe('@vaultkeeper/wasm SDK', () => {
             }
             return published
           },
+          async lockTrustManifest(path: string): ReturnType<typeof lockManifest> {
+            const lock = await lockManifest(path)
+            lockedPaths.push(path)
+            return lock
+          },
         },
         { skipDoctor: true },
       )
       try {
         assert.deepEqual(publishedPaths, [join(dir, '.keys.wrap')])
+        await vault.setup('s', 'v', { executablePath: executable.path })
+        assert.deepEqual(lockedPaths, [join(dir, 'trust-manifest.json.lock')])
+        assert.deepEqual(await readApprovedHashes(dir, executable.path), [executable.hash])
       } finally {
         vault.free()
       }
@@ -1712,6 +1826,28 @@ describe('@vaultkeeper/wasm setup() executable-trust verification (issue #166)',
       const recorded = await readApprovedHashes(dir, exe.path)
       assert.deepEqual(recorded, [exe.hash])
       vault.dispose()
+    })
+  })
+
+  it('preserves independent first-use approvals when setups overlap', async () => {
+    await withTempDir(async (dir) => {
+      const vault = await createTestVault(dir)
+      try {
+        const executables = await Promise.all(
+          Array.from({ length: 8 }, (_, i) =>
+            writeFakeExecutable(dir, `app-${String(i)}`, `app ${String(i)}`),
+          ),
+        )
+
+        await Promise.all(
+          executables.map((exe) => vault.setup('s', 'v', { executablePath: exe.path })),
+        )
+        for (const exe of executables) {
+          assert.deepEqual(await readApprovedHashes(dir, exe.path), [exe.hash])
+        }
+      } finally {
+        vault.dispose()
+      }
     })
   })
 
