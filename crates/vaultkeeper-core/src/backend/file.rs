@@ -242,34 +242,51 @@ impl FileBackend {
         let Some(data) = self.read_if_present(path).await? else {
             return Ok(LegacyEntry::Missing);
         };
-        if let Ok(envelope) = std::str::from_utf8(&data)
-            && let Ok(entry) = EncryptedEntry::parse(envelope)
+        self.classify_legacy(path, &data, layout).await
+    }
+
+    /// Classify the bytes of an existing established-name entry.
+    async fn classify_legacy(
+        &self,
+        path: &Path,
+        data: &[u8],
+        layout: &StorageLayout,
+    ) -> Result<LegacyEntry, VaultError> {
+        let envelope = std::str::from_utf8(data)
+            .ok()
+            .and_then(|envelope| Some((envelope, EncryptedEntry::parse(envelope).ok()?)));
+        if layout.legacy_ownership != LegacyOwnership::Preserve
+            && layout.signing != SigningOverlap::Shared
         {
-            if let Some(key) = self.read_if_present(&path.with_file_name(KEY_FILE)).await? {
-                let key = Zeroizing::new(key);
-                if entry.decrypt(&key).is_ok() {
-                    return Ok(LegacyEntry::Secret);
+            // Outside the live signing directory, and with no repair pending,
+            // only a positive signing-domain proof reserves the name. That
+            // proof never decrypts secret ciphertext, so classifying a store
+            // does not materialize every secret's plaintext. A former signing
+            // target can still hold identities that become active again if
+            // the alias is restored; authenticate without creating or
+            // repairing key state during a secret operation.
+            return Ok(match envelope {
+                Some((envelope, _))
+                    if signing_store::authenticates_envelope(self.host.as_ref(), envelope)
+                        .await? =>
+                {
+                    LegacyEntry::Reserved
                 }
-            }
-            // A former signing target can still hold identities that become
-            // active again if the alias is restored. Authenticate without
-            // creating or repairing key state during a secret operation.
-            if layout.legacy_ownership != LegacyOwnership::Preserve
-                && layout.signing != SigningOverlap::Shared
-                && signing_store::authenticates_envelope(self.host.as_ref(), envelope).await?
-            {
-                return Ok(LegacyEntry::Reserved);
+                _ => LegacyEntry::Secret,
+            });
+        }
+        // In the shared directory, or while a repair candidate may own the
+        // ciphertext, only authentication with the secret store's own key
+        // proves the entry is a secret.
+        if let Some((_, entry)) = envelope
+            && let Some(key) = self.read_if_present(&path.with_file_name(KEY_FILE)).await?
+        {
+            let key = Zeroizing::new(key);
+            if entry.decrypt(&key).is_ok() {
+                return Ok(LegacyEntry::Secret);
             }
         }
-        Ok(
-            if layout.legacy_ownership == LegacyOwnership::Preserve
-                || layout.signing == SigningOverlap::Shared
-            {
-                LegacyEntry::Reserved
-            } else {
-                LegacyEntry::Secret
-            },
-        )
+        Ok(LegacyEntry::Reserved)
     }
 
     /// Verify that an override can be resolved before creating its directory.
@@ -630,6 +647,26 @@ impl SigningBackend for FileBackend {
     }
 }
 
+impl FileBackend {
+    /// Whether a listed established-name entry is a secret. Listing is
+    /// best-effort per entry: an entry that disappears or cannot be read
+    /// during traversal is skipped instead of failing the whole listing.
+    async fn lists_legacy_entry(
+        &self,
+        filename: &str,
+        layout: &StorageLayout,
+    ) -> Result<bool, VaultError> {
+        if layout.legacy_ownership == LegacyOwnership::SecretOnly {
+            return Ok(true);
+        }
+        let path = layout.directory.join(filename);
+        let Ok(data) = self.host.read_file(&path).await else {
+            return Ok(false);
+        };
+        Ok(self.classify_legacy(&path, &data, layout).await? == LegacyEntry::Secret)
+    }
+}
+
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 impl ListableBackend for FileBackend {
@@ -648,11 +685,7 @@ impl ListableBackend for FileBackend {
                 && let Ok(bytes) = hex_decode(hex_name)
                 && let Ok(name) = String::from_utf8(bytes)
                 && !seen.contains(&name)
-                && (!legacy
-                    || self
-                        .legacy_entry(&layout.directory.join(filename), &layout)
-                        .await?
-                        == LegacyEntry::Secret)
+                && (!legacy || self.lists_legacy_entry(filename, &layout).await?)
             {
                 seen.insert(name.clone());
                 names.push(name);
@@ -1442,6 +1475,103 @@ mod tests {
             original.get_public_key("shared").await.unwrap().kid,
             public.kid
         );
+    }
+
+    /// v1 variant of `detached_signing_envelope_stays_outside_secret_namespace`:
+    /// a classical (Ed25519) identity sealed under the pre-ML-DSA HKDF-SHA256
+    /// derivation is still a signing identity, so a configured store that is
+    /// not the signing directory must not list, overwrite, or delete it.
+    #[tokio::test]
+    async fn detached_v1_signing_envelope_stays_outside_secret_namespace() {
+        const ED25519_PKCS8_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
+             MC4CAQAwBQYDK2VwBCIEIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f\n\
+             -----END PRIVATE KEY-----\n";
+        let host = make_test_host();
+        let original = FileBackend::new(host.clone());
+        // Enrolling any identity publishes the active wrapping key.
+        original
+            .generate_signing_key("other", SigningAlgorithm::MlDsa87)
+            .await
+            .unwrap();
+        let wrap_key = Zeroizing::new(
+            host.read_file(&host.config_dir.join(".keys.wrap"))
+                .await
+                .unwrap(),
+        );
+        let mut v1_key = Zeroizing::new([0u8; GCM_KEY_BYTES]);
+        hkdf::Hkdf::<sha2::Sha256>::new(None, &wrap_key)
+            .expand(
+                b"vaultkeeper-core/backend/file/signing-key/v1",
+                v1_key.as_mut(),
+            )
+            .unwrap();
+        let envelope = encrypt_gcm(v1_key.as_ref(), ED25519_PKCS8_PEM)
+            .unwrap()
+            .into_bytes();
+        let storage = host.config_dir.join("isolated");
+        let detached_entry = storage.join("736861726564.enc");
+        host.write_file(&detached_entry, &envelope, 0o600)
+            .await
+            .unwrap();
+        let mut config = crate::config::default_config();
+        config.backends[0].path = Some(storage.display().to_string());
+        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+
+        assert!(!backend.exists("shared").await.unwrap());
+        assert!(backend.list().await.unwrap().is_empty());
+        assert!(matches!(
+            backend.delete("shared").await.unwrap_err(),
+            VaultError::SecretNotFound { .. }
+        ));
+        backend.store("shared", "secret").await.unwrap();
+        assert_eq!(backend.retrieve("shared").await.unwrap(), "secret");
+        assert_eq!(backend.list().await.unwrap(), ["shared"]);
+        backend.delete("shared").await.unwrap();
+        assert_eq!(host.read_file(&detached_entry).await.unwrap(), envelope);
+
+        // Restored under `signing/`, it is still recognised as a signing
+        // identity and refused with replacement guidance.
+        host.write_file(
+            &host.config_dir.join("signing/736861726564.enc"),
+            &envelope,
+            0o600,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            original.get_public_key("shared").await.unwrap_err(),
+            VaultError::InvalidKeyMaterial { .. }
+        ));
+    }
+
+    /// Outside the signing directory, classifying established entries needs
+    /// only the signing-domain proof, never the secret key or plaintext, and
+    /// one unreadable entry must not fail the whole listing.
+    #[tokio::test]
+    async fn non_signing_store_classifies_without_secret_key_and_skips_unreadable_entries() {
+        let host = make_test_host();
+        let storage = host.config_dir.join("isolated");
+        let mut config = crate::config::default_config();
+        config.backends[0].path = Some(storage.display().to_string());
+        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        // Active wrapping state requires per-entry authentication.
+        backend
+            .generate_signing_key("identity", SigningAlgorithm::MlDsa87)
+            .await
+            .unwrap();
+        backend.store("alpha", "a").await.unwrap();
+        backend.store("beta", "b").await.unwrap();
+        host.deny_read
+            .lock()
+            .unwrap()
+            .insert(storage.join(KEY_FILE));
+        host.deny_read
+            .lock()
+            .unwrap()
+            .insert(storage.join("62657461.enc"));
+
+        assert!(backend.exists("alpha").await.unwrap());
+        assert_eq!(backend.list().await.unwrap(), ["alpha"]);
     }
 
     /// The implicit default directory can also be a former signing target.

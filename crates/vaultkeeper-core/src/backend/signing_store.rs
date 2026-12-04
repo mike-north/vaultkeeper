@@ -244,6 +244,23 @@ pub(super) async fn authenticates_repair_envelope(
     host: &dyn HostPlatform,
     envelope: &str,
 ) -> Result<bool, VaultError> {
+    let Some(wrap_key) = read_repair_candidate(host).await? else {
+        return Ok(false);
+    };
+    let seal_key = derive_signing_seal_key(&wrap_key)?;
+    if decrypt_gcm(&seal_key, envelope).is_ok() {
+        return Ok(true);
+    }
+    // A classical (Ed25519) identity sealed under the v1 derivation is still
+    // a signing identity while repair is pending.
+    Ok(authenticates_legacy_envelope(&wrap_key, envelope))
+}
+
+/// Read the `.keys.wrap.r` repair candidate without installing it. `None`
+/// when it is absent or not a valid-length key.
+async fn read_repair_candidate(
+    host: &dyn HostPlatform,
+) -> Result<Option<Zeroizing<Vec<u8>>>, VaultError> {
     let wrap_path = host.config_dir().join(KEY_WRAP_FILE);
     let mut candidate_name = wrap_path.as_os_str().to_os_string();
     candidate_name.push(".r");
@@ -252,16 +269,12 @@ pub(super) async fn authenticates_repair_envelope(
         Ok(key) => Zeroizing::new(key),
         Err(error) => {
             return match host.file_exists(&candidate_path).await {
-                Ok(false) => Ok(false),
+                Ok(false) => Ok(None),
                 Ok(true) | Err(_) => Err(error),
             };
         }
     };
-    if wrap_key.len() != GCM_KEY_BYTES {
-        return Ok(false);
-    }
-    let seal_key = derive_signing_seal_key(&wrap_key)?;
-    Ok(decrypt_gcm(&seal_key, envelope).is_ok())
+    Ok((wrap_key.len() == GCM_KEY_BYTES).then_some(wrap_key))
 }
 
 /// Metadata evidence available before classifying an ambiguous `.enc` entry.
@@ -307,11 +320,18 @@ pub(super) async fn envelope_authentication_state(
 async fn is_legacy_envelope(host: &dyn HostPlatform, envelope: &str) -> bool {
     let wrap_path = host.config_dir().join(KEY_WRAP_FILE);
     // Read only: classifying an entry must never create or repair the key.
-    let Ok(wrap_key) = host.read_file(&wrap_path).await else {
-        return false;
-    };
-    let wrap_key = Zeroizing::new(wrap_key);
-    authenticates_legacy_envelope(&wrap_key, envelope)
+    if let Ok(wrap_key) = host.read_file(&wrap_path).await {
+        let wrap_key = Zeroizing::new(wrap_key);
+        if authenticates_legacy_envelope(&wrap_key, envelope) {
+            return true;
+        }
+    }
+    // The entry may have been sealed under a pending repair candidate that
+    // has not (yet) become the active key.
+    matches!(
+        read_repair_candidate(host).await,
+        Ok(Some(candidate)) if authenticates_legacy_envelope(&candidate, envelope)
+    )
 }
 
 fn unsupported_key_error(id: &str) -> VaultError {
@@ -1006,6 +1026,56 @@ mod tests {
                     );
                 }
                 other => panic!("expected InvalidKeyMaterial, got {other:?}"),
+            }
+        }
+    }
+
+    /// A v1 (Ed25519) identity sealed under a pending `.keys.wrap.r` repair
+    /// candidate is still a signing identity: it must get the replacement
+    /// guidance, not an ownership/decryption failure, whether the active key
+    /// is missing or damaged.
+    #[tokio::test]
+    async fn legacy_ed25519_entry_under_repair_candidate_gets_replacement_guidance() {
+        const ED25519_PKCS8_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
+             MC4CAQAwBQYDK2VwBCIEIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f\n\
+             -----END PRIVATE KEY-----\n";
+        for active in [None, Some(vec![1u8; 5])] {
+            let host = TestHost::new();
+            let wrap_path = host.config_dir().join(KEY_WRAP_FILE);
+            let candidate_path = host.config_dir().join(".keys.wrap.r");
+            let candidate = [9u8; GCM_KEY_BYTES];
+            host.write_file(&candidate_path, &candidate, 0o600)
+                .await
+                .unwrap();
+            if let Some(active) = &active {
+                host.write_file(&wrap_path, active, 0o600).await.unwrap();
+            }
+            let mut legacy_key = vec![0u8; GCM_KEY_BYTES];
+            Hkdf::<Sha256>::new(None, &candidate)
+                .expand(LEGACY_HKDF_INFO_V1, &mut legacy_key)
+                .unwrap();
+            let envelope = encrypt_gcm(&legacy_key, ED25519_PKCS8_PEM).unwrap();
+            assert!(
+                authenticates_repair_envelope(&host, &envelope)
+                    .await
+                    .unwrap()
+            );
+            host.write_file(
+                &signing_key_path(&host, "legacy"),
+                envelope.as_bytes(),
+                0o600,
+            )
+            .await
+            .unwrap();
+
+            match get_public_key(&host, "legacy").await.unwrap_err() {
+                VaultError::InvalidKeyMaterial { message } => {
+                    assert!(
+                        message.contains("delete it and create a new key"),
+                        "{message}"
+                    );
+                }
+                other => panic!("expected InvalidKeyMaterial for {active:?}, got {other:?}"),
             }
         }
     }
