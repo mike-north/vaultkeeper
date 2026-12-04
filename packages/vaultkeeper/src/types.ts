@@ -349,13 +349,22 @@ export interface SecretAccessor {
 }
 
 /**
- * A signing algorithm identifier from the strict JOSE registry (RFC 7518).
+ * A signing algorithm, identified by its fully-specified JOSE `alg` value.
  *
- * Only `'EdDSA'` (Ed25519) is supported today; the identifier is intentionally
- * a strict JOSE `alg` value so future algorithms (`'ES256'`, `'RS256'`, …) each
- * bind to their proper curve/key type rather than an ambiguous label.
+ * @remarks
+ * Only post-quantum algorithms are supported. `'ML-DSA-87'` (FIPS 204, security
+ * category 5) is the CNSA 2.0 signature parameter set. Classical signatures
+ * (Ed25519, ECDSA, RSA) are deliberately absent: a quantum computer breaks them,
+ * so Vaultkeeper treats them as already compromised.
+ *
+ * Each value names exactly one algorithm and parameter set, so the JWS `alg`
+ * header alone decides which key type a signature binds to. More post-quantum
+ * algorithms may be added to this union later; code that switches on it should
+ * keep a default branch.
+ *
+ * Requires Node.js 24 or newer (ML-DSA support in `node:crypto`).
  */
-export type SigningAlgorithm = 'EdDSA'
+export type SigningAlgorithm = 'ML-DSA-87'
 
 /**
  * The public half of an enrolled signing key.
@@ -369,7 +378,7 @@ export interface SigningPublicKey {
   /** The JOSE algorithm this key signs with. */
   algorithm: SigningAlgorithm
   /**
-   * Stable key identifier: the base64url-encoded SHA-256 of the SPKI DER. Used
+   * Stable key identifier: the base64url-encoded SHA-384 of the SPKI DER. Used
    * as the JWS `kid` protected-header value so a verifier can select the key.
    */
   kid: string
@@ -439,6 +448,8 @@ export interface SigningClaims {
   keyType: 'signing-key'
   /** The signing key's stable identifier (see {@link SigningPublicKey.kid}). */
   kid: string
+  /** The algorithm the key signs with; becomes the JWS `alg` header. */
+  algorithm: SigningAlgorithm
   /** The backend key identifier used to invoke `signWithKey` (never the key). */
   backendRef: string
 }

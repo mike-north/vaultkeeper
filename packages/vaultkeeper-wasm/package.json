@@ -25,7 +25,7 @@
     "README.md"
   ],
   "engines": {
-    "node": ">=20.13.0"
+    "node": ">=24.7.0"
   },
   "scripts": {
     "build": "tsc",
@@ -51,7 +51,7 @@
   },
   "devDependencies": {
     "@microsoft/api-extractor": "^7.57.2",
-    "@types/node": "^22.0.0",
+    "@types/node": "^24.0.0",
     "typescript": "^5.7.0"
   }
 }

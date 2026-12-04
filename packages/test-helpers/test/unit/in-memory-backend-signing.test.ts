@@ -10,13 +10,13 @@ describe('InMemoryBackend — SigningBackend', () => {
     backend = new InMemoryBackend()
   })
 
-  // Acceptance criterion 1: generates an Ed25519 keypair, signs a payload, and
+  // Acceptance criterion 1: generates an ML-DSA-87 keypair, signs a payload, and
   // the signature verifies against the exported public key; the private key is
   // never exposed through the public surface.
-  it('generates a real Ed25519 keypair, signs, and the signature verifies against the exported public key', async () => {
-    await backend.generateSigningKey('doc-signer', 'EdDSA')
+  it('generates a real ML-DSA-87 keypair, signs, and the signature verifies against the exported public key', async () => {
+    await backend.generateSigningKey('doc-signer', 'ML-DSA-87')
     const publicKey = await backend.getPublicKey('doc-signer')
-    expect(publicKey.algorithm).toBe('EdDSA')
+    expect(publicKey.algorithm).toBe('ML-DSA-87')
     expect(publicKey.publicKeyPem).toContain('BEGIN PUBLIC KEY')
     expect(publicKey.kid).toEqual(expect.any(String))
 
@@ -34,7 +34,7 @@ describe('InMemoryBackend — SigningBackend', () => {
   })
 
   it('never exposes the private key through the public surface', async () => {
-    await backend.generateSigningKey('secret-signer', 'EdDSA')
+    await backend.generateSigningKey('secret-signer', 'ML-DSA-87')
     const publicKey = await backend.getPublicKey('secret-signer')
     // Assert the required public-key-shaped fields are present, and that no
     // field is private-key-shaped — not an exact key-set match, so this test
@@ -62,8 +62,8 @@ describe('InMemoryBackend — SigningBackend', () => {
   })
 
   it('refuses to silently replace an existing signing key', async () => {
-    await backend.generateSigningKey('dup', 'EdDSA')
-    await expect(backend.generateSigningKey('dup', 'EdDSA')).rejects.toBeInstanceOf(
+    await backend.generateSigningKey('dup', 'ML-DSA-87')
+    await expect(backend.generateSigningKey('dup', 'ML-DSA-87')).rejects.toBeInstanceOf(
       SigningKeyAlreadyExistsError,
     )
   })

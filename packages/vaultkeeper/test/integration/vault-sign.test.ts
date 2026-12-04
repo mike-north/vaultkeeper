@@ -5,7 +5,7 @@
  *   createSigningKey → exportPublicKey → authorizeSigningKey → sign → verify.
  *
  * The signature format is a detached-payload Compact JWS (RFC 7515 §7.2.2 +
- * RFC 7797 b64:false, crit:["b64"], alg EdDSA).
+ * RFC 7797 b64:false, crit:["b64"], alg ML-DSA-87).
  *
  * @see https://www.rfc-editor.org/rfc/rfc7515
  * @see https://www.rfc-editor.org/rfc/rfc7797
@@ -42,8 +42,8 @@ afterEach(async () => {
 describe('VaultKeeper signing integration', () => {
   it('full flow: create → export → sign → static verify', async () => {
     const vault = await createVault()
-    const created = await vault.createSigningKey('approval', 'EdDSA')
-    expect(created.algorithm).toBe('EdDSA')
+    const created = await vault.createSigningKey('approval', 'ML-DSA-87')
+    expect(created.algorithm).toBe('ML-DSA-87')
 
     const pub = await vault.exportPublicKey('approval')
     expect(pub.publicKeyPem).toContain('-----BEGIN PUBLIC KEY-----')
@@ -69,8 +69,8 @@ describe('VaultKeeper signing integration', () => {
       const secondBackend = new FileBackend(otherStorageDir)
       const firstVault = await VaultKeeper.init({ skipDoctor: true, backend: firstBackend })
       const secondVault = await VaultKeeper.init({ skipDoctor: true, backend: secondBackend })
-      await firstVault.createSigningKey('overlapping', 'EdDSA')
-      await secondVault.createSigningKey('overlapping', 'EdDSA')
+      await firstVault.createSigningKey('overlapping', 'ML-DSA-87')
+      await secondVault.createSigningKey('overlapping', 'ML-DSA-87')
       const firstPublicKey = await firstVault.exportPublicKey('overlapping')
       const secondPublicKey = await secondVault.exportPublicKey('overlapping')
       expect(firstPublicKey.kid).not.toBe(secondPublicKey.kid)
@@ -122,7 +122,7 @@ describe('VaultKeeper signing integration', () => {
 
   it('rejects a foreign signing capability before resolving an unopened backend', async () => {
     const issuer = await createVault()
-    await issuer.createSigningKey('approval', 'EdDSA')
+    await issuer.createSigningKey('approval', 'ML-DSA-87')
     const token = await issuer.authorizeSigningKey('approval')
     const receiver = await VaultKeeper.init({
       skipDoctor: true,
@@ -143,7 +143,7 @@ describe('VaultKeeper signing integration', () => {
 
   it('verify rejects a tampered payload (returns false)', async () => {
     const vault = await createVault()
-    await vault.createSigningKey('approval', 'EdDSA')
+    await vault.createSigningKey('approval', 'ML-DSA-87')
     const pub = await vault.exportPublicKey('approval')
     const token = await vault.authorizeSigningKey('approval')
     const { result } = await vault.sign(token, { payload: 'original' })
@@ -157,7 +157,7 @@ describe('VaultKeeper signing integration', () => {
   // does not use vaultkeeper's own verify implementation accepts the signature.
   it('sign output verifies with a generic JOSE library path', async () => {
     const vault = await createVault()
-    await vault.createSigningKey('approval', 'EdDSA')
+    await vault.createSigningKey('approval', 'ML-DSA-87')
     const pub = await vault.exportPublicKey('approval')
     const token = await vault.authorizeSigningKey('approval')
     const payload = Buffer.from('third-party', 'utf8')
@@ -175,13 +175,14 @@ describe('VaultKeeper signing integration', () => {
   // backendRef, and the keyType discriminator.
   it('signing token claims contain no key material', async () => {
     const vault = await createVault()
-    await vault.createSigningKey('approval', 'EdDSA')
+    await vault.createSigningKey('approval', 'ML-DSA-87')
     const mintToken = vi.spyOn(session, 'createSigningCapabilityToken')
     const token = await vault.authorizeSigningKey('approval')
     const owner = mintToken.mock.lastCall?.[1]
     const claims = owner === undefined ? undefined : session.validateCapabilityToken(token, owner)
     const { kid } = await vault.exportPublicKey('approval')
     expect(claims).toStrictEqual({
+      algorithm: 'ML-DSA-87',
       backendRef: 'signing-key:approval',
       keyType: 'signing-key',
       kid,
@@ -192,7 +193,7 @@ describe('VaultKeeper signing integration', () => {
   // secret-access path.
   it('getSecret/fetch/exec reject a signing-key token', async () => {
     const vault = await createVault()
-    await vault.createSigningKey('approval', 'EdDSA')
+    await vault.createSigningKey('approval', 'ML-DSA-87')
     const token = await vault.authorizeSigningKey('approval')
 
     expect(() => vault.getSecret(token)).toThrow(AuthorizationDeniedError)
@@ -206,7 +207,7 @@ describe('VaultKeeper signing integration', () => {
 
   it('returns vaultResponse with keyStatus current', async () => {
     const vault = await createVault()
-    await vault.createSigningKey('approval', 'EdDSA')
+    await vault.createSigningKey('approval', 'ML-DSA-87')
     const token = await vault.authorizeSigningKey('approval')
     const { vaultResponse } = await vault.sign(token, { payload: 'x' })
     expect(vaultResponse.keyStatus).toBe('current')

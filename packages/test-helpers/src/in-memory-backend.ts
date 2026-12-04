@@ -25,17 +25,17 @@ import { FaultPlan } from './fault-plan.js'
 import type { FaultMode, FaultOptions } from './fault-plan.js'
 
 /** Signing algorithms this backend can generate keys for. */
-const SUPPORTED_SIGNING_ALGORITHMS: readonly SigningAlgorithm[] = ['EdDSA']
+const SUPPORTED_SIGNING_ALGORITHMS: readonly SigningAlgorithm[] = ['ML-DSA-87']
 
-/** In-memory record of an enrolled Ed25519 signing key. */
+/** In-memory record of an enrolled ML-DSA-87 signing key. */
 interface SigningKeyRecord {
   privateKey: crypto.KeyObject
   publicKey: crypto.KeyObject
 }
 
-/** Compute the stable kid for an SPKI-DER public key: base64url(sha256(der)). */
+/** Compute the stable kid for an SPKI-DER public key: base64url(sha384(der)). */
 function computeKid(spkiDer: Buffer): string {
-  return crypto.createHash('sha256').update(spkiDer).digest('base64url')
+  return crypto.createHash('sha384').update(spkiDer).digest('base64url')
 }
 
 /**
@@ -73,7 +73,7 @@ const SIGNING_OPERATIONS: ReadonlySet<InMemoryBackendFaultOperation> = new Set([
  * @remarks
  * This backend stores secrets in a plain `Map` and has no external
  * dependencies. It is suitable for unit, integration, and e2e tests. It also
- * implements `SigningBackend` (real in-memory Ed25519 keys — the private key
+ * implements `SigningBackend` (real in-memory ML-DSA-87 keys — the private key
  * never leaves the backend) and `PresenceCapableBackend` (reports no presence
  * by default), and offers deterministic per-operation fault injection via
  * {@link InMemoryBackend.injectFault} for exercising a consumer's
@@ -212,7 +212,7 @@ export class InMemoryBackend implements ListableBackend, SigningBackend, Presenc
       if (this.#signingKeys.has(id)) {
         throw new SigningKeyAlreadyExistsError(`Signing key already exists: ${id}`, id)
       }
-      const { privateKey, publicKey } = crypto.generateKeyPairSync('ed25519')
+      const { privateKey, publicKey } = crypto.generateKeyPairSync('ml-dsa-87')
       this.#signingKeys.set(id, { privateKey, publicKey })
       return Promise.resolve()
     } catch (err) {
@@ -231,7 +231,7 @@ export class InMemoryBackend implements ListableBackend, SigningBackend, Presenc
       const spkiDer = record.publicKey.export({ type: 'spki', format: 'der' })
       return Promise.resolve({
         publicKeyPem,
-        algorithm: 'EdDSA',
+        algorithm: 'ML-DSA-87',
         kid: computeKid(spkiDer),
       })
     } catch (err) {
@@ -246,7 +246,7 @@ export class InMemoryBackend implements ListableBackend, SigningBackend, Presenc
     try {
       this.#maybeThrowFault('signWithKey', id)
       const record = this.#requireSigningKey(id)
-      // Ed25519: the algorithm is implicit in the key, so pass null.
+      // ML-DSA: the algorithm is implicit in the key, so pass null.
       return Promise.resolve(crypto.sign(null, data, record.privateKey))
     } catch (err) {
       return Promise.reject(err instanceof Error ? err : new Error(String(err)))

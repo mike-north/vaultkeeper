@@ -214,7 +214,7 @@ world; vaultkeeper's job is to bind it to key use.
 
 ### How do humans and automation coexist as signers?
 
-Identically. An identity is an Ed25519 keypair; nothing about being a human or an agent pins an
+Identically. An identity is an ML-DSA-87 (post-quantum) keypair; nothing about being a human or an agent pins an
 identity to a role. What differs is **custody** — an attribute of the identity that can
 strengthen over time (file-backed today, presence-gated hardware tomorrow) without the identity
 becoming a different actor. Role semantics (who may author, who may approve) belong to the
@@ -226,7 +226,7 @@ Secret-store integrations aren't untestable — they're *annoying and difficult*
 hardware to touch, sessions to authenticate, prompts that hang CI. The idea is that
 vaultkeeper owns those annoying tests so you don't have to write them.
 
-vaultkeeper treats its test doubles as products: an in-memory backend with real Ed25519
+vaultkeeper treats its test doubles as products: an in-memory backend with real ML-DSA-87
 signing and scriptable fault injection (throwing the same typed errors production throws), a
 presence simulator that is structurally unreachable from production code, and backend-flavored
 doubles carrying real data shapes and choreography — every double held to the *same

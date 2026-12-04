@@ -27,13 +27,17 @@ base64ct = { version = "1", features = ["alloc"] }
 getrandom = "0.3"
 rand = "0.9"
 uuid = { version = "1", features = ["v4"] }
-# Ed25519 (EdDSA) for detached-JWS signing (issue #237). `pkcs8` enables SPKI/
-# PKCS#8 DER import/export; `pem` (which itself pulls in `pkcs8`) is also
-# required to parse/emit the PEM string form so key material round-trips
-# byte-for-byte with `jose`'s `importSPKI`/`importPKCS8` (both take PEM, not
-# raw DER). Deliberately not `ring` — RustCrypto keeps the whole crypto stack
-# in one ecosystem and wasm32-compatible.
-ed25519-dalek = { version = "2", features = ["pkcs8", "pem", "zeroize"] }
+# ML-DSA-87 (FIPS 204) for detached-JWS signing — the CNSA 2.0 post-quantum
+# signature parameter set. Replaces Ed25519 outright (Ed25519 is broken by a
+# cryptographically relevant quantum computer). `pkcs8` gives the SPKI /
+# PKCS#8 (seed-only, RFC 9881) encodings that Node's `node:crypto` and `jose`
+# also use, so key material round-trips between runtimes. Default features
+# are off so the `getrandom` 0.4 dependency (not wasm32-ready without extra
+# configuration) is not pulled in; seeds come from the workspace `getrandom`.
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "pkcs8", "zeroize"] }
+# PEM encode/decode for the ML-DSA SPKI/PKCS#8 structures (same `pkcs8`
+# major version `ml-dsa` builds on).
+pkcs8 = { version = "0.11", features = ["alloc", "pem"] }
 # HKDF-SHA256 (issue #289): derives the file backend's signing-key seal key
 # from the shared `.keys.wrap` material in a namespace distinct from any
 # secret-encryption path. Same RustCrypto ecosystem as `sha2`/`aes-gcm`

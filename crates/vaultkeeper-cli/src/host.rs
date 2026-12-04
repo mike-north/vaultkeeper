@@ -872,7 +872,7 @@ mod tests {
         let backend = FileBackend::new(host);
 
         backend
-            .generate_signing_key("cli-signing-key", SigningAlgorithm::EdDsa)
+            .generate_signing_key("cli-signing-key", SigningAlgorithm::MlDsa87)
             .await
             .unwrap();
 
@@ -896,7 +896,7 @@ mod tests {
         let enroll = |barrier: Arc<Barrier>, backend: FileBackend| async move {
             barrier.wait().await;
             backend
-                .generate_signing_key("release", SigningAlgorithm::EdDsa)
+                .generate_signing_key("release", SigningAlgorithm::MlDsa87)
                 .await?;
             backend.get_public_key("release").await
         };
@@ -938,7 +938,7 @@ mod tests {
         let open = || FileBackend::new(Arc::new(NativeHostPlatform::new(dir.path().to_path_buf())));
         let enroll = |backend: FileBackend, label: &'static str| async move {
             backend
-                .generate_signing_key(label, SigningAlgorithm::EdDsa)
+                .generate_signing_key(label, SigningAlgorithm::MlDsa87)
                 .await
                 .unwrap();
             backend.get_public_key(label).await.unwrap().kid
@@ -992,7 +992,7 @@ mod tests {
 
         let backend = FileBackend::new(host);
         backend
-            .generate_signing_key("a", SigningAlgorithm::EdDsa)
+            .generate_signing_key("a", SigningAlgorithm::MlDsa87)
             .await
             .unwrap();
         assert!(fs::read(&key_path).unwrap() == candidate);

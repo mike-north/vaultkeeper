@@ -92,11 +92,11 @@ function resolveFixtureTypescriptRoot(packageAlias: string): string | undefined 
  *
  * TODO(#136): optional hardening — assert each resolved compiler's real
  * `<typescriptRoot>/package.json` version matches its pin here, so these
- * labels and the READMEs' "5.0.4-7.0.2" claim are verified rather than
+ * labels and the READMEs' "5.6.3-7.0.2" claim are verified rather than
  * assumed. Deferred: not required by #136's acceptance criteria.
  */
 const TS_VERSIONS = [
-  { label: 'TypeScript 5.0.4 (stated floor)', packageAlias: 'typescript-5-0' },
+  { label: 'TypeScript 5.6.3 (stated floor)', packageAlias: 'typescript-5-6' },
   { label: 'TypeScript 5.9.3 (latest 5.x)', packageAlias: 'typescript-5-9' },
   { label: 'TypeScript 6.0.3 (latest 6.x)', packageAlias: 'typescript-6-0' },
   { label: 'TypeScript 7.0.2 (latest 7.x)', packageAlias: 'typescript-7-0' },
