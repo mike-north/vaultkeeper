@@ -94,7 +94,7 @@ pnpm add vaultkeeper
 pnpm add -D @types/node
 ```
 
-**Supported TypeScript version:** tested against TypeScript 5.0.4–7.0.2 (the stated floor plus the latest release of the 5.x, 6.x, and 7.x majors). The guarantee is specifically that the shipped `.d.ts` files typecheck cleanly under the strict NodeNext consumer config below across that range — verified by a CI matrix (`packages/vaultkeeper/test/e2e/consumer-typecheck.test.ts`), so a future `.d.ts` change that breaks a tested version fails the build. The exact `compilerOptions` that matrix uses (verified known-good — copy these):
+**Supported TypeScript version:** tested against TypeScript 5.6.3–7.0.2 (the stated floor plus the latest release of the 5.x, 6.x, and 7.x majors). The guarantee is specifically that the shipped `.d.ts` files typecheck cleanly under the strict NodeNext consumer config below across that range — verified by a CI matrix (`packages/vaultkeeper/test/e2e/consumer-typecheck.test.ts`), so a future `.d.ts` change that breaks a tested version fails the build. The exact `compilerOptions` that matrix uses (verified known-good — copy these):
 
 ```jsonc
 {

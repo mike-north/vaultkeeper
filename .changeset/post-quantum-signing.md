@@ -13,3 +13,4 @@
 - A signing key's `kid` is now base64url(SHA-384(SPKI DER)), 64 characters (was SHA-256).
 - Signing keys created by earlier versions are Ed25519. They are refused with `InvalidKeyMaterialError`. Delete them, create new keys, and redistribute the new public keys to verifiers.
 - All packages now require Node.js 24.7 or newer, which provides ML-DSA in `node:crypto` and WebCrypto.
+- The minimum supported TypeScript version for consumers is now 5.6.3 (was 5.0.4), the oldest version `@types/node` 24 supports.
