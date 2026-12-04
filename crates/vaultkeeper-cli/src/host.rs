@@ -1096,6 +1096,93 @@ mod tests {
         assert!(backend.get_public_key("a").await.is_ok());
     }
 
+    /// A configured file store is writable by whoever controls that
+    /// directory. A link planted at an entry name must not let a secret
+    /// operation read or overwrite a signing identity or the signing
+    /// wrapping key in the config directory.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn configured_file_store_refuses_entries_linked_to_signing_state() {
+        use std::os::unix::fs::symlink;
+        use std::sync::Arc;
+        use vaultkeeper_core::backend::{
+            FileBackend, ListableBackend, SecretBackend, SigningBackend,
+        };
+        use vaultkeeper_core::types::SigningAlgorithm;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("config");
+        let custom = dir.path().join("custom");
+        fs::create_dir_all(&custom).unwrap();
+        let host = Arc::new(NativeHostPlatform::new(config_dir.clone()));
+        let mut config = vaultkeeper_core::config::default_config();
+        config.backends[0].path = Some(custom.display().to_string());
+        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        backend
+            .generate_signing_key("ident", SigningAlgorithm::MlDsa87)
+            .await
+            .unwrap();
+        let identity = fs::read_dir(config_dir.join("signing"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "enc"))
+            .unwrap();
+        let identity_bytes = fs::read(&identity).unwrap();
+        let wrap = config_dir.join(".keys.wrap");
+        let wrap_bytes = fs::read(&wrap).unwrap();
+
+        // `<hex("victim")>.sec` -> the signing identity.
+        let sec = custom.join("76696374696d.sec");
+        symlink(&identity, &sec).unwrap();
+        // `<hex("other")>.enc` -> the signing wrapping key.
+        let enc = custom.join("6f74686572.enc");
+        symlink(&wrap, &enc).unwrap();
+
+        for (id, link) in [("victim", &sec), ("other", &enc)] {
+            let error = backend.store(id, "attacker-chosen").await.unwrap_err();
+            assert!(
+                matches!(&error, VaultError::Filesystem { code: Some(code), .. } if code == "ELOOP"),
+                "store through {} must be refused, got {error:?}",
+                link.display()
+            );
+            assert!(backend.retrieve(id).await.is_err());
+            assert!(backend.exists(id).await.is_err());
+            assert!(fs::symlink_metadata(link).unwrap().file_type().is_symlink());
+        }
+        assert_eq!(backend.list().await.unwrap(), Vec::<String>::new());
+        assert_eq!(fs::read(&identity).unwrap(), identity_bytes);
+        assert_eq!(fs::read(&wrap).unwrap(), wrap_bytes);
+        assert!(backend.get_public_key("ident").await.is_ok());
+    }
+
+    /// Entry writes are published by rename, so a hard link planted at an
+    /// entry name is replaced rather than written through.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn configured_file_store_replaces_hard_linked_entries() {
+        use std::sync::Arc;
+        use vaultkeeper_core::backend::{FileBackend, SecretBackend};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("config");
+        let custom = dir.path().join("custom");
+        fs::create_dir_all(&custom).unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
+        let outside = config_dir.join("victim-target");
+        fs::write(&outside, b"not a secret envelope").unwrap();
+        let entry = custom.join("76696374696d.enc");
+        fs::hard_link(&outside, &entry).unwrap();
+
+        let host = Arc::new(NativeHostPlatform::new(config_dir));
+        let mut config = vaultkeeper_core::config::default_config();
+        config.backends[0].path = Some(custom.display().to_string());
+        let backend = FileBackend::from_config(host, &config).unwrap();
+        backend.store("victim", "value").await.unwrap();
+
+        assert_eq!(fs::read(&outside).unwrap(), b"not a secret envelope");
+        assert_eq!(backend.retrieve("victim").await.unwrap(), "value");
+    }
+
     /// Non-Unix (Windows) sanity check: `create_dir_all_secure` still
     /// creates the directory even though POSIX mode bits don't apply there.
     #[cfg(not(unix))]

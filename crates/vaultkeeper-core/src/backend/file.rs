@@ -208,6 +208,7 @@ impl FileBackend {
     /// Select the existing entry, or the safe filename for the next write.
     async fn select_entry(&self, layout: &StorageLayout, id: &str) -> Result<PathBuf, VaultError> {
         let isolated = layout.entry_path(id, SECRET_ONLY_SUFFIX);
+        self.ensure_unaliased(&isolated).await?;
         if self.host.file_exists(&isolated).await? {
             return Ok(isolated);
         }
@@ -215,6 +216,7 @@ impl FileBackend {
         // Proven signing-state absence lets the implicit default retain the
         // established filename without reading ordinary secret ciphertext.
         if layout.legacy_ownership == LegacyOwnership::SecretOnly {
+            self.ensure_unaliased(&legacy).await?;
             return Ok(legacy);
         }
         match self.legacy_entry(&legacy, layout).await? {
@@ -232,6 +234,7 @@ impl FileBackend {
         path: &Path,
         layout: &StorageLayout,
     ) -> Result<LegacyEntry, VaultError> {
+        self.ensure_unaliased(path).await?;
         if layout.legacy_ownership == LegacyOwnership::SecretOnly {
             return Ok(if self.host.file_exists(path).await? {
                 LegacyEntry::Secret
@@ -278,8 +281,10 @@ impl FileBackend {
         // In the shared directory, or while a repair candidate may own the
         // ciphertext, only authentication with the secret store's own key
         // proves the entry is a secret.
+        let key_path = path.with_file_name(KEY_FILE);
         if let Some((_, entry)) = envelope
-            && let Some(key) = self.read_if_present(&path.with_file_name(KEY_FILE)).await?
+            && self.ensure_unaliased(&key_path).await.is_ok()
+            && let Some(key) = self.read_if_present(&key_path).await?
         {
             let key = Zeroizing::new(key);
             if entry.decrypt(&key).is_ok() {
@@ -299,8 +304,10 @@ impl FileBackend {
         };
         let sentinel = directory.join(".keep");
         if !self.host.file_exists(&sentinel).await.unwrap_or(false) {
-            // Write a sentinel file, which forces the host to create parent dirs.
-            self.host.write_file(&sentinel, b"", 0o600).await?;
+            // Write a sentinel file, which forces the host to create parent
+            // dirs. Publishing by rename replaces a dangling link instead of
+            // creating its target.
+            self.publish_file(&sentinel, b"").await?;
         }
         Ok(())
     }
@@ -308,14 +315,75 @@ impl FileBackend {
     /// Load the encryption key beside the entry, and scrub its bytes on drop.
     async fn get_or_create_key(&self, entry_path: &Path) -> Result<Zeroizing<Vec<u8>>, VaultError> {
         let key_path = entry_path.with_file_name(KEY_FILE);
+        self.ensure_unaliased(&key_path).await?;
         if let Some(data) = self.read_if_present(&key_path).await? {
             return validate_key(data);
         }
         let mut key = Zeroizing::new(vec![0u8; GCM_KEY_BYTES]);
         getrandom::fill(&mut key)
             .map_err(|e| VaultError::Other(format!("Failed to generate key: {e}")))?;
-        self.host.write_file(&key_path, &key, 0o600).await?;
-        Ok(key)
+        // No-replace publication never writes through a planted dangling
+        // link, and a concurrent creator's key wins instead of being replaced.
+        match self.host.write_file_if_absent(&key_path, &key, 0o600).await {
+            Ok(true) => Ok(key),
+            Ok(false) => {
+                self.ensure_unaliased(&key_path).await?;
+                let data = self
+                    .read_if_present(&key_path)
+                    .await?
+                    .ok_or_else(|| unaliased_entry_error(&key_path))?;
+                validate_key(data)
+            }
+            Err(VaultError::LockingNotSupported { .. }) => {
+                self.publish_file(&key_path, &key).await?;
+                Ok(key)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Refuse an entry whose final component resolves somewhere else.
+    ///
+    /// A writer of a configured directory could otherwise plant a link that
+    /// makes this backend read or replace files outside that directory, such
+    /// as signing identities in the config directory. A missing path resolves
+    /// to itself. Hosts that cannot resolve aliases skip this check; they
+    /// already cannot use configured directories, and entry writes are still
+    /// published by rename, which replaces a link rather than its target.
+    async fn ensure_unaliased(&self, path: &Path) -> Result<(), VaultError> {
+        let Some(resolved) = self.host.canonicalize_path(path).await? else {
+            return Ok(());
+        };
+        if resolved == path {
+            return Ok(());
+        }
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(unaliased_entry_error(path));
+        };
+        match self.host.canonicalize_path(parent).await? {
+            Some(parent) if parent.join(name) == resolved => Ok(()),
+            _ => Err(unaliased_entry_error(path)),
+        }
+    }
+
+    /// Publish a complete file by renaming a private sibling over `path`.
+    /// The rename replaces whatever directory entry was there, including a
+    /// symbolic or hard link, instead of writing through it.
+    async fn publish_file(&self, path: &Path, content: &[u8]) -> Result<(), VaultError> {
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce)
+            .map_err(|e| VaultError::Other(format!("Failed to generate file name: {e}")))?;
+        // A short dotted name stays within the entry's path budget and can
+        // never be mistaken for a key, entry, or sentinel.
+        let temp = path.with_file_name(format!(".{}.t", hex_encode(&nonce)));
+        let published = match self.host.write_file(&temp, content, 0o600).await {
+            Ok(()) => self.host.rename_file(&temp, path).await,
+            Err(error) => Err(error),
+        };
+        if published.is_err() {
+            let _ = self.host.delete_file(&temp).await;
+        }
+        published
     }
 
     /// An existence probe can establish absence. If it fails, the original
@@ -328,6 +396,19 @@ impl FileBackend {
                 Ok(true) | Err(_) => Err(read_err),
             },
         }
+    }
+}
+
+/// A file store entry that is a link to another location is never followed.
+fn unaliased_entry_error(path: &Path) -> VaultError {
+    VaultError::Filesystem {
+        message: format!(
+            "Refusing to use file store entry {}: it is not a regular file in the store directory",
+            path.display()
+        ),
+        path: path.display().to_string(),
+        permission: "read".to_string(),
+        code: Some("ELOOP".to_string()),
     }
 }
 
@@ -511,9 +592,7 @@ impl SecretBackend for FileBackend {
         let entry_path = self.entry_path(id).await?;
         let key = self.get_or_create_key(&entry_path).await?;
         let encrypted = encrypt_gcm(&key, secret)?;
-        self.host
-            .write_file(&entry_path, encrypted.as_bytes(), 0o600)
-            .await
+        self.publish_file(&entry_path, encrypted.as_bytes()).await
     }
 
     async fn retrieve(&self, id: &str) -> Result<String, VaultError> {
@@ -651,19 +730,21 @@ impl FileBackend {
     /// Whether a listed established-name entry is a secret. Listing is
     /// best-effort per entry: an entry that disappears or cannot be read
     /// during traversal is skipped instead of failing the whole listing.
-    async fn lists_legacy_entry(
-        &self,
-        filename: &str,
-        layout: &StorageLayout,
-    ) -> Result<bool, VaultError> {
+    async fn lists_legacy_entry(&self, filename: &str, layout: &StorageLayout) -> bool {
         if layout.legacy_ownership == LegacyOwnership::SecretOnly {
-            return Ok(true);
+            return true;
         }
         let path = layout.directory.join(filename);
         let Ok(data) = self.host.read_file(&path).await else {
-            return Ok(false);
+            return false;
         };
-        Ok(self.classify_legacy(&path, &data, layout).await? == LegacyEntry::Secret)
+        // An entry whose ownership cannot be decided, for example because
+        // the signing wrapping key is unreadable, stays reserved: listing
+        // omits it, while store and delete still fail closed.
+        matches!(
+            self.classify_legacy(&path, &data, layout).await,
+            Ok(LegacyEntry::Secret)
+        )
     }
 }
 
@@ -685,7 +766,11 @@ impl ListableBackend for FileBackend {
                 && let Ok(bytes) = hex_decode(hex_name)
                 && let Ok(name) = String::from_utf8(bytes)
                 && !seen.contains(&name)
-                && (!legacy || self.lists_legacy_entry(filename, &layout).await?)
+                && self
+                    .ensure_unaliased(&layout.directory.join(filename))
+                    .await
+                    .is_ok()
+                && (!legacy || self.lists_legacy_entry(filename, &layout).await)
             {
                 seen.insert(name.clone());
                 names.push(name);
@@ -1736,6 +1821,46 @@ mod tests {
         assert!(!backend.exists("shared").await.unwrap());
         assert!(!host.file_exists(&established).await.unwrap());
         assert!(!host.file_exists(&isolated).await.unwrap());
+    }
+
+    /// Listing is best-effort per entry. When the signing wrapping key cannot
+    /// be read, a configured store cannot decide who owns an unauthenticated
+    /// established entry: listing omits it instead of failing, while store
+    /// and delete still fail closed.
+    #[tokio::test]
+    async fn configured_list_reserves_entries_when_wrap_key_is_unreadable() {
+        let host = make_test_host();
+        let storage = host.config_dir.join("isolated");
+        let mut config = crate::config::default_config();
+        config.backends[0].path = Some(storage.display().to_string());
+        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        backend.store("kept", "value").await.unwrap();
+        // A secret-only entry needs no ownership decision and stays listed.
+        host.rename_file(&storage.join("6b657074.enc"), &storage.join("6b657074.sec"))
+            .await
+            .unwrap();
+
+        let foreign = storage.join("666f726569676e.enc");
+        let wrong_key = Zeroizing::new([42; GCM_KEY_BYTES]);
+        host.write_file(
+            &foreign,
+            encrypt_gcm(wrong_key.as_ref(), "unknown")
+                .unwrap()
+                .as_bytes(),
+            0o600,
+        )
+        .await
+        .unwrap();
+        let wrap = host.config_dir.join(".keys.wrap");
+        host.write_file(&wrap, &[9; GCM_KEY_BYTES], 0o600)
+            .await
+            .unwrap();
+        host.deny_read.lock().unwrap().insert(wrap);
+
+        assert_eq!(backend.list().await.unwrap(), ["kept"]);
+        assert!(backend.store("foreign", "value").await.is_err());
+        assert!(backend.delete("foreign").await.is_err());
+        assert!(host.file_exists(&foreign).await.unwrap());
     }
 
     /// A legacy host without alias resolution still exposes wrapping-key
