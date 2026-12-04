@@ -6,7 +6,7 @@
  * full exit-code matrix including `verify`'s exit 3 for a bad signature.
  *
  * Signature format under test: detached-payload Compact JWS
- * (RFC 7515 §7.2.2 + RFC 7797 b64:false, crit:["b64"], alg EdDSA).
+ * (RFC 7515 §7.2.2 + RFC 7797 b64:false, crit:["b64"], alg ML-DSA-87).
  *
  * @see https://www.rfc-editor.org/rfc/rfc7515
  * @see https://www.rfc-editor.org/rfc/rfc7797
@@ -42,7 +42,7 @@ async function enrollAndExport(e: CliTestEnv, name: string): Promise<string> {
     '--name',
     name,
     '--type',
-    'ed25519',
+    'ml-dsa-87',
     '--skip-doctor',
   ])
   expect(created.exitCode).toBe(0)
@@ -64,7 +64,7 @@ async function signPayload(e: CliTestEnv, name: string, payload: string): Promis
 }
 
 describe('key create (AC1)', () => {
-  it('provisions an ed25519 signing key (exit 0)', async () => {
+  it('provisions an ML-DSA-87 signing key (exit 0)', async () => {
     const e = await newEnv()
     const result = await e.run([
       'key',
@@ -72,7 +72,7 @@ describe('key create (AC1)', () => {
       '--name',
       'k',
       '--type',
-      'ed25519',
+      'ml-dsa-87',
       '--skip-doctor',
     ])
     expect(result.exitCode).toBe(0)
@@ -93,7 +93,7 @@ describe('key create (AC1)', () => {
 
   it('missing --name exits 2', async () => {
     const e = await newEnv()
-    const result = await e.run(['key', 'create', '--type', 'ed25519', '--skip-doctor'])
+    const result = await e.run(['key', 'create', '--type', 'ml-dsa-87', '--skip-doctor'])
     expect(result.exitCode).toBe(2)
   })
 })
@@ -101,7 +101,7 @@ describe('key create (AC1)', () => {
 describe('key export (AC2)', () => {
   it('prints the SPKI PEM public key to stdout', async () => {
     const e = await newEnv()
-    await e.run(['key', 'create', '--name', 'k', '--type', 'ed25519', '--skip-doctor'])
+    await e.run(['key', 'create', '--name', 'k', '--type', 'ml-dsa-87', '--skip-doctor'])
     const result = await e.run(['key', 'export', '--name', 'k', '--skip-doctor'])
     expect(result.exitCode).toBe(0)
     expect(result.stdout).toContain('-----BEGIN PUBLIC KEY-----')
@@ -119,7 +119,7 @@ describe('key export (AC2)', () => {
 describe('sign (AC3, AC9 pipeline-safety)', () => {
   it('writes exactly the detached JWS to stdout and nothing else', async () => {
     const e = await newEnv()
-    await e.run(['key', 'create', '--name', 'k', '--type', 'ed25519', '--skip-doctor'])
+    await e.run(['key', 'create', '--name', 'k', '--type', 'ml-dsa-87', '--skip-doctor'])
     const signed = await e.runWithStdin(['sign', '--name', 'k', '--skip-doctor'], PAYLOAD)
     expect(signed.exitCode).toBe(0)
     // stdout is exactly one line: the compact detached JWS (empty payload segment).
@@ -134,7 +134,7 @@ describe('sign (AC3, AC9 pipeline-safety)', () => {
 
   it('empty stdin exits 2 (usage)', async () => {
     const e = await newEnv()
-    await e.run(['key', 'create', '--name', 'k', '--type', 'ed25519', '--skip-doctor'])
+    await e.run(['key', 'create', '--name', 'k', '--type', 'ml-dsa-87', '--skip-doctor'])
     const signed = await e.runWithStdin(['sign', '--name', 'k', '--skip-doctor'], '')
     expect(signed.exitCode).toBe(2)
     expect(signed.stderr).toContain('no payload provided on stdin')

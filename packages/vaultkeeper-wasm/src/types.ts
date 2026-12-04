@@ -76,6 +76,13 @@ export interface WasmHostPlatform {
    * Hosts on platforms without Unix mode bits may ignore the mode hint.
    */
   writeFile(path: string, content: Uint8Array, mode: number): Promise<void>
+  /**
+   * Atomically publish a complete file. Resolves to false if the destination
+   * already exists. The caller retains ownership of the input bytes.
+   * Reject with `LockingNotSupportedError` when atomic publication is
+   * unavailable, so ordinary key-state storage can use its sequential fallback.
+   */
+  writeFileIfAbsent?(path: string, content: Uint8Array, mode: number): Promise<boolean>
   fileExists(path: string): Promise<boolean>
   deleteFile(path: string): Promise<void>
   renameFile(from: string, to: string): Promise<void>

@@ -72,7 +72,7 @@ describe('--require-presence-per-use against a non-qualifying backend', () => {
       '--name',
       'approval',
       '--type',
-      'ed25519',
+      'ml-dsa-87',
       '--skip-doctor',
     ])
     expect(created.exitCode).toBe(0)

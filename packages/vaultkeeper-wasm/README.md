@@ -21,7 +21,7 @@ what `setup()` encapsulates.
 pnpm add @vaultkeeper/wasm
 ```
 
-**Requirements:** Node >= 20.13.0
+**Requirements:** Node >= 24.7.0
 
 ## Quick start
 

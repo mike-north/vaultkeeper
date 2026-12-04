@@ -457,6 +457,7 @@ export interface WasmHostPlatform {
     // (undocumented)
     renameFile(from: string, to: string): Promise<void>;
     writeFile(path: string, content: Uint8Array, mode: number): Promise<void>;
+    writeFileIfAbsent?(path: string, content: Uint8Array, mode: number): Promise<boolean>;
 }
 
 ```

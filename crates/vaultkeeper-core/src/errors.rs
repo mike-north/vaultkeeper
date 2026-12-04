@@ -321,7 +321,8 @@ pub enum VaultError {
     },
 
     // --- Cross-process exclusive locking (issue #322) ---
-    /// [`crate::backend::HostPlatform::try_create_lock_file`] is not
+    /// [`crate::backend::HostPlatform::try_create_lock_file`] or
+    /// [`crate::backend::HostPlatform::write_file_if_absent`] is not
     /// implemented by the active host platform.
     ///
     /// Deliberately its own variant rather than [`VaultError::Other`]: this
@@ -764,7 +765,7 @@ pub fn all_variants_for_parity_test() -> Vec<VaultError> {
         VaultError::InvalidAlgorithm {
             message: "invalid algorithm".into(),
             algorithm: "RS256".into(),
-            allowed: vec!["EdDSA".into()],
+            allowed: vec!["ML-DSA-87".into()],
         },
         VaultError::Setup {
             message: "setup failed".into(),

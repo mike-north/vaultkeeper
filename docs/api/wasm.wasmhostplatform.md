@@ -136,5 +136,16 @@ Persist bytes with the given Unix mode, which may protect raw key material. Appl
 
 
 </td></tr>
+<tr><td>
+
+[writeFileIfAbsent(path, content, mode)?](./wasm.wasmhostplatform.writefileifabsent.md)
+
+
+</td><td>
+
+_(Optional)_ Atomically publish a complete file. Resolves to false if the destination already exists. The caller retains ownership of the input bytes. Reject with `LockingNotSupportedError` when atomic publication is unavailable, so ordinary key-state storage can use its sequential fallback.
+
+
+</td></tr>
 </tbody></table>
 

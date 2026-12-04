@@ -4,7 +4,7 @@
 
 ## VaultKeeper.approveExecutable() method
 
-Approve an executable for trust-on-first-use by recording its current SHA-256 hash in the trust manifest.
+Approve an executable for trust-on-first-use by recording its current SHA-384 hash in the trust manifest.
 
 After approval, [VaultKeeper.setup()](./vaultkeeper.vaultkeeper.setup.md) and [VaultKeeper.checkExecutableTrust()](./vaultkeeper.vaultkeeper.checkexecutabletrust.md) recognize the executable (matched by its resolved absolute path and content hash) as trusted, so callers can skip an interactive approval prompt.
 

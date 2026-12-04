@@ -7,8 +7,8 @@
 //! } }` shape (keyed by id; the TS backend's `list()` only ever reads the
 //! object's keys, so the stored value is opaque bookkeeping and does not
 //! need to match byte-for-byte across implementations), and the same
-//! versioned `1:<iv>:<authTag>:<ciphertext>` AES-256-GCM envelope with a key
-//! derived via HKDF-SHA-256 from the YubiKey's HMAC-SHA1 challenge-response
+//! versioned `2:<iv>:<authTag>:<ciphertext>` AES-256-GCM envelope with a key
+//! derived via HKDF-SHA-384 from the YubiKey's HMAC-SHA1 challenge-response
 //! (slot 2), binding the derived key to the secret's `id` via the HKDF
 //! `info` field. Entries written by either implementation are mutually
 //! readable.
@@ -44,7 +44,7 @@ use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use base64ct::{Base64, Encoding};
 use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::Sha384;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::backend::file::hex_encode;
@@ -65,8 +65,14 @@ const GCM_KEY_BYTES: usize = 32;
 const GCM_TAG_BYTES: usize = 16;
 
 /// Version prefix written at the start of every encrypted file. Must match
-/// the TS backend's `FORMAT_VERSION` exactly.
-const FORMAT_VERSION: &str = "1";
+/// the TS backend's `FORMAT_VERSION` exactly. Version 2 derives the key with
+/// HKDF-SHA-384.
+const FORMAT_VERSION: &str = "2";
+
+/// The previous format, whose key was derived with HKDF-SHA-256. It is
+/// recognised only so it can be refused with re-store guidance; it is never
+/// decrypted.
+const RETIRED_FORMAT_VERSION_HKDF_SHA256: &str = "1";
 
 /// Expected byte length of a YubiKey HMAC-SHA1 response (20 bytes = 40 hex
 /// chars). Must match the TS backend's `HMAC_RESPONSE_HEX_LENGTH` exactly.
@@ -88,7 +94,7 @@ struct YubikeyMetadata {
 /// Requires `ykman` to be installed and a YubiKey to be connected. Secrets
 /// are stored as individually AES-256-GCM-encrypted files under
 /// `<config_dir>/yubikey/`. The encryption key is derived from the
-/// YubiKey's HMAC-SHA1 challenge-response (slot 2) via HKDF-SHA-256, binding
+/// YubiKey's HMAC-SHA1 challenge-response (slot 2) via HKDF-SHA-384, binding
 /// each secret to its `id`.
 pub struct YubikeyBackend {
     host: Arc<dyn HostPlatform>,
@@ -226,11 +232,11 @@ impl YubikeyBackend {
 }
 
 // ---------------------------------------------------------------------------
-// Key derivation (HKDF-SHA-256 over the YubiKey HMAC-SHA1 challenge-response)
+// Key derivation (HKDF-SHA-384 over the YubiKey HMAC-SHA1 challenge-response)
 // ---------------------------------------------------------------------------
 
 /// Derive a 256-bit AES key from the YubiKey HMAC-SHA1 response using
-/// HKDF-SHA-256, matching the TS backend's `deriveKey` exactly.
+/// HKDF-SHA-384, matching the TS backend's `deriveKey` exactly.
 ///
 /// The HMAC-SHA1 response is 20 bytes — too short and too biased to use
 /// directly as an AES-256 key. HKDF expands it to exactly 32 bytes while
@@ -265,7 +271,7 @@ fn derive_key(hmac_response: &str, id: &str) -> Result<Zeroizing<Vec<u8>>, Vault
 
     let ikm = Zeroizing::new(hex_decode(trimmed)?);
     let info = format!("vaultkeeper-yubikey:{id}");
-    let hk = Hkdf::<Sha256>::new(None, &ikm);
+    let hk = Hkdf::<Sha384>::new(None, &ikm);
     let mut key = Zeroizing::new(vec![0u8; GCM_KEY_BYTES]);
     // A fixed 32-byte request can never exceed HKDF's 255*HashLen output
     // limit, so this is unreachable in practice but still surfaced as a
@@ -289,7 +295,7 @@ fn hex_decode(hex: &str) -> Result<Vec<u8>, VaultError> {
 }
 
 // ---------------------------------------------------------------------------
-// Versioned AES-256-GCM envelope: `1:<iv>:<authTag>:<ciphertext>` (each
+// Versioned AES-256-GCM envelope: `2:<iv>:<authTag>:<ciphertext>` (each
 // binary part base64), matching the TS backend's `encryptGcm`/`decryptGcm`.
 // ---------------------------------------------------------------------------
 
@@ -323,6 +329,8 @@ fn encrypt_gcm_versioned(key: &[u8], plaintext: &str) -> Result<String, VaultErr
 /// Version detection distinguishes three cases, matching the TS backend's
 /// `decryptGcm` exactly:
 /// - First segment is exactly [`FORMAT_VERSION`] → current format, proceed.
+/// - First segment is [`RETIRED_FORMAT_VERSION_HKDF_SHA256`] → an entry
+///   written before the move to HKDF-SHA-384; refused with re-store guidance.
 /// - First segment is a different (but well-formed) unsigned integer → an
 ///   unsupported *future* version this build cannot decode.
 /// - First segment is not a plain non-negative integer at all (e.g. OpenSSL's
@@ -366,6 +374,16 @@ fn decrypt_gcm_versioned(
 
     if !is_numeric_version {
         return Err(legacy_err());
+    }
+
+    if version_segment == RETIRED_FORMAT_VERSION_HKDF_SHA256 {
+        return Err(VaultError::Decryption {
+            message: "Encrypted file uses format version 1 (HKDF-SHA-256 key derivation), which \
+                      is no longer supported. Delete the secret and store it again to re-encrypt \
+                      it under version 2 (HKDF-SHA-384)."
+                .to_string(),
+            path: path.to_string(),
+        });
     }
 
     if version_segment != FORMAT_VERSION {
@@ -897,7 +915,7 @@ mod tests {
         let encoded = encrypt_gcm_versioned(&key, "hello yubikey").unwrap();
         let parts: Vec<&str> = encoded.split(':').collect();
         assert_eq!(parts.len(), 4);
-        assert_eq!(parts[0], "1");
+        assert_eq!(parts[0], "2");
         let decoded = decrypt_gcm_versioned(&key, &encoded, "/fake/path").unwrap();
         assert_eq!(*decoded, "hello yubikey");
     }
@@ -919,7 +937,25 @@ mod tests {
         let text = String::from_utf8(raw).unwrap();
         let parts: Vec<&str> = text.split(':').collect();
         assert_eq!(parts.len(), 4);
-        assert_eq!(parts[0], "1");
+        assert_eq!(parts[0], "2");
+    }
+
+    #[test]
+    fn retired_hkdf_sha256_version_is_refused_with_restore_guidance() {
+        let key = vec![0u8; GCM_KEY_BYTES];
+        let err = decrypt_gcm_versioned(&key, "1:aXY=:dGFn:Y2lwaGVydGV4dA==", "/p").unwrap_err();
+        match err {
+            VaultError::Decryption { message, path } => {
+                assert!(
+                    message.contains("version 1")
+                        && message.contains("no longer supported")
+                        && message.contains("store it again"),
+                    "expected re-store guidance, got: {message}"
+                );
+                assert_eq!(path, "/p");
+            }
+            other => panic!("expected VaultError::Decryption, got {other:?}"),
+        }
     }
 
     /// A real legacy AES-256-CBC blob, produced by the pre-GCM TS backend's
