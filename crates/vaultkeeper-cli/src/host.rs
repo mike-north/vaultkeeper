@@ -156,7 +156,7 @@ fn publish_local_file(
 
     let mut stage_consumed = false;
     let published = written.map_err(error).and_then(|()| {
-        let _lock = PublicationLock::acquire(parent).map_err(error)?;
+        // A hard link is an atomic create-if-absent on its own, so it needs no lock.
         match std::fs::hard_link(&stage, path) {
             Ok(()) => return Ok(true),
             Err(err) if err.kind() == ErrorKind::AlreadyExists => return Ok(false),
@@ -170,6 +170,8 @@ fn publish_local_file(
             Err(err) => return Err(error(err)),
         }
 
+        // Without hard links, check-then-rename is only safe under the lock.
+        let _lock = PublicationLock::acquire(parent, error)?;
         match std::fs::symlink_metadata(path) {
             Ok(_) => Ok(false),
             Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -696,6 +698,28 @@ mod tests {
                 assert!(!name.eq_ignore_ascii_case(reserved));
             }
         }
+    }
+
+    /// A hard link is an atomic create-if-absent, so publication by link must
+    /// never wait on the `.vkl` lock that serializes only the rename fallback.
+    /// A stuck lock entry therefore cannot block a filesystem with hard links.
+    #[tokio::test]
+    async fn hard_link_publication_ignores_a_stuck_publication_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".vkl"), b"planted").unwrap();
+        let host = NativeHostPlatform::new(dir.path().to_path_buf());
+        let started = std::time::Instant::now();
+        let key = dir.path().join(".key");
+        assert!(host.publish_file_if_absent(&key, b"first").await.unwrap());
+        assert!(!host.publish_file_if_absent(&key, b"second").await.unwrap());
+        let wrap = dir.path().join(".keys.wrap");
+        assert!(
+            host.write_file_if_absent(&wrap, b"wrap", 0o600)
+                .await
+                .unwrap()
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(fs::read(&key).unwrap(), b"first");
     }
 
     /// Regression test for PR #135 review feedback: `file_exists` must map a

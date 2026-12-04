@@ -310,7 +310,12 @@ describe('@vaultkeeper/wasm SDK', () => {
   it(
     'recovers a publication reservation left by an exited but unreaped writer',
     { skip: process.platform !== 'linux' },
-    async () => {
+    async (t) => {
+      // Only the rename fallback takes the `.vkl` lock, so reject hard links.
+      t.mock.method(promises, 'link', () =>
+        Promise.reject(Object.assign(new Error('hard links unavailable'), { code: 'ENOTSUP' })),
+      )
+      syncBuiltinESMExports()
       const child = await startUnreapedChild()
       try {
         await withTempDir(async (dir) => {
@@ -331,31 +336,64 @@ describe('@vaultkeeper/wasm SDK', () => {
         })
       } finally {
         child.stop()
+        t.mock.restoreAll()
+        syncBuiltinESMExports()
       }
     },
   )
 
   it(
-    'recovers an identified prior-Linux-boot publication reservation',
+    'never reclaims a live owner recorded with another boot ID, and names the stuck lock',
     { skip: process.platform !== 'linux' },
-    async () => {
-      await withTempDir(async (dir) => {
-        const machine = (await readFile('/etc/machine-id', 'utf8')).trim()
-        const namespace = await promises.readlink('/proc/self/ns/pid')
-        const lock = join(dir, '.vkl')
-        await mkdir(lock)
-        await writeFile(
-          join(lock, 'priorOwnerMarker'),
-          `${String(process.pid)}\nlinux|${machine}|${namespace}|prior-boot\nprior-start`,
-        )
-        const host = createNodeHost(dir)
-        assert.equal(
-          await host.publishFileIfAbsent?.(join(dir, '.key'), new Uint8Array([1, 2, 3])),
-          true,
-        )
-      })
+    async (t) => {
+      t.mock.method(promises, 'link', () =>
+        Promise.reject(Object.assign(new Error('hard links unavailable'), { code: 'ENOTSUP' })),
+      )
+      syncBuiltinESMExports()
+      // Skip the wait budget: every clock read is a further 4 seconds on.
+      let now = Date.now()
+      t.mock.method(Date, 'now', () => (now += 4_000))
+      try {
+        await withTempDir(async (dir) => {
+          // A shared machine ID (cloned VM, baked image) does not prove the owner's boot ended.
+          const machine = (await readFile('/etc/machine-id', 'utf8')).trim()
+          const namespace = await promises.readlink('/proc/self/ns/pid')
+          const scope = `linux|${machine}|${namespace}|another-boot`
+          const lock = join(dir, '.vkl')
+          await mkdir(lock)
+          await writeFile(
+            join(lock, 'priorOwnerMarker'),
+            `${String(process.pid)}\n${scope}\nother-start`,
+          )
+          const vault = createTestVault(dir)
+          await assert.rejects(vault, (error: unknown) => {
+            assert.ok(error instanceof FilesystemError)
+            assert.equal(error.path, join(dir, '.vkl'))
+            assert.equal(error.code, 'EEXIST')
+            assert.match(error.message, new RegExp(`held by PID ${String(process.pid)} in scope`))
+            assert.match(error.message, /can be deleted/)
+            return true
+          })
+          assert.deepEqual(await readdir(lock), ['priorOwnerMarker'])
+        })
+      } finally {
+        t.mock.restoreAll()
+        syncBuiltinESMExports()
+      }
     },
   )
+
+  it('publishes by hard link without waiting on a stuck publication lock', async () => {
+    await withTempDir(async (dir) => {
+      await writeFile(join(dir, '.vkl'), 'planted')
+      const host = createNodeHost(dir)
+      const started = Date.now()
+      assert.equal(await host.publishFileIfAbsent?.(join(dir, '.key'), new Uint8Array([1])), true)
+      assert.equal(await host.publishFileIfAbsent?.(join(dir, '.key'), new Uint8Array([2])), false)
+      assert.ok(Date.now() - started < 5_000)
+      assert.deepEqual(await readFile(join(dir, '.key')), Buffer.from([1]))
+    })
+  })
 
   it('publishes the initial wrapping key and locks first-use trust through the same WASM host bridge', async () => {
     await withTempDir(async (dir) => {

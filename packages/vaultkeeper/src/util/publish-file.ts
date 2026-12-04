@@ -3,8 +3,8 @@ import { randomBytes } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import { platform } from 'node:os'
 import * as path from 'node:path'
-import { toFilesystemError } from '../errors.js'
-import { withPublicationLock } from './publication-lock.js'
+import { FilesystemError, toFilesystemError } from '../errors.js'
+import { PublicationLockTimeoutError, withPublicationLock } from './publication-lock.js'
 
 export function hasErrorCode(error: unknown, code: string): boolean {
   return error instanceof Error && 'code' in error && error.code === code
@@ -79,14 +79,16 @@ export async function publishFile(
     }
     if (mode === 'replace') return await replace()
 
+    // A hard link is an atomic create-if-absent on its own, so it needs no lock.
+    try {
+      await fs.link(privatePath, destination)
+      return true
+    } catch (error) {
+      if (hasErrorCode(error, 'EEXIST')) return false
+      if (mode !== 'ordinary' || !hardLinksUnavailable(error)) throw error
+    }
+    // Without hard links, check-then-rename is only safe under the `.vkl` lock.
     return await withPublicationLock(path.dirname(destination), async () => {
-      try {
-        await fs.link(privatePath, destination)
-        return true
-      } catch (error) {
-        if (hasErrorCode(error, 'EEXIST')) return false
-        if (mode !== 'ordinary' || !hardLinksUnavailable(error)) throw error
-      }
       try {
         await fs.lstat(destination)
         return false
@@ -96,6 +98,9 @@ export async function publishFile(
       return replace()
     })
   } catch (error) {
+    if (error instanceof PublicationLockTimeoutError) {
+      throw new FilesystemError(error.message, error.path, 'lock', error)
+    }
     throw toFilesystemError(error, description, errorPath, 'write')
   } finally {
     if (stage !== undefined) await fs.unlink(stage).catch(() => undefined)

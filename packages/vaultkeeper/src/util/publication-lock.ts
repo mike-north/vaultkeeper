@@ -1,6 +1,7 @@
 /** Coordinate hard links and guarded renames with the native and Node WASM hosts. */
 import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
+import { constants as fsConstants } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import { platform } from 'node:os'
 import { basename, join } from 'node:path'
@@ -18,6 +19,69 @@ class PublicationLockFilesystemError extends VaultError {
     this.code = typeof code === 'string' ? code : undefined
   }
 }
+
+/**
+ * The `.vkl` lock stayed occupied for the whole wait budget. Callers map this
+ * onto their own typed filesystem error, keeping the lock path and the owner
+ * the marker names.
+ */
+export class PublicationLockTimeoutError extends VaultError {
+  /** Absolute path of the occupied `.vkl` entry. */
+  readonly path: string
+  /** Always `EEXIST`, matching the native host's lock contention code. */
+  readonly code = 'EEXIST'
+  /** PID recorded by the current owner, when its marker could be read. */
+  readonly ownerPid: number | undefined
+  /** Owner scope (machine, PID namespace, boot) recorded by the current owner. */
+  readonly ownerScope: string | undefined
+
+  constructor(path: string, dir: string, waitedMs: number, owner: LockOwnerDescription) {
+    const holder =
+      owner.pid === undefined
+        ? owner.summary
+        : `held by PID ${String(owner.pid)} in scope "${owner.scope ?? ''}"`
+    super(
+      `Timed out waiting for the publication lock at ${path} after ${String(waitedMs)}ms ` +
+        `(${holder}). Another vaultkeeper process may be holding it; if no vaultkeeper ` +
+        `process is using ${dir}, the lock was abandoned and can be deleted`,
+    )
+    this.name = 'PublicationLockTimeoutError'
+    this.path = path
+    this.ownerPid = owner.pid
+    this.ownerScope = owner.scope
+  }
+}
+
+/** What an occupied `.vkl` entry says about its owner. */
+interface LockOwnerDescription {
+  readonly summary: string
+  readonly pid?: number
+  readonly scope?: string
+}
+
+/**
+ * Wall-clock budget for acquiring the `.vkl` lock. Matches the revocation-state
+ * lock (`LOCK_WAIT_BUDGET_MS` in crates/vaultkeeper-core/src/keys/storage.rs).
+ */
+export const LOCK_WAIT_BUDGET_MS = 10_000
+/** Ceiling of the pause after the first contended attempt. */
+const RETRY_PAUSE_MS = 2
+/** Upper bound on a single pause between attempts. */
+const RETRY_PAUSE_MAX_MS = 16
+
+/**
+ * Equal jitter under an exponential ceiling: the ceiling doubles from
+ * `RETRY_PAUSE_MS` up to `RETRY_PAUSE_MAX_MS`, and the pause is drawn from
+ * `[ceiling / 2, ceiling]` so waiters that start together drift apart.
+ */
+export function retryPauseMs(attempt: number, random: number = Math.random()): number {
+  const ceiling = Math.min(RETRY_PAUSE_MS * 2 ** Math.min(attempt, 16), RETRY_PAUSE_MAX_MS)
+  const floor = ceiling / 2
+  return floor + random * (ceiling - floor)
+}
+
+/** Longest marker a reader will accept; a real marker is far shorter. */
+const MARKER_READ_LIMIT = 256
 
 function codeIs(error: unknown, ...codes: string[]): boolean {
   return (
@@ -172,7 +236,12 @@ async function processIsDefunct(pid: number): Promise<boolean> {
   return false
 }
 
-/** Reclaim only a provably dead process incarnation or an identified prior boot. */
+/**
+ * Reclaim only a provably dead process incarnation in this PID namespace and
+ * boot. A matching machine ID is not proof of anything: cloned VMs and baked
+ * container images share one, so an owner from another boot or namespace is
+ * never reclaimed automatically.
+ */
 async function ownerCanBeReclaimed(
   pid: number,
   ownerScope: string,
@@ -193,18 +262,12 @@ async function ownerCanBeReclaimed(
       return true
     return currentIdentity === '' && ownerHasExited(pid)
   }
-  return (
-    ownerLinux !== undefined &&
-    localLinux !== undefined &&
-    ownerLinux.machine !== '' &&
-    ownerLinux.machine === localLinux.machine &&
-    ownerLinux.boot !== localLinux.boot
-  )
+  return false
 }
 
 /** Only lock metadata is sent to the helper. The parent always writes vault data. */
 const relativeFilesystemWorker = `
-const { promises: fs, readFileSync } = require('node:fs');
+const { constants, promises: fs, readFileSync } = require('node:fs');
 const [operation, args] = JSON.parse(readFileSync(0, 'utf8'));
 const methods = {
   mkdtemp: fs.mkdtemp,
@@ -212,7 +275,16 @@ const methods = {
   writeMarker: (path, scope) => fs.writeFile(path, scope, { flag: 'wx', mode: 0o600 }),
   rename: fs.rename,
   readDirectory: async (path) => (await fs.lstat(path)).isDirectory() ? fs.readdir(path) : ['occupied'],
-  readMarker: (path) => fs.readFile(path, 'utf8'),
+  readMarker: async (path, limit) => {
+    const file = await fs.open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      const buffer = Buffer.alloc(limit);
+      const { bytesRead } = await file.read(buffer, 0, limit, 0);
+      return buffer.subarray(0, bytesRead).toString('utf8');
+    } finally {
+      await file.close();
+    }
+  },
   unlink: fs.unlink,
   rmdir: fs.rmdir,
 };
@@ -306,6 +378,7 @@ async function lockFilesystem(dir: string) {
   }
 
   return {
+    directory: canonical,
     makeStage(): Promise<string> {
       return withRelativeFallback(
         async () => basename(await fs.mkdtemp(full('.vkt-'))),
@@ -353,9 +426,9 @@ async function lockFilesystem(dir: string) {
     },
     readMarker(path: string): Promise<string> {
       return withRelativeFallback(
-        () => fs.readFile(full(path), 'utf8'),
+        () => readBoundedMarker(full(path)),
         async () => {
-          const value = await call('readMarker', path)
+          const value = await call('readMarker', path, MARKER_READ_LIMIT)
           if (typeof value === 'string') return value
           throw new TypeError('Invalid publication lock marker')
         },
@@ -371,6 +444,57 @@ async function lockFilesystem(dir: string) {
 }
 
 type LockFilesystem = Awaited<ReturnType<typeof lockFilesystem>>
+
+/** Read at most `MARKER_READ_LIMIT` bytes without following a planted symlink. */
+async function readBoundedMarker(path: string): Promise<string> {
+  // Windows has no O_NOFOLLOW; the marker's lock directory is owner-only there.
+  const noFollow = process.platform === 'win32' ? 0 : fsConstants.O_NOFOLLOW
+  const file = await fs.open(path, fsConstants.O_RDONLY | noFollow)
+  try {
+    const buffer = Buffer.alloc(MARKER_READ_LIMIT)
+    const { bytesRead } = await file.read(buffer, 0, MARKER_READ_LIMIT, 0)
+    return buffer.subarray(0, bytesRead).toString('utf8')
+  } finally {
+    await file.close()
+  }
+}
+
+const OWNER_NAME = /^[A-Za-z0-9_-]{16}$/
+
+/** Parse a marker's PID and scope lines. */
+function parseMarker(
+  details: string,
+): { pid: number; scope: string; identity: string } | undefined {
+  const [pidText, scope, identity = ''] = details.split('\n')
+  const pid = Number(pidText)
+  if (scope === undefined || !Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff)
+    return undefined
+  return { pid, scope, identity }
+}
+
+/** Best-effort description of whoever holds `.vkl`, for the timeout message. */
+async function describeLockOwner(
+  files: LockFilesystem,
+  lock: string,
+): Promise<LockOwnerDescription> {
+  try {
+    const entries = await files.readDirectory(lock)
+    if (entries.length === 0) return { summary: 'an empty lock directory' }
+    if (entries.length !== 1)
+      return { summary: `a lock directory with ${String(entries.length)} entries` }
+    const owner = entries[0]
+    if (owner === undefined || !OWNER_NAME.test(owner)) {
+      return { summary: 'an entry vaultkeeper did not create' }
+    }
+    const details = await files.readMarker(join(lock, owner)).catch(() => undefined)
+    const marker = details === undefined ? undefined : parseMarker(details)
+    if (marker === undefined) return { summary: 'an unreadable owner marker' }
+    return { summary: '', pid: marker.pid, scope: marker.scope }
+  } catch (error) {
+    if (codeIs(error, 'ENOENT')) return { summary: 'an owner that has just released it' }
+    return { summary: 'an owner that could not be inspected' }
+  }
+}
 
 async function removeOwnedLock(files: LockFilesystem, lock: string, owner: string): Promise<void> {
   await files.unlink(join(lock, owner)).catch(() => undefined)
@@ -388,16 +512,19 @@ async function reclaimLock(files: LockFilesystem, lock: string, scope: string): 
     }
     const owner = entries[0]
     if (entries.length !== 1 || owner === undefined || scope === '') return
-    if (!/^[A-Za-z0-9_-]{16}$/.test(owner)) return
-    const details = await files.readMarker(join(lock, owner))
-    const [pidText, ownerScope, ownerIdentity = ''] = details.split('\n')
-    const pid = Number(pidText)
+    if (!OWNER_NAME.test(owner)) return
+    // A marker that cannot be read (gone, a planted symlink, unreadable) never
+    // proves its owner dead. A stuck lock surfaces as the typed timeout error.
+    let details: string
+    try {
+      details = await files.readMarker(join(lock, owner))
+    } catch {
+      return
+    }
+    const marker = parseMarker(details)
     if (
-      ownerScope !== undefined &&
-      Number.isInteger(pid) &&
-      pid > 0 &&
-      pid <= 0x7fffffff &&
-      (await ownerCanBeReclaimed(pid, ownerScope, ownerIdentity, scope))
+      marker !== undefined &&
+      (await ownerCanBeReclaimed(marker.pid, marker.scope, marker.identity, scope))
     ) {
       await removeOwnedLock(files, lock, owner)
     }
@@ -406,8 +533,17 @@ async function reclaimLock(files: LockFilesystem, lock: string, scope: string): 
   }
 }
 
-/** Install a complete nonempty directory, which a competing rename cannot replace. */
-export async function withPublicationLock<T>(dir: string, publish: () => Promise<T>): Promise<T> {
+/**
+ * Install a complete nonempty directory, which a competing rename cannot replace.
+ *
+ * Only the rename fallback for filesystems without hard links needs this lock;
+ * a hard link is already an atomic create-if-absent and is never serialized.
+ */
+export async function withPublicationLock<T>(
+  dir: string,
+  publish: () => Promise<T>,
+  waitBudgetMs: number = LOCK_WAIT_BUDGET_MS,
+): Promise<T> {
   const files = await lockFilesystem(dir)
   const scope = await localOwnerScope()
   const stage = await files.makeStage()
@@ -420,18 +556,29 @@ export async function withPublicationLock<T>(dir: string, publish: () => Promise
     const identity = await processIdentity(process.pid)
     await files.writeMarker(marker, `${String(process.pid)}\n${scope}\n${identity}`)
     if (platform() !== 'win32') await files.chmod(marker, 0o600)
+    const started = Date.now()
     for (let attempt = 0; ; attempt++) {
       try {
         await files.rename(stage, lock)
         installed = true
         break
       } catch (error) {
+        // ENOTDIR: a non-directory entry occupies the lock name.
         const occupied =
-          codeIs(error, 'EEXIST', 'ENOTEMPTY') ||
+          codeIs(error, 'EEXIST', 'ENOTEMPTY', 'ENOTDIR') ||
           (process.platform === 'win32' && codeIs(error, 'EACCES', 'EPERM'))
-        if (!occupied || attempt >= 100) throw error
+        if (!occupied) throw error
         await reclaimLock(files, lock, scope)
-        await setTimeout(10)
+        const waited = Date.now() - started
+        if (waited >= waitBudgetMs) {
+          throw new PublicationLockTimeoutError(
+            join(files.directory, lock),
+            files.directory,
+            waited,
+            await describeLockOwner(files, lock),
+          )
+        }
+        await setTimeout(retryPauseMs(attempt))
       }
     }
     return await publish()

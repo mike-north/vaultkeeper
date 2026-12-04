@@ -23,7 +23,7 @@ import { homedir, platform as osPlatform } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { lockTrustManifest } from '../host/trust-lock.js'
 import { LockingNotSupportedError, VaultError } from './errors.js'
-import { withPublicationLock } from './publication-lock.js'
+import { PublicationLockTimeoutError, withPublicationLock } from './publication-lock.js'
 import type { ExecOptions, HttpFetchRequest, HttpFetchResponse, WasmHostPlatform } from './types.js'
 
 /**
@@ -118,6 +118,10 @@ async function writePublicationStage(
 /** Wrap a caught `fs` failure into the {@link HostFilesystemError} contract. */
 function toHostFilesystemError(err: unknown, path: string): HostFilesystemError {
   if (err instanceof HostFilesystemError) return err
+  // A stuck `.vkl` names the lock, not the file that was being published.
+  if (err instanceof PublicationLockTimeoutError) {
+    return new HostFilesystemError(err.message, err.path, err.code)
+  }
   const message = err instanceof Error ? err.message : String(err)
   const code = isErrnoException(err) && typeof err.code === 'string' ? err.code : undefined
   return new HostFilesystemError(message, path, code)
@@ -220,29 +224,28 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
       }
       try {
         await writePublicationStage(stage, content, mode)
-        return await withPublicationLock(dir, async () => {
-          try {
-            await link(stage.path, path)
-            return true
-          } catch (err) {
-            if (isErrnoException(err)) {
-              if (err.code === 'EEXIST') return false
-              // libuv can report a Windows exFAT link failure as EISDIR.
-              if (
-                err.code === 'ENOTSUP' ||
-                err.code === 'EOPNOTSUPP' ||
-                err.code === 'ENOSYS' ||
-                err.code === 'EPERM' ||
-                (process.platform === 'win32' && err.code === 'EISDIR')
-              ) {
-                throw new LockingNotSupportedError(
-                  `Cannot atomically publish ${path}: ${err.message}`,
-                )
-              }
+        // A hard link is an atomic create-if-absent on its own, so it needs no lock.
+        try {
+          await link(stage.path, path)
+          return true
+        } catch (err) {
+          if (isErrnoException(err)) {
+            if (err.code === 'EEXIST') return false
+            // libuv can report a Windows exFAT link failure as EISDIR.
+            if (
+              err.code === 'ENOTSUP' ||
+              err.code === 'EOPNOTSUPP' ||
+              err.code === 'ENOSYS' ||
+              err.code === 'EPERM' ||
+              (process.platform === 'win32' && err.code === 'EISDIR')
+            ) {
+              throw new LockingNotSupportedError(
+                `Cannot atomically publish ${path}: ${err.message}`,
+              )
             }
-            throw err
           }
-        })
+          throw err
+        }
       } catch (err) {
         if (err instanceof LockingNotSupportedError) throw err
         throw toHostFilesystemError(err, path)

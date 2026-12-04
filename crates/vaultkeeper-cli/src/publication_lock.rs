@@ -4,8 +4,44 @@ use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use vaultkeeper_core::errors::VaultError;
 
 const LOCK: &str = ".vkl";
+
+/// Wall-clock budget for acquiring the lock. Matches the revocation-state
+/// lock's `LOCK_WAIT_BUDGET_MS` in `vaultkeeper-core/src/keys/storage.rs`.
+const LOCK_WAIT_BUDGET: Duration = Duration::from_millis(10_000);
+/// Ceiling of the pause after the first contended attempt.
+const RETRY_PAUSE_MS: u64 = 2;
+/// Upper bound on a single pause between attempts.
+const RETRY_PAUSE_MAX_MS: u64 = 16;
+/// Longest marker a reader accepts; a real marker is far shorter.
+const MARKER_READ_LIMIT: u64 = 256;
+
+/// Equal jitter under an exponential ceiling, as in the revocation-state
+/// lock: the ceiling doubles from [`RETRY_PAUSE_MS`] up to
+/// [`RETRY_PAUSE_MAX_MS`] and the pause is drawn from `[ceiling / 2, ceiling]`.
+fn retry_pause_ms(attempt: u32, random: u64) -> u64 {
+    let ceiling = (RETRY_PAUSE_MS << attempt.min(16)).min(RETRY_PAUSE_MAX_MS);
+    let floor = ceiling / 2;
+    floor + random % (ceiling - floor + 1)
+}
+
+/// Random bits for jitter. A failed OS source must not fail acquisition, nor
+/// fall back to a constant that would put every waiter back in lockstep.
+fn jitter_random() -> u64 {
+    let mut bytes = [0u8; 8];
+    if getrandom::fill(&mut bytes).is_ok() {
+        return u64::from_le_bytes(bytes);
+    }
+    use std::hash::{BuildHasher, Hash, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    Instant::now().hash(&mut hasher);
+    std::thread::current().id().hash(&mut hasher);
+    hasher.finish()
+}
 
 /// Owns a complete marker that makes the lock directory nonreplaceable.
 pub(crate) struct PublicationLock {
@@ -15,44 +51,71 @@ pub(crate) struct PublicationLock {
 }
 
 impl PublicationLock {
-    pub(crate) fn acquire(path: &Path) -> io::Result<Self> {
-        let dir = LockDirectory::open(path)?;
+    /// Take the lock that serializes the rename fallback used when the
+    /// filesystem has no hard links. A hard link is already an atomic
+    /// create-if-absent, so publication by link never takes this lock.
+    pub(crate) fn acquire(
+        path: &Path,
+        map_io: impl Fn(io::Error) -> VaultError,
+    ) -> Result<Self, VaultError> {
+        Self::acquire_within(path, LOCK_WAIT_BUDGET, map_io)
+    }
+
+    fn acquire_within(
+        path: &Path,
+        budget: Duration,
+        map_io: impl Fn(io::Error) -> VaultError,
+    ) -> Result<Self, VaultError> {
+        let dir = LockDirectory::open(path).map_err(&map_io)?;
         let scope = local_owner_scope();
         let mut stage = loop {
             let mut nonce = [0u8; 12];
-            getrandom::fill(&mut nonce).map_err(|error| io::Error::other(error.to_string()))?;
+            getrandom::fill(&mut nonce)
+                .map_err(|error| map_io(io::Error::other(error.to_string())))?;
             use base64ct::{Base64UrlUnpadded, Encoding};
             let owner = Base64UrlUnpadded::encode_string(&nonce);
             let name = format!(".vkt-{}", &owner[..6]);
             match dir.mkdir(&name) {
                 Ok(()) => break Self { dir, name, owner },
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error),
+                Err(error) => return Err(map_io(error)),
             }
         };
-        stage.dir.write_marker(
-            &stage.name,
-            &stage.owner,
-            &format!(
-                "{}\n{scope}\n{}",
-                std::process::id(),
-                process_identity(std::process::id() as i32).unwrap_or_default()
-            ),
-        )?;
-        for attempt in 0..=100 {
+        stage
+            .dir
+            .write_marker(
+                &stage.name,
+                &stage.owner,
+                &format!(
+                    "{}\n{scope}\n{}",
+                    std::process::id(),
+                    process_identity(std::process::id() as i32).unwrap_or_default()
+                ),
+            )
+            .map_err(&map_io)?;
+        let started = Instant::now();
+        let mut attempt: u32 = 0;
+        loop {
             match stage.dir.rename(&stage.name, LOCK) {
                 Ok(()) => {
                     stage.name = LOCK.to_owned();
                     return Ok(stage);
                 }
-                Err(error) if dir_occupied(&error) && attempt < 100 => {
-                    reclaim_lock(&stage.dir, scope)?;
-                    std::thread::sleep(std::time::Duration::from_millis(10));
+                Err(error) if dir_occupied(&error) => {
+                    reclaim_lock(&stage.dir, scope).map_err(&map_io)?;
+                    let waited = started.elapsed();
+                    if waited >= budget {
+                        return Err(stage.dir.timeout_error(waited));
+                    }
+                    std::thread::sleep(Duration::from_millis(retry_pause_ms(
+                        attempt,
+                        jitter_random(),
+                    )));
+                    attempt = attempt.saturating_add(1);
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(map_io(error)),
             }
         }
-        unreachable!("the last acquisition attempt returns its result")
     }
 }
 
@@ -62,11 +125,83 @@ impl Drop for PublicationLock {
     }
 }
 
+/// A rename onto `.vkl` failed because something already occupies the name:
+/// another owner's directory, or a non-directory entry (`NotADirectory`).
 fn dir_occupied(error: &io::Error) -> bool {
     matches!(
         error.kind(),
-        ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty
+        ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty | ErrorKind::NotADirectory
     ) || (cfg!(windows) && error.kind() == ErrorKind::PermissionDenied)
+}
+
+/// Parse a marker's PID, scope and incarnation lines.
+fn parse_marker(details: &str) -> Option<(i32, &str, &str)> {
+    let mut lines = details.lines();
+    let pid = lines.next()?.parse::<i32>().ok().filter(|pid| *pid > 0)?;
+    let scope = lines.next()?;
+    Some((pid, scope, lines.next().unwrap_or_default()))
+}
+
+fn valid_owner_name(owner: &str) -> bool {
+    owner.len() == 16
+        && owner
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+impl LockDirectory {
+    /// Best-effort description of whoever holds `.vkl`, for the timeout message.
+    fn describe_owner(&self) -> String {
+        let lock_path = self.path.join(LOCK);
+        match fs::symlink_metadata(&lock_path) {
+            Ok(metadata) if !metadata.is_dir() => return "a non-directory entry".to_owned(),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return "an owner that has just released it".to_owned();
+            }
+            Err(_) => return "an owner that could not be inspected".to_owned(),
+            Ok(_) => (),
+        }
+        let Ok(entries) = fs::read_dir(&lock_path) else {
+            return "an owner that could not be inspected".to_owned();
+        };
+        let names: Vec<_> = entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name())
+            .collect();
+        let [name] = names.as_slice() else {
+            return format!("a lock directory with {} entries", names.len());
+        };
+        let Some(owner) = name.to_str().filter(|owner| valid_owner_name(owner)) else {
+            return "an entry vaultkeeper did not create".to_owned();
+        };
+        match self.read_marker(LOCK, owner) {
+            Ok(details) => match parse_marker(&details) {
+                Some((pid, scope, _)) => format!("held by PID {pid} in scope \"{scope}\""),
+                None => "an unreadable owner marker".to_owned(),
+            },
+            Err(_) => "an unreadable owner marker".to_owned(),
+        }
+    }
+
+    /// The typed error for a `.vkl` that stayed occupied for the whole budget,
+    /// modeled on the revocation-state lock's timeout message.
+    fn timeout_error(&self, waited: Duration) -> VaultError {
+        let lock_path = self.path.join(LOCK);
+        VaultError::Filesystem {
+            message: format!(
+                "Timed out waiting for the publication lock at {} after {}ms ({}). \
+                 Another vaultkeeper process may be holding it; if no vaultkeeper process is \
+                 using {}, the lock was abandoned and can be deleted",
+                lock_path.display(),
+                waited.as_millis(),
+                self.describe_owner(),
+                self.path.display()
+            ),
+            path: lock_path.display().to_string(),
+            permission: "lock".to_string(),
+            code: Some("EEXIST".to_string()),
+        }
+    }
 }
 
 /// Reclaim only an empty directory or the exact marker of a verified-dead local process.
@@ -94,23 +229,16 @@ fn reclaim_lock(dir: &LockDirectory, scope: &str) -> io::Result<()> {
     let Some(owner) = name.to_str() else {
         return Ok(());
     };
-    if owner.len() != 16
-        || !owner
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
-    {
+    if !valid_owner_name(owner) {
         return Ok(());
     }
-    let details = match dir.read_marker(LOCK, owner) {
-        Ok(details) => details,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
+    // A marker that cannot be read (gone, a planted symlink, unreadable) never
+    // proves its owner dead. A stuck lock surfaces as the typed timeout error.
+    let Ok(details) = dir.read_marker(LOCK, owner) else {
+        return Ok(());
     };
-    let mut lines = details.lines();
-    if let (Some(pid), Some(owner_scope)) = (lines.next(), lines.next())
-        && let Ok(pid) = pid.parse::<i32>()
-        && pid > 0
-        && owner_can_be_reclaimed(pid, owner_scope, lines.next().unwrap_or_default(), scope)
+    if let Some((pid, owner_scope, owner_identity)) = parse_marker(&details)
+        && owner_can_be_reclaimed(pid, owner_scope, owner_identity, scope)
     {
         dir.remove_owned_lock(LOCK, owner);
     }
@@ -207,9 +335,9 @@ fn identify_owner_scope() -> String {
     String::new()
 }
 
-/// Comparable Linux runtime identity; `None` machine denotes a legacy scope.
+/// Comparable Linux runtime identity: the PID namespace and boot. The machine
+/// ID in a current-format scope is recorded for diagnostics only.
 struct LinuxOwnerScope<'a> {
-    machine: Option<&'a str>,
     namespace: &'a str,
     boot: &'a str,
 }
@@ -218,8 +346,8 @@ struct LinuxOwnerScope<'a> {
 fn parse_linux_owner_scope(scope: &str) -> Option<LinuxOwnerScope<'_>> {
     if let Some(rest) = scope.strip_prefix("linux|") {
         let mut parts = rest.split('|');
+        let _machine = parts.next()?;
         let parsed = LinuxOwnerScope {
-            machine: Some(parts.next()?),
             namespace: parts.next()?,
             boot: parts.next()?,
         };
@@ -228,7 +356,6 @@ fn parse_linux_owner_scope(scope: &str) -> Option<LinuxOwnerScope<'_>> {
     let rest = scope.strip_prefix("linux:")?;
     let namespace_end = rest.find("]:")? + 1;
     Some(LinuxOwnerScope {
-        machine: None,
         namespace: &rest[..namespace_end],
         boot: &rest[namespace_end + 1..],
     })
@@ -304,7 +431,10 @@ fn process_is_defunct(_pid: i32) -> bool {
     false
 }
 
-/// Reclaim only a dead incarnation in this runtime or this machine's prior boot.
+/// Reclaim only a verified-dead incarnation in this PID namespace and boot.
+/// A matching machine ID proves nothing (cloned VMs and baked container
+/// images share one), so an owner from another boot or namespace is never
+/// reclaimed automatically; the timeout error tells the user how to clear it.
 fn owner_can_be_reclaimed(pid: i32, owner_scope: &str, owner_identity: &str, scope: &str) -> bool {
     let owner_linux = parse_linux_owner_scope(owner_scope);
     let local_linux = parse_linux_owner_scope(scope);
@@ -325,11 +455,7 @@ fn owner_can_be_reclaimed(pid: i32, owner_scope: &str, owner_identity: &str, sco
             owner_has_exited(pid),
         );
     }
-    owner_linux.is_some_and(|owner| {
-        local_linux.is_some_and(|local| {
-            owner.machine.is_some() && owner.machine == local.machine && owner.boot != local.boot
-        })
-    })
+    false
 }
 
 /// Decide liveness from an independently observed incarnation and PID state.
@@ -416,7 +542,7 @@ impl LockDirectory {
     fn read_marker(&self, stage: &str, owner: &str) -> io::Result<String> {
         let mut scope = String::new();
         self.open_marker(&Path::new(stage).join(owner), false)?
-            .take(256)
+            .take(MARKER_READ_LIMIT)
             .read_to_string(&mut scope)?;
         Ok(scope)
     }
@@ -455,6 +581,36 @@ fn open_searchable_directory(path: &Path) -> io::Result<fs::File> {
 mod tests {
     use super::*;
 
+    fn io_error(error: io::Error) -> VaultError {
+        VaultError::Other(error.to_string())
+    }
+
+    /// Acquire with a short budget so a stuck-lock test fails fast.
+    fn acquire_briefly(path: &Path) -> Result<PublicationLock, VaultError> {
+        PublicationLock::acquire_within(path, Duration::from_millis(50), io_error)
+    }
+
+    /// Assert the typed, actionable error for a `.vkl` that never clears.
+    fn assert_stuck(result: Result<PublicationLock, VaultError>, dir: &Path, holder: &str) {
+        match result {
+            Err(VaultError::Filesystem {
+                message,
+                path,
+                permission,
+                code,
+            }) => {
+                assert_eq!(path, dir.join(LOCK).display().to_string());
+                assert_eq!(permission, "lock");
+                assert_eq!(code.as_deref(), Some("EEXIST"));
+                assert!(message.contains(holder), "{message}");
+                assert!(message.contains("can be deleted"), "{message}");
+                assert!(message.contains(&dir.display().to_string()), "{message}");
+            }
+            Err(other) => panic!("unexpected error: {other:?}"),
+            Ok(_) => panic!("a live owner's lock was reclaimed"),
+        }
+    }
+
     #[test]
     fn a_dead_local_owner_does_not_block_native_publication() {
         let dir = tempfile::tempdir().unwrap();
@@ -467,7 +623,7 @@ mod tests {
             format!("2147483647\n{scope}"),
         )
         .unwrap();
-        let acquired = PublicationLock::acquire(dir.path()).unwrap();
+        let acquired = PublicationLock::acquire(dir.path(), io_error).unwrap();
         assert!(lock.join(&acquired.owner).is_file());
         drop(acquired);
         assert!(!lock.exists());
@@ -476,10 +632,10 @@ mod tests {
     #[test]
     fn cleanup_of_an_earlier_owner_cannot_remove_a_successor() {
         let dir = tempfile::tempdir().unwrap();
-        let original = PublicationLock::acquire(dir.path()).unwrap();
+        let original = PublicationLock::acquire(dir.path(), io_error).unwrap();
         let old_owner = original.owner.clone();
         drop(original);
-        let successor = PublicationLock::acquire(dir.path()).unwrap();
+        let successor = PublicationLock::acquire(dir.path(), io_error).unwrap();
         successor.dir.remove_owned_lock(LOCK, &old_owner);
         reclaim_lock(&successor.dir, local_owner_scope()).unwrap();
         assert!(dir.path().join(LOCK).join(&successor.owner).is_file());
@@ -498,7 +654,7 @@ mod tests {
             format!("{}\n{scope}\nnot-the-current-process", std::process::id()),
         )
         .unwrap();
-        let acquired = PublicationLock::acquire(dir.path()).unwrap();
+        let acquired = PublicationLock::acquire(dir.path(), io_error).unwrap();
         assert!(lock.join(&acquired.owner).is_file());
     }
 
@@ -536,7 +692,7 @@ mod tests {
             format!("{pid}\n{}\n{identity}", local_owner_scope()),
         )
         .unwrap();
-        let acquired = PublicationLock::acquire(dir.path());
+        let acquired = PublicationLock::acquire(dir.path(), io_error);
         parent.kill().unwrap();
         parent.wait().unwrap();
         assert!(lock.join(&acquired.unwrap().owner).is_file());
@@ -556,27 +712,102 @@ mod tests {
         ));
     }
 
+    /// A matching machine ID is not proof that the owner's boot is over: cloned
+    /// VMs and baked container images share one. A live owner recorded with
+    /// another boot ID must keep its lock.
     #[cfg(target_os = "linux")]
     #[test]
-    fn an_identified_prior_linux_boot_does_not_pin_native_publication() {
+    fn a_live_owner_from_another_boot_id_is_not_reclaimed() {
         let dir = tempfile::tempdir().unwrap();
         let lock = dir.path().join(LOCK);
         let machine = fs::read_to_string("/etc/machine-id").unwrap();
         let namespace = fs::read_link("/proc/self/ns/pid").unwrap();
-        let prior_scope = format!(
-            "linux|{}|{}|prior-boot",
+        let other_boot_scope = format!(
+            "linux|{}|{}|another-boot",
             machine.trim(),
             namespace.display()
         );
         fs::create_dir(&lock).unwrap();
+        let pid = std::process::id();
         fs::write(
             lock.join("priorOwnerMarker"),
-            format!("{}\n{prior_scope}\nprior-start", std::process::id()),
+            format!("{pid}\n{other_boot_scope}\nother-start"),
         )
         .unwrap();
 
-        let acquired = PublicationLock::acquire(dir.path()).unwrap();
-        assert!(lock.join(&acquired.owner).is_file());
+        assert_stuck(
+            acquire_briefly(dir.path()),
+            dir.path(),
+            &format!("held by PID {pid} in scope \"{other_boot_scope}\""),
+        );
+        assert!(lock.join("priorOwnerMarker").is_file());
+    }
+
+    #[test]
+    fn a_live_local_owner_times_out_with_a_typed_actionable_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = PublicationLock::acquire(dir.path(), io_error).unwrap();
+        let started = Instant::now();
+        assert_stuck(
+            acquire_briefly(dir.path()),
+            dir.path(),
+            &format!("held by PID {}", std::process::id()),
+        );
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        assert!(dir.path().join(LOCK).join(&held.owner).is_file());
+    }
+
+    #[test]
+    fn a_planted_lock_entry_times_out_with_a_typed_error() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(LOCK), b"planted").unwrap();
+        assert_stuck(
+            acquire_briefly(dir.path()),
+            dir.path(),
+            "a non-directory entry",
+        );
+        let planted = tempfile::tempdir().unwrap();
+        fs::create_dir(planted.path().join(LOCK)).unwrap();
+        fs::write(planted.path().join(LOCK).join("x"), b"").unwrap();
+        assert_stuck(
+            acquire_briefly(planted.path()),
+            planted.path(),
+            "an entry vaultkeeper did not create",
+        );
+    }
+
+    #[test]
+    fn a_symlinked_marker_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join(LOCK);
+        fs::create_dir(&lock).unwrap();
+        let target = dir.path().join("target");
+        fs::write(&target, format!("2147483647\n{}", local_owner_scope())).unwrap();
+        std::os::unix::fs::symlink(&target, lock.join("priorOwnerMarker")).unwrap();
+        assert_stuck(
+            acquire_briefly(dir.path()),
+            dir.path(),
+            "an unreadable owner marker",
+        );
+        assert!(lock.join("priorOwnerMarker").exists());
+    }
+
+    #[test]
+    fn retry_pause_uses_equal_jitter_under_an_exponential_ceiling() {
+        assert_eq!(retry_pause_ms(0, 0), RETRY_PAUSE_MS / 2);
+        assert_eq!(retry_pause_ms(0, 1), RETRY_PAUSE_MS);
+        assert_eq!(retry_pause_ms(u32::MAX, 0), RETRY_PAUSE_MAX_MS / 2);
+        assert_eq!(
+            retry_pause_ms(u32::MAX, RETRY_PAUSE_MAX_MS / 2),
+            RETRY_PAUSE_MAX_MS
+        );
+        for attempt in 0..32 {
+            let ceiling = (RETRY_PAUSE_MS << attempt.min(16)).min(RETRY_PAUSE_MAX_MS);
+            for random in [0, 1, 7, 12345, u64::MAX] {
+                let pause = retry_pause_ms(attempt, random);
+                assert!(pause >= ceiling / 2 && pause <= ceiling);
+            }
+        }
     }
 
     /// macOS renders `lstart` through locale and timezone settings. Every

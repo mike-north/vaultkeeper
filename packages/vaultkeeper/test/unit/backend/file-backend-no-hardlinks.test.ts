@@ -135,21 +135,38 @@ describe('file backend without hard links', () => {
   )
 
   it.skipIf(process.platform !== 'linux')(
-    'recovers a publication reservation from an identified prior Linux boot',
+    'never reclaims a live owner recorded with another boot ID, and names the stuck lock',
     async () => {
-      const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-prior-boot-publisher-'))
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-other-boot-publisher-'))
       const lock = path.join(dir, '.vkl')
+      // Skip the wait budget: every clock read is a further 4 seconds on.
+      let now = Date.now()
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => (now += 4_000))
       try {
+        // A shared machine ID (cloned VM, baked image) does not prove the owner's boot ended.
         const machine = (await fs.readFile('/etc/machine-id', 'utf8')).trim()
         const namespace = await fs.readlink('/proc/self/ns/pid')
+        const scope = `linux|${machine}|${namespace}|another-boot`
         await fs.mkdir(lock)
         await fs.writeFile(
           path.join(lock, 'priorOwnerMarker'),
-          `${String(process.pid)}\nlinux|${machine}|${namespace}|prior-boot\nprior-start`,
+          `${String(process.pid)}\n${scope}\nother-start`,
         )
-        await new FileBackend(dir).store('example', 'value')
-        expect(await new FileBackend(dir).retrieve('example')).toBe('value')
+        const result: unknown = await new FileBackend(dir)
+          .store('example', 'value')
+          .catch((error: unknown) => error)
+        expect(result).toBeInstanceOf(FilesystemError)
+        expect(result).toMatchObject({
+          path: path.join(await fs.realpath(dir), '.vkl'),
+          permission: 'lock',
+          code: 'EEXIST',
+        })
+        const message = result instanceof Error ? result.message : ''
+        expect(message).toContain(`held by PID ${String(process.pid)} in scope "${scope}"`)
+        expect(message).toContain('can be deleted')
+        expect(await fs.readdir(lock)).toEqual(['priorOwnerMarker'])
       } finally {
+        clock.mockRestore()
         await fs.rm(dir, { recursive: true, force: true })
       }
     },
