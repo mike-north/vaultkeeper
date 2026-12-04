@@ -65,6 +65,15 @@ async fn acquire_at(path: &Path, nonce: &str) -> io::Result<(PathBuf, TrustLock)
     let path = directory.join(filename);
     let owner = format!("{}-{nonce}", std::process::id());
     let candidate = path.with_extension(format!("lock.{owner}"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+
+        // Rename preserves the candidate's mode. Protect its owner marker
+        // from other users from creation onward, even in a searchable parent.
+        fs::DirBuilder::new().mode(0o700).create(&candidate)?;
+    }
+    #[cfg(not(unix))]
     fs::create_dir(&candidate)?;
     let candidate = Candidate(candidate, owner);
     fs::File::create_new(candidate.0.join(&candidate.1))?;
@@ -158,25 +167,30 @@ fn is_dead(pid: i32) -> bool {
 #[cfg(windows)]
 fn is_dead(pid: i32) -> bool {
     use std::ffi::c_void;
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    /// Access needed to observe a process object's termination signal.
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_OBJECT_0: u32 = 0;
     const ERROR_INVALID_PARAMETER: i32 = 87;
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
         fn CloseHandle(handle: *mut c_void) -> i32;
     }
 
-    // SAFETY: OpenProcess only queries the process. A successful handle is
-    // closed here without being used by any other code.
+    // SAFETY: Only a valid, privately owned handle with SYNCHRONIZE access is
+    // passed to the wait. It stays open until the wait returns and is closed once.
     unsafe {
-        let handle: *mut c_void =
-            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid.unsigned_abs());
+        let handle = OpenProcess(SYNCHRONIZE, 0, pid.unsigned_abs());
         if handle.is_null() {
             io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER)
         } else {
+            // Open handles can outlive the process. Only a signaled object
+            // proves termination; a timeout or failed wait leaves the lock alone.
+            let exited = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
             CloseHandle(handle);
-            false
+            exited
         }
     }
 }
@@ -184,4 +198,76 @@ fn is_dead(pid: i32) -> bool {
 #[cfg(not(any(unix, windows)))]
 fn is_dead(_pid: i32) -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn published_lock_is_private_with_permissive_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+        use std::{env, fs};
+
+        // The umask is process-wide. Re-run just this test with a child-only
+        // umask so concurrent tests retain their normal creation permissions.
+        const CHILD: &str = "VAULTKEEPER_TEST_TRUST_LOCK_UMASK_CHILD";
+        if env::var_os(CHILD).is_none() {
+            let mut command = Command::new(env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "host::trust_lock::tests::published_lock_is_private_with_permissive_umask",
+                ])
+                .env(CHILD, "1");
+            // SAFETY: umask is async-signal-safe and changes only this child.
+            unsafe {
+                command.pre_exec(|| {
+                    libc::umask(0);
+                    Ok(())
+                });
+            }
+            let output = command.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            // An outdated exact filter can exit successfully without running a test.
+            assert!(
+                output.status.success() && stdout.contains("1 passed; 0 failed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("config");
+        fs::create_dir(&config).unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = config.join("trust-manifest.json.lock");
+        let (_, _guard) = super::acquire_at(&path, "00000000-0000-4000-8000-000000000000")
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exited_owner_is_dead_while_its_process_handle_is_open() {
+        use std::process::{self, Command, Stdio};
+
+        assert!(!super::is_dead(i32::try_from(process::id()).unwrap()));
+        let mut owner = Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(owner.id()).unwrap();
+        assert!(owner.wait().unwrap().success());
+        assert!(super::is_dead(pid));
+        // Keep the Windows process object open across the liveness check.
+        drop(owner);
+    }
 }
