@@ -4,7 +4,7 @@
 
 ## WasmHostPlatform.writeFile() method
 
-Persist bytes with the given Unix mode, which may protect raw key material such as the file backend's `.key`<!-- -->. Apply and verify that mode before writing any bytes. ACLs must preserve the requested access restrictions from file creation. On Unix the Node host stages a fresh file beside the destination and publishes it by atomic rename; a destination symlink is followed and the file is replaced at the link's target, leaving the link in place. On macOS the Node host stages inside a directory whose inherited ACL it has cleared. Hosts on platforms without Unix mode bits may ignore the mode hint.
+Persist bytes with the given Unix mode, which may protect raw key material such as the file backend's `.key`<!-- -->. Apply and verify that mode before writing any bytes. ACLs must preserve the requested access restrictions from file creation. On Unix the Node host stages a fresh file beside the destination and publishes it by atomic rename; a destination symlink is followed and the file is replaced at the link's target, leaving the link in place, unless another user's link sits in a sticky, world-writable directory, which is refused. On macOS the Node host stages inside a directory whose inherited ACL it has cleared. Hosts on platforms without Unix mode bits may ignore the mode hint.
 
 **Signature:**
 

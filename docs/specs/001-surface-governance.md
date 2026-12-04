@@ -269,17 +269,23 @@ SHA-384 hex digest (96 characters); Dev-tier leases retain the `dev` sentinel.
 
 ### 2.2 The surface by concept (IS)
 
-On Unix, the native CLI and Node/WASM host create every new persistent key file with mode `0600` and
-verify the mode before writing key bytes. Two host operations publish keys:
+On Unix, the native CLI and Node/WASM host create every new persistent key file with mode `0600`,
+re-apply that mode to the open staging file (restoring any bits the umask removed) and verify it
+before writing key bytes. Two host operations publish keys:
 
 - `write_file` / `writeFile` (the file backend's `file/.key`, and also config, profiles, the trust
   manifest, YubiKey metadata and secret entries) writes a fresh staging file beside the destination,
-  flushes it, and publishes it by atomic rename. A failed write preserves any previous file.
+  flushes it (tolerating filesystems that reject `fsync` with `EINVAL`, `ENOSYS` or `ENOTSUP`), and
+  publishes it by atomic rename. A failed write preserves any previous file.
   Descriptors opened on a previous inode continue to see only the previous bytes. An existing
   destination must be a writable regular file, and its parent directory must permit replacement; the
   replacement is owned by the writing user, so a file previously owned by another user changes owner.
   A destination symlink is followed (a chain of links, or a dangling final link) and the real target is
-  replaced, leaving the link in place. On macOS, both hosts stage inside a private directory and clear
+  replaced, leaving the link in place. Because this resolution happens in user space, it applies
+  Linux's `fs.protected_symlinks` rule itself: a link not owned by the writing user or root, in a
+  sticky world-writable directory, is refused with a filesystem error naming the link. Replacement by
+  rename breaks hard links to the destination and fails (`EBUSY`) when the destination is a
+  single-file bind mount. On macOS, both hosts stage inside a private directory and clear
   its inherited ACLs with `/bin/chmod -N` before creating the file; if that fails they return a
   filesystem error before writing any bytes. This runs for every `write_file`, not only key writes.
 - `write_file_if_absent` / `writeFileIfAbsent` (the wrapping key `.keys.wrap` and signing keys)

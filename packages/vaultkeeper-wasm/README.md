@@ -117,7 +117,7 @@ access to the vault directory. On macOS, the SDK also needs `--allow-child-proce
 only key files) runs `/bin/chmod -N` to clear inherited ACLs from its staging directory. With
 filesystem-only grants on macOS, those writes fail with `FilesystemError`. Node's permission model
 also disables `fsync`, so under `--permission` staged files are published without being flushed to
-disk first.
+disk first. The same applies on filesystems that reject `fsync` (`EINVAL`, `ENOSYS`, `ENOTSUP`).
 
 ## Doctor / preflight checks
 

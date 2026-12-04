@@ -75,7 +75,8 @@ export interface WasmHostPlatform {
    * from file creation. On Unix the Node host stages a fresh file beside the
    * destination and publishes it by atomic rename; a destination symlink is
    * followed and the file is replaced at the link's target, leaving the link
-   * in place. On macOS the Node host stages inside a directory whose
+   * in place, unless another user's link sits in a sticky, world-writable
+   * directory, which is refused. On macOS the Node host stages inside a directory whose
    * inherited ACL it has cleared. Hosts on platforms without Unix mode bits
    * may ignore the mode hint.
    */

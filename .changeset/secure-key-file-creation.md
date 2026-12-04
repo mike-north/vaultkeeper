@@ -1,5 +1,5 @@
 ---
-'@vaultkeeper/wasm': patch
+'@vaultkeeper/wasm': minor
 ---
 
 On Unix, the Node/WASM SDK and the native CLI now create new persistent key files with owner-only (`0600`) permissions, verified before any key bytes are written. Both hosts' `write_file` (used for the file backend's `file/.key`, and also for config, profiles, the trust manifest, YubiKey metadata and secret entries) now writes a fresh staging file, flushes it to disk, and atomically renames it over the destination. A failed or interrupted write preserves the previous file, and readers holding an older permissive file descriptor can only see its original bytes.
@@ -9,7 +9,9 @@ On macOS, files published by `write_file`, including `file/.key`, are created wi
 **Behaviour changes (native CLI and Node/WASM SDK):**
 
 - Because `write_file` now replaces the destination by rename, an existing file owned by another user is replaced by one owned by the writing user.
-- A symlinked destination (for example a dotfile-managed `config.json`) is still written through: the file at the link's target is replaced and the link is kept.
+- A symlinked destination (for example a dotfile-managed `config.json`) is still written through: the file at the link's target is replaced and the link is kept. As with Linux's `fs.protected_symlinks`, a link owned by another user (not root) inside a sticky, world-writable directory such as `/tmp` is refused with `FilesystemError` naming the link.
+- Replacing by rename breaks hard links: other names for the old file keep the old contents.
+- A destination that is a single-file bind mount (for example a `config.json` mounted into a Docker container) can no longer be written; the rename fails with `EBUSY`. Mount its directory instead.
 - On macOS, every `write_file` (not only key writes) runs `/bin/chmod -N` to clear inherited ACLs from its private staging directory. Under Node's `--permission` model, the SDK therefore needs `--allow-child-process` on macOS, or all of these writes fail with `FilesystemError`.
 
-With Node's permission model enabled, the SDK applies the required mode through the vault's filesystem write grant when Node disables descriptor-based `chmod`. Node's permission model also disables `fsync`, so under `--permission` staged files are renamed into place without being flushed first.
+With Node's permission model enabled, the SDK applies the required mode through the vault's filesystem write grant when Node disables descriptor-based `chmod`. Node's permission model also disables `fsync`, so under `--permission` staged files are renamed into place without being flushed first. Both hosts do the same on filesystems that reject `fsync` (`EINVAL`, `ENOSYS`, `ENOTSUP`).
