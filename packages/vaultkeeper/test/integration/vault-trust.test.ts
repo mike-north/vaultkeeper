@@ -5,10 +5,10 @@
  * interactive `exec` approval relies on.
  *
  * These exercise the real trust-manifest read/write path (temp config dir) and
- * the real SHA-256 hashing of on-disk files. Secrets come from an in-memory
+ * the real SHA-384 hashing of on-disk files. Secrets come from an in-memory
  * backend so no OS credential store is touched.
  *
- * Trust manifest format and hashing: SHA-256 hex digest of the file's bytes,
+ * Trust manifest format and hashing: SHA-384 hex digest of the file's bytes,
  * keyed by the executable's resolved absolute path.
  *
  * @see ../../src/identity/manifest.ts
@@ -42,9 +42,9 @@ const TEST_CONFIG: VaultConfig = {
   defaults: { ttlMinutes: 5, trustTier: 3 },
 }
 
-/** Independent SHA-256 reference (the spec) — not the implementation under test. */
-function sha256Hex(bytes: string): string {
-  return crypto.createHash('sha256').update(bytes).digest('hex')
+/** Independent SHA-384 reference (the spec) — not the implementation under test. */
+function sha384Hex(bytes: string): string {
+  return crypto.createHash('sha384').update(bytes).digest('hex')
 }
 
 let backend: SecretBackend
@@ -103,10 +103,10 @@ async function readManifestEntries(): Promise<Record<string, unknown>> {
 }
 
 describe('VaultKeeper.approveExecutable', () => {
-  // Criterion 1: approve computes SHA-256 and writes a manifest entry.
-  it('records the executable SHA-256 in the trust manifest', async () => {
+  // Criterion 1: approve computes SHA-384 and writes a manifest entry.
+  it('records the executable SHA-384 in the trust manifest', async () => {
     const exe = await writeExecutable('deploy.sh', '#!/bin/sh\necho hi\n')
-    const expectedHash = sha256Hex('#!/bin/sh\necho hi\n')
+    const expectedHash = sha384Hex('#!/bin/sh\necho hi\n')
 
     const vault = await createVault()
     const status = await vault.approveExecutable(exe)
@@ -123,7 +123,7 @@ describe('VaultKeeper.approveExecutable', () => {
   // Criterion 1: running approve twice is idempotent — one entry, one hash.
   it('is idempotent when approving the same unchanged executable twice', async () => {
     const exe = await writeExecutable('deploy.sh', 'payload\n')
-    const expectedHash = sha256Hex('payload\n')
+    const expectedHash = sha384Hex('payload\n')
 
     const vault = await createVault()
     await vault.approveExecutable(exe)
@@ -154,7 +154,7 @@ describe('VaultKeeper.checkExecutableTrust', () => {
     const status = await vault.checkExecutableTrust(exe)
     expect(status.trusted).toBe(true)
     expect(status.hashMismatch).toBe(false)
-    expect(status.approvedHashes).toEqual([sha256Hex('binary-bytes\n')])
+    expect(status.approvedHashes).toEqual([sha384Hex('binary-bytes\n')])
   })
 
   it('reports untrusted for an executable that was never approved', async () => {
@@ -179,9 +179,9 @@ describe('VaultKeeper.checkExecutableTrust', () => {
     const status = await vault.checkExecutableTrust(exe)
     expect(status.trusted).toBe(false)
     expect(status.hashMismatch).toBe(true)
-    expect(status.hash).toBe(sha256Hex('tampered\n'))
+    expect(status.hash).toBe(sha384Hex('tampered\n'))
     // The prior approved hash is surfaced so callers can report it accurately.
-    expect(status.approvedHashes).toEqual([sha256Hex('original\n')])
+    expect(status.approvedHashes).toEqual([sha384Hex('original\n')])
   })
 
   it('does not modify the manifest (read-only probe)', async () => {
@@ -233,12 +233,12 @@ describe('exec approval recording (setup) → subsequent trust', () => {
   it('setup populates IdentityMismatchError with the real previous and current hashes', async () => {
     await backend.store('API_KEY', 's3cr3t')
     const caller = await writeExecutable('caller', 'v1\n')
-    const approvedHash = sha256Hex('v1\n')
+    const approvedHash = sha384Hex('v1\n')
     const vault = await createVault()
 
     await vault.setup('API_KEY', { executablePath: caller })
     await fs.writeFile(caller, 'v2\n', { mode: 0o755 })
-    const changedHash = sha256Hex('v2\n')
+    const changedHash = sha384Hex('v2\n')
 
     const err = await vault.setup('API_KEY', { executablePath: caller }).then(
       () => {
@@ -359,7 +359,7 @@ describe('setup() defers the TOFU manifest write until the operation succeeds (#
   it('a hash conflict throws IdentityMismatchError and never records the new hash', async () => {
     await backend.store('API_KEY', 's3cr3t')
     const caller = await writeExecutable('caller', 'v1\n')
-    const approvedHash = sha256Hex('v1\n')
+    const approvedHash = sha384Hex('v1\n')
     const vault = await createVault()
 
     await vault.setup('API_KEY', { executablePath: caller })

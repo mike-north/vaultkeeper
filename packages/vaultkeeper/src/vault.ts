@@ -216,7 +216,7 @@ export type SetupOptions = SetupOptionsBase &
         /**
          * Path to the calling executable, used to bind the minted token to that
          * executable's identity. `setup()` runs trust-on-first-use (TOFU)
-         * verification: the file is hashed (SHA-256) and checked against the
+         * verification: the file is hashed (SHA-384) and checked against the
          * local trust manifest. This is the safe, production choice.
          *
          * A path registered via `setDevelopmentMode` is still exempted from
@@ -277,7 +277,7 @@ export interface ExecutableTrustStatus {
    * before granting secret access.
    */
   trusted: boolean
-  /** SHA-256 hex digest of the executable's current contents. */
+  /** SHA-384 hex digest of the executable's current contents. */
   hash: string
   /**
    * `true` when the executable is already known to the manifest but its
@@ -1215,7 +1215,7 @@ export class VaultKeeper {
 
   /**
    * Approve an executable for trust-on-first-use by recording its current
-   * SHA-256 hash in the trust manifest.
+   * SHA-384 hash in the trust manifest.
    *
    * After approval, {@link VaultKeeper.setup} and
    * {@link VaultKeeper.checkExecutableTrust} recognize the executable (matched

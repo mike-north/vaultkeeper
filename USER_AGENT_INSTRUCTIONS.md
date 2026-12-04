@@ -252,7 +252,7 @@ const accessor = vault.getSecret(token)
 accessor.read((buf) => {
   // buf is a Buffer containing the UTF-8 encoded secret.
   // Use it here. Do NOT store buf or return it from this callback.
-  const derived = crypto.createHmac('sha256', buf).update(payload).digest('hex')
+  const derived = crypto.createHmac('sha384', buf).update(payload).digest('hex')
   // buf is zeroed automatically when this callback returns.
 })
 
@@ -358,8 +358,8 @@ Failing to persist `rotatedJwt` means the stored JWE will eventually be unreadab
 
 | Tier | Meaning                                                                     |
 | ---- | --------------------------------------------------------------------------- |
-| 1    | SHA-256 hash of the executable binary — basic TOFU (trust-on-first-use)     |
-| 2    | SHA-256 hash + sigstore / code-signing verification (when available)        |
+| 1    | SHA-384 hash of the executable binary — basic TOFU (trust-on-first-use)     |
+| 2    | SHA-384 hash + sigstore / code-signing verification (when available)        |
 | 3    | Full sigstore verification required; setup fails if sigstore is unavailable |
 
 The tier is embedded in the JWE claims (`tid` field) and enforced when `setup()` computes the executable identity. Specify it in config `defaults.trustTier` or override per-call with `SetupOptions.trustTier`.
@@ -368,7 +368,7 @@ The tier is embedded in the JWE claims (`tid` field) and enforced when `setup()`
 
 When `executablePath` is provided to `setup()` (and it is not `'dev'`, and not in the development-mode list), vaultkeeper:
 
-1. Computes the SHA-256 hash of the executable at `executablePath`.
+1. Computes the SHA-384 hash of the executable at `executablePath`.
 2. Looks up the hash in the on-disk trust manifest (`~/.config/vaultkeeper/manifest.json` by default).
 3. If the executable has not been seen before, its hash is recorded (first use).
 4. If the executable has been seen before but the hash has changed, `setup()` throws `IdentityMismatchError` with `.previousHash` and `.currentHash`. The caller must re-approve the executable before a new token can be issued.
@@ -666,7 +666,7 @@ function getApiKey(accessor: SecretAccessor): string {
 function signRequest(accessor: SecretAccessor, payload: string): string {
   let signature = ''
   accessor.read((buf) => {
-    signature = crypto.createHmac('sha256', buf).update(payload).digest('hex')
+    signature = crypto.createHmac('sha384', buf).update(payload).digest('hex')
   })
   return signature // derived value only, not the secret
 }

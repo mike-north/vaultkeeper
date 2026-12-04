@@ -1093,7 +1093,7 @@ describe('VaultKeeper', () => {
         exp: now + 3600,
         iat: now,
         sub: 'release-key',
-        exe: 'a'.repeat(64),
+        exe: 'a'.repeat(96),
         use: null,
         tid: 1,
         ref: 'release-key',

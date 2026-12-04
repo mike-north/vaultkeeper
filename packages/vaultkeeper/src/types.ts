@@ -334,7 +334,7 @@ export interface SecretAccessor {
    *
    * The callback's return value is passed through, so a caller-derived result
    * (for example `buf.toString()` or a hash) flows out of `read()`:
-   * `const digest = accessor.read((buf) => sha256(buf))`. To preserve the
+   * `const digest = accessor.read((buf) => sha384(buf))`. To preserve the
    * zero-copy, auto-zeroing contract, derive a new value inside the callback —
    * never return the raw `buf` itself, which is zeroed before `read()` returns.
    *

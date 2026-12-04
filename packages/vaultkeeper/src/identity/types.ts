@@ -11,7 +11,7 @@ export type { TrustTier }
  * @internal
  */
 export interface IdentityInfo {
-  /** SHA-256 hex digest of the executable binary. */
+  /** SHA-384 hex digest of the executable binary. */
   hash: string
   /** Achieved trust tier for this executable. */
   trustTier: TrustTier
