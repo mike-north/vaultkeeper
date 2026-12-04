@@ -182,7 +182,7 @@ printf '%s' "$CHALLENGE" | vaultkeeper sign --name approval-signing-key --requir
 # on stdin, and the signature. Exit 0 = valid, 3 = did not verify.
 printf '%s' "$CHALLENGE" | vaultkeeper verify --public-key approval.pub --signature sig
 
-# Pre-approve an executable (TOFU): records its SHA-256 in the trust manifest
+# Pre-approve an executable (TOFU): records its SHA-384 in the trust manifest
 vaultkeeper approve --script /usr/local/bin/my-tool
 
 # Enable (or disable) development mode for a script
@@ -613,7 +613,7 @@ Key material is persisted across processes. When `VaultKeeper` loads its configu
 
 ## Trust tiers
 
-Executable identity is verified during `setup()` by hashing the executable (SHA-256) and checking that hash against a local trust manifest — this is a **TOFU (Trust On First Use)** model, not a package-registry or transparency-log lookup. `setup()` requires an explicit executable-trust choice and never skips verification by default: pass `executablePath` (the calling executable's real path) to verify it. Hashing is skipped — and identity is treated as unverified — only when you deliberately opt out with `{ skipTrust: true }` or when the executable has been registered via `setDevelopmentMode()`; see [Development mode](#development-mode). When an `executablePath` is verified, `setup()` produces one of three outcomes:
+Executable identity is verified during `setup()` by hashing the executable (SHA-384) and checking that hash against a local trust manifest — this is a **TOFU (Trust On First Use)** model, not a package-registry or transparency-log lookup. `setup()` requires an explicit executable-trust choice and never skips verification by default: pass `executablePath` (the calling executable's real path) to verify it. Hashing is skipped — and identity is treated as unverified — only when you deliberately opt out with `{ skipTrust: true }` or when the executable has been registered via `setDevelopmentMode()`; see [Development mode](#development-mode). When an `executablePath` is verified, `setup()` produces one of three outcomes:
 
 - **Not yet approved** — first encounter with this executable path. The hash is recorded in the trust manifest so the same binary is recognized next time.
 - **Approved** — the executable's current hash matches what's recorded in the trust manifest (via `vaultkeeper approve --script <path>` or a prior `setup()` call).

@@ -74,7 +74,7 @@ const jwe = await vault.setup('MY_API_KEY', { skipTrust: true })
 //    `process.execPath` ("trust the node binary").
 //
 //    ⚠️  Do NOT use `executablePath: process.argv[1]` for a compiled or bundled
-//    entry point: its SHA-256 hash changes on every `tsc`/bundler rebuild, so
+//    entry point: its SHA-384 hash changes on every `tsc`/bundler rebuild, so
 //    the FIRST run records the hash and the NEXT run (after any source edit +
 //    recompile) throws `IdentityMismatchError`. For a caller you rebuild
 //    frequently but still want to verify, use Development mode instead (see

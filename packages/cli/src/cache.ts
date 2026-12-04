@@ -32,7 +32,7 @@ export function getCacheDir(): string {
  * a prefix (e.g. "/a" + "b" vs "/ab" + "").
  */
 function cacheFileName(callerPath: string, secretName: string): string {
-  const hash = crypto.createHash('sha256')
+  const hash = crypto.createHash('sha384')
   hash.update(callerPath)
   hash.update('\0')
   hash.update(secretName)

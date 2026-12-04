@@ -1085,16 +1085,13 @@ mod vault_keeper {
             .is_some_and(|hashes| hashes.iter().any(|h| h.as_str() == Some(hash)))
     }
 
-    // SHA-256 hex digests of the fake executable bytes used by the trust tests,
-    // computed independently (`printf '<bytes>' | shasum -a 256`) so assertions
+    // SHA-384 hex digests of the fake executable bytes used by the trust tests,
+    // computed independently (`printf '<bytes>' | shasum -a 384`) so assertions
     // are spec-derived, not read back from the implementation.
-    // @see RFC 6234 (SHA-256)
-    const HASH_APP_BINARY_BYTES: &str =
-        "b6bfaadaaa3dc2d0024335b614af5360df7492b3f28dd7d5bb8c17019624cfc7";
-    const HASH_ORIGINAL_BYTES: &str =
-        "8e338be649868e7c9e053212037e4bb0965ba7653e81b974bab76578bd59c80a";
-    const HASH_TAMPERED_BYTES: &str =
-        "dd7046110708421cd0c00f2c1ebcb4e5b4c3790cbd821377e3b9bf0274f7c0ed";
+    // @see RFC 6234 (SHA-384)
+    const HASH_APP_BINARY_BYTES: &str = "1f4e171dc56b861391aa9aa8d15305646f144342e1a5d45e62403ec8ce3f954fe084f7d60dca47f3572f88cc5bde4711";
+    const HASH_ORIGINAL_BYTES: &str = "06e5205ffe4e1ae845f4296f8bb22ca1edc1d85d6c280b266d352658b814f9d6ea6405751ebf9699178233c4b07e977f";
+    const HASH_TAMPERED_BYTES: &str = "cbfaa62c90a6af8bdb1c3ac43de8b8169aecb13f91ee6db8fbf69fb990ba82b53a96bc2f1c9a9513cca0990a589da1da";
 
     /// #147: setup() with no options must not silently mint an unverified token —
     /// it requires an explicit executable-trust choice (missing-choice).

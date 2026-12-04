@@ -208,7 +208,7 @@ at least as strong as an entry's `minTrust` before retrieving an elevated-trust
 raw secret or lease. `ResolveOptions::executable_identity` carries the identity
 and achieved tier; the caller must authenticate the evidence and ensure it
 applies to the receiving executable. Elevated identities carry a lowercase
-SHA-256 hex digest; Dev-tier leases retain the `dev` sentinel.
+SHA-384 hex digest (96 characters); Dev-tier leases retain the `dev` sentinel.
 
 ### 2.1 Organizing principles (SHOULD BE, normative)
 
@@ -319,6 +319,18 @@ no compatibility path:
   context. Both verify under either runtime; signature bytes are not reproducible across runtimes.
 - The TypeScript packages require Node.js 24.7 or newer (ML-DSA in `node:crypto` and WebCrypto), and CI
   runs on Node 24. The CLI's `key create --type` value is `ml-dsa-87`.
+
+**Hashes are SHA-384 (owner decision, 2026-12-04).** Following the same ruling, every hash vaultkeeper
+computes uses SHA-384 (CNSA 2.0), as a hard break:
+
+- Executable identity (`hashExecutable`, `hash_executable`, `ExecutableTrustStatus.hash`, the trust
+  manifest and the JWE `exe` claim) is a lowercase SHA-384 hex digest, 96 characters. Hashes recorded in
+  an existing trust manifest no longer match, so executables must be approved again.
+- The YubiKey backend derives its AES-256-GCM key with HKDF-SHA-384 and writes envelope format version
+  `2`. A version `1` entry (HKDF-SHA-256) is refused with a typed decryption error that says to delete and
+  store the secret again; it is never decrypted.
+- The CLI's token cache file names and the redacted handle fingerprint (`hid_…`) also derive from
+  SHA-384.
 
 File-backed signing enrollment publishes the complete encrypted identity with
 atomic no-replace semantics. A competing enrollment for the same label receives
