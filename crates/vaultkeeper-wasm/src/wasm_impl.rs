@@ -31,7 +31,9 @@ use vaultkeeper_core::{ClaimsKind, ExecutableTrustRequiredReason, VaultClaims, V
 /// - `writeFileIfAbsent?(path, content, mode)` → `Promise<boolean>`
 /// - `fileExists(path)` → `Promise<boolean>`
 /// - `deleteFile(path)` → `Promise<void>`
-/// - `lockTrustManifest?(lockPath)` → `Promise<() => void>` (issue #389)
+/// - `lockTrustManifest?(lockPath)` → `Promise<{ directory, release }>`, where
+///   `directory` is the resolved directory holding the lock (used for all
+///   manifest I/O) and `release` is a synchronous `() => void` (issue #389)
 /// - `renameFile(from, to)` → `Promise<void>`
 /// - `listDir(path)` → `Promise<string[]>`
 /// - `platform()` → `string` ("darwin"|"linux"|"win32")
