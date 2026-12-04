@@ -16,7 +16,7 @@ import { promises } from 'node:fs'
 import { copyFile, mkdir, mkdtemp, readdir, rm, symlink } from 'node:fs/promises'
 import { createRequire, syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, normalize } from 'node:path'
 import { chmod, readFile, writeFile } from 'node:fs/promises'
 import { createCipheriv, createHash, randomBytes } from 'node:crypto'
 import {
@@ -417,7 +417,8 @@ describe('@vaultkeeper/wasm SDK', () => {
         assert.ok(
           link.mock.calls.some(
             ({ arguments: args }) =>
-              String(args[1]) === keyPath && /^\.[0-9a-f]{3}$/.test(String(args[0]).slice(-4)),
+              normalize(String(args[1])) === normalize(keyPath) &&
+              /^\.[0-9a-f]{3}$/.test(String(args[0]).slice(-4)),
           ),
         )
         const reopened = await createTestVault(dir)
