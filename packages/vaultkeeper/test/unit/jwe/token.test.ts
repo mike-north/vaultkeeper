@@ -13,7 +13,7 @@ function makeTestClaims(overrides: Partial<VaultClaims> = {}): VaultClaims {
     exp: now + 3600,
     iat: now,
     sub: '/secrets/my-api-key',
-    exe: 'abc123def456' + '0'.repeat(52), // 64-char SHA256
+    exe: 'abc123def456' + '0'.repeat(84), // 96-char SHA-384
     use: null,
     tid: 1,
     bkd: 'keychain',

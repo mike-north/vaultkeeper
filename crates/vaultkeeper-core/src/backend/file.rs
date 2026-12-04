@@ -594,7 +594,7 @@ fn secret_not_found(id: &str) -> VaultError {
 }
 
 /// Signing keys are a distinct resource from secrets (see [`SigningBackend`]'s
-/// docs): each Ed25519 private key is sealed as its own AES-256-GCM envelope
+/// docs): each ML-DSA-87 private key is sealed as its own AES-256-GCM envelope
 /// under `<config_dir>/signing/`, with a filename reserved for signing keys.
 /// Private material never enters `keys.enc` or `sign_with_key` output. Only
 /// signature bytes leave this backend. See the private
@@ -1226,7 +1226,7 @@ mod tests {
         config.backends[0].path = Some(host.config_dir.join("signing").display().to_string());
         let backend = FileBackend::from_config(host, &config).unwrap();
         backend
-            .generate_signing_key("shared", SigningAlgorithm::EdDsa)
+            .generate_signing_key("shared", SigningAlgorithm::MlDsa87)
             .await
             .unwrap();
         let before = backend.get_public_key("shared").await.unwrap();
@@ -1275,7 +1275,7 @@ mod tests {
         shared_config.backends[0].path = Some(signing.display().to_string());
         let shared_backend = FileBackend::from_config(host.clone(), &shared_config).unwrap();
         shared_backend
-            .generate_signing_key("shared", SigningAlgorithm::EdDsa)
+            .generate_signing_key("shared", SigningAlgorithm::MlDsa87)
             .await
             .unwrap();
 
@@ -1301,8 +1301,8 @@ mod tests {
             .unwrap();
         let public_key = shared_backend.get_public_key("shared").await.unwrap();
         let verifying_key =
-            crate::signing::ed25519::parse_public_key_pem(&public_key.public_key_pem).unwrap();
-        assert!(crate::signing::ed25519::verify(
+            crate::signing::ml_dsa::parse_public_key_pem(&public_key.public_key_pem).unwrap();
+        assert!(crate::signing::ml_dsa::verify(
             &verifying_key,
             b"payload",
             &signature
@@ -1365,7 +1365,7 @@ mod tests {
         config.backends[0].path = Some(signing.display().to_string());
         let backend = FileBackend::from_config(host.clone(), &config).unwrap();
         backend
-            .generate_signing_key("identity", SigningAlgorithm::EdDsa)
+            .generate_signing_key("identity", SigningAlgorithm::MlDsa87)
             .await
             .unwrap();
         let key = Zeroizing::new([42; GCM_KEY_BYTES]);
@@ -1406,7 +1406,7 @@ mod tests {
         let host = make_test_host();
         let original = FileBackend::new(host.clone());
         original
-            .generate_signing_key("shared", SigningAlgorithm::EdDsa)
+            .generate_signing_key("shared", SigningAlgorithm::MlDsa87)
             .await
             .unwrap();
         let public = original.get_public_key("shared").await.unwrap();
@@ -1455,7 +1455,7 @@ mod tests {
         // ciphertext and therefore cannot establish per-entry ownership.
         backend.store("ordinary", "value").await.unwrap();
         backend
-            .generate_signing_key("shared", SigningAlgorithm::EdDsa)
+            .generate_signing_key("shared", SigningAlgorithm::MlDsa87)
             .await
             .unwrap();
         let signing_entry = host.config_dir.join("signing/736861726564.enc");
@@ -1490,7 +1490,7 @@ mod tests {
         let backend = FileBackend::new(host.clone());
         backend.store("ordinary", "value").await.unwrap();
         backend
-            .generate_signing_key("shared", SigningAlgorithm::EdDsa)
+            .generate_signing_key("shared", SigningAlgorithm::MlDsa87)
             .await
             .unwrap();
         let signing_entry = host.config_dir.join("signing/736861726564.enc");
@@ -1527,7 +1527,7 @@ mod tests {
         let backend = FileBackend::new(host.clone());
         backend.store("ordinary", "value").await.unwrap();
         backend
-            .generate_signing_key("shared", SigningAlgorithm::EdDsa)
+            .generate_signing_key("shared", SigningAlgorithm::MlDsa87)
             .await
             .unwrap();
         let wrap_path = host.config_dir.join(".keys.wrap");
@@ -1617,7 +1617,7 @@ mod tests {
         let backend = FileBackend::new(host.clone());
         backend.store("ordinary", "value").await.unwrap();
         backend
-            .generate_signing_key("shared", SigningAlgorithm::EdDsa)
+            .generate_signing_key("shared", SigningAlgorithm::MlDsa87)
             .await
             .unwrap();
         let signing_entry = host.config_dir.join("signing/736861726564.enc");
@@ -1707,7 +1707,7 @@ mod tests {
         let backend = FileBackend::new(host);
 
         backend
-            .generate_signing_key("release-key", crate::types::SigningAlgorithm::EdDsa)
+            .generate_signing_key("release-key", crate::types::SigningAlgorithm::MlDsa87)
             .await
             .unwrap();
 
@@ -1716,8 +1716,8 @@ mod tests {
         let signature = backend.sign_with_key("release-key", message).await.unwrap();
 
         let verifying_key =
-            crate::signing::ed25519::parse_public_key_pem(&public_key.public_key_pem).unwrap();
-        assert!(crate::signing::ed25519::verify(
+            crate::signing::ml_dsa::parse_public_key_pem(&public_key.public_key_pem).unwrap();
+        assert!(crate::signing::ml_dsa::verify(
             &verifying_key,
             message,
             &signature

@@ -126,10 +126,10 @@ describe('configured file storage cross-package interop (issue #422)', () => {
     const wrapKey = crypto.randomBytes(32)
     const sealKey = Buffer.from(
       crypto.hkdfSync(
-        'sha256',
+        'sha384',
         wrapKey,
         Buffer.alloc(0),
-        Buffer.from('vaultkeeper-core/backend/file/signing-key/v1', 'utf8'),
+        Buffer.from('vaultkeeper-core/backend/file/signing-key/v2', 'utf8'),
         32,
       ),
     )

@@ -98,9 +98,9 @@ function fileEnvelope(key: Buffer, value: string): string {
   return [iv, cipher.getAuthTag(), ciphertext].map((part) => part.toString('base64')).join(':')
 }
 
-/** SHA-256 hex digest of `content`, matching the core's executable hashing. */
-function sha256Hex(content: string): string {
-  return createHash('sha256').update(content).digest('hex')
+/** SHA-384 hex digest of `content`, matching the core's executable hashing. */
+function sha384Hex(content: string): string {
+  return createHash('sha384').update(content).digest('hex')
 }
 
 /**
@@ -114,7 +114,7 @@ async function writeFakeExecutable(
 ): Promise<{ path: string; hash: string }> {
   const path = join(dir, name)
   await writeFile(path, content)
-  return { path, hash: sha256Hex(content) }
+  return { path, hash: sha384Hex(content) }
 }
 
 /**
@@ -754,7 +754,7 @@ describe('@vaultkeeper/wasm SDK', () => {
           // ciphertext from a malformed credential after the paths separate.
           const wrapKey = await readFile(join(dir, '.keys.wrap'))
           const sealKey = Buffer.from(
-            hkdfSync('sha256', wrapKey, '', 'vaultkeeper-core/backend/file/signing-key/v1', 32),
+            hkdfSync('sha384', wrapKey, '', 'vaultkeeper-core/backend/file/signing-key/v2', 32),
           )
           try {
             await writeFile(entry, fileEnvelope(sealKey, 'authenticated signing fixture'))
@@ -797,7 +797,7 @@ describe('@vaultkeeper/wasm SDK', () => {
           // default when the signing alias is later removed or retargeted.
           const wrapKey = await readFile(join(dir, '.keys.wrap'))
           const sealKey = Buffer.from(
-            hkdfSync('sha256', wrapKey, '', 'vaultkeeper-core/backend/file/signing-key/v1', 32),
+            hkdfSync('sha384', wrapKey, '', 'vaultkeeper-core/backend/file/signing-key/v2', 32),
           )
           try {
             await writeFile(entry, fileEnvelope(sealKey, 'authenticated signing fixture'))
@@ -938,7 +938,7 @@ describe('@vaultkeeper/wasm SDK', () => {
         const entry = join(dir, 'file', '736861726564.enc')
         const wrapKey = await readFile(join(dir, '.keys.wrap'))
         const sealKey = Buffer.from(
-          hkdfSync('sha256', wrapKey, '', 'vaultkeeper-core/backend/file/signing-key/v1', 32),
+          hkdfSync('sha384', wrapKey, '', 'vaultkeeper-core/backend/file/signing-key/v2', 32),
         )
         try {
           await writeFile(entry, fileEnvelope(sealKey, 'authenticated signing fixture'))
@@ -1669,7 +1669,7 @@ describe('@vaultkeeper/wasm setup() explicit-trust contract (issue #147)', () =>
 
       const token = await vault.setup('bound-path', 'value', { executablePath: exe.path })
       const result = vault.authorize(token)
-      // The exe claim holds the verified SHA-256 hash, not the raw path.
+      // The exe claim holds the verified SHA-384 hash, not the raw path.
       assert.equal(result.claims.exe, exe.hash)
       vault.dispose()
     })
@@ -1739,7 +1739,7 @@ describe('@vaultkeeper/wasm setup() executable-trust verification (issue #166)',
 
       // Tamper with the executable so its hash changes.
       await writeFile(exe.path, 'tampered-bytes')
-      const tamperedHash = sha256Hex('tampered-bytes')
+      const tamperedHash = sha384Hex('tampered-bytes')
 
       await assert.rejects(
         () => vault.setup('s', 'v', { executablePath: exe.path }),

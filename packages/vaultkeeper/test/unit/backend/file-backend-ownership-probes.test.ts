@@ -48,33 +48,33 @@ describe('FileBackend ownership probes', () => {
     }
   })
 
-  it('does not use string-returning decryption to classify native signing ciphertext', async () => {
-    const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-native-probe-'))
-    const storageDir = path.join(configDir, 'signing')
-    await fs.mkdir(storageDir, { recursive: true })
-    const wrapKey = crypto.randomBytes(32)
-    const sealKey = Buffer.from(
-      crypto.hkdfSync(
-        'sha256',
-        wrapKey,
-        Buffer.alloc(0),
-        Buffer.from('vaultkeeper-core/backend/file/signing-key/v1', 'utf8'),
-        32,
-      ),
-    )
-    const entry = path.join(storageDir, `${Buffer.from('shared', 'utf8').toString('hex')}.enc`)
-    await fs.writeFile(path.join(configDir, '.keys.wrap'), wrapKey, { mode: 0o600 })
-    await fs.writeFile(entry, encryptGcm(sealKey, 'private-key-sentinel'), { mode: 0o600 })
-    const backend = new FileBackend(storageDir, configDir)
+  it.each([
+    ['current ML-DSA', 'sha384', 'vaultkeeper-core/backend/file/signing-key/v2'],
+    ['legacy Ed25519', 'sha256', 'vaultkeeper-core/backend/file/signing-key/v1'],
+  ])(
+    'does not use string-returning decryption to classify %s native signing ciphertext',
+    async (_label, digest, info) => {
+      const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-native-probe-'))
+      const storageDir = path.join(configDir, 'signing')
+      await fs.mkdir(storageDir, { recursive: true })
+      const wrapKey = crypto.randomBytes(32)
+      const sealKey = Buffer.from(
+        crypto.hkdfSync(digest, wrapKey, Buffer.alloc(0), Buffer.from(info, 'utf8'), 32),
+      )
+      const entry = path.join(storageDir, `${Buffer.from('shared', 'utf8').toString('hex')}.enc`)
+      await fs.writeFile(path.join(configDir, '.keys.wrap'), wrapKey, { mode: 0o600 })
+      await fs.writeFile(entry, encryptGcm(sealKey, 'private-key-sentinel'), { mode: 0o600 })
+      const backend = new FileBackend(storageDir, configDir)
 
-    try {
-      decryptGcmSpy.mockClear()
-      await expect(backend.exists('shared')).resolves.toBe(false)
-      expect(decryptGcmSpy).not.toHaveBeenCalled()
-    } finally {
-      wrapKey.fill(0)
-      sealKey.fill(0)
-      await fs.rm(configDir, { recursive: true, force: true })
-    }
-  })
+      try {
+        decryptGcmSpy.mockClear()
+        await expect(backend.exists('shared')).resolves.toBe(false)
+        expect(decryptGcmSpy).not.toHaveBeenCalled()
+      } finally {
+        wrapKey.fill(0)
+        sealKey.fill(0)
+        await fs.rm(configDir, { recursive: true, force: true })
+      }
+    },
+  )
 })

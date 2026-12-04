@@ -6,7 +6,7 @@ use std::collections::HashMap;
 /// Identity information about a verified executable.
 #[derive(Debug, Clone)]
 pub struct IdentityInfo {
-    /// SHA-256 hex digest of the executable binary.
+    /// SHA-384 hex digest of the executable binary.
     pub hash: String,
     /// Achieved trust tier for this executable.
     pub trust_tier: TrustTier,

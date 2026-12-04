@@ -243,7 +243,7 @@ fn verified_executable_hash_for_entry(
         TrustTier::Sigstore | TrustTier::Tofu => match &opts.executable_identity {
             Some(identity)
                 if identity.verified
-                    && identity.hash.len() == 64
+                    && identity.hash.len() == 96
                     && identity
                         .hash
                         .bytes()
@@ -422,7 +422,7 @@ mod tests {
             // executable hash to mint a coherent lease — see the
             // exe/tid trust-seam tests below for the refusal without one.
             executable_identity: Some(crate::identity::IdentityInfo {
-                hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                     .to_string(),
                 trust_tier: TrustTier::Sigstore,
                 verified: true,
@@ -449,7 +449,7 @@ mod tests {
         assert_eq!(claims.tid, TrustTier::Sigstore);
         assert_eq!(
             claims.exe,
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         );
         assert_eq!(claims.use_limit, Some(5));
         assert_eq!(claims.exp, claims.iat + 900);
@@ -838,12 +838,12 @@ mod tests {
             (
                 TrustTier::Tofu,
                 true,
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             ),
             (
                 TrustTier::Sigstore,
                 false,
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             ),
             (TrustTier::Sigstore, true, "dev"),
         ] {
@@ -912,7 +912,7 @@ mod tests {
             backend: &backend,
             key_manager: &km,
             executable_identity: Some(crate::identity::IdentityInfo {
-                hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                     .to_string(),
                 trust_tier: TrustTier::Sigstore,
                 verified: true,
@@ -983,7 +983,7 @@ mod tests {
             backend: &backend,
             key_manager: &km,
             executable_identity: Some(crate::identity::IdentityInfo {
-                hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                     .to_string(),
                 trust_tier: TrustTier::Sigstore,
                 verified: true,
@@ -996,7 +996,7 @@ mod tests {
         assert_eq!(claims.tid, TrustTier::Sigstore);
         assert_eq!(
             claims.exe,
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         );
     }
 
@@ -1017,7 +1017,7 @@ mod tests {
             // A caller-supplied hash must not leak into a Dev-tier lease's
             // exe claim — Dev always keeps the "dev" sentinel.
             executable_identity: Some(crate::identity::IdentityInfo {
-                hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                     .to_string(),
                 trust_tier: TrustTier::Sigstore,
                 verified: true,
@@ -1050,7 +1050,7 @@ mod tests {
             backend: &backend,
             key_manager: &km,
             executable_identity: Some(crate::identity::IdentityInfo {
-                hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                     .to_string(),
                 trust_tier: TrustTier::Sigstore,
                 verified: true,
@@ -1064,7 +1064,7 @@ mod tests {
         assert_eq!(reg_claims.tid, TrustTier::Tofu);
         assert_eq!(
             reg_claims.exe,
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         );
 
         let unv_claims = decrypt_token(&current_key.key, resolved.get("UNV").unwrap()).unwrap();

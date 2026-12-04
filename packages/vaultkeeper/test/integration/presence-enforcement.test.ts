@@ -175,7 +175,7 @@ describe('presence-gated signing (AC7)', () => {
     const vault = await vaultWith(backend)
 
     // Enrollment does not demand presence.
-    await vault.createSigningKey('approval', 'EdDSA')
+    await vault.createSigningKey('approval', 'ML-DSA-87')
     expect(backend.freshActionDemands).toBe(0)
 
     const pub = await vault.exportPublicKey('approval')
@@ -196,7 +196,7 @@ describe('presence-gated signing (AC7)', () => {
     // Two sign calls → two fresh signWithKey round-trips → two fresh actions.
     expect(backend.freshActionDemands).toBe(2)
 
-    // Both produced valid, distinct EdDSA signatures verifiable with the public
+    // Both produced valid, distinct ML-DSA-87 signatures verifiable with the public
     // key — no cached key material could have satisfied either.
     expect(first.jws).not.toBe(second.jws)
     await expect(
@@ -207,7 +207,7 @@ describe('presence-gated signing (AC7)', () => {
   it('a second required-presence sign is not satisfied by the first sign', async () => {
     const backend = new MockPresenceBackend({ presencePerUse: true })
     const vault = await vaultWith(backend)
-    await vault.createSigningKey('approval', 'EdDSA')
+    await vault.createSigningKey('approval', 'ML-DSA-87')
     const token = await vault.authorizeSigningKey('approval')
 
     backend.arm('approve', 1)
@@ -220,7 +220,7 @@ describe('presence-gated signing (AC7)', () => {
   it('signing against a non-capable backend refuses before any signWithKey', async () => {
     const backend = new MockPresenceBackend({ presencePerUse: false })
     const vault = await vaultWith(backend)
-    await vault.createSigningKey('approval', 'EdDSA')
+    await vault.createSigningKey('approval', 'ML-DSA-87')
     const token = await vault.authorizeSigningKey('approval')
 
     await expect(
