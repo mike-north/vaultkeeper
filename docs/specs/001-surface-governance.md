@@ -208,7 +208,7 @@ at least as strong as an entry's `minTrust` before retrieving an elevated-trust
 raw secret or lease. `ResolveOptions::executable_identity` carries the identity
 and achieved tier; the caller must authenticate the evidence and ensure it
 applies to the receiving executable. Elevated identities carry a lowercase
-SHA-256 hex digest; Dev-tier leases retain the `dev` sentinel.
+SHA-384 hex digest (96 characters); Dev-tier leases retain the `dev` sentinel.
 
 ### 2.1 Organizing principles (SHOULD BE, normative)
 
@@ -296,6 +296,41 @@ whether membership is intentional.
   addition:** `UnreachableError` — its constructor accepts a `never`, so a missed `enum`/union arm becomes a
   **compile error at the switch site** (the value that should be `never` still has a type, and passing it
   fails to typecheck) rather than a silent fall-through at runtime.
+
+**Signing algorithms are post-quantum only (owner decision, 2026-12-04).** After NSA's December 2026
+advisory to move to CNSA 2.0, the owner ruled that anything not quantum-safe is treated as already
+compromised. The signing surface therefore supports exactly one algorithm, `ML-DSA-87` (FIPS 204,
+security category 5, the CNSA 2.0 signature parameter set), and Ed25519 was removed as a hard break with
+no compatibility path:
+
+- `SigningAlgorithm` is `'ML-DSA-87'` in TypeScript and `SigningAlgorithm::MlDsa87` in Rust. The Rust enum
+  is `#[non_exhaustive]` and the TS union is documented as open, so further post-quantum algorithms can be
+  added later. Classical algorithms (Ed25519, ECDSA, RSA) are not to be added.
+- Identifiers are fully-specified JOSE `alg` values (one value names one key type). The JWS `alg` header
+  is the key's algorithm. `create_detached_jws`/`createDetachedJws` take the key's `{ kid, algorithm }`
+  rather than a bare `kid`, so the header always names the algorithm the key actually signs with. The
+  verifier accepts only supported algorithms and parses the public key strictly for the header's
+  algorithm; a classical `alg` (including the former `EdDSA`) is a non-verifying signature.
+- Keys are SPKI PEM (public) and RFC 9881 seed-only PKCS#8 PEM (private), as `node:crypto` and `jose`
+  use. `kid` is base64url(SHA-384(SPKI DER)). The Rust file backend's signing-key seal key is
+  HKDF-SHA384 under the `.../signing-key/v2` label. A stored key that is not ML-DSA-87 (for example an
+  Ed25519 key from an earlier version) is refused with `InvalidKeyMaterial`, never used.
+- Rust signs with the FIPS 204 deterministic variant and Node with the hedged variant, both with an empty
+  context. Both verify under either runtime; signature bytes are not reproducible across runtimes.
+- The TypeScript packages require Node.js 24.7 or newer (ML-DSA in `node:crypto` and WebCrypto), and CI
+  runs on Node 24. The CLI's `key create --type` value is `ml-dsa-87`.
+
+**Hashes are SHA-384 (owner decision, 2026-12-04).** Following the same ruling, every hash vaultkeeper
+computes uses SHA-384 (CNSA 2.0), as a hard break:
+
+- Executable identity (`hashExecutable`, `hash_executable`, `ExecutableTrustStatus.hash`, the trust
+  manifest and the JWE `exe` claim) is a lowercase SHA-384 hex digest, 96 characters. Hashes recorded in
+  an existing trust manifest no longer match, so executables must be approved again.
+- The YubiKey backend derives its AES-256-GCM key with HKDF-SHA-384 and writes envelope format version
+  `2`. A version `1` entry (HKDF-SHA-256) is refused with a typed decryption error that says to delete and
+  store the secret again; it is never decrypted.
+- The CLI's token cache file names and the redacted handle fingerprint (`hid_…`) also derive from
+  SHA-384.
 
 File-backed signing enrollment publishes the complete encrypted identity with
 atomic no-replace semantics. A competing enrollment for the same label receives
@@ -474,7 +509,7 @@ edits and ratifies each line.** Tensions are flagged **⚠ OWNER-DECIDES**, not 
 | **issue / redeem / revoke** | The lease lifecycle verbs: issue (create), redeem (present back to the issuer for its accounted, at-most-once effect), revoke (kill). | `lease issue`, `lease redeem` (designed), `lease revoke` | Ratified §3.3.1 r.3 — `mint` replaced by `issue`; `redeem` names the effect at the issuer, not the gesture. |
 | **minting key** | The key that signs (mints) leases. | (no surface name yet) | ⚠ OWNER-DECIDES — **most ambiguous term.** Is the minting key the **vault key** (the AES/KeyManager key that seals leases) or a distinct signing key? *Rec:* define precisely before it reaches any surface; today the vault key both encrypts state and mints leases — if that stays, "minting key" = "vault key" and one term should win. |
 | **vault key** | The `KeyManager` key sealing key-state and lease JWEs. | internal; `rotate-key`, `revoke-key` (CLI) | See minting key. |
-| **signing key** | The Ed25519 key a signing lease authorizes use of (private half never leaves the backend). | `createSigningKey`, `authorizeSigningKey`, `SigningBackend`; `signingKey` (profile entry) | Distinct from vault key; keep separate. |
+| **signing key** | The ML-DSA-87 key a signing lease authorizes use of (private half never leaves the backend). | `createSigningKey`, `authorizeSigningKey`, `SigningBackend`; `signingKey` (profile entry) | Distinct from vault key; keep separate. |
 | **presence** | A human-in-the-loop approval at the moment of an operation. | `--require-presence-per-use` (CLI, see B5); `PresenceOperation`, `PresenceCapableBackend`; `pres` claim | ⚠ OWNER-DECIDES: **presence vs `perApprovalAction`** (the assurance-claim field). *Rec:* "presence" is the user/product term; `perApprovalAction` is the assurance wire field — document them as the same concept at two layers. |
 | **backend** | A storage adapter for a specific OS/store. | `backend` (CLI noun); `SecretBackend`, `BackendRegistry` | Stable. |
 | **profile** | The named, committable **policy contract** for a launched context (var → source → materialization → policy). | `profile` (CLI noun); profile YAML (`.json` accepted, §G9) | Ratified §3.3.1 r.8. Defines an environment; never the reverse. |

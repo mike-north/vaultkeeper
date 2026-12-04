@@ -1337,7 +1337,7 @@ mod session_mint {
         }
     }
 
-    /// Enroll a real Ed25519 signing key named `key_name` in the `file`
+    /// Enroll a real ML-DSA-87 signing key named `key_name` in the `file`
     /// backend rooted at `config_dir`, so a subsequently spawned CLI
     /// subprocess pointed at the same config dir can mint a lease against it.
     async fn enroll_signing_key(config_dir: &Path, key_name: &str) {
@@ -1346,7 +1346,10 @@ mod session_mint {
         });
         let backend = FileBackend::new(host);
         backend
-            .generate_signing_key(&format!("signing-key:{key_name}"), SigningAlgorithm::EdDsa)
+            .generate_signing_key(
+                &format!("signing-key:{key_name}"),
+                SigningAlgorithm::MlDsa87,
+            )
             .await
             .expect("failed to enroll test signing key");
     }

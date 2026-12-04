@@ -92,9 +92,9 @@ async function createTestVault(dir: string): Promise<VaultKeeper> {
   return VaultKeeper.create({ skipDoctor: true }, dir)
 }
 
-/** SHA-256 hex digest of `content`, matching the core's executable hashing. */
-function sha256Hex(content: string): string {
-  return createHash('sha256').update(content).digest('hex')
+/** SHA-384 hex digest of `content`, matching the core's executable hashing. */
+function sha384Hex(content: string): string {
+  return createHash('sha384').update(content).digest('hex')
 }
 
 /**
@@ -108,7 +108,7 @@ async function writeFakeExecutable(
 ): Promise<{ path: string; hash: string }> {
   const path = join(dir, name)
   await writeFile(path, content)
-  return { path, hash: sha256Hex(content) }
+  return { path, hash: sha384Hex(content) }
 }
 
 /**
@@ -1213,7 +1213,7 @@ describe('@vaultkeeper/wasm setup() explicit-trust contract (issue #147)', () =>
 
       const token = await vault.setup('bound-path', 'value', { executablePath: exe.path })
       const result = vault.authorize(token)
-      // The exe claim holds the verified SHA-256 hash, not the raw path.
+      // The exe claim holds the verified SHA-384 hash, not the raw path.
       assert.equal(result.claims.exe, exe.hash)
       vault.dispose()
     })
@@ -1283,7 +1283,7 @@ describe('@vaultkeeper/wasm setup() executable-trust verification (issue #166)',
 
       // Tamper with the executable so its hash changes.
       await writeFile(exe.path, 'tampered-bytes')
-      const tamperedHash = sha256Hex('tampered-bytes')
+      const tamperedHash = sha384Hex('tampered-bytes')
 
       await assert.rejects(
         () => vault.setup('s', 'v', { executablePath: exe.path }),

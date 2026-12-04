@@ -1,5 +1,32 @@
 # @vaultkeeper/cli
 
+## 0.3.0
+
+### Minor Changes
+
+- [#456](https://github.com/mike-north/vaultkeeper/pull/456) [`bc6fafa`](https://github.com/mike-north/vaultkeeper/commit/bc6fafa03f8512c16bfbbfab9ec5a9258f325048) Thanks [@mike-north](https://github.com/mike-north)! - **Breaking:** signing is now post-quantum only. Signing keys and signatures use ML-DSA-87 (FIPS 204, the CNSA 2.0 signature parameter set). Ed25519 has been removed with no compatibility path.
+  - `SigningAlgorithm` is now `'ML-DSA-87'` (was `'EdDSA'`). The JWS `alg` header is `ML-DSA-87`. `verify()` returns `false` for any classical algorithm, including `EdDSA`.
+  - The CLI's `key create --type` value is now `ml-dsa-87` (was `ed25519`).
+  - A signing key's `kid` is now base64url(SHA-384(SPKI DER)), 64 characters (was SHA-256).
+  - Signing keys created by earlier versions are Ed25519. They are refused with `InvalidKeyMaterialError`. Delete them, create new keys, and redistribute the new public keys to verifiers.
+  - All packages now require Node.js 24.7 or newer, which provides ML-DSA in `node:crypto` and WebCrypto.
+  - The minimum supported TypeScript version for consumers is now 5.6.3 (was 5.0.4), the oldest version `@types/node` 24 supports.
+  - `@vaultkeeper/test-helpers` now requires `vaultkeeper` >=0.9.0 (the first ML-DSA release), and `vaultkeeper` requires `jose` ^6.1.0, the first release with ML-DSA support.
+
+- [#457](https://github.com/mike-north/vaultkeeper/pull/457) [`1680ef2`](https://github.com/mike-north/vaultkeeper/commit/1680ef2ccb5b97f5d658ac19afb8ad6c01466e0f) Thanks [@mike-north](https://github.com/mike-north)! - **Breaking:** every hash vaultkeeper computes is now SHA-384 (CNSA 2.0). SHA-256 has been removed with no compatibility path.
+  - Executable identity is a 96-character SHA-384 hex digest: `hashExecutable`, `ExecutableTrustStatus.hash`, the trust (TOFU) manifest and the token `exe` claim. Hashes in an existing trust manifest no longer match, so approve your executables again: `vaultkeeper approve --script <path>` with the npm CLI, or `vaultkeeper approve --path <path>` with the native CLI.
+  - The YubiKey backend now derives its encryption key with HKDF-SHA-384 and writes format version `2`. A secret stored by an earlier version (format `1`) is refused with a `DecryptionError` that says to delete it and store it again.
+  - The CLI's token cache file names now use SHA-384, so existing cached tokens are ignored and re-fetched.
+
+### Patch Changes
+
+- [#416](https://github.com/mike-north/vaultkeeper/pull/416) [`2fb3c3a`](https://github.com/mike-north/vaultkeeper/commit/2fb3c3ae141c1359c76c15dd247a6246b9eb7824) Thanks [@mike-north](https://github.com/mike-north)! - Forward `--help` and `-h` after the `run` and `exec` command separator to the child process.
+
+- [#418](https://github.com/mike-north/vaultkeeper/pull/418) [`b7e5bf5`](https://github.com/mike-north/vaultkeeper/commit/b7e5bf5f6d44ee98d90b66024163e478d0423d1f) Thanks [@mike-north](https://github.com/mike-north)! - Preserve child-process output bytes and stream output immediately while redacting secrets.
+
+- Updated dependencies [[`1634277`](https://github.com/mike-north/vaultkeeper/commit/1634277934d256e207a0a5fd086fc602bd1e1a12), [`bfd80e4`](https://github.com/mike-north/vaultkeeper/commit/bfd80e426314e401380732c9c08cefb882b1756a), [`764f8e7`](https://github.com/mike-north/vaultkeeper/commit/764f8e786ca218df56bd4a88bbdf00b2d492a595), [`af22ccb`](https://github.com/mike-north/vaultkeeper/commit/af22ccb7a4cc3c6b99a987e558931bb8aab34cb5), [`bc6fafa`](https://github.com/mike-north/vaultkeeper/commit/bc6fafa03f8512c16bfbbfab9ec5a9258f325048), [`db08e7a`](https://github.com/mike-north/vaultkeeper/commit/db08e7a25217c81b9f262789b48b453437c8889e), [`88857e0`](https://github.com/mike-north/vaultkeeper/commit/88857e0355de4ddeaf7f583dbbbb6a611a6a91d6), [`2410202`](https://github.com/mike-north/vaultkeeper/commit/241020293f478f13d59794b9982e466bd48f1c8e), [`e1689eb`](https://github.com/mike-north/vaultkeeper/commit/e1689ebe68350c203a9df3a686de1e11240dfaeb), [`1680ef2`](https://github.com/mike-north/vaultkeeper/commit/1680ef2ccb5b97f5d658ac19afb8ad6c01466e0f), [`f659e75`](https://github.com/mike-north/vaultkeeper/commit/f659e754bb20844e04aeb90ac4aec6d9566d2af5)]:
+  - vaultkeeper@0.9.0
+
 ## 0.2.2
 
 ### Patch Changes
