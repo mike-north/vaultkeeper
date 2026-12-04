@@ -184,16 +184,30 @@ fn effective_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// The owner of a symlink. Tests can make a link look foreign without root.
+#[cfg(unix)]
+fn link_owner(metadata: &std::fs::Metadata) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+
+    #[cfg(test)]
+    if let Some(uid) = tests::FAKE_LINK_OWNER.with(std::cell::Cell::get) {
+        return uid;
+    }
+    metadata.uid()
+}
+
 /// Apply Linux's `fs.protected_symlinks` rule to a hop this code follows in
 /// user space, since `rename` never follows the final link and so the kernel
-/// cannot. A link owned by the writer or root is trusted. Any other link is
-/// refused when it sits in a sticky, world-writable directory such as
-/// `/tmp`, where another user could have planted it to redirect the write.
+/// cannot. As in the kernel, a link is trusted when the writer owns it or
+/// when it has the same owner as its directory; this code also trusts links
+/// owned by root, which only root can plant. Any other link is refused when
+/// it sits in a sticky, world-writable directory such as `/tmp`, where
+/// another user could have planted it to redirect the write.
 #[cfg(unix)]
 fn check_symlink_hop(link: &Path, metadata: &std::fs::Metadata) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt;
 
-    let owner = metadata.uid();
+    let owner = link_owner(metadata);
     if owner == 0 || owner == effective_uid() {
         return Ok(());
     }
@@ -201,8 +215,9 @@ fn check_symlink_hop(link: &Path, metadata: &std::fs::Metadata) -> std::io::Resu
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    let parent_mode = std::fs::metadata(parent)?.mode();
-    if parent_mode & 0o1000 != 0 && parent_mode & 0o002 != 0 {
+    let parent_metadata = std::fs::metadata(parent)?;
+    let parent_mode = parent_metadata.mode();
+    if parent_mode & 0o1000 != 0 && parent_mode & 0o002 != 0 && parent_metadata.uid() != owner {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!(
@@ -214,6 +229,10 @@ fn check_symlink_hop(link: &Path, metadata: &std::fs::Metadata) -> std::io::Resu
     Ok(())
 }
 
+/// Linux's `MAXSYMLINKS`: how many links one path resolution may follow.
+#[cfg(unix)]
+const MAX_SYMLINK_HOPS: usize = 40;
+
 /// Follow a destination symlink chain, as a plain `open` of the path would,
 /// so the staged file is published beside the real target and the link
 /// survives. Each hop is subject to [`check_symlink_hop`]. A dangling final
@@ -223,10 +242,14 @@ fn resolve_write_target(path: &Path) -> std::io::Result<PathBuf> {
     use std::io::ErrorKind;
 
     let mut current = path.to_path_buf();
-    // Match the kernel's limit on symlink traversal (ELOOP).
-    for _ in 0..40 {
+    // Match Linux's limit on symlink traversal: a chain of 40 links resolves,
+    // a 41st fails with ELOOP. The final lookup after the 40th hop still runs.
+    for hops in 0..=MAX_SYMLINK_HOPS {
         match std::fs::symlink_metadata(&current) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
+                if hops == MAX_SYMLINK_HOPS {
+                    break;
+                }
                 check_symlink_hop(&current, &metadata)?;
                 let target = std::fs::read_link(&current)?;
                 // `Path::join` keeps `..` components, so the kernel resolves
@@ -1113,24 +1136,125 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     thread_local! {
         /// Impersonate another effective user in [`effective_uid`].
         pub(super) static FAKE_EUID: std::cell::Cell<Option<u32>> =
             const { std::cell::Cell::new(None) };
+        /// Report every symlink as owned by this user in [`link_owner`].
+        pub(super) static FAKE_LINK_OWNER: std::cell::Cell<Option<u32>> =
+            const { std::cell::Cell::new(None) };
     }
 
-    /// Make `link` look owned by another, non-root user: really, via
-    /// `lchown`, when running as root; otherwise by impersonating a
-    /// different effective user.
+    /// Clear the identity fakes when a test ends, even by panicking.
     #[cfg(unix)]
-    fn make_link_foreign(link: &Path) {
+    struct FakeIdsGuard;
+
+    #[cfg(unix)]
+    impl Drop for FakeIdsGuard {
+        fn drop(&mut self) {
+            FAKE_EUID.with(|fake| fake.set(None));
+            FAKE_LINK_OWNER.with(|fake| fake.set(None));
+        }
+    }
+
+    /// Make every symlink look owned by a non-root user other than both the
+    /// writer and the owner of the link's directory (the writer, in these
+    /// tests), until the [`FakeIdsGuard`] drops.
+    #[cfg(unix)]
+    fn make_link_foreign() {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        FAKE_LINK_OWNER.with(|fake| fake.set(Some(euid.wrapping_add(1).max(1))));
+    }
+
+    /// A chain of exactly 40 links resolves, as it does for the kernel's own
+    /// path lookup; a 41st link fails with `ELOOP`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn secure_write_follows_exactly_forty_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = NativeHostPlatform::new(dir.path().to_path_buf());
+        let target = dir.path().join("target");
+        fs::write(&target, b"old").unwrap();
+        let mut previous = String::from("target");
+        for hop in 1..=41 {
+            let name = format!("link{hop}");
+            symlink(&previous, dir.path().join(&name)).unwrap();
+            previous = name;
+        }
+        // The kernel agrees on both sides of the boundary.
+        assert_eq!(fs::read(dir.path().join("link40")).unwrap(), b"old");
+        assert_eq!(
+            fs::read(dir.path().join("link41"))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ELOOP)
+        );
+
+        host.write_file(&dir.path().join("link40"), b"forty", 0o600)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"forty");
+        assert!(
+            fs::symlink_metadata(dir.path().join("link1"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        match host
+            .write_file(&dir.path().join("link41"), b"forty-one", 0o600)
+            .await
+        {
+            Err(VaultError::Filesystem { message, .. }) => {
+                assert!(message.contains("symbolic links"), "{message}");
+            }
+            other => panic!("expected ELOOP, got {other:?}"),
+        }
+        assert_eq!(fs::read(&target).unwrap(), b"forty");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 42);
+    }
+
+    /// The kernel's third `fs.protected_symlinks` exemption: a link whose
+    /// owner also owns its sticky, world-writable directory is followed even
+    /// by another user.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn secure_write_follows_symlink_owned_by_its_directory_owner() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let _guard = FakeIdsGuard;
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared");
+        fs::create_dir(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
+        let victim = dir.path().join("target");
+        fs::write(&victim, b"old").unwrap();
+        let link = shared.join("config.json");
+        symlink(&victim, &link).unwrap();
         // SAFETY: geteuid has no preconditions and cannot fail.
         let euid = unsafe { libc::geteuid() };
         if euid == 0 {
-            std::os::unix::fs::lchown(link, Some(4242), Some(4242)).unwrap();
+            // Root's own links are always trusted, so give the directory
+            // and the link a shared, non-root owner.
+            std::os::unix::fs::chown(&shared, Some(4242), Some(4242)).unwrap();
+            FAKE_LINK_OWNER.with(|fake| fake.set(Some(4242)));
         } else {
-            FAKE_EUID.with(|fake| fake.set(Some(euid.wrapping_add(1).max(1))));
+            // The link and directory belong to the real user; write as another.
+            FAKE_EUID.with(|fake| fake.set(Some(euid.wrapping_add(1))));
         }
+        let host = NativeHostPlatform::new(shared.clone());
+        host.write_file(&link, b"followed", 0o600).await.unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"followed");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 
     /// Following a destination link in user space must not bypass Linux's
@@ -1151,7 +1275,8 @@ mod tests {
         fs::write(&victim, b"keep").unwrap();
         let link = shared.join("config.json");
         symlink(&victim, &link).unwrap();
-        make_link_foreign(&link);
+        let guard = FakeIdsGuard;
+        make_link_foreign();
         let host = NativeHostPlatform::new(shared.clone());
 
         let result = host.write_file(&link, b"clobber", 0o600).await;
@@ -1179,12 +1304,7 @@ mod tests {
 
         // A link owned by the writer is followed even in a sticky directory.
         fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
-        FAKE_EUID.with(|fake| fake.set(None));
-        // SAFETY: geteuid has no preconditions and cannot fail.
-        let euid = unsafe { libc::geteuid() };
-        if euid == 0 {
-            std::os::unix::fs::lchown(&link, Some(0), Some(0)).unwrap();
-        }
+        drop(guard);
         host.write_file(&link, b"own link", 0o600).await.unwrap();
         assert_eq!(fs::read(&victim).unwrap(), b"own link");
     }

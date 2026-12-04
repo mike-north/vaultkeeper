@@ -2,6 +2,7 @@ import * as assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import {
   chmod,
+  chown,
   lchown,
   lstat,
   mkdir,
@@ -103,30 +104,88 @@ await test(
 )
 
 await test(
+  'a chain of exactly 40 symlinks resolves and a 41st fails with ELOOP',
+  unixOnly,
+  async () => {
+    await withStorage(async (directory) => {
+      const host = createNodeHost(directory)
+      const target = join(directory, 'target')
+      await writeFile(target, 'old')
+      let previous = 'target'
+      for (let hop = 1; hop <= 41; hop++) {
+        await symlink(previous, join(directory, `link${String(hop)}`))
+        previous = `link${String(hop)}`
+      }
+      // The kernel agrees on both sides of the boundary.
+      assert.equal(await readFile(join(directory, 'link40'), 'utf8'), 'old')
+      await assert.rejects(readFile(join(directory, 'link41')), { code: 'ELOOP' })
+
+      await host.writeFile(join(directory, 'link40'), Buffer.from('forty'), 0o600)
+      assert.equal(await readFile(target, 'utf8'), 'forty')
+      assert.ok((await lstat(join(directory, 'link1'))).isSymbolicLink())
+
+      await assert.rejects(host.writeFile(join(directory, 'link41'), Buffer.from('41'), 0o600), {
+        name: 'HostFilesystemError',
+        code: 'ELOOP',
+      })
+      assert.equal(await readFile(target, 'utf8'), 'forty')
+      assert.equal((await readdir(directory)).length, 42)
+    })
+  },
+)
+
+/**
+ * Run `body` with `process.geteuid` reporting another user, so a link the
+ * real user owns looks foreign to the writer.
+ */
+async function asAnotherUser(body: () => Promise<void>): Promise<void> {
+  const realGeteuid = process.geteuid
+  const euid = realGeteuid?.() ?? 0
+  process.geteuid = () => euid + 1
+  try {
+    await body()
+  } finally {
+    if (realGeteuid !== undefined) process.geteuid = realGeteuid
+  }
+}
+
+/** Whether `/tmp` is sticky, world-writable and owned by someone else. */
+async function sharedTmpIsForeign(): Promise<boolean> {
+  try {
+    const tmp = await stat('/tmp')
+    return (tmp.mode & 0o1002) === 0o1002 && tmp.uid !== process.geteuid?.()
+  } catch {
+    return false
+  }
+}
+
+await test(
   "another user's symlink in a sticky world-writable directory is not followed",
   unixOnly,
   async () => {
     await withStorage(async (directory) => {
-      const shared = join(directory, 'shared')
-      const victimDir = join(directory, 'victim')
-      await mkdir(shared)
-      await mkdir(victimDir)
-      await chmod(shared, 0o1777)
-      const victim = join(victimDir, 'important')
+      const victim = join(directory, 'important')
       await writeFile(victim, 'keep')
-      const link = join(shared, 'config.json')
-      await symlink(victim, link)
-      const host = createNodeHost(shared)
-      // Make the link foreign: really when root, else by impersonating another user.
-      const realGeteuid = process.geteuid
-      const euid = realGeteuid?.() ?? 0
-      if (euid === 0) {
-        await lchown(link, 4242, 4242)
+      const root = process.geteuid?.() === 0
+      // The link's owner must differ from the writer and from the owner of
+      // its directory. As root, give a link in our own sticky directory to
+      // another user. Otherwise plant our own link in root's sticky /tmp and
+      // write as another user.
+      let shared = join(directory, 'shared')
+      if (root) {
+        await mkdir(shared)
+        await chmod(shared, 0o1777)
       } else {
-        process.geteuid = () => euid + 1
+        if (!(await sharedTmpIsForeign())) return
+        shared = '/tmp'
       }
+      const link = join(shared, `vaultkeeper-node-host-${basename(directory)}`)
+      await symlink(victim, link)
       try {
-        await assert.rejects(host.writeFile(link, Buffer.from('clobber'), 0o600), (err) => {
+        if (root) await lchown(link, 4242, 4242)
+        const host = createNodeHost(directory)
+        const attempt = (): Promise<void> => host.writeFile(link, Buffer.from('clobber'), 0o600)
+        await assert.rejects(root ? attempt() : asAnotherUser(attempt), (err) => {
           assert.ok(err instanceof Error)
           assert.equal(err.name, 'HostFilesystemError')
           assert.ok(err.message.includes(link), err.message)
@@ -135,22 +194,57 @@ await test(
         })
         assert.equal(await readFile(victim, 'utf8'), 'keep')
         assert.ok((await lstat(link)).isSymbolicLink())
-        assert.deepEqual(await readdir(shared), ['config.json'])
-        assert.deepEqual(await readdir(victimDir), ['important'])
+        assert.deepEqual(
+          (await readdir(directory)).sort(),
+          root ? ['important', 'shared'] : ['important'],
+        )
+        if (root) {
+          assert.deepEqual(await readdir(shared), [basename(link)])
 
-        // Outside a sticky world-writable directory, the link is followed.
-        await chmod(shared, 0o777)
-        await host.writeFile(link, Buffer.from('followed'), 0o600)
-        assert.equal(await readFile(victim, 'utf8'), 'followed')
+          // Outside a sticky world-writable directory, the link is followed.
+          await chmod(shared, 0o777)
+          await host.writeFile(link, Buffer.from('followed'), 0o600)
+          assert.equal(await readFile(victim, 'utf8'), 'followed')
+        }
       } finally {
-        if (realGeteuid !== undefined) process.geteuid = realGeteuid
+        await rm(link, { force: true })
       }
+    })
+  },
+)
 
-      // A link owned by the writer is followed even in a sticky directory.
+await test(
+  'a sticky-directory symlink owned by the writer or by the directory owner is followed',
+  unixOnly,
+  async () => {
+    await withStorage(async (directory) => {
+      const shared = join(directory, 'shared')
+      await mkdir(shared)
       await chmod(shared, 0o1777)
-      if (euid === 0) await lchown(link, 0, 0)
+      const victim = join(directory, 'target')
+      await writeFile(victim, 'old')
+      const link = join(shared, 'config.json')
+      await symlink(victim, link)
+      const host = createNodeHost(shared)
+
+      // A link owned by the writer.
       await host.writeFile(link, Buffer.from('own link'), 0o600)
       assert.equal(await readFile(victim, 'utf8'), 'own link')
+
+      // The kernel's third exemption: the link and its directory share an
+      // owner who is not the writer. Root's own links are always trusted, so
+      // as root both go to another user; otherwise write as another user.
+      const write = (): Promise<void> => host.writeFile(link, Buffer.from('dir owner'), 0o600)
+      if (process.geteuid?.() === 0) {
+        await chown(shared, 4242, 4242)
+        await lchown(link, 4242, 4242)
+        await write()
+      } else {
+        await asAnotherUser(write)
+      }
+      assert.equal(await readFile(victim, 'utf8'), 'dir owner')
+      assert.ok((await lstat(link)).isSymbolicLink())
+      assert.deepEqual(await readdir(shared), ['config.json'])
     })
   },
 )

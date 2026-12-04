@@ -152,15 +152,17 @@ async function syncStagedFile(file: FileHandle): Promise<void> {
 
 /**
  * Apply Linux's `fs.protected_symlinks` rule to a hop followed in user space,
- * since `rename` never follows the final link and so the kernel cannot. A
- * link owned by the writer or root is trusted. Any other link is refused when
- * it sits in a sticky, world-writable directory such as `/tmp`, where another
- * user could have planted it to redirect the write.
+ * since `rename` never follows the final link and so the kernel cannot. As in
+ * the kernel, a link is trusted when the writer owns it or when it has the
+ * same owner as its directory; this code also trusts links owned by root,
+ * which only root can plant. Any other link is refused when it sits in a
+ * sticky, world-writable directory such as `/tmp`, where another user could
+ * have planted it to redirect the write.
  */
 async function checkSymlinkHop(link: string, owner: number): Promise<void> {
   if (owner === 0 || owner === process.geteuid?.()) return
-  const parentMode = (await stat(dirname(link))).mode
-  if ((parentMode & 0o1000) !== 0 && (parentMode & 0o002) !== 0) {
+  const parent = await stat(dirname(link))
+  if ((parent.mode & 0o1000) !== 0 && (parent.mode & 0o002) !== 0 && parent.uid !== owner) {
     throw new HostFilesystemError(
       `Refusing to follow symlink ${link} owned by another user in a sticky world-writable directory`,
       link,
@@ -168,6 +170,9 @@ async function checkSymlinkHop(link: string, owner: number): Promise<void> {
     )
   }
 }
+
+/** Linux's `MAXSYMLINKS`: how many links one path resolution may follow. */
+const MAX_SYMLINK_HOPS = 40
 
 /**
  * Follow a destination symlink chain, as a plain open of the path would, so
@@ -177,8 +182,9 @@ async function checkSymlinkHop(link: string, owner: number): Promise<void> {
  */
 async function resolveWriteTarget(path: string): Promise<string> {
   let current = path
-  // Match the kernel's limit on symlink traversal (ELOOP).
-  for (let hop = 0; hop < 40; hop++) {
+  // Match Linux's limit on symlink traversal: a chain of 40 links resolves, a
+  // 41st fails with ELOOP. The final lookup after the 40th hop still runs.
+  for (let hop = 0; hop <= MAX_SYMLINK_HOPS; hop++) {
     let metadata: Awaited<ReturnType<typeof lstat>>
     try {
       metadata = await lstat(current)
@@ -187,6 +193,7 @@ async function resolveWriteTarget(path: string): Promise<string> {
       throw err
     }
     if (!metadata.isSymbolicLink()) return current
+    if (hop === MAX_SYMLINK_HOPS) break
     await checkSymlinkHop(current, metadata.uid)
     const target = await readlink(current)
     // Concatenate rather than join so the kernel resolves `..` relative to
