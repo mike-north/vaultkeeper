@@ -275,8 +275,8 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
       }
       try {
         try {
+          if (osPlatform() !== 'win32') await applyStagingMode(file, temp, mode)
           await file.writeFile(content)
-          if (osPlatform() !== 'win32') await file.chmod(mode)
         } catch (err) {
           await file.close().catch(() => undefined)
           throw err
