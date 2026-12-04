@@ -1344,7 +1344,7 @@ dependencies = [
 
 [[package]]
 name = "vaultkeeper-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "assert_cmd",
  "async-trait",
@@ -1363,7 +1363,7 @@ dependencies = [
 
 [[package]]
 name = "vaultkeeper-conformance"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "regex",
  "serde",
@@ -1373,7 +1373,7 @@ dependencies = [
 
 [[package]]
 name = "vaultkeeper-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aes-gcm",
  "assert_matches",
@@ -1399,7 +1399,7 @@ dependencies = [
 
 [[package]]
 name = "vaultkeeper-stub-tools"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1409,7 +1409,7 @@ dependencies = [
 
 [[package]]
 name = "vaultkeeper-wasm"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "console_error_panic_hook",
