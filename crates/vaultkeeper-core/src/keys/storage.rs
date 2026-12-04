@@ -1056,8 +1056,9 @@ async fn save_key_state_locked(
                 message: "Cannot persist key state: keys.enc failed to authenticate or \
                           parse. Writing forward would silently discard whatever \
                           revocation state it might contain and un-revoke every \
-                          outstanding lease. Restore keys.enc and .keys.wrap from backup \
-                          before retrying."
+                          outstanding lease. Restore keys.enc and .keys.wrap, together \
+                          with the signing/ identities sealed under .keys.wrap, from the \
+                          same backup before retrying."
                     .to_string(),
                 path: state_path.display().to_string(),
             });
@@ -1081,9 +1082,10 @@ async fn save_key_state_locked(
 fn unusable_key_state_message(state_path: &Path) -> String {
     format!(
         "Cannot load published key state: {} exists but cannot be authenticated or parsed \
-         with .keys.wrap, so vaultkeeper will not replace it. Restore keys.enc and .keys.wrap \
-         from a backup, or delete keys.enc to start a fresh key state; every token issued so \
-         far then stops working",
+         with .keys.wrap, so vaultkeeper will not replace it. Restore keys.enc and .keys.wrap, \
+         together with the signing/ identities sealed under .keys.wrap, from the same backup, \
+         or delete keys.enc to start a fresh key state; every token issued so far then stops \
+         working",
         state_path.display()
     )
 }
@@ -1149,7 +1151,8 @@ async fn write_raw_state(
         read_key(host, &wrap_path).await?
     } else {
         let repair_path = host.config_dir().join(".keys.wrap.r");
-        // Enrolled signing keys are sealed under the same `.keys.wrap`.
+        // `.keys.wrap` seals `keys.enc` and every enrolled `signing/*.enc` identity.
+        let state_path = host.config_dir().join(KEY_STATE_FILE);
         let signing = host.config_dir().join("signing");
         open_key_for_write_unless_sealed(
             host,
@@ -1157,7 +1160,7 @@ async fn write_raw_state(
             &repair_path,
             Publication::Ordinary,
             SealedRecords {
-                files: &[],
+                files: &[&state_path],
                 dirs: &[&signing],
             },
         )
@@ -1422,6 +1425,8 @@ mod tests {
         first_use: Option<tokio::sync::Barrier>,
         config_dir: PathBuf,
         deny_read: Mutex<HashSet<PathBuf>>,
+        /// A file a concurrent writer installs just as `.keys.wrap` is found absent.
+        arrives_with_wrap_check: Mutex<Option<(PathBuf, Vec<u8>)>>,
     }
 
     impl TestHost {
@@ -1431,6 +1436,7 @@ mod tests {
                 first_use: None,
                 config_dir: PathBuf::from("/test/config"),
                 deny_read: Mutex::new(HashSet::new()),
+                arrives_with_wrap_check: Mutex::new(None),
             }
         }
     }
@@ -1493,11 +1499,14 @@ mod tests {
         }
         async fn file_exists(&self, path: &Path) -> Result<bool, VaultError> {
             let exists = self.files.lock().unwrap().contains_key(path);
-            if !exists
-                && path.file_name().is_some_and(|name| name == KEY_WRAP_FILE)
-                && let Some(gate) = &self.first_use
-            {
-                gate.wait().await;
+            if !exists && path.file_name().is_some_and(|name| name == KEY_WRAP_FILE) {
+                if let Some((arrived, bytes)) = self.arrives_with_wrap_check.lock().unwrap().take()
+                {
+                    self.files.lock().unwrap().insert(arrived, bytes);
+                }
+                if let Some(gate) = &self.first_use {
+                    gate.wait().await;
+                }
             }
             Ok(exists)
         }
@@ -1796,7 +1805,8 @@ mod tests {
         assert!(
             matches!(&err, VaultError::Decryption { message, path }
                 if message.contains("will not replace it")
-                    && message.contains("Restore keys.enc and .keys.wrap from a backup")
+                    && message.contains("together with the signing/ identities")
+                    && message.contains("from the same backup")
                     && message.contains("delete keys.enc to start a fresh key state")
                     && *path == state_path.display().to_string()),
             "{err:?}"
@@ -1961,6 +1971,39 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    /// `keys.enc` is itself sealed under `.keys.wrap` (parity with the TS
+    /// writer). A `keys.enc` that appears after the initializer's first read
+    /// must stop it from creating a fresh wrapping key underneath it.
+    #[tokio::test]
+    async fn first_state_write_refuses_to_create_a_wrap_key_under_an_existing_keys_enc() {
+        let host = TestHost::new();
+        let wrap_path = host.config_dir().join(KEY_WRAP_FILE);
+        let state_path = host.config_dir().join(KEY_STATE_FILE);
+        *host.arrives_with_wrap_check.lock().unwrap() =
+            Some((state_path.clone(), b"sealed".to_vec()));
+
+        let err = initialize_key_state(
+            &host,
+            KeyStateSnapshot {
+                current: make_key("k-new-dddd", 0x44, 1_705_314_600),
+                previous: None,
+                grace_period_expires_at_ms: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, VaultError::Decryption { message, .. }
+                if message.contains("Refusing to create a new key")
+                    && message.contains(&state_path.display().to_string())
+                    && message.contains("to abandon them, delete the records sealed under it")
+                    && message.contains(&host.config_dir().join("signing").join("*.enc").display().to_string())),
+            "{err:?}"
+        );
+        assert!(!host.file_exists(&wrap_path).await.unwrap());
+        assert_eq!(host.read_file(&state_path).await.unwrap(), b"sealed");
     }
 
     /// A missing `.keys.wrap` is not recreated under enrolled signing keys.

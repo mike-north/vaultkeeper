@@ -113,16 +113,6 @@ async function readKeyIfPresent(keyPath: string): Promise<Buffer | undefined> {
 /** Enrollment requires a no-replace publisher with hard-link support. @internal */
 export type WrapKeyPublication = 'ordinary' | 'atomic'
 
-/** Open a key for a write, creating it when absent. Malformed material is never replaced. */
-export async function getOrCreateWrapKey(
-  keyPath: string,
-  mode: WrapKeyPublication = 'ordinary',
-): Promise<Buffer> {
-  const existing = await readKeyIfPresent(keyPath)
-  if (existing !== undefined) return existing
-  return createWrapKey(keyPath, mode)
-}
-
 /** Publish a fresh key, or adopt the one a concurrent creator published first. */
 async function createWrapKey(keyPath: string, mode: WrapKeyPublication): Promise<Buffer> {
   const candidate = crypto.randomBytes(GCM_KEY_BYTES)
@@ -141,6 +131,14 @@ export interface SealedRecords {
   readonly files?: readonly string[]
   /** Directories whose `*.enc` entries are sealed under the key. */
   readonly dirs?: readonly string[]
+}
+
+/** Every location named for abandonment: each file, and `*.enc` in each directory. */
+function sealedLocations(sealed: SealedRecords): string {
+  return [
+    ...(sealed.files ?? []),
+    ...(sealed.dirs ?? []).map((dir) => path.join(dir, '*.enc')),
+  ].join(', ')
 }
 
 /**
@@ -172,7 +170,7 @@ async function firstSealedRecord(sealed: SealedRecords): Promise<string | undefi
 }
 
 /**
- * {@link getOrCreateWrapKey} that creates or repairs a key only while no sealed
+ * Open a key for a write, creating or repairing it only while no sealed
  * record depends on it. Replacing a malformed key, or creating a fresh one in
  * place of a missing key, under an existing record would make that record
  * permanently undecryptable, so both cases fail closed with a typed
@@ -209,7 +207,9 @@ export async function openWrapKeyUnlessSealed(
   if (raced !== undefined) return raced
   throw new DecryptionError(
     `${reason}. Refusing to ${malformed ? 'replace it' : 'create a new key'} because sealed ` +
-      `records depend on it (for example ${record}); restore the original key file from a backup`,
+      `records depend on it (for example ${record}); restore the original key file from a backup, ` +
+      `or, to abandon them, delete the records sealed under it (${sealedLocations(sealed)}; ` +
+      'they cannot be decrypted without this key)',
     keyPath,
   )
 }

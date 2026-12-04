@@ -41,6 +41,10 @@ describe('FileBackend never replaces a master key under sealed records', () => {
     const message = error instanceof Error ? error.message : ''
     expect(message).toContain('expected 32 bytes')
     expect(message).toContain('Refusing to replace it because sealed records depend on it')
+    expect(message).toContain('or, to abandon them, delete the records sealed under it')
+    expect(message).toContain(path.join(storageDir, '*.enc'))
+    expect(message).toContain(path.join(storageDir, 'signing-keys', '*.enc'))
+    expect(message).toContain('they cannot be decrypted without this key')
     expect(await fs.readFile(keyPath)).toEqual(Buffer.concat([original, Buffer.from('\n')]))
     await expect(fs.stat(path.join(storageDir, '.k.r'))).rejects.toMatchObject({
       code: 'ENOENT',

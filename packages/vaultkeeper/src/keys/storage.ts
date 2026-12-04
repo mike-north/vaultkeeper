@@ -106,7 +106,8 @@ function isRawKeyState(value: unknown): value is RawKeyState {
 function unusableKeyState(reason: string, statePath: string): DecryptionError {
   return new DecryptionError(
     `${reason}. ${statePath} exists but cannot be authenticated or parsed with .keys.wrap, ` +
-      'so vaultkeeper will not replace it. Restore keys.enc and .keys.wrap from a backup, or ' +
+      'so vaultkeeper will not replace it. Restore keys.enc and .keys.wrap, together with the ' +
+      'signing/ identities sealed under .keys.wrap, from the same backup, or ' +
       'delete keys.enc to start a fresh key state; every token issued so far then stops working',
     statePath,
   )

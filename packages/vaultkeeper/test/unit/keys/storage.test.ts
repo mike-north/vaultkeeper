@@ -352,7 +352,8 @@ describe('corrupt / tampered state fails closed', () => {
     expect(error).toMatchObject({ name: 'DecryptionError', path: statePath })
     const message = error instanceof Error ? error.message : ''
     expect(message).toContain('will not replace it')
-    expect(message).toContain('Restore keys.enc and .keys.wrap from a backup')
+    expect(message).toContain('together with the signing/ identities sealed under .keys.wrap')
+    expect(message).toContain('from the same backup')
     expect(message).toContain('delete keys.enc to start a fresh key state')
     expect(await fs.readFile(statePath, 'utf8')).toBe('not-an-envelope')
   })
@@ -405,6 +406,9 @@ describe('initializeKeyState never replaces a wrapping key under sealed records'
       wrap === 'malformed' ? 'Refusing to replace it' : 'Refusing to create a new key',
     )
     expect(message).toContain('sealed records depend on it')
+    expect(message).toContain('to abandon them, delete the records sealed under it')
+    expect(message).toContain(path.join(dir, 'keys.enc'))
+    expect(message).toContain(path.join(dir, 'signing', '*.enc'))
     if (wrap === 'malformed') {
       expect(await fs.readFile(wrapPath)).toEqual(Buffer.alloc(7, 0xab))
     } else {

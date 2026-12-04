@@ -644,8 +644,12 @@ mod tests {
             let err = backend.store("another", "value").await.unwrap_err();
             assert!(
                 matches!(&err, VaultError::Decryption { message, .. }
-                    if message.contains("Missing key material")
-                        && message.contains("Refusing to create a new key")),
+                if message.contains("Missing key material")
+                    && message.contains("Refusing to create a new key")
+                    && message.contains("to abandon them, delete the records sealed under it")
+                    && message.contains(
+                        &backend.storage_dir().join("signing-keys").join("*.enc").display().to_string()
+                    )),
                 "{err:?}"
             );
             assert!(!host.file_exists(&key_path).await.unwrap());

@@ -21,7 +21,7 @@ import {
   InvalidKeyMaterialError,
   DecryptionError,
 } from '../../../src/errors.js'
-import { encryptGcm, getOrCreateWrapKey } from '../../../src/util/at-rest.js'
+import { encryptGcm, readWrapKey } from '../../../src/util/at-rest.js'
 
 // Simulate a partial write on the signing identity's file, including an implementation
 // that writes the final path directly. Writes outside the signing directory remain real.
@@ -314,7 +314,7 @@ describe('FileBackend signing contract', () => {
   // the same wrap key the backend uses.
   async function corruptStoredKey(): Promise<void> {
     await backend.generateSigningKey(ID, 'ML-DSA-87')
-    const wrapKey = await getOrCreateWrapKey(path.join(storageDir, '.key'))
+    const wrapKey = await readWrapKey(path.join(storageDir, '.key'))
     await fs.writeFile(signingKeyFile(storageDir, ID), encryptGcm(wrapKey, 'not a private key'), {
       mode: 0o600,
     })

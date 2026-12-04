@@ -130,6 +130,20 @@ impl SealedRecords<'_> {
         }
         None
     }
+
+    /// Every location named for abandonment: each file, and `*.enc` in each directory.
+    fn locations(&self) -> String {
+        self.files
+            .iter()
+            .map(|file| file.display().to_string())
+            .chain(
+                self.dirs
+                    .iter()
+                    .map(|dir| dir.join("*.enc").display().to_string()),
+            )
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 /// [`open_key_for_write`] that creates or repairs a key only while no sealed
@@ -167,7 +181,10 @@ pub(crate) async fn open_key_for_write_unless_sealed(
     Err(VaultError::Decryption {
         message: format!(
             "{message}. Refusing to {refusal} because sealed records depend on it \
-             (for example {record}); restore the original key file from a backup"
+             (for example {record}); restore the original key file from a backup, or, to \
+             abandon them, delete the records sealed under it ({locations}; they cannot be \
+             decrypted without this key)",
+            locations = sealed.locations(),
         ),
         path: path.display().to_string(),
     })
