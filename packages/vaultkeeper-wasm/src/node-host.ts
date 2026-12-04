@@ -156,25 +156,24 @@ async function stillHoldsStage(path: string, stage: string, content: Uint8Array)
 }
 
 /**
- * A linker takes no lock, but a fallback writer may have checked the
- * destination absent under `.vkl` before this link and then rename over it,
- * possibly releasing the lock again before this check runs. So a link alone
- * never decides the winner: the destination must still be this writer's own
- * inode, or the caller re-reads the renamer's file instead of using its own.
+ * Decide a link outcome once no rename-fallback writer can still change it.
  *
- * That check is final once `.vkl` has been seen free after the link. A renamer
- * that checked before the link held `.vkl` continuously until it renamed, and
- * a renamer that checks after the link finds the destination present. While
- * `.vkl` is held, wait for it and decide inside.
+ * A linker takes no lock, but a fallback writer may have checked the
+ * destination absent under `.vkl` before the destination appeared and then
+ * rename over it, possibly releasing the lock again before this check runs.
+ * So neither a successful link nor an `EEXIST` decides the outcome by itself:
+ * a linker must still find its own inode at the destination (otherwise the
+ * caller re-reads the renamer's file), and an adopter must not read a file
+ * that is about to be replaced.
+ *
+ * Both are final once `.vkl` has been seen free after the link attempt. A
+ * renamer that checked before the destination appeared held `.vkl` until it
+ * renamed, and a renamer that checks later finds the destination present.
+ * While `.vkl` is held, wait for it and decide inside.
  */
-async function confirmLinkedWinner(
-  path: string,
-  stage: string,
-  content: Uint8Array,
-): Promise<boolean> {
-  const dir = dirname(path)
-  if (!(await renameFallbackMayBeActive(dir))) return stillHoldsStage(path, stage, content)
-  return withPublicationLock(dir, () => stillHoldsStage(path, stage, content))
+async function afterRenameFallbackSettles<T>(dir: string, decide: () => Promise<T>): Promise<T> {
+  if (!(await renameFallbackMayBeActive(dir))) return decide()
+  return withPublicationLock(dir, decide)
 }
 
 /**
@@ -279,7 +278,10 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
           await link(stage.path, path)
         } catch (err) {
           if (isErrnoException(err)) {
-            if (err.code === 'EEXIST') return false
+            // The caller reads the existing file next; let a pending rename land first.
+            if (err.code === 'EEXIST') {
+              return await afterRenameFallbackSettles(dir, () => Promise.resolve(false))
+            }
             // libuv can report a Windows exFAT link failure as EISDIR.
             if (
               err.code === 'ENOTSUP' ||
@@ -295,7 +297,9 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
           }
           throw err
         }
-        return await confirmLinkedWinner(path, stage.path, content)
+        return await afterRenameFallbackSettles(dir, () =>
+          stillHoldsStage(path, stage.path, content),
+        )
       } catch (err) {
         if (err instanceof LockingNotSupportedError) throw err
         throw toHostFilesystemError(err, path)

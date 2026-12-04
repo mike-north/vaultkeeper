@@ -409,16 +409,19 @@ CLI's rename refuses to replace an existing destination where the platform
 offers it (`renameat2(RENAME_NOREPLACE)` on Linux, `renamex_np(RENAME_EXCL)` on
 macOS). Because a renamer in another runtime, or on a platform without that
 primitive, can still rename over a file linked after its check (and may
-release `.vkl` again before the linker looks), a successful link never decides
-the winner by itself. After linking, the writer checks `.vkl`; if it is free,
-it confirms at once, and if it is held, it waits for the lock and confirms
-inside it. Either way it reports success only if the destination is still its
-own file (same device and inode; compared by bytes where the filesystem or
-platform exposes no inode identity), and otherwise adopts the file the renamer
-installed. Seeing `.vkl` free after the link makes this check final: a renamer
-that checked before the link held `.vkl` until it renamed, and a renamer that
-checks after it finds the destination present. A linker that times out waiting
-for a stuck `.vkl` reports the lock error even though its link is already in
+release `.vkl` again before the linker looks), neither a successful link nor
+an "already exists" result decides the outcome by itself. After the link
+attempt, the writer checks `.vkl`; if it is free, it decides at once, and if
+it is held, it waits for the lock and decides inside it. A linker reports
+success only if the destination is still its own file (same device and inode;
+compared by bytes where the filesystem or platform exposes no inode identity),
+and otherwise adopts the file the renamer installed; a writer that found the
+destination present returns only after any such pending rename has landed, so
+it never reads a file that is about to be replaced. Seeing `.vkl` free after
+the link attempt makes this final: a renamer that checked before the
+destination appeared held `.vkl` until it renamed, and a renamer that checks
+later finds the destination present. A writer that times out waiting for a
+stuck `.vkl` reports the lock error even though its link may already be in
 place; after the abandoned lock is deleted, a retry adopts whichever file is
 there. The lock is published as a complete directory containing its
 writer's unique marker, read without following symlinks or blocking on special

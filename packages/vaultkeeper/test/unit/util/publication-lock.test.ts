@@ -152,6 +152,28 @@ describe('publication lock', () => {
     expect(await fs.readFile(destination, 'utf8')).toBe('renamer')
   })
 
+  // A writer whose link fails with EEXIST adopts the existing file. If a
+  // renamer that checked before that file appeared still holds `.vkl`, the
+  // file is about to be replaced: the adopter must not read it until then.
+  it('an adopter waits for a pending rename before reading the destination', async () => {
+    const destination = path.join(dir, '.key')
+    await fs.writeFile(destination, 'linker')
+    let entered = (): void => undefined
+    const holding = new Promise<void>((resolve) => {
+      entered = resolve
+    })
+    const renamer = withPublicationLock(dir, async () => {
+      entered()
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      await fs.writeFile(path.join(dir, 'renamed'), 'renamer')
+      await fs.rename(path.join(dir, 'renamed'), destination)
+    })
+    await holding
+    await expect(publishFile(destination, 'adopter', 'key', 'atomic')).resolves.toBe(false)
+    expect(await fs.readFile(destination, 'utf8')).toBe('renamer')
+    await renamer
+  })
+
   it('a linker still wins when the renamer that held the lock saw its file', async () => {
     const destination = path.join(dir, '.key')
     let release = (): void => undefined

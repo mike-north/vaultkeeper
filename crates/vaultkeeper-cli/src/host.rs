@@ -106,24 +106,26 @@ fn still_holds_stage(path: &Path, stage: &Path, content: &[u8]) -> std::io::Resu
     Ok(current.as_slice() == content)
 }
 
-/// A linker takes no lock, but a writer that cannot link may have found the
-/// destination absent under `.vkl` before this link and then rename over it,
-/// possibly releasing the lock again before this check runs. So a link alone
-/// never decides the winner: the destination must still be this writer's own
-/// file, or the caller re-reads the renamer's file instead of using its own.
+/// Decide a link outcome once no rename-fallback writer can still change it.
 ///
-/// That check is final once `.vkl` has been seen free after the link. A renamer
-/// that checked before the link held `.vkl` continuously until it renamed, and
-/// a renamer that checks after the link finds the destination present. While
-/// `.vkl` is held (only a directory can be a lock; an entry that cannot be
-/// inspected is treated as one), wait for it and decide inside.
-fn confirm_linked_winner(
+/// A linker takes no lock, but a writer that cannot link may have found the
+/// destination absent under `.vkl` before it appeared and then rename over it,
+/// possibly releasing the lock again before this check runs. So neither a
+/// successful link nor `AlreadyExists` decides the outcome by itself: a linker
+/// must still find its own file at the destination (otherwise the caller
+/// re-reads the renamer's file), and an adopter must not read a file that is
+/// about to be replaced.
+///
+/// Both are final once `.vkl` has been seen free after the link attempt. A
+/// renamer that checked before the destination appeared held `.vkl` until it
+/// renamed, and a renamer that checks later finds the destination present.
+/// While `.vkl` is held (only a directory can be a lock; an entry that cannot
+/// be inspected is treated as one), wait for it and decide inside.
+fn after_rename_fallback_settles<T>(
     parent: &Path,
-    path: &Path,
-    stage: &Path,
-    content: &[u8],
     error: impl Fn(std::io::Error) -> VaultError + Copy,
-) -> Result<bool, VaultError> {
+    decide: impl FnOnce() -> Result<T, VaultError>,
+) -> Result<T, VaultError> {
     let held = match std::fs::symlink_metadata(parent.join(".vkl")) {
         Ok(metadata) => metadata.is_dir(),
         Err(err) => err.kind() != std::io::ErrorKind::NotFound,
@@ -133,7 +135,7 @@ fn confirm_linked_winner(
     } else {
         None
     };
-    still_holds_stage(path, stage, content).map_err(error)
+    decide()
 }
 
 /// Rename `from` to `to` unless `to` exists, reporting `false` when it does.
@@ -244,8 +246,15 @@ fn publish_local_file(
     let published = written.map_err(error).and_then(|()| {
         // A hard link is an atomic create-if-absent on its own, so it needs no lock.
         match std::fs::hard_link(&stage, path) {
-            Ok(()) => return confirm_linked_winner(parent, path, &stage, content, error),
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => return Ok(false),
+            Ok(()) => {
+                return after_rename_fallback_settles(parent, error, || {
+                    still_holds_stage(path, &stage, content).map_err(error)
+                });
+            }
+            // The caller reads the existing file next; let a pending rename land first.
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                return after_rename_fallback_settles(parent, error, || Ok(false));
+            }
             Err(err) if hard_link_unavailable(&err) => {
                 if !allow_rename {
                     return Err(VaultError::LockingNotSupported {
@@ -861,13 +870,49 @@ mod tests {
             fs::rename(dir.path().join("renamed"), &key).unwrap();
         }
         assert!(!dir.path().join(".vkl").exists());
-        assert!(!confirm_linked_winner(dir.path(), &key, &stage, b"linker", error).unwrap());
+        let confirm = || {
+            after_rename_fallback_settles(dir.path(), error, || {
+                still_holds_stage(&key, &stage, b"linker").map_err(error)
+            })
+        };
+        assert!(!confirm().unwrap());
         assert_eq!(fs::read(&key).unwrap(), renamed);
 
         // Undisturbed, the same check confirms the link.
         fs::remove_file(&key).unwrap();
         fs::hard_link(&stage, &key).unwrap();
-        assert!(confirm_linked_winner(dir.path(), &key, &stage, b"linker", error).unwrap());
+        assert!(confirm().unwrap());
+    }
+
+    /// A writer whose link finds the destination present adopts it; while a
+    /// renamer that checked before that file appeared still holds `.vkl`, the
+    /// file is about to be replaced and must not be read yet.
+    #[test]
+    fn an_adopter_waits_for_a_pending_rename_before_reading_the_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join(".key");
+        fs::write(&key, b"linker").unwrap();
+        let lock =
+            PublicationLock::acquire(dir.path(), |err| VaultError::Other(err.to_string())).unwrap();
+        let adopter = {
+            let key = key.clone();
+            std::thread::spawn(move || {
+                let adopted = publish_local_file(&key, b"adopter", 0o600, false);
+                (adopted, fs::read(&key))
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(
+            !adopter.is_finished(),
+            "adopter must wait for the renamer's lock"
+        );
+        fs::write(dir.path().join("renamed"), b"renamer").unwrap();
+        fs::rename(dir.path().join("renamed"), &key).unwrap();
+        drop(lock);
+
+        let (adopted, read) = adopter.join().unwrap();
+        assert!(!adopted.unwrap());
+        assert_eq!(read.unwrap(), b"renamer");
     }
 
     /// The native fallback refuses to replace an existing destination.

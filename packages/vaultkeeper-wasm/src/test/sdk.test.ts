@@ -426,6 +426,31 @@ describe('@vaultkeeper/wasm SDK', () => {
     })
   })
 
+  // A writer whose link fails with EEXIST adopts the existing file; while a
+  // renamer that checked before that file appeared still holds `.vkl`, the
+  // file is about to be replaced and must not be read yet.
+  it('an adopter waits for a pending rename before reading the destination', async () => {
+    await withTempDir(async (dir) => {
+      const host = createNodeHost(dir)
+      const destination = join(dir, '.key')
+      await writeFile(destination, Buffer.from([1]))
+      let entered = (): void => undefined
+      const holding = new Promise<void>((resolve) => {
+        entered = resolve
+      })
+      const renamer = withPublicationLock(dir, async () => {
+        entered()
+        await sleep(100)
+        await writeFile(join(dir, 'renamed'), Buffer.from([2]))
+        await rename(join(dir, 'renamed'), destination)
+      })
+      await holding
+      assert.equal(await host.publishFileIfAbsent?.(destination, new Uint8Array([3])), false)
+      assert.deepEqual(await readFile(destination), Buffer.from([2]))
+      await renamer
+    })
+  })
+
   // The renamer can also finish and release `.vkl` inside the linker's
   // link-to-check gap; the linker must still notice it was displaced.
   it('a linker displaced by a renamer that already released the lock does not also win', async (t) => {

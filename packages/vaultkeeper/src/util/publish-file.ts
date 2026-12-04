@@ -72,28 +72,25 @@ async function stillHoldsStage(
 }
 
 /**
+ * Decide a link outcome once no rename-fallback writer can still change it.
+ *
  * A linker takes no lock, but a writer on a volume without hard links (or one
  * that cannot link) may have checked the destination absent under `.vkl`
- * before this link and then rename over it, possibly releasing the lock again
- * before this check runs. So a link alone never decides the winner: the
- * destination must still be this writer's own inode.
+ * before the destination appeared and then rename over it, possibly releasing
+ * the lock again before this check runs. So neither a successful link nor an
+ * `EEXIST` decides the outcome by itself: a linker must still find its own
+ * inode at the destination, and an adopter must not read a file that is about
+ * to be replaced.
  *
- * That check is final once `.vkl` has been seen free after the link. A renamer
- * that checked before the link held `.vkl` continuously from its check to its
- * release, so if `.vkl` is free now it has already renamed (and the inode check
- * sees it); a renamer that checks after the link finds the destination present
+ * Both are final once `.vkl` has been seen free after the link attempt. A
+ * renamer that checked before the destination appeared held `.vkl`
+ * continuously from its check to its release, so if `.vkl` is free now it has
+ * already renamed; a renamer that checks later finds the destination present
  * and publishes nothing. While `.vkl` is held, wait for it and decide inside.
  */
-async function confirmLinkedWinner(
-  destination: string,
-  stage: string,
-  content: Buffer | string,
-): Promise<boolean> {
-  const dir = path.dirname(destination)
-  if (!(await renameFallbackMayBeActive(dir))) {
-    return stillHoldsStage(destination, stage, content)
-  }
-  return withPublicationLock(dir, () => stillHoldsStage(destination, stage, content))
+async function afterRenameFallbackSettles<T>(dir: string, decide: () => Promise<T>): Promise<T> {
+  if (!(await renameFallbackMayBeActive(dir))) return decide()
+  return withPublicationLock(dir, decide)
 }
 
 /** Publish a complete file. Replacement is reserved for updates to existing state. */
@@ -142,10 +139,19 @@ export async function publishFile(
       await fs.link(privatePath, destination)
       linked = true
     } catch (error) {
-      if (hasErrorCode(error, 'EEXIST')) return false
+      if (hasErrorCode(error, 'EEXIST')) {
+        // The caller reads the existing file next; let a pending rename land first.
+        return await afterRenameFallbackSettles(path.dirname(destination), () =>
+          Promise.resolve(false),
+        )
+      }
       if (mode !== 'ordinary' || !hardLinksUnavailable(error)) throw error
     }
-    if (linked) return await confirmLinkedWinner(destination, privatePath, content)
+    if (linked) {
+      return await afterRenameFallbackSettles(path.dirname(destination), () =>
+        stillHoldsStage(destination, privatePath, content),
+      )
+    }
     // Without hard links, check-then-rename is only safe under the `.vkl` lock.
     return await withPublicationLock(path.dirname(destination), async () => {
       try {
