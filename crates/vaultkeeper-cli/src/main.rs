@@ -752,6 +752,34 @@ async fn cmd_run_token(
         return 1;
     }
 
+    // Validate the --set overlay before spending a use: a deterministic
+    // user error (an unreadable config or an --as/--set collision) must not
+    // burn a finite-use token's budget. The overlay is built again below
+    // once the secret has been read.
+    if !set_entries.is_empty() {
+        let cfg = match vaultkeeper_core::config::load_config(host.as_ref()).await {
+            Ok(c) => c,
+            Err(e) => {
+                vault.release_handle(&handle);
+                stderr_diag(&format!("Error: {e}"));
+                return 1;
+            }
+        };
+        let defaults =
+            vaultkeeper_core::profile::ProfileDefaults::from_vault_defaults(&cfg.defaults);
+        let empty_profile = vaultkeeper_core::profile::LoadedProfile {
+            version: 1,
+            name: "run --token".to_string(),
+            entries: Vec::new(),
+        };
+        let plan = apply_set_overlay(empty_profile, &set_entries, &defaults);
+        if let Err(e) = vaultkeeper_core::run::check_as_var_collision(as_var, &plan) {
+            vault.release_handle(&handle);
+            stderr_diag(&format!("Error: {e}"));
+            return 1;
+        }
+    }
+
     // Reserve the durable budget before the process-local handle can expose
     // its secret.
     if let Err(e) = usage::reserve(host.as_ref(), token, &claims, vault.key_manager_mut()).await {

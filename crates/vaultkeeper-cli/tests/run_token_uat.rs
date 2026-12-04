@@ -981,3 +981,27 @@ async fn run_token_real_launch_refuses_a_set_as_collision() {
     assert!(stderr.contains("--set"), "got: {stderr}");
     assert!(stderr.contains("--as"), "got: {stderr}");
 }
+
+/// A deterministic user error (here the `--set`/`--as` collision) is caught
+/// before the durable budget is spent, so a single-use token can still be
+/// used once the invocation is corrected.
+#[tokio::test]
+async fn run_token_collision_does_not_spend_a_single_use_budget() {
+    let dir = TempDir::new().unwrap();
+    write_config(&dir);
+    let (token, _) = mint_token_with_limit(&dir, "token-value", Some(1)).await;
+
+    let rejected = run_finite_token(&dir, &token, "run")
+        .args(["--set", "VAULTKEEPER_SECRET=some-secret", "--", "true"])
+        .output()
+        .expect("failed to run");
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("--set"));
+
+    let admitted = admit(&dir, &token, "run").output().expect("failed to run");
+    assert!(
+        admitted.status.success(),
+        "the collision must not have spent the only use: {}",
+        String::from_utf8_lossy(&admitted.stderr)
+    );
+}
