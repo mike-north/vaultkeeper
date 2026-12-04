@@ -6,7 +6,7 @@
 
 Mint a signing-key capability token for the key named `name`<!-- -->.
 
-The returned token carries only `{ kid, backendRef, keyType: 'signing-key' }` — never any key material — and is accepted only by this vault instance's [VaultKeeper.sign()](./vaultkeeper.vaultkeeper.sign.md) method. Passing it to `getSecret`<!-- -->/`fetch`<!-- -->/`exec` is rejected.
+The returned token carries only `{ kid, algorithm, backendRef, keyType: 'signing-key' }` — never any key material — and is accepted only by this vault instance's [VaultKeeper.sign()](./vaultkeeper.vaultkeeper.sign.md) method. Passing it to `getSecret`<!-- -->/`fetch`<!-- -->/`exec` is rejected.
 
 **Signature:**
 

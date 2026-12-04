@@ -74,7 +74,7 @@ algorithm
 
 </td><td>
 
-_(Optional)_ The JOSE signing algorithm. Defaults to `'EdDSA'`<!-- -->, the only algorithm `InMemoryBackend` currently supports.
+_(Optional)_ The JOSE signing algorithm. Defaults to `'ML-DSA-87'`<!-- -->, the only algorithm `InMemoryBackend` currently supports.
 
 
 </td></tr>

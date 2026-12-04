@@ -5,7 +5,7 @@
 //!
 //! Also implements [`SigningBackend`] and [`PresenceCapableBackend`] (issue
 //! #312), mirroring the TypeScript `@vaultkeeper/test-helpers`
-//! `InMemoryBackend` double exactly: real in-memory Ed25519 keys (the private
+//! `InMemoryBackend` double exactly: real in-memory ML-DSA-87 keys (the private
 //! key never leaves this backend) and an honest `presence_per_use: false`
 //! capability report (no touch device, no biometric prompt — see
 //! [`PresenceCapableBackend`]'s docs on host-attested self-reporting). Unlike
@@ -17,14 +17,10 @@ use super::types::{
     BackendCapabilities, ListableBackend, PresenceCapableBackend, SecretBackend, SigningBackend,
 };
 use crate::errors::VaultError;
-use crate::signing::ed25519::{kid_for_verifying_key, sign as ed25519_sign};
+use crate::signing::ml_dsa::{self, SigningKey};
 use crate::types::{SigningAlgorithm, SigningPublicKey};
-use ed25519_dalek::SigningKey;
-use ed25519_dalek::pkcs8::EncodePublicKey;
-use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
 use std::collections::HashMap;
 use std::sync::Mutex;
-use zeroize::Zeroize;
 
 /// A fully in-memory `SecretBackend` for testing.
 ///
@@ -161,7 +157,7 @@ impl PresenceCapableBackend for InMemoryBackend {
 /// Signing keys are generated, held, and used entirely in memory — the
 /// private key never leaves this backend and is never persisted to disk.
 /// Mirrors the TypeScript double's `SigningBackend` implementation (real
-/// Ed25519 keys via `node:crypto`) using `ed25519-dalek` on the Rust side.
+/// ML-DSA-87 keys via `node:crypto`) using `ml-dsa` on the Rust side.
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 impl SigningBackend for InMemoryBackend {
@@ -170,12 +166,12 @@ impl SigningBackend for InMemoryBackend {
         id: &str,
         algorithm: SigningAlgorithm,
     ) -> Result<(), VaultError> {
-        // `SigningAlgorithm` currently has exactly one variant (`EdDsa`); this
-        // match is exhaustive today and, like `signing_store`, will fail to
+        // `SigningAlgorithm` currently has exactly one variant (`MlDsa87`);
+        // this match is exhaustive today and, like `signing_store`, will fail to
         // compile if a second algorithm is ever added until this backend
         // explicitly decides whether it supports it.
         match algorithm {
-            SigningAlgorithm::EdDsa => {}
+            SigningAlgorithm::MlDsa87 => {}
         }
 
         let mut signing_keys = self
@@ -189,11 +185,7 @@ impl SigningBackend for InMemoryBackend {
             });
         }
 
-        let mut seed = [0u8; 32];
-        getrandom::fill(&mut seed)
-            .map_err(|e| VaultError::Other(format!("Failed to generate signing key: {e}")))?;
-        let signing_key = SigningKey::from_bytes(&seed);
-        seed.zeroize();
+        let signing_key = ml_dsa::generate_signing_key()?;
         signing_keys.insert(id.to_string(), signing_key);
         Ok(())
     }
@@ -209,16 +201,13 @@ impl SigningBackend for InMemoryBackend {
                 message: format!("Signing key not found: {id}"),
                 id: id.to_string(),
             })?;
-        let verifying_key = signing_key.verifying_key();
-
-        let public_key_pem = verifying_key
-            .to_public_key_pem(LineEnding::LF)
-            .map_err(|e| VaultError::Other(format!("Failed to encode signing public key: {e}")))?;
-        let kid = kid_for_verifying_key(&verifying_key);
+        let verifying_key = ml_dsa::verifying_key(signing_key);
+        let public_key_pem = ml_dsa::public_key_to_pem(&verifying_key)?;
+        let kid = ml_dsa::kid_for_verifying_key(&verifying_key);
 
         Ok(SigningPublicKey {
             public_key_pem,
-            algorithm: SigningAlgorithm::EdDsa,
+            algorithm: SigningAlgorithm::MlDsa87,
             kid,
         })
     }
@@ -234,7 +223,7 @@ impl SigningBackend for InMemoryBackend {
                 message: format!("Signing key not found: {id}"),
                 id: id.to_string(),
             })?;
-        Ok(ed25519_sign(signing_key, data))
+        Ok(ml_dsa::sign(signing_key, data))
     }
 }
 
@@ -341,7 +330,7 @@ mod tests {
     async fn sign_with_key_produces_a_signature_verifiable_against_the_public_key() {
         let backend = InMemoryBackend::new();
         backend
-            .generate_signing_key("my-key", SigningAlgorithm::EdDsa)
+            .generate_signing_key("my-key", SigningAlgorithm::MlDsa87)
             .await
             .unwrap();
 
@@ -350,13 +339,13 @@ mod tests {
         let signature = backend.sign_with_key("my-key", message).await.unwrap();
 
         let verifying_key =
-            crate::signing::ed25519::parse_public_key_pem(&public_key.public_key_pem).unwrap();
-        assert!(crate::signing::ed25519::verify(
+            crate::signing::ml_dsa::parse_public_key_pem(&public_key.public_key_pem).unwrap();
+        assert!(crate::signing::ml_dsa::verify(
             &verifying_key,
             message,
             &signature
         ));
-        assert_eq!(public_key.algorithm, SigningAlgorithm::EdDsa);
+        assert_eq!(public_key.algorithm, SigningAlgorithm::MlDsa87);
     }
 
     #[tokio::test]
@@ -380,11 +369,11 @@ mod tests {
     async fn generate_signing_key_rejects_duplicate_id() {
         let backend = InMemoryBackend::new();
         backend
-            .generate_signing_key("dup", SigningAlgorithm::EdDsa)
+            .generate_signing_key("dup", SigningAlgorithm::MlDsa87)
             .await
             .unwrap();
         let err = backend
-            .generate_signing_key("dup", SigningAlgorithm::EdDsa)
+            .generate_signing_key("dup", SigningAlgorithm::MlDsa87)
             .await
             .unwrap_err();
         assert!(matches!(err, VaultError::SigningKeyAlreadyExists { id, .. } if id == "dup"));
@@ -394,7 +383,7 @@ mod tests {
     async fn tampered_signature_fails_verification() {
         let backend = InMemoryBackend::new();
         backend
-            .generate_signing_key("tamper-me", SigningAlgorithm::EdDsa)
+            .generate_signing_key("tamper-me", SigningAlgorithm::MlDsa87)
             .await
             .unwrap();
         let public_key = backend.get_public_key("tamper-me").await.unwrap();
@@ -405,8 +394,8 @@ mod tests {
         signature[0] ^= 0xff;
 
         let verifying_key =
-            crate::signing::ed25519::parse_public_key_pem(&public_key.public_key_pem).unwrap();
-        assert!(!crate::signing::ed25519::verify(
+            crate::signing::ml_dsa::parse_public_key_pem(&public_key.public_key_pem).unwrap();
+        assert!(!crate::signing::ml_dsa::verify(
             &verifying_key,
             b"original message",
             &signature
@@ -417,7 +406,7 @@ mod tests {
     async fn clear_removes_signing_keys_too() {
         let backend = InMemoryBackend::new();
         backend
-            .generate_signing_key("goes-away", SigningAlgorithm::EdDsa)
+            .generate_signing_key("goes-away", SigningAlgorithm::MlDsa87)
             .await
             .unwrap();
         backend.clear();
@@ -433,7 +422,7 @@ mod tests {
             .await
             .unwrap();
         backend
-            .generate_signing_key("shared-name", SigningAlgorithm::EdDsa)
+            .generate_signing_key("shared-name", SigningAlgorithm::MlDsa87)
             .await
             .unwrap();
 
@@ -443,8 +432,8 @@ mod tests {
         let signature = backend.sign_with_key("shared-name", b"msg").await.unwrap();
         let public_key = backend.get_public_key("shared-name").await.unwrap();
         let verifying_key =
-            crate::signing::ed25519::parse_public_key_pem(&public_key.public_key_pem).unwrap();
-        assert!(crate::signing::ed25519::verify(
+            crate::signing::ml_dsa::parse_public_key_pem(&public_key.public_key_pem).unwrap();
+        assert!(crate::signing::ml_dsa::verify(
             &verifying_key,
             b"msg",
             &signature
@@ -454,7 +443,7 @@ mod tests {
         assert!(!backend.exists("shared-name").await.unwrap());
 
         let signature_after_delete = backend.sign_with_key("shared-name", b"msg").await.unwrap();
-        assert!(crate::signing::ed25519::verify(
+        assert!(crate::signing::ml_dsa::verify(
             &verifying_key,
             b"msg",
             &signature_after_delete

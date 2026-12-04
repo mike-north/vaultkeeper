@@ -16,7 +16,7 @@ secret never appears in a return value.
 pnpm add vaultkeeper
 ```
 
-**Requirements:** Node >= 20. **TypeScript version:** tested against TypeScript 5.0.4–7.0.2 (the stated floor plus the latest release of the 5.x, 6.x, and 7.x majors). The CI matrix (`packages/vaultkeeper/test/e2e/consumer-typecheck.test.ts`) verifies that the shipped `.d.ts` files typecheck cleanly under the strict NodeNext consumer config below across that version range, so a future `.d.ts` change that breaks a tested version fails the build. The exact `compilerOptions` that matrix uses (verified known-good — copy these):
+**Requirements:** Node >= 24.7.0. **TypeScript version:** tested against TypeScript 5.0.4–7.0.2 (the stated floor plus the latest release of the 5.x, 6.x, and 7.x majors). The CI matrix (`packages/vaultkeeper/test/e2e/consumer-typecheck.test.ts`) verifies that the shipped `.d.ts` files typecheck cleanly under the strict NodeNext consumer config below across that version range, so a future `.d.ts` change that breaks a tested version fails the build. The exact `compilerOptions` that matrix uses (verified known-good — copy these):
 
 ```jsonc
 {
@@ -371,7 +371,7 @@ contain `':'` remains reachable for inspection and cleanup.
 
 ```ts
 // 1. Enroll a signing key (backend-side; the `file` backend supports this today)
-const { publicKeyPem, kid } = await vault.createSigningKey('approval-signing-key', 'EdDSA')
+const { publicKeyPem, kid } = await vault.createSigningKey('approval-signing-key', 'ML-DSA-87')
 
 // 2. Export the SPKI PEM public key any time
 const pub = await vault.exportPublicKey('approval-signing-key')
@@ -390,7 +390,7 @@ const isValid = await VaultKeeper.verify({
 })
 ```
 
-The signature format is a detached-payload Compact JWS — algorithm `EdDSA` (Ed25519); base64url
+The signature format is a detached-payload Compact JWS — algorithm `ML-DSA-87` (FIPS 204, post-quantum; Node.js 24.7+); base64url
 without padding ([RFC 7515](https://www.rfc-editor.org/rfc/rfc7515)); detached payload via
 [RFC 7797](https://www.rfc-editor.org/rfc/rfc7797) `b64:false`, `crit:["b64"]` — so any
 standards-compliant JOSE library can verify it without vaultkeeper. `verify()` returns `false` for a
@@ -570,7 +570,7 @@ read-only properties for machine-readable context.
 | `SigningKeyNotFoundError`      | A named signing key does not exist (field: `keyName`); distinct from `SecretNotFoundError` — signing keys occupy their own namespace (see [Signing and verification](#signing-and-verification)).     |
 | `SigningKeyAlreadyExistsError` | Enrolling a signing key whose name already exists (field: `keyName`); enrollment never overwrites (that would break pinned public keys).                                                              |
 | `SigningNotSupportedError`     | The active backend does not implement the signing contract; names the built-in backend that does — a custom backend may implement `SigningBackend` (fields: `backendType`, `builtInSigningBackends`). |
-| `InvalidAlgorithmError`        | `createSigningKey()` with an unsupported signing algorithm — strict JOSE identifiers, only `EdDSA` today (fields: `algorithm`, `allowed`).                                                            |
+| `InvalidAlgorithmError`        | `createSigningKey()` with an unsupported signing algorithm — fully-specified JOSE identifiers, only `ML-DSA-87` today (fields: `algorithm`, `allowed`).                                               |
 | `InvalidKeyMaterialError`      | `verify()` given an unparseable public key, or a corrupt/tampered stored signing key — an operational fault, distinct from a signature that simply does not verify.                                   |
 
 **Config, filesystem & key rotation**

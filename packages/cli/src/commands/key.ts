@@ -23,7 +23,7 @@ async function initVault(configDir: string, skipDoctor: boolean): Promise<VaultK
  * Unknown types are rejected (exit 2) — there is never a silent default.
  */
 const KEY_TYPES: Record<string, SigningAlgorithm> = {
-  ed25519: 'EdDSA',
+  'ml-dsa-87': 'ML-DSA-87',
 }
 
 function printKeyHelp(): void {
@@ -36,7 +36,7 @@ function printKeyHelp(): void {
       '  --name <name>      Name of the signing key. ' +
       SECRET_NAME_RULE +
       '\n' +
-      '  --type <type>      Key type for `create` (required). Supported: ed25519\n' +
+      '  --type <type>      Key type for `create` (required). Supported: ml-dsa-87\n' +
       '  --skip-doctor      Skip doctor preflight checks\n' +
       CONFIG_DIR_HELP_OPTION +
       '  -h, --help         Show this help message\n\n' +
@@ -96,7 +96,7 @@ export async function keyCommand(args: string[], configDir: string): Promise<num
     // its validated mapping is passed straight through — there is no fallback
     // that could enroll a key under an unstated algorithm.
     if (values.type === undefined) {
-      process.stderr.write('Error: --type is required for `key create` (supported: ed25519)\n')
+      process.stderr.write('Error: --type is required for `key create` (supported: ml-dsa-87)\n')
       return 2
     }
     const algorithm: SigningAlgorithm | undefined = KEY_TYPES[values.type]

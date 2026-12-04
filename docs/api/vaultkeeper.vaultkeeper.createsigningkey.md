@@ -60,7 +60,7 @@ algorithm
 
 </td><td>
 
-The JOSE signing algorithm (currently only `'EdDSA'`<!-- -->).
+The JOSE signing algorithm (currently only `'ML-DSA-87'`<!-- -->).
 
 
 </td></tr>

@@ -19,7 +19,7 @@ describe('TestVault.signCeremony', () => {
     const { jws, publicKey } = await vault.signCeremony('release-signer', 'release payload v1')
 
     expect(jws.split('.')).toHaveLength(3) // detached compact JWS: header..signature
-    expect(publicKey.algorithm).toBe('EdDSA')
+    expect(publicKey.algorithm).toBe('ML-DSA-87')
 
     const verified = await VaultKeeper.verify({
       payload: 'release payload v1',
@@ -43,7 +43,7 @@ describe('TestVault.signCeremony', () => {
   it('exercises the exact production call path (createSigningKey, authorizeSigningKey, sign individually agree)', async () => {
     // Run the ceremony's three steps directly through vault.keeper to confirm
     // signCeremony is not a shortcut around a different code path.
-    const publicKey = await vault.keeper.createSigningKey('manual-signer', 'EdDSA')
+    const publicKey = await vault.keeper.createSigningKey('manual-signer', 'ML-DSA-87')
     const token = await vault.keeper.authorizeSigningKey('manual-signer')
     const { result } = await vault.keeper.sign(token, { payload: 'manual payload' })
 
@@ -78,7 +78,7 @@ describe('TestVault.signCeremony', () => {
   })
 
   it('fails fast with SigningKeyNotFoundError if authorize/sign runs after the key is removed', async () => {
-    await vault.keeper.createSigningKey('short-lived', 'EdDSA')
+    await vault.keeper.createSigningKey('short-lived', 'ML-DSA-87')
     const token = await vault.keeper.authorizeSigningKey('short-lived')
     // Simulate the key vanishing between authorize and sign (e.g. rotated
     // away) via fault injection targeting the sign-time backend call.
