@@ -16,7 +16,7 @@ import { promises } from 'node:fs'
 import { copyFile, mkdir, mkdtemp, readdir, rm, symlink } from 'node:fs/promises'
 import { createRequire, syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, join, normalize } from 'node:path'
 import { chmod, readFile, writeFile } from 'node:fs/promises'
 import { createCipheriv, createHash, randomBytes } from 'node:crypto'
 import {
@@ -218,6 +218,22 @@ describe('@vaultkeeper/wasm SDK', () => {
           open.mock.restore()
           syncBuiltinESMExports()
         }
+      })
+    },
+  )
+
+  it(
+    'stages a short destination at the Linux path limit',
+    { skip: process.platform !== 'linux' },
+    async () => {
+      await withTempDir(async (dir) => {
+        const path = `${dir}${'/'.repeat(4095 - Buffer.byteLength(dir) - 1)}a`
+        assert.equal(Buffer.byteLength(path), 4095)
+        assert.equal(
+          await createNodeHost(dir).writeFileIfAbsent?.(path, Buffer.from('key'), 0o600),
+          true,
+        )
+        assert.equal(await readFile(path, 'utf8'), 'key')
       })
     },
   )
@@ -459,7 +475,7 @@ describe('@vaultkeeper/wasm SDK', () => {
           destination: Parameters<typeof realLink>[1],
         ) => {
           await realLink(source, destination)
-          if (String(destination) === keyPath) published.push(String(source))
+          if (normalize(String(destination)) === normalize(keyPath)) published.push(String(source))
         },
       )
       syncBuiltinESMExports()
@@ -480,7 +496,7 @@ describe('@vaultkeeper/wasm SDK', () => {
           open.mock.calls.some(({ arguments: args }) => Buffer.byteLength(String(args[0])) >= 1024),
         )
         assert.equal(published.length, 1)
-        assert.equal(dirname(published[0] ?? ''), join(dir, 'file'))
+        assert.equal(normalize(dirname(published[0] ?? '')), normalize(join(dir, 'file')))
         assert.match(basename(published[0] ?? ''), /^\.[0-9a-f]{3}$/)
       } finally {
         open.mock.restore()

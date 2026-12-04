@@ -14,6 +14,7 @@ import {
   mkdir,
   readdir,
   readFile,
+  realpath,
   rename,
   unlink,
   writeFile,
@@ -160,14 +161,26 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
           // Match the four-byte .key filename budget near a path limit.
           // Visit each candidate once, starting at a random offset.
           const start = randomBytes(2).readUInt16BE() % 4096
+          let stagingDir = dir
+          let resolvedParent = false
           for (let i = 0; i < 4096; i++) {
             const name = `.${((start + i) % 4096).toString(16).padStart(3, '0')}`
             if (name.toLowerCase() === basename(path).toLowerCase()) continue
-            temp = `${dir}${sep}${name}`
+            temp = `${stagingDir}${sep}${name}`
             try {
               file = await open(temp, 'wx', mode)
               break
             } catch (shortErr) {
+              if (
+                isErrnoException(shortErr) &&
+                shortErr.code === 'ENAMETOOLONG' &&
+                !resolvedParent
+              ) {
+                stagingDir = await realpath(dir)
+                resolvedParent = true
+                i--
+                continue
+              }
               if (!isErrnoException(shortErr) || shortErr.code !== 'EEXIST') throw shortErr
             }
           }
