@@ -6,29 +6,49 @@ import { fileURLToPath } from 'node:url'
 
 /** Content written to each private stage, keyed by the stage path. */
 const staged = vi.hoisted(() => new Map<string, unknown>())
+/**
+ * The modeled `readFile`. Entries and keys are read through a handle opened
+ * without following links; the handle's read delegates here, so one model
+ * (see `mockFiles`) drives both kinds of read.
+ */
+const readFileMock = vi.hoisted(() => vi.fn<(target: unknown) => Promise<string | Buffer>>())
 
-vi.mock('node:fs/promises', () => ({
-  mkdir: vi.fn(),
-  access: vi.fn(),
-  unlink: vi.fn(() => Promise.resolve(undefined)),
-  open: vi.fn((stage: string) =>
-    Promise.resolve({
-      writeFile: vi.fn((content: unknown) => {
-        staged.set(stage, content)
-        return Promise.resolve(undefined)
-      }),
-      chmod: vi.fn(() => Promise.resolve(undefined)),
-      close: vi.fn(() => Promise.resolve(undefined)),
+vi.mock('node:fs/promises', async () => {
+  const { statSync } = await import('node:fs')
+  const { fileURLToPath } = await import('node:url')
+  const regular = statSync(fileURLToPath(import.meta.url))
+  return {
+    mkdir: vi.fn(),
+    access: vi.fn(),
+    unlink: vi.fn(() => Promise.resolve(undefined)),
+    open: vi.fn((target: string, flags: unknown) => {
+      if (flags !== 'wx') {
+        // A no-follow read: absence surfaces from the open, other failures
+        // from the read, matching the modeled `readFile`.
+        return Promise.resolve(readFileMock(target)).then(() => ({
+          stat: vi.fn(() => Promise.resolve(regular)),
+          readFile: vi.fn(() => readFileMock(target)),
+          close: vi.fn(() => Promise.resolve(undefined)),
+        }))
+      }
+      return Promise.resolve({
+        writeFile: vi.fn((content: unknown) => {
+          staged.set(target, content)
+          return Promise.resolve(undefined)
+        }),
+        chmod: vi.fn(() => Promise.resolve(undefined)),
+        close: vi.fn(() => Promise.resolve(undefined)),
+      })
     }),
-  ),
-  link: vi.fn(() => Promise.resolve(undefined)),
-  lstat: vi.fn(),
-  readFile: vi.fn(),
-  realpath: vi.fn((target: string) => Promise.resolve(target)),
-  readdir: vi.fn(),
-  rename: vi.fn(() => Promise.resolve(undefined)),
-  writeFile: vi.fn(),
-}))
+    link: vi.fn(() => Promise.resolve(undefined)),
+    lstat: vi.fn(),
+    readFile: readFileMock,
+    realpath: vi.fn((target: string) => Promise.resolve(target)),
+    readdir: vi.fn(),
+    rename: vi.fn(() => Promise.resolve(undefined)),
+    writeFile: vi.fn(),
+  }
+})
 
 import * as fs from 'node:fs/promises'
 import { FileBackend } from '../../../src/backend/file-backend.js'
@@ -149,7 +169,7 @@ describe('FileBackend', () => {
         expect.objectContaining({ recursive: true }),
       )
       // The link must publish the private sibling opened exclusively for this key.
-      const [stage] = mockFs.open.mock.calls[0] ?? []
+      const [stage] = mockFs.open.mock.calls.find(([, flags]) => flags === 'wx') ?? []
       const keyPath = path.join(defaultStorageDir, '.key')
       expect(typeof stage).toBe('string')
       expect(path.dirname(String(stage))).toBe(defaultStorageDir)

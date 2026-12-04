@@ -16,6 +16,7 @@
  */
 
 import * as fs from 'node:fs/promises'
+import { constants as fsConstants } from 'node:fs'
 import * as crypto from 'node:crypto'
 import * as path from 'node:path'
 import { toFilesystemError, DecryptionError, FilesystemError } from '../errors.js'
@@ -253,6 +254,63 @@ export async function replaceFile(
 }
 
 /**
+ * Open flags that never follow a link at the final path component, and never
+ * block on a FIFO planted at the path. Windows has neither flag; there the
+ * caller-visible check is the `lstat` in {@link readRegularFile}.
+ */
+const NO_FOLLOW_READ_FLAGS =
+  process.platform === 'win32'
+    ? fsConstants.O_RDONLY
+    : fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK
+
+function notRegularFile(filePath: string, resource: string): FilesystemError {
+  return new FilesystemError(
+    `Refusing to use ${resource} at ${filePath}: it is not a regular file`,
+    filePath,
+    'read',
+    Object.assign(new Error('Not a regular file'), { code: 'ELOOP' }),
+  )
+}
+
+/**
+ * Read a regular file through one handle, without following a link.
+ *
+ * @remarks
+ * The file is opened with `O_NOFOLLOW` and the opened handle itself is
+ * checked to be a regular file before it is read, so a link or special file
+ * swapped in at `filePath` is refused (as a {@link FilesystemError} with code
+ * `ELOOP`) rather than followed to another file, such as a wrapping key.
+ *
+ * @returns The file contents, or `undefined` when the file does not exist.
+ * @internal
+ */
+export async function readRegularFile(
+  filePath: string,
+  resource: string,
+): Promise<Buffer | undefined> {
+  let handle: Awaited<ReturnType<typeof fs.open>>
+  try {
+    if (process.platform === 'win32' && !(await fs.lstat(filePath)).isFile()) {
+      throw notRegularFile(filePath, resource)
+    }
+    handle = await fs.open(filePath, NO_FOLLOW_READ_FLAGS)
+  } catch (err) {
+    if (err instanceof FilesystemError) throw err
+    if (err instanceof Error && 'code' in err && err.code === 'ENOENT') return undefined
+    throw toFilesystemError(err, resource, filePath, 'read')
+  }
+  try {
+    if (!(await handle.stat()).isFile()) throw notRegularFile(filePath, resource)
+    return await handle.readFile()
+  } catch (err) {
+    if (err instanceof FilesystemError) throw err
+    throw toFilesystemError(err, resource, filePath, 'read')
+  } finally {
+    await handle.close().catch(() => undefined)
+  }
+}
+
+/**
  * Read the 32-byte wrapping key at `keyPath`, generating and persisting a fresh
  * random one (mode `0o600`) when the file does not yet exist **or** holds a
  * value that is not exactly 32 bytes.
@@ -280,14 +338,9 @@ export async function getOrCreateWrapKey(
   publication: WrapKeyPublication = 'sequential-fallback',
   candidatePath = `${keyPath}.r`,
 ): Promise<Buffer> {
-  let existing: Buffer | undefined
-  try {
-    existing = await fs.readFile(keyPath)
-  } catch (err) {
-    if (!(err instanceof Error && 'code' in err && err.code === 'ENOENT')) {
-      throw toFilesystemError(err, 'wrapping key file', keyPath, 'read')
-    }
-  }
+  // Neither the key nor the shared repair candidate is ever read through a
+  // link: a planted link could otherwise copy another key into this one.
+  const existing = await readRegularFile(keyPath, 'wrapping key file')
 
   if (existing?.byteLength === GCM_KEY_BYTES) return existing
   if (existing !== undefined) {
@@ -308,11 +361,14 @@ export async function getOrCreateWrapKey(
 }
 
 async function readValidWrapKey(keyPath: string): Promise<Buffer> {
-  let key: Buffer
-  try {
-    key = await fs.readFile(keyPath)
-  } catch (err) {
-    throw toFilesystemError(err, 'wrapping key file', keyPath, 'read')
+  const key = await readRegularFile(keyPath, 'wrapping key file')
+  if (key === undefined) {
+    throw toFilesystemError(
+      Object.assign(new Error('No such file'), { code: 'ENOENT' }),
+      'wrapping key file',
+      keyPath,
+      'read',
+    )
   }
   if (key.byteLength === GCM_KEY_BYTES) return key
   key.fill(0)

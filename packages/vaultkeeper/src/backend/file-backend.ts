@@ -41,6 +41,7 @@ import {
   decryptGcm,
   authenticateGcm,
   getOrCreateWrapKey,
+  readRegularFile,
   replaceFile,
   writeFileIfAbsent,
 } from '../util/at-rest.js'
@@ -194,17 +195,13 @@ async function regularEntryExists(entryPath: string, resource: string): Promise<
 
 /**
  * Read a regular file, or return `undefined` when it is absent. A link or
- * special file is refused instead of followed. Writes never go through an
- * entry either: they are published by rename (see {@link replaceFile}).
+ * special file is refused instead of followed, including one swapped in after
+ * an earlier check: the read goes through a handle opened without following
+ * links. Writes never go through an entry either: they are published by
+ * rename (see {@link replaceFile}).
  */
 async function readRegularEntry(entryPath: string, resource: string): Promise<Buffer | undefined> {
-  if (!(await regularEntryExists(entryPath, resource))) return undefined
-  try {
-    return await fs.readFile(entryPath)
-  } catch (err) {
-    if (isMissing(err)) return undefined
-    throw toFilesystemError(err, resource, entryPath, 'read')
-  }
+  return readRegularFile(entryPath, resource)
 }
 
 /** Remove a directory entry, reporting whether this call removed it. */
@@ -241,9 +238,9 @@ async function getOrCreateKey(
   storageDir: string,
   publication: WrapKeyPublication = 'sequential-fallback',
 ): Promise<Buffer> {
-  // Creation publishes by hard link, which never writes through a link, but
-  // reading an existing key would follow one.
-  await regularEntryExists(path.join(storageDir, KEY_FILE), 'encryption key')
+  // Creation publishes by hard link and repair by rename, which never write
+  // through a link, and the key and its repair candidate are read without
+  // following one (see readRegularFile).
   return getOrCreateWrapKey(
     path.join(storageDir, KEY_FILE),
     publication,

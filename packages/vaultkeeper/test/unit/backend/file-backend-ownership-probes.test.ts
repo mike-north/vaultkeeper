@@ -390,6 +390,63 @@ describe.skipIf(process.platform === 'win32')('FileBackend refuses linked entrie
     }
   })
 
+  it('refuses a .k.r repair candidate linked to the signing wrapping key', async () => {
+    const state = await plantSigningState()
+    const keyPath = path.join(state.storageDir, '.key')
+    // A wrong-length key sends the next write through key repair, which would
+    // adopt whatever the shared repair candidate holds.
+    await fs.writeFile(keyPath, Buffer.alloc(7), { mode: 0o600 })
+    const candidate = path.join(state.storageDir, '.k.r')
+    await fs.symlink(state.wrap, candidate)
+    const backend = new FileBackend(state.storageDir, state.configDir)
+
+    try {
+      await expect(backend.store('victim', 'value')).rejects.toMatchObject({
+        name: FilesystemError.name,
+        code: 'ELOOP',
+      })
+      expect(await fs.readFile(keyPath)).not.toEqual(state.wrapBytes)
+      expect((await fs.lstat(candidate)).isSymbolicLink()).toBe(true)
+      await expect(fs.readFile(state.wrap)).resolves.toEqual(state.wrapBytes)
+    } finally {
+      await fs.rm(state.configDir, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses a .key linked to the signing wrapping key', async () => {
+    const state = await plantSigningState()
+    await fs.symlink(state.wrap, path.join(state.storageDir, '.key'))
+    const backend = new FileBackend(state.storageDir, state.configDir)
+
+    try {
+      await expect(backend.store('victim', 'value')).rejects.toMatchObject({
+        name: FilesystemError.name,
+        code: 'ELOOP',
+      })
+      await expect(fs.readFile(state.wrap)).resolves.toEqual(state.wrapBytes)
+    } finally {
+      await fs.rm(state.configDir, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses a FIFO entry without blocking on it', async () => {
+    const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-fifo-'))
+    const storageDir = path.join(configDir, 'custom')
+    await fs.mkdir(storageDir, { recursive: true })
+    const { execFileSync } = await import('node:child_process')
+    execFileSync('mkfifo', [path.join(storageDir, `${hexId('pipe')}.enc`)])
+    const backend = new FileBackend(storageDir, configDir)
+
+    try {
+      await expect(backend.retrieve('pipe')).rejects.toMatchObject({
+        name: FilesystemError.name,
+        code: 'ELOOP',
+      })
+    } finally {
+      await fs.rm(configDir, { recursive: true, force: true })
+    }
+  })
+
   it('replaces a hard-linked entry instead of writing through it', async () => {
     const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-hardlinked-'))
     const storageDir = path.join(configDir, 'custom')
