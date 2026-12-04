@@ -10,7 +10,7 @@ dependencies.
 pnpm add -D @vaultkeeper/test-helpers
 ```
 
-**Requirements:** Node >= 20
+**Requirements:** Node >= 24.7.0
 
 ## Quick start
 

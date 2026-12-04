@@ -80,7 +80,7 @@ Then run:
 vaultkeeper --help
 ```
 
-**Requirements:** Node >= 20
+**Requirements:** Node >= 24.7.0
 
 ### TypeScript library
 
@@ -94,7 +94,7 @@ pnpm add vaultkeeper
 pnpm add -D @types/node
 ```
 
-**Supported TypeScript version:** tested against TypeScript 5.0.4–7.0.2 (the stated floor plus the latest release of the 5.x, 6.x, and 7.x majors). The guarantee is specifically that the shipped `.d.ts` files typecheck cleanly under the strict NodeNext consumer config below across that range — verified by a CI matrix (`packages/vaultkeeper/test/e2e/consumer-typecheck.test.ts`), so a future `.d.ts` change that breaks a tested version fails the build. The exact `compilerOptions` that matrix uses (verified known-good — copy these):
+**Supported TypeScript version:** tested against TypeScript 5.6.3–7.0.2 (the stated floor plus the latest release of the 5.x, 6.x, and 7.x majors). The guarantee is specifically that the shipped `.d.ts` files typecheck cleanly under the strict NodeNext consumer config below across that range — verified by a CI matrix (`packages/vaultkeeper/test/e2e/consumer-typecheck.test.ts`), so a future `.d.ts` change that breaks a tested version fails the build. The exact `compilerOptions` that matrix uses (verified known-good — copy these):
 
 ```jsonc
 {
@@ -122,7 +122,7 @@ The WASM SDK wraps the Rust core compiled to WebAssembly. It offers a similar hi
 pnpm add @vaultkeeper/wasm
 ```
 
-**Requirements:** Node >= 20.13.0
+**Requirements:** Node >= 24.7.0
 
 ## CLI usage
 
@@ -158,7 +158,7 @@ echo "my-secret-value" | vaultkeeper store --name MY_API_KEY
 vaultkeeper delete --name MY_API_KEY
 
 # Enroll a signing key, then export its public half to pin/register elsewhere
-vaultkeeper key create --name approval-signing-key --type ed25519
+vaultkeeper key create --name approval-signing-key --type ml-dsa-87
 vaultkeeper key export --name approval-signing-key > approval.pub
 
 # Sign an arbitrary challenge from stdin; stdout is exactly the detached
@@ -182,7 +182,7 @@ printf '%s' "$CHALLENGE" | vaultkeeper sign --name approval-signing-key --requir
 # on stdin, and the signature. Exit 0 = valid, 3 = did not verify.
 printf '%s' "$CHALLENGE" | vaultkeeper verify --public-key approval.pub --signature sig
 
-# Pre-approve an executable (TOFU): records its SHA-256 in the trust manifest
+# Pre-approve an executable (TOFU): records its SHA-384 in the trust manifest
 vaultkeeper approve --script /usr/local/bin/my-tool
 
 # Enable (or disable) development mode for a script
@@ -207,7 +207,7 @@ can't silently regress here):
 
 ```sh
 CHALLENGE="hello-challenge"
-vaultkeeper key create --name approval-signing-key --type ed25519
+vaultkeeper key create --name approval-signing-key --type ml-dsa-87
 vaultkeeper key export --name approval-signing-key > approval.pub
 printf '%s' "$CHALLENGE" | vaultkeeper sign --name approval-signing-key > sig
 printf '%s' "$CHALLENGE" | vaultkeeper verify --public-key approval.pub --signature sig   # exit 0 = valid
@@ -495,7 +495,7 @@ The end-to-end flow — enroll a key, export its public half, sign an arbitrary 
 
 ```ts
 // 1. Enroll a signing key (backend-side; only the `file` backend supports this today)
-const { publicKeyPem, kid } = await vault.createSigningKey('approval-signing-key', 'EdDSA')
+const { publicKeyPem, kid } = await vault.createSigningKey('approval-signing-key', 'ML-DSA-87')
 
 // 2. Export the SPKI PEM public key any time, to pin/register with a verifier
 const pub = await vault.exportPublicKey('approval-signing-key')
@@ -516,7 +516,7 @@ const isValid = await VaultKeeper.verify({
 
 **Signature format (stable, documented, third-party-verifiable).** The output is a detached-payload Compact JWS — the three-tuple is:
 
-- **algorithm** — `EdDSA` (Ed25519); the algorithm registry uses strict JOSE identifiers.
+- **algorithm** — `ML-DSA-87` (FIPS 204, the CNSA 2.0 post-quantum signature parameter set); the algorithm registry uses fully-specified JOSE identifiers. Classical signature algorithms (Ed25519, ECDSA, RSA) are not supported. Signing requires Node.js 24.7 or newer.
 - **encoding** — base64url, no padding ([RFC 7515](https://www.rfc-editor.org/rfc/rfc7515)).
 - **detachment** — detached payload via [RFC 7797](https://www.rfc-editor.org/rfc/rfc7797) `b64:false`, `crit:["b64"]`; the serialization is `<protected>..<signature>` with the payload omitted.
 
@@ -533,7 +533,7 @@ const vault = await VaultKeeper.init()
 
 // 1. Enroll a signing key. The private half is generated inside the backend
 //    (the `file` backend supports signing today) and never leaves it.
-await vault.createSigningKey('approval-signing-key', 'EdDSA')
+await vault.createSigningKey('approval-signing-key', 'ML-DSA-87')
 
 // 2. Sign an arbitrary payload. authorizeSigningKey() mints a signing-key
 //    capability token that carries no key material; sign() returns a detached
@@ -613,7 +613,7 @@ Key material is persisted across processes. When `VaultKeeper` loads its configu
 
 ## Trust tiers
 
-Executable identity is verified during `setup()` by hashing the executable (SHA-256) and checking that hash against a local trust manifest — this is a **TOFU (Trust On First Use)** model, not a package-registry or transparency-log lookup. `setup()` requires an explicit executable-trust choice and never skips verification by default: pass `executablePath` (the calling executable's real path) to verify it. Hashing is skipped — and identity is treated as unverified — only when you deliberately opt out with `{ skipTrust: true }` or when the executable has been registered via `setDevelopmentMode()`; see [Development mode](#development-mode). When an `executablePath` is verified, `setup()` produces one of three outcomes:
+Executable identity is verified during `setup()` by hashing the executable (SHA-384) and checking that hash against a local trust manifest — this is a **TOFU (Trust On First Use)** model, not a package-registry or transparency-log lookup. `setup()` requires an explicit executable-trust choice and never skips verification by default: pass `executablePath` (the calling executable's real path) to verify it. Hashing is skipped — and identity is treated as unverified — only when you deliberately opt out with `{ skipTrust: true }` or when the executable has been registered via `setDevelopmentMode()`; see [Development mode](#development-mode). When an `executablePath` is verified, `setup()` produces one of three outcomes:
 
 - **Not yet approved** — first encounter with this executable path. The hash is recorded in the trust manifest so the same binary is recognized next time.
 - **Approved** — the executable's current hash matches what's recorded in the trust manifest (via `vaultkeeper approve --script <path>` or a prior `setup()` call).
@@ -845,7 +845,7 @@ All errors extend `VaultError`. The `@vaultkeeper/wasm` package exports and thro
 | `ExecError`                    | `exec()` request was invalid (e.g. `{{secret}}` in the `command` or `args` field) or the command could not be started (not found or failed to spawn)        |    TS-library-only     |
 | `InvalidTokenError`            | JWE could not be decrypted or validated (e.g. structurally malformed, tampered, or failed decryption)                                                       |          Yes           |
 | `AccessorConsumedError`        | `SecretAccessor.read()` called after already consumed                                                                                                       |          Yes           |
-| `InvalidAlgorithmError`        | `createSigningKey()` with an unsupported signing algorithm (strict JOSE identifiers; only `EdDSA` today)                                                    |    TS-library-only     |
+| `InvalidAlgorithmError`        | `createSigningKey()` with an unsupported signing algorithm (fully-specified JOSE identifiers; only `ML-DSA-87` today)                                       |    TS-library-only     |
 | `InvalidKeyMaterialError`      | `verify()` given an unparseable public key (an operational fault, distinct from a signature that simply does not verify)                                    |    TS-library-only     |
 | `SigningKeyNotFoundError`      | A named signing key does not exist; distinct from `SecretNotFoundError` (signing keys occupy their own namespace)                                           |    TS-library-only     |
 | `SigningKeyAlreadyExistsError` | `key create` was asked to enroll a signing key whose name already exists; enrollment never overwrites (that would break pinned public keys)                 |    TS-library-only     |

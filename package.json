@@ -8,6 +8,7 @@
     "build": "NX_TUI=false nx run-many -t build --exclude=vaultkeeper-workspace",
     "clean": "pnpm -r run clean",
     "test": "NX_TUI=false nx run-many -t test --exclude=vaultkeeper-workspace",
+    "test:api-cache": "node --test scripts/test-api-cache.mjs",
     "test:watch": "vitest",
     "check": "NX_TUI=false nx run-many -t check:typecheck check:lint-ts check:format check:api-report --exclude=vaultkeeper-workspace && pnpm check:typecheck:crates",
     "check:typecheck": "NX_TUI=false nx run-many -t check:typecheck --exclude=vaultkeeper-workspace && pnpm check:typecheck:crates",
@@ -23,7 +24,7 @@
   },
   "packageManager": "pnpm@10.12.1",
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=24.7.0"
   },
   "devDependencies": {
     "@1password/sdk": "^0.4.0",
@@ -31,7 +32,7 @@
     "@changesets/cli": "^2.29.8",
     "@eslint/js": "^9.0.0",
     "@microsoft/api-documenter": "^7.29.2",
-    "@types/node": "^22.0.0",
+    "@types/node": "^24.0.0",
     "eslint": "^9.0.0",
     "eslint-config-prettier": "^10.0.0",
     "eslint-plugin-n": "^17.0.0",
