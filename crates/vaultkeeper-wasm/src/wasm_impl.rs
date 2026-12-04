@@ -49,6 +49,9 @@ fn is_uint8_array(value: &JsValue) -> bool {
 /// - `fileExists(path)` → `Promise<boolean>`
 /// - `deleteFile(path)` → `Promise<void>`
 /// - `publishFileIfAbsent(path, content)` → `Promise<boolean>`
+/// - `lockTrustManifest?(lockPath)` → `Promise<{ directory, release }>`, where
+///   `directory` is the resolved directory holding the lock (used for all
+///   manifest I/O) and `release` is a synchronous `() => void` (issue #389)
 /// - `renameFile(from, to)` → `Promise<void>`
 /// - `listDir(path)` → `Promise<string[]>`
 /// - `platform()` → `string` ("darwin"|"linux"|"win32")
@@ -57,7 +60,12 @@ fn is_uint8_array(value: &JsValue) -> bool {
 /// - `promptApproval?(context)` → `Promise<boolean>` (issue #239, optional —
 ///   absent means fail closed, never an automatic allow)
 ///
-/// # Locking contract (issue #322)
+/// New trust approvals require `lockTrustManifest`. The Node host supplies
+/// an interprocess lock shared with the native CLI and TypeScript SDK.
+/// `writeFileIfAbsent` independently provides no-replace publication for
+/// shared wrapping keys so concurrent initializers can reuse one key.
+///
+/// # Revocation-state locking contract (issue #322)
 ///
 /// This bridge deliberately does **not** implement
 /// `HostPlatform::try_create_lock_file` — there is no `createLockFile`/
@@ -319,6 +327,19 @@ fn validate_handle_id_shape(handle_id: &str) -> Result<(), JsValue> {
     })
 }
 
+/// Owns the host's lock result so its synchronous release method can use the
+/// result object as its receiver.
+struct JsTrustLock {
+    acquired: JsValue,
+    release: Function,
+}
+
+impl Drop for JsTrustLock {
+    fn drop(&mut self) {
+        let _ = self.release.call0(&self.acquired);
+    }
+}
+
 #[async_trait::async_trait(?Send)]
 impl HostPlatform for JsHostPlatform {
     async fn exec(
@@ -438,6 +459,35 @@ impl HostPlatform for JsHostPlatform {
             .map_err(|e| fs_rejection_to_vault_error(&e, path, "write"))?;
 
         Ok(())
+    }
+
+    async fn lock_trust_manifest(
+        &self,
+        path: &Path,
+        _nonce: &str,
+    ) -> Result<(PathBuf, Box<dyn Send>), VaultError> {
+        let lock = get_method(&self.host, "lockTrustManifest").map_err(|_| {
+            VaultError::LockingNotSupported {
+                message: "Trust manifest locking is not supported by this WASM host".to_string(),
+            }
+        })?;
+        let promise = lock
+            .call1(&self.host, &JsValue::from_str(&path.to_string_lossy()))
+            .map_err(|e| fs_rejection_to_vault_error(&e, path, "lock"))?;
+        let acquired = JsFuture::from(Promise::from(promise))
+            .await
+            .map_err(|e| fs_rejection_to_vault_error(&e, path, "lock"))?;
+        let release = get_method(&acquired, "release")
+            .map_err(|_| js_err("lockTrustManifest must return a release function"))?;
+        // Own the callback before validating the path so an invalid result
+        // still releases the host lock without starting manifest I/O.
+        let guard = JsTrustLock { acquired, release };
+        let directory = Reflect::get(&guard.acquired, &JsValue::from_str("directory"))
+            .ok()
+            .and_then(|value| value.as_string())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| js_err("lockTrustManifest must return the resolved directory"))?;
+        Ok((PathBuf::from(directory), Box::new(guard)))
     }
 
     async fn write_file_if_absent(

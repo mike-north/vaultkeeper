@@ -87,6 +87,19 @@ export interface WasmHostPlatform {
   /** Whether the directory entry exists, including a dangling symlink. */
   fileExists(path: string): Promise<boolean>
   deleteFile(path: string): Promise<void>
+  /**
+   * Acquire exclusive access to the trust manifest at the supplied lock path.
+   * Return the resolved directory containing the acquired lock and a
+   * synchronous release function. Resolve aliases before waiting and use that
+   * directory for lock acquisition and release. The caller uses it for all
+   * manifest I/O in the transaction.
+   *
+   * @remarks
+   * Hosts sharing a config directory must use the same interprocess protocol.
+   * The default Node host coordinates with both CLIs and the TypeScript SDK.
+   * A host without this capability cannot publish new trust approvals.
+   */
+  lockTrustManifest?(lockPath: string): Promise<{ directory: string; release: () => void }>
   renameFile(from: string, to: string): Promise<void>
   listDir(path: string): Promise<string[]>
   platform(): string

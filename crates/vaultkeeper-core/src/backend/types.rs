@@ -2,7 +2,7 @@
 
 use crate::errors::VaultError;
 use crate::types::{SigningAlgorithm, SigningPublicKey};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Output from a subprocess execution.
 #[derive(Debug, Clone)]
@@ -244,6 +244,29 @@ pub trait HostPlatform: Send + Sync {
                  exclusion.",
                 path.display()
             ),
+        })
+    }
+
+    /// Acquire the exclusive trust-manifest lock for this config directory.
+    ///
+    /// `path` names the lock and `nonce` uniquely identifies this acquisition
+    /// for protocols that store an owner marker.
+    ///
+    /// Return the resolved directory containing the acquired lock and a guard
+    /// that holds it until dropped, including on error or cancellation. The
+    /// caller uses that directory for every manifest operation in the
+    /// transaction, so the host must resolve config aliases before waiting for
+    /// the lock and use the same resolved directory throughout acquisition
+    /// and release. Hosts sharing a config directory must use
+    /// the same interprocess locking protocol and atomic manifest rename.
+    /// Hosts without this capability cannot publish new trust approvals.
+    async fn lock_trust_manifest(
+        &self,
+        _path: &Path,
+        _nonce: &str,
+    ) -> Result<(PathBuf, Box<dyn Send>), VaultError> {
+        Err(VaultError::LockingNotSupported {
+            message: "Trust manifest locking is not supported by this host platform".to_string(),
         })
     }
 

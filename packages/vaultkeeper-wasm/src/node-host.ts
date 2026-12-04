@@ -20,7 +20,8 @@ import {
   chmod,
 } from 'node:fs/promises'
 import { homedir, platform as osPlatform } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
+import { lockTrustManifest } from '../host/trust-lock.js'
 import { LockingNotSupportedError, VaultError } from './errors.js'
 import { withPublicationLock } from './publication-lock.js'
 import type { ExecOptions, HttpFetchRequest, HttpFetchResponse, WasmHostPlatform } from './types.js'
@@ -63,8 +64,13 @@ interface PublicationStage {
   readonly file: Awaited<ReturnType<typeof open>>
 }
 
-/** Open a private sibling that fits within the four-byte `.key` path budget. */
-async function openPublicationStage(dir: string, mode: number): Promise<PublicationStage> {
+/**
+ * Open a private sibling that fits within the four-byte `.key` path budget.
+ * `parent` is the destination's own parent spelling, including its trailing
+ * separator, so symlinked or `..` segments resolve exactly as the destination
+ * does.
+ */
+async function openPublicationStage(parent: string, mode: number): Promise<PublicationStage> {
   let compact = false
   for (let attempt = 0; attempt < 16; attempt++) {
     // Compact names are four base64url bytes with no leading dot, so they
@@ -72,7 +78,7 @@ async function openPublicationStage(dir: string, mode: number): Promise<Publicat
     const name = compact
       ? randomBytes(3).toString('base64url')
       : `.vk-${randomBytes(9).toString('base64url')}`
-    const stage = join(dir, name)
+    const stage = `${parent}${name}`
     try {
       return { path: stage, file: await open(stage, 'wx', mode) }
     } catch (err) {
@@ -83,7 +89,7 @@ async function openPublicationStage(dir: string, mode: number): Promise<Publicat
       }
     }
   }
-  throw new HostFilesystemError('Publication staging namespace is exhausted', dir, 'EEXIST')
+  throw new HostFilesystemError('Publication staging namespace is exhausted', parent, 'EEXIST')
 }
 
 /** Write borrowed bytes completely before closing their private stage. */
@@ -202,10 +208,13 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
 
     async writeFileIfAbsent(path: string, content: Uint8Array, mode: number): Promise<boolean> {
       const dir = dirname(path)
+      // Reuse the destination's parent spelling so symlink/.. follows the
+      // filesystem and a short path stays within its original path budget.
+      const parent = path.slice(0, path.lastIndexOf(basename(path)))
       let stage: PublicationStage
       try {
         await mkdir(dir, { recursive: true, mode: 0o700 })
-        stage = await openPublicationStage(dir, mode)
+        stage = await openPublicationStage(parent, mode)
       } catch (err) {
         throw toHostFilesystemError(err, path)
       }
@@ -286,7 +295,10 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
             this.deleteFile === builtInFilesystemMethods.deleteFile &&
             this.fileExists === builtInFilesystemMethods.fileExists
           if (builtInFilesystem) {
-            const stage = await openPublicationStage(dir, 0o600)
+            const stage = await openPublicationStage(
+              path.slice(0, path.lastIndexOf(basename(path))),
+              0o600,
+            )
             try {
               // The Rust bridge owns and zeroes `content` after this Promise
               // settles. The built-in path writes those borrowed bytes before
@@ -323,6 +335,19 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
       }
     },
 
+    async lockTrustManifest(lockPath: string): ReturnType<typeof lockTrustManifest> {
+      const dir = dirname(lockPath)
+      try {
+        await mkdir(dir, { recursive: true })
+      } catch (err) {
+        throw toHostFilesystemError(err, dir)
+      }
+      try {
+        return await lockTrustManifest(lockPath)
+      } catch (err) {
+        throw toHostFilesystemError(err, lockPath)
+      }
+    },
     async renameFile(from: string, to: string): Promise<void> {
       try {
         await rename(from, to)

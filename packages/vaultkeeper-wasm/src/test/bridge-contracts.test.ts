@@ -13,7 +13,7 @@ import { describe, it } from 'node:test'
 import * as assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { mkdtemp, rm, unlink, stat, symlink, readlink, lstat } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, unlink, stat, symlink, readlink, lstat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { runInNewContext } from 'node:vm'
@@ -27,6 +27,7 @@ import {
   NotCapableError,
   VaultError,
   AuthorizationDeniedError,
+  LockingNotSupportedError,
 } from '../errors.js'
 import type { HostSecretBackend } from '../types.js'
 
@@ -913,4 +914,67 @@ describe('persistent keys on the WASM host bridge', () => {
       })
     },
   )
+})
+
+describe('trust manifest locking', () => {
+  it('releases a host lock that reports no directory and refuses to publish', async () => {
+    await withTempConfigDir(async (dir) => {
+      const bindings = await import('../../wasm/vaultkeeper_wasm.js')
+      const executablePath = join(dir, 'app')
+      await writeFile(executablePath, 'executable')
+      let released = false
+      const host = {
+        ...createNodeHost(dir),
+        lockTrustManifest: () =>
+          Promise.resolve({
+            directory: '',
+            release() {
+              released = this.directory === ''
+            },
+          }),
+      }
+      const vault = await bindings.createVaultKeeper(host, { skipDoctor: true })
+      try {
+        await assert.rejects(
+          () => vault.setup('s', 'v', { executablePath }),
+          (error: unknown) => mapWasmError(error) instanceof VaultError,
+        )
+        assert.equal(released, true)
+        await assert.rejects(readFile(join(dir, 'trust-manifest.json')), { code: 'ENOENT' })
+      } finally {
+        vault.free()
+      }
+    })
+  })
+
+  it('a host without locking rejects new approvals and allows previously trusted hashes', async () => {
+    await withTempConfigDir(async (dir) => {
+      const bindings = await import('../../wasm/vaultkeeper_wasm.js')
+      const host = createNodeHost(dir)
+      const executablePath = join(dir, 'app')
+      await writeFile(executablePath, 'executable')
+      const options = { executablePath }
+
+      const unlockedHost = { ...host }
+      delete unlockedHost.lockTrustManifest
+      const unlocked = await bindings.createVaultKeeper(unlockedHost, { skipDoctor: true })
+      try {
+        await assert.rejects(
+          () => unlocked.setup('s', 'v', options),
+          (error: unknown) => mapWasmError(error) instanceof LockingNotSupportedError,
+        )
+        await assert.rejects(readFile(join(dir, 'trust-manifest.json')), { code: 'ENOENT' })
+
+        const locked = await bindings.createVaultKeeper(host, { skipDoctor: true })
+        try {
+          await locked.setup('s', 'v', options)
+        } finally {
+          locked.free()
+        }
+        await unlocked.setup('s', 'v', options)
+      } finally {
+        unlocked.free()
+      }
+    })
+  })
 })

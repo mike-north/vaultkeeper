@@ -2,12 +2,23 @@
  * Trust manifest management — load, save, and query approved executable hashes.
  */
 
+import { randomUUID } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
+import { lockTrustManifest } from '../../../vaultkeeper-wasm/host/trust-lock.js'
 import { FilesystemError, toFilesystemError } from '../errors.js'
 import type { TrustManifest, TrustManifestEntry } from './types.js'
 
 const MANIFEST_FILENAME = 'trust-manifest.json'
+
+/** Preserve POSIX symlink traversal before `..`, as the native and WASM hosts do. */
+function manifestReadPath(configDir: string): string {
+  if (path.sep === '/' && configDir !== '') {
+    const separator = configDir.endsWith('/') ? '' : '/'
+    return `${configDir}${separator}${MANIFEST_FILENAME}`
+  }
+  return path.join(configDir, MANIFEST_FILENAME)
+}
 
 /** Raw shape persisted to disk (plain object, not a Map). */
 interface RawManifest {
@@ -51,7 +62,7 @@ function isTrustManifestEntry(value: unknown): value is TrustManifestEntry {
  * @internal
  */
 export async function loadManifest(configDir: string): Promise<TrustManifest> {
-  const manifestPath = path.join(configDir, MANIFEST_FILENAME)
+  const manifestPath = manifestReadPath(configDir)
   let rawText: string
   try {
     rawText = await fs.readFile(manifestPath, 'utf8')
@@ -95,29 +106,96 @@ export async function loadManifest(configDir: string): Promise<TrustManifest> {
 }
 
 /**
- * Persist `manifest` to `configDir`, creating the directory if necessary.
- * @throws {@link FilesystemError} If the directory cannot be created or the
- *   manifest file cannot be written.
+ * Read, conditionally update, and publish a manifest under one process-shared lock.
+ * Returning undefined leaves the manifest unchanged.
  * @internal
  */
-export async function saveManifest(configDir: string, manifest: TrustManifest): Promise<void> {
-  const manifestPath = path.join(configDir, MANIFEST_FILENAME)
-  // Split try/catches so each failure blames the path and operation that
-  // actually failed: a shared catch would report a config-dir mkdir EACCES
-  // as a failed manifest *write* at manifestPath (issue #228 audit).
+export async function updateManifest(
+  configDir: string,
+  update: (current: TrustManifest) => TrustManifest | undefined,
+): Promise<TrustManifest> {
+  return withManifestLock(configDir, async (dir) => {
+    const current = await loadManifest(dir)
+    const updated = update(current)
+    if (updated === undefined) return current
+    await publishManifest(dir, updated)
+    return updated
+  })
+}
+
+/** Lock and publish against one physical directory, even when the caller uses an alias. */
+async function withManifestLock<T>(
+  configDir: string,
+  operation: (dir: string) => Promise<T>,
+): Promise<T> {
+  const requestedDir = configDir || '.'
+  let dir: string
   try {
-    await fs.mkdir(configDir, { recursive: true })
+    await fs.mkdir(requestedDir, { recursive: true })
+    dir = await fs.realpath(requestedDir)
   } catch (err) {
     throw toFilesystemError(err, 'trust-manifest directory', configDir, 'create')
   }
-  const entries: Record<string, TrustManifestEntry> = {}
-  for (const [namespace, entry] of manifest) {
-    entries[namespace] = entry
-  }
-  const raw: RawManifest = { version: 1, entries }
+  const lockPath = path.join(dir, MANIFEST_FILENAME + '.lock')
+  let lock: Awaited<ReturnType<typeof lockTrustManifest>>
   try {
-    await fs.writeFile(manifestPath, JSON.stringify(raw, null, 2), 'utf8')
+    lock = await lockTrustManifest(lockPath)
   } catch (err) {
+    throw toFilesystemError(err, 'trust manifest', lockPath, 'lock')
+  }
+
+  try {
+    return await operation(lock.directory)
+  } finally {
+    lock.release()
+  }
+}
+
+/**
+ * Merge a batch of explicit approvals under the manifest's writer lock.
+ * Existing namespaces retain their tier and hash order. A new namespace uses
+ * the supplied tier. Omitted entries and hashes have no effect.
+ * @throws {@link FilesystemError} If the directory cannot be created, the lock
+ *   cannot be acquired, or the manifest cannot be read or written.
+ * @internal
+ */
+export async function saveManifest(configDir: string, approvals: TrustManifest): Promise<void> {
+  await updateManifest(configDir, (current) => {
+    const updated = new Map(current)
+    for (const [namespace, incoming] of approvals) {
+      const existing = current.get(namespace)
+      const hashes = [...(existing?.hashes ?? [])]
+      for (const hash of incoming.hashes) {
+        if (!hashes.includes(hash)) {
+          hashes.push(hash)
+        }
+      }
+      updated.set(namespace, { hashes, trustTier: existing?.trustTier ?? incoming.trustTier })
+    }
+    return updated
+  })
+}
+
+async function publishManifest(configDir: string, manifest: TrustManifest): Promise<void> {
+  const manifestPath = path.join(configDir, MANIFEST_FILENAME)
+  const raw: RawManifest = { version: 1, entries: Object.fromEntries(manifest) }
+  const temporaryPath = manifestPath + '.' + randomUUID() + '.tmp'
+  let written = false
+  try {
+    await fs.writeFile(temporaryPath, JSON.stringify(raw, null, 2), {
+      flag: 'wx',
+      encoding: 'utf8',
+      mode: 0o600,
+    })
+    written = true
+    await fs.rename(temporaryPath, manifestPath)
+  } catch (err) {
+    if (
+      written ||
+      !(typeof err === 'object' && err !== null && 'code' in err && err.code === 'EEXIST')
+    ) {
+      await fs.unlink(temporaryPath).catch(() => undefined)
+    }
     const detail = err instanceof Error ? err.message : String(err)
     throw new FilesystemError(
       `Cannot write trust manifest at ${manifestPath}: ${detail}`,
