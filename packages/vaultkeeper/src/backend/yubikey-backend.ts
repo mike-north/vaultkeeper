@@ -4,13 +4,14 @@
  * @remarks
  * Stores secrets protected by a YubiKey using the `ykman` CLI tool.
  * Secrets are encrypted using AES-256-GCM with a key derived from the
- * YubiKey's HMAC-SHA1 challenge-response (slot 2) via HKDF-SHA-256.
+ * YubiKey's HMAC-SHA1 challenge-response (slot 2) via HKDF-SHA-384.
  *
- * Encrypted file format (version 1, all parts base64-encoded, colon-separated):
- *   1:<iv>:<authTag>:<ciphertext>
+ * Encrypted file format (version 2, all parts base64-encoded, colon-separated):
+ *   2:<iv>:<authTag>:<ciphertext>
  *
- * The leading "1:" version prefix allows future format migrations and enables
- * detection of legacy CBC files (which lack this prefix).
+ * The leading version prefix allows format migrations and enables detection
+ * of legacy CBC files (which lack this prefix). Version 1 files (HKDF-SHA-256
+ * key derivation) are refused with guidance to re-store the secret.
  */
 
 import * as fs from 'node:fs/promises'
@@ -38,8 +39,14 @@ const GCM_IV_BYTES = 12
 const GCM_KEY_BYTES = 32
 const GCM_TAG_LENGTH_BITS = 128
 
-/** Version prefix written at the start of every encrypted file. */
-const FORMAT_VERSION = '1'
+/** Version prefix written at the start of every encrypted file. Version 2 derives the key with HKDF-SHA-384. */
+const FORMAT_VERSION = '2'
+
+/**
+ * The previous format, whose key was derived with HKDF-SHA-256. Recognised
+ * only so it can be refused with re-store guidance; never decrypted.
+ */
+const RETIRED_FORMAT_VERSION_HKDF_SHA256 = '1'
 
 interface YubikeyMetadata {
   entries: Record<string, string>
@@ -104,7 +111,7 @@ const HMAC_RESPONSE_HEX_LENGTH = 40
 const HMAC_RESPONSE_RE = /^[0-9a-fA-F]{40}$/
 
 /**
- * Derive a 256-bit AES key from the YubiKey HMAC-SHA1 response using HKDF-SHA-256.
+ * Derive a 256-bit AES key from the YubiKey HMAC-SHA1 response using HKDF-SHA-384.
  *
  * The HMAC-SHA1 response is 20 bytes — too short and too biased to use
  * directly as an AES-256 key. HKDF expands it to exactly 32 bytes while
@@ -125,13 +132,13 @@ function deriveKey(hmacResponse: string, id: string): Buffer {
   const ikm = Buffer.from(trimmed, 'hex')
   const info = Buffer.from(`vaultkeeper-yubikey:${id}`, 'utf8')
   // Node's hkdfSync returns an ArrayBuffer; wrap without copying.
-  const keyMaterial = crypto.hkdfSync('sha256', ikm, Buffer.alloc(0), info, GCM_KEY_BYTES)
+  const keyMaterial = crypto.hkdfSync('sha384', ikm, Buffer.alloc(0), info, GCM_KEY_BYTES)
   return Buffer.from(keyMaterial)
 }
 
 /**
  * Encrypt `plaintext` with AES-256-GCM using `key`.
- * Returns a versioned, colon-separated string: `1:<iv>:<authTag>:<ciphertext>`
+ * Returns a versioned, colon-separated string: `2:<iv>:<authTag>:<ciphertext>`
  * (all binary fields base64-encoded).
  *
  * The key and all intermediate buffers are zeroed in the finally block,
@@ -168,6 +175,8 @@ function encryptGcm(key: Buffer, plaintext: string): string {
  *
  * Version detection distinguishes three cases:
  * - First segment is a number matching `FORMAT_VERSION` → current format, proceed.
+ * - First segment is `RETIRED_FORMAT_VERSION_HKDF_SHA256` → an entry written
+ *   before the move to HKDF-SHA-384; throw a re-store error.
  * - First segment is a different number → unsupported future version, throw a
  *   clear "unsupported version N" error.
  * - First segment is not a number at all → legacy/corrupt format (e.g. an
@@ -193,6 +202,16 @@ function decryptGcm(key: Buffer, encoded: string, path: string): string {
     throw new DecryptionError(
       'Encrypted file uses a legacy format (AES-256-CBC). ' +
         'Delete the secret and re-store it to migrate to AES-256-GCM.',
+      path,
+    )
+  }
+
+  if (versionSegment === RETIRED_FORMAT_VERSION_HKDF_SHA256) {
+    key.fill(0)
+    throw new DecryptionError(
+      'Encrypted file uses format version 1 (HKDF-SHA-256 key derivation), which is no longer ' +
+        'supported. Delete the secret and store it again to re-encrypt it under version 2 ' +
+        '(HKDF-SHA-384).',
       path,
     )
   }
@@ -261,7 +280,7 @@ function decryptGcm(key: Buffer, encoded: string, path: string): string {
  * Requires ykman to be installed and a YubiKey to be connected.
  * Secrets are stored in files encrypted using AES-256-GCM. The encryption
  * key is derived from the YubiKey's HMAC-SHA1 challenge-response (slot 2)
- * via HKDF-SHA-256, binding each secret to its `id`.
+ * via HKDF-SHA-384, binding each secret to its `id`.
  *
  * @internal
  */

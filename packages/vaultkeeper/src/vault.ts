@@ -216,7 +216,7 @@ export type SetupOptions = SetupOptionsBase &
         /**
          * Path to the calling executable, used to bind the minted token to that
          * executable's identity. `setup()` runs trust-on-first-use (TOFU)
-         * verification: the file is hashed (SHA-256) and checked against the
+         * verification: the file is hashed (SHA-384) and checked against the
          * local trust manifest. This is the safe, production choice.
          *
          * A path registered via `setDevelopmentMode` is still exempted from
@@ -277,7 +277,7 @@ export interface ExecutableTrustStatus {
    * before granting secret access.
    */
   trusted: boolean
-  /** SHA-256 hex digest of the executable's current contents. */
+  /** SHA-384 hex digest of the executable's current contents. */
   hash: string
   /**
    * `true` when the executable is already known to the manifest but its
@@ -686,7 +686,7 @@ export class VaultKeeper {
     }
 
     const currentKey = this.#keyManager.getCurrentKey()
-    const token = createToken(currentKey.key, claims, { kid: currentKey.id })
+    const token = await createToken(currentKey.key, claims, { kid: currentKey.id })
 
     // Only now that the secret was retrieved and the token minted does a
     // first-encounter (or Sigstore) trust decision become a durable manifest
@@ -922,7 +922,7 @@ export class VaultKeeper {
    *
    * @param name - Caller-facing signing key name. Must not contain `':'` (the
    *   `signing-key:` namespace separator).
-   * @param algorithm - The JOSE signing algorithm (currently only `'EdDSA'`).
+   * @param algorithm - The JOSE signing algorithm (currently only `'ML-DSA-87'`).
    * @returns The public half of the newly enrolled key.
    * @throws {SigningNotSupportedError} If the active backend cannot sign.
    * @throws {InvalidAlgorithmError} If `algorithm` is not supported.
@@ -959,7 +959,8 @@ export class VaultKeeper {
   /**
    * Mint a signing-key capability token for the key named `name`.
    *
-   * The returned token carries only `{ kid, backendRef, keyType: 'signing-key' }`
+   * The returned token carries only
+   * `{ kid, algorithm, backendRef, keyType: 'signing-key' }`
    * — never any key material — and is accepted only by this vault instance's
    * {@link VaultKeeper.sign} method.
    * Passing it to `getSecret`/`fetch`/`exec` is rejected.
@@ -978,7 +979,7 @@ export class VaultKeeper {
     // getPublicKey validates the key exists (throws SigningKeyNotFoundError).
     const pub = await backend.getPublicKey(id)
     return createSigningCapabilityToken(
-      { keyType: 'signing-key', kid: pub.kid, backendRef: id },
+      { keyType: 'signing-key', kid: pub.kid, algorithm: pub.algorithm, backendRef: id },
       this.#capabilityOwner,
     )
   }
@@ -989,7 +990,7 @@ export class VaultKeeper {
    * The signature is produced backend-side via {@link SigningBackend.signWithKey}
    * — the private key never leaves the backend and never appears in the token,
    * the claims, or this process. The result is a detached-payload Compact JWS
-   * (RFC 7515 §7.2.2 + RFC 7797 `b64:false`, `crit:["b64"]`, `alg:EdDSA`) that
+   * (RFC 7515 §7.2.2 + RFC 7797 `b64:false`, `crit:["b64"]`, `alg:ML-DSA-87`) that
    * any standards-compliant JOSE library can verify given the payload and the
    * public key.
    *
@@ -1020,7 +1021,7 @@ export class VaultKeeper {
     const claims = requireSigningCapabilityClaims(token, this.#capabilityOwner)
     const backend = this.#requireSigningBackend()
     await this.#enforcePresenceRequirement(backend, 'sign', options?.requirePresencePerUse)
-    const jws = await createDetachedJws(claims.kid, request.payload, (data) =>
+    const jws = await createDetachedJws(claims, request.payload, (data) =>
       backend.signWithKey(claims.backendRef, data),
     )
     return {
@@ -1214,7 +1215,7 @@ export class VaultKeeper {
 
   /**
    * Approve an executable for trust-on-first-use by recording its current
-   * SHA-256 hash in the trust manifest.
+   * SHA-384 hash in the trust manifest.
    *
    * After approval, {@link VaultKeeper.setup} and
    * {@link VaultKeeper.checkExecutableTrust} recognize the executable (matched

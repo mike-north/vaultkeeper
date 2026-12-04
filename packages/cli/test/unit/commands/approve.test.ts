@@ -5,9 +5,9 @@ import * as path from 'node:path'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { approveCommand } from '../../../src/commands/approve.js'
 
-/** Independent SHA-256 reference (the spec) — not the implementation under test. */
-function sha256Hex(bytes: string): string {
-  return crypto.createHash('sha256').update(bytes).digest('hex')
+/** Independent SHA-384 reference (the spec) — not the implementation under test. */
+function sha384Hex(bytes: string): string {
+  return crypto.createHash('sha384').update(bytes).digest('hex')
 }
 
 describe('approveCommand', () => {
@@ -84,7 +84,7 @@ describe('approveCommand', () => {
       const code = await approveCommand(['--script', script], configDir)
       expect(code).toBe(0)
       expect(stdoutOutput).toContain('Approved')
-      expect(stdoutOutput).toContain(sha256Hex(contents))
+      expect(stdoutOutput).toContain(sha384Hex(contents))
     })
 
     it('resolves a relative script path to an absolute path in output', async () => {

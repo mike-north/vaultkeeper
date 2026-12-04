@@ -13,7 +13,7 @@ pnpm add -g @vaultkeeper/cli
 npm install -g @vaultkeeper/cli
 ```
 
-**Requirements:** Node >= 20
+**Requirements:** Node >= 24.7.0
 
 ## Quick start
 
@@ -156,7 +156,7 @@ fully offline:
 
 ```sh
 CHALLENGE="hello-challenge"
-vaultkeeper key create --name approval-signing-key --type ed25519   # an unknown --type value exits 2
+vaultkeeper key create --name approval-signing-key --type ml-dsa-87   # an unknown --type value exits 2
 vaultkeeper key export --name approval-signing-key > approval.pub   # SPKI PEM public key
 printf '%s' "$CHALLENGE" | vaultkeeper sign --name approval-signing-key > sig
 printf '%s' "$CHALLENGE" | vaultkeeper verify --public-key approval.pub --signature sig   # exit 0 = valid
@@ -168,7 +168,7 @@ given, so a construct that changes them breaks verification: a here-string (`<<<
 appends a trailing newline in bash and zsh, and `echo` does too, so mixing either with
 `printf '%s'` makes `verify` see one more byte than `sign` signed and fail with exit `3`.
 
-The signature is a detached-payload Compact JWS (algorithm `EdDSA` / Ed25519; base64url without
+The signature is a detached-payload Compact JWS (algorithm `ML-DSA-87`, FIPS 204 post-quantum; base64url without
 padding, [RFC 7515](https://www.rfc-editor.org/rfc/rfc7515); detached payload via
 [RFC 7797](https://www.rfc-editor.org/rfc/rfc7797) `b64:false`, `crit:["b64"]`), so any standard
 JOSE library can verify it independently. `verify` needs no config, backend, or key store — only

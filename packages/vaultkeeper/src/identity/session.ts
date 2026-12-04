@@ -10,6 +10,7 @@ import type { VaultClaims, SigningClaims } from './types.js'
 import { AuthorizationDeniedError, TokenExpiredError } from '../errors.js'
 import { getTokenExpiryError } from '../jwe/claims.js'
 import { tokenExpiryTime } from '../jwe/expiry-clock.js'
+import { isSigningAlgorithm } from '../access/jws.js'
 
 /**
  * The claims a capability token can wrap: either an ordinary secret's
@@ -170,7 +171,7 @@ export function requireSigningCapabilityClaims(
  * This guards a security discriminator, so it validates the full invariants
  * rather than trusting the shape: the `keyType` must be exactly
  * `'signing-key'`, `kid` and `backendRef` must be present non-empty strings,
- * and — defense in depth — the claims must carry no `val` field. A claims
+ * `algorithm` must be a supported signing algorithm, and — defense in depth — the claims must carry no `val` field. A claims
  * object that presents both the signing markers and secret material (`val`) is
  * malformed or hostile and is rejected outright rather than treated as a
  * signing key.
@@ -187,6 +188,7 @@ export function isSigningClaims(claims: StoredClaims): claims is SigningClaims {
     record.keyType === 'signing-key' &&
     typeof kid === 'string' &&
     kid.length > 0 &&
+    isSigningAlgorithm(record.algorithm) &&
     typeof backendRef === 'string' &&
     backendRef.length > 0 &&
     !('val' in record)

@@ -18,7 +18,7 @@ import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { chmod, readFile, writeFile } from 'node:fs/promises'
-import { createHash } from 'node:crypto'
+import { createCipheriv, createHash, randomBytes } from 'node:crypto'
 import {
   VaultKeeper,
   createNodeHost,
@@ -81,9 +81,9 @@ async function createTestVault(dir: string): Promise<VaultKeeper> {
   return VaultKeeper.create({ skipDoctor: true }, dir)
 }
 
-/** SHA-256 hex digest of `content`, matching the core's executable hashing. */
-function sha256Hex(content: string): string {
-  return createHash('sha256').update(content).digest('hex')
+/** SHA-384 hex digest of `content`, matching the core's executable hashing. */
+function sha384Hex(content: string): string {
+  return createHash('sha384').update(content).digest('hex')
 }
 
 /**
@@ -97,7 +97,7 @@ async function writeFakeExecutable(
 ): Promise<{ path: string; hash: string }> {
   const path = join(dir, name)
   await writeFile(path, content)
-  return { path, hash: sha256Hex(content) }
+  return { path, hash: sha384Hex(content) }
 }
 
 /**
@@ -444,6 +444,65 @@ describe('@vaultkeeper/wasm SDK', () => {
       assert.equal(secret, 'super-secret')
       assert.equal(result.response.keyStatus, 'current')
       vault.dispose()
+    })
+  })
+
+  it('authorizes legacy TypeScript tokens with a numeric wire trust tier (#423)', async () => {
+    await withTempDir(async (dir) => {
+      // Use the shared TypeScript-written key-state fixture and mint a fresh
+      // payload in the old format so the token is always within its TTL.
+      const fixture = new URL(
+        '../../../../crates/vaultkeeper-core/tests/fixtures/ts-written-keystate/',
+        import.meta.url,
+      )
+      for (const name of ['.keys.wrap', 'keys.enc']) {
+        await writeFile(join(dir, name), await readFile(new URL(name, fixture)), { mode: 0o600 })
+      }
+      const header = Buffer.from(
+        JSON.stringify({ alg: 'dir', enc: 'A256GCM', kid: 'k-fixture-1705314600000-abcd' }),
+      ).toString('base64url')
+      const key = Buffer.from(Array.from({ length: 32 }, (_, index) => 0x10 + index))
+      const iv = randomBytes(12)
+      const cipher = createCipheriv('aes-256-gcm', key, iv)
+      key.fill(0)
+      cipher.setAAD(Buffer.from(header, 'ascii'))
+      const iat = Math.floor(Date.now() / 1000)
+      const ciphertext = Buffer.concat([
+        cipher.update(
+          JSON.stringify({
+            jti: 'legacy-numeric-tier',
+            iat,
+            exp: iat + 60,
+            sub: 'fixture',
+            exe: 'dev',
+            use: null,
+            tid: 3,
+            bkd: 'file',
+            ref: 'fixture',
+            val: 'fixture-value',
+          }),
+        ),
+        cipher.final(),
+      ])
+      const token = [
+        header,
+        '',
+        iv.toString('base64url'),
+        ciphertext.toString('base64url'),
+        cipher.getAuthTag().toString('base64url'),
+      ].join('.')
+
+      const vault = await createTestVault(dir)
+      try {
+        const result = vault.authorize(token)
+        assert.equal(result.claims.tid, '3')
+        assert.equal(
+          result.secret.read((value) => value),
+          'fixture-value',
+        )
+      } finally {
+        vault.dispose()
+      }
     })
   })
 
@@ -1135,7 +1194,7 @@ describe('@vaultkeeper/wasm setup() explicit-trust contract (issue #147)', () =>
 
       const token = await vault.setup('bound-path', 'value', { executablePath: exe.path })
       const result = vault.authorize(token)
-      // The exe claim holds the verified SHA-256 hash, not the raw path.
+      // The exe claim holds the verified SHA-384 hash, not the raw path.
       assert.equal(result.claims.exe, exe.hash)
       vault.dispose()
     })
@@ -1205,7 +1264,7 @@ describe('@vaultkeeper/wasm setup() executable-trust verification (issue #166)',
 
       // Tamper with the executable so its hash changes.
       await writeFile(exe.path, 'tampered-bytes')
-      const tamperedHash = sha256Hex('tampered-bytes')
+      const tamperedHash = sha384Hex('tampered-bytes')
 
       await assert.rejects(
         () => vault.setup('s', 'v', { executablePath: exe.path }),

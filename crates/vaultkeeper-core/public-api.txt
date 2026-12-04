@@ -875,14 +875,20 @@ pub fn vaultkeeper_core::run::render_dry_run(&vaultkeeper_core::run::RunPlan, &s
 pub fn vaultkeeper_core::run::render_token_dry_run(&str, &vaultkeeper_core::run::RunPlan, &str) -> alloc::string::String
 pub fn vaultkeeper_core::run::validate_as_var_name(&str) -> core::result::Result<(), vaultkeeper_core::errors::VaultError>
 pub mod vaultkeeper_core::signing
-pub mod vaultkeeper_core::signing::ed25519
-pub fn vaultkeeper_core::signing::ed25519::kid_for_verifying_key(&ed25519_dalek::verifying::VerifyingKey) -> alloc::string::String
-pub fn vaultkeeper_core::signing::ed25519::parse_private_key_pem(&str) -> core::result::Result<ed25519_dalek::signing::SigningKey, vaultkeeper_core::errors::VaultError>
-pub fn vaultkeeper_core::signing::ed25519::parse_public_key_pem(&str) -> core::result::Result<ed25519_dalek::verifying::VerifyingKey, vaultkeeper_core::errors::VaultError>
-pub fn vaultkeeper_core::signing::ed25519::sign(&ed25519_dalek::signing::SigningKey, &[u8]) -> alloc::vec::Vec<u8>
-pub fn vaultkeeper_core::signing::ed25519::verify(&ed25519_dalek::verifying::VerifyingKey, &[u8], &[u8]) -> bool
-pub const vaultkeeper_core::signing::JWS_ALG: &str
-pub async fn vaultkeeper_core::signing::create_detached_jws<B>(&B, &str, &str, &[u8]) -> core::result::Result<alloc::string::String, vaultkeeper_core::errors::VaultError> where B: vaultkeeper_core::backend::SigningBackend + ?core::marker::Sized
+pub mod vaultkeeper_core::signing::ml_dsa
+pub const vaultkeeper_core::signing::ml_dsa::SIGNATURE_LEN: usize
+pub fn vaultkeeper_core::signing::ml_dsa::generate_signing_key() -> core::result::Result<vaultkeeper_core::signing::ml_dsa::SigningKey, vaultkeeper_core::errors::VaultError>
+pub fn vaultkeeper_core::signing::ml_dsa::kid_for_verifying_key(&vaultkeeper_core::signing::ml_dsa::VerifyingKey) -> alloc::string::String
+pub fn vaultkeeper_core::signing::ml_dsa::parse_private_key_pem(&str) -> core::result::Result<vaultkeeper_core::signing::ml_dsa::SigningKey, vaultkeeper_core::errors::VaultError>
+pub fn vaultkeeper_core::signing::ml_dsa::parse_public_key_pem(&str) -> core::result::Result<vaultkeeper_core::signing::ml_dsa::VerifyingKey, vaultkeeper_core::errors::VaultError>
+pub fn vaultkeeper_core::signing::ml_dsa::private_key_to_pem(&vaultkeeper_core::signing::ml_dsa::SigningKey) -> core::result::Result<zeroize::Zeroizing<alloc::string::String>, vaultkeeper_core::errors::VaultError>
+pub fn vaultkeeper_core::signing::ml_dsa::public_key_to_pem(&vaultkeeper_core::signing::ml_dsa::VerifyingKey) -> core::result::Result<alloc::string::String, vaultkeeper_core::errors::VaultError>
+pub fn vaultkeeper_core::signing::ml_dsa::sign(&vaultkeeper_core::signing::ml_dsa::SigningKey, &[u8]) -> alloc::vec::Vec<u8>
+pub fn vaultkeeper_core::signing::ml_dsa::verify(&vaultkeeper_core::signing::ml_dsa::VerifyingKey, &[u8], &[u8]) -> bool
+pub fn vaultkeeper_core::signing::ml_dsa::verifying_key(&vaultkeeper_core::signing::ml_dsa::SigningKey) -> vaultkeeper_core::signing::ml_dsa::VerifyingKey
+pub type vaultkeeper_core::signing::ml_dsa::SigningKey = ml_dsa::signing::SigningKey<ml_dsa::MlDsa87>
+pub type vaultkeeper_core::signing::ml_dsa::VerifyingKey = ml_dsa::verifying::VerifyingKey<ml_dsa::MlDsa87>
+pub async fn vaultkeeper_core::signing::create_detached_jws<B>(&B, &vaultkeeper_core::types::SigningPublicKey, &str, &[u8]) -> core::result::Result<alloc::string::String, vaultkeeper_core::errors::VaultError> where B: vaultkeeper_core::backend::SigningBackend + ?core::marker::Sized
 pub fn vaultkeeper_core::signing::verify_detached_jws(&vaultkeeper_core::types::VerifyRequest) -> core::result::Result<bool, vaultkeeper_core::errors::VaultError>
 pub mod vaultkeeper_core::types
 pub enum vaultkeeper_core::types::ClaimsKind
@@ -896,8 +902,14 @@ pub enum vaultkeeper_core::types::PreflightCheckStatus
 pub vaultkeeper_core::types::PreflightCheckStatus::Missing
 pub vaultkeeper_core::types::PreflightCheckStatus::Ok
 pub vaultkeeper_core::types::PreflightCheckStatus::VersionUnsupported
-pub enum vaultkeeper_core::types::SigningAlgorithm
-pub vaultkeeper_core::types::SigningAlgorithm::EdDsa
+#[non_exhaustive] pub enum vaultkeeper_core::types::SigningAlgorithm
+pub vaultkeeper_core::types::SigningAlgorithm::MlDsa87
+impl vaultkeeper_core::types::SigningAlgorithm
+pub const vaultkeeper_core::types::SigningAlgorithm::ALL: &'static [Self]
+pub fn vaultkeeper_core::types::SigningAlgorithm::from_jose_alg(&str) -> core::option::Option<Self>
+pub const fn vaultkeeper_core::types::SigningAlgorithm::jose_alg(self) -> &'static str
+impl core::fmt::Display for vaultkeeper_core::types::SigningAlgorithm
+pub fn vaultkeeper_core::types::SigningAlgorithm::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub enum vaultkeeper_core::types::TrustTier
 pub vaultkeeper_core::types::TrustTier::Dev = 3
 pub vaultkeeper_core::types::TrustTier::Sigstore = 1
@@ -1057,8 +1069,14 @@ impl vaultkeeper_core::PresenceOperation
 pub fn vaultkeeper_core::PresenceOperation::as_str(self) -> &'static str
 impl core::fmt::Display for vaultkeeper_core::PresenceOperation
 pub fn vaultkeeper_core::PresenceOperation::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-pub enum vaultkeeper_core::SigningAlgorithm
-pub vaultkeeper_core::SigningAlgorithm::EdDsa
+#[non_exhaustive] pub enum vaultkeeper_core::SigningAlgorithm
+pub vaultkeeper_core::SigningAlgorithm::MlDsa87
+impl vaultkeeper_core::types::SigningAlgorithm
+pub const vaultkeeper_core::types::SigningAlgorithm::ALL: &'static [Self]
+pub fn vaultkeeper_core::types::SigningAlgorithm::from_jose_alg(&str) -> core::option::Option<Self>
+pub const fn vaultkeeper_core::types::SigningAlgorithm::jose_alg(self) -> &'static str
+impl core::fmt::Display for vaultkeeper_core::types::SigningAlgorithm
+pub fn vaultkeeper_core::types::SigningAlgorithm::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub enum vaultkeeper_core::StoredClaims
 pub vaultkeeper_core::StoredClaims::Secret(alloc::boxed::Box<vaultkeeper_core::types::VaultClaims>)
 pub vaultkeeper_core::StoredClaims::Signing(vaultkeeper_core::types::SigningClaims)
