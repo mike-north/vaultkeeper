@@ -547,10 +547,17 @@ impl HostPlatform for JsHostPlatform {
         let result = JsFuture::from(Promise::from(promise))
             .await
             .map_err(|e| fs_rejection_to_vault_error(&e, path, "read"))?;
-        result
+        let resolved = result
             .as_string()
-            .map(|resolved| Some(PathBuf::from(resolved)))
-            .ok_or_else(|| js_err("canonicalizePath must resolve to a string"))
+            .ok_or_else(|| js_err("canonicalizePath must resolve to a string"))?;
+        if self.platform == Platform::Windows {
+            // Hosts return backslash-separated paths; see `windows_canonical`.
+            return Ok(Some(PathBuf::from(crate::path_bridge::windows_canonical(
+                &path.to_string_lossy(),
+                &resolved,
+            ))));
+        }
+        Ok(Some(PathBuf::from(resolved)))
     }
 
     async fn delete_file(&self, path: &Path) -> Result<(), VaultError> {
