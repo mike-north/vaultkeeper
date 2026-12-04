@@ -145,11 +145,11 @@ describe('VaultKeeper.approveExecutable', () => {
 
     const entries = await readManifestEntries()
     expect(entries[path.resolve(exe)]).toEqual({
-      hashes: [sha256Hex('old payload'), sha256Hex('new payload')],
+      hashes: [sha384Hex('old payload'), sha384Hex('new payload')],
       trustTier: 3,
     })
     expect(entries[path.resolve(other)]).toEqual({
-      hashes: [sha256Hex('other payload')],
+      hashes: [sha384Hex('other payload')],
       trustTier: 3,
     })
   })
