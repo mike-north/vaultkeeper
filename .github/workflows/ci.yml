@@ -83,7 +83,7 @@ jobs:
           retention-days: 1
 
       - name: Build release binary
-        run: cargo build --release
+        run: cargo build --release -p vaultkeeper-cli --bin vaultkeeper
 
       - name: Upload Rust binary
         uses: actions/upload-artifact@v4
@@ -325,8 +325,10 @@ jobs:
           name: vaultkeeper-binary
           path: target/release
 
-      - name: Make binary executable
-        run: chmod +x target/release/vaultkeeper
+      - name: Verify downloaded Rust binary is executable
+        run: |
+          chmod +x target/release/vaultkeeper
+          target/release/vaultkeeper --version
 
       - name: Download vk-stub-* binaries
         uses: actions/download-artifact@v4
