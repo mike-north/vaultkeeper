@@ -426,6 +426,34 @@ describe('@vaultkeeper/wasm SDK', () => {
     })
   })
 
+  // The renamer can also finish and release `.vkl` inside the linker's
+  // link-to-check gap; the linker must still notice it was displaced.
+  it('a linker displaced by a renamer that already released the lock does not also win', async (t) => {
+    await withTempDir(async (dir) => {
+      const host = createNodeHost(dir)
+      const destination = join(dir, '.key')
+      const actualLink = promises.link
+      const link = t.mock.method(promises, 'link', async (stage: string, target: string) => {
+        await withPublicationLock(dir, async () => {
+          assert.equal(await host.fileExists(destination), false)
+          await actualLink(stage, target)
+          await writeFile(join(dir, 'renamed'), Buffer.from([2]))
+          await rename(join(dir, 'renamed'), destination)
+        })
+        assert.equal(await host.fileExists(join(dir, '.vkl')), false)
+      })
+      syncBuiltinESMExports()
+      try {
+        assert.equal(await host.writeFileIfAbsent?.(destination, new Uint8Array([1]), 0o600), false)
+        assert.equal(link.mock.callCount(), 1)
+        assert.deepEqual(await readFile(destination), Buffer.from([2]))
+      } finally {
+        link.mock.restore()
+        syncBuiltinESMExports()
+      }
+    })
+  })
+
   it(
     'does not block on a FIFO planted as the publication lock owner marker',
     { skip: process.platform === 'win32' },

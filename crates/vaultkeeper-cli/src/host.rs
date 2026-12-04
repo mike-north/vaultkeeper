@@ -89,26 +89,51 @@ fn publication_stage_name(ticket: u64) -> String {
     name
 }
 
+/// Whether `path` is still the file this writer linked from `stage`. On Unix
+/// the inode decides; elsewhere (no stable file identity in std) the bytes do.
+fn still_holds_stage(path: &Path, stage: &Path, content: &[u8]) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let current = std::fs::symlink_metadata(path)?;
+        let own = std::fs::symlink_metadata(stage)?;
+        if own.ino() != 0 {
+            return Ok(current.dev() == own.dev() && current.ino() == own.ino());
+        }
+    }
+    let _ = stage;
+    let current = zeroize::Zeroizing::new(std::fs::read(path)?);
+    Ok(current.as_slice() == content)
+}
+
 /// A linker takes no lock, but a writer that cannot link may have found the
-/// destination absent under `.vkl` before this link and then rename over it.
-/// Once any such writer has left the lock the destination is final: report a
-/// win only if it still holds this candidate, so the caller re-reads the
-/// renamer's file instead of using its own. Only a directory can be a lock;
-/// an entry that cannot be inspected is treated as one.
+/// destination absent under `.vkl` before this link and then rename over it,
+/// possibly releasing the lock again before this check runs. So a link alone
+/// never decides the winner: the destination must still be this writer's own
+/// file, or the caller re-reads the renamer's file instead of using its own.
+///
+/// That check is final once `.vkl` has been seen free after the link. A renamer
+/// that checked before the link held `.vkl` continuously until it renamed, and
+/// a renamer that checks after the link finds the destination present. While
+/// `.vkl` is held (only a directory can be a lock; an entry that cannot be
+/// inspected is treated as one), wait for it and decide inside.
 fn confirm_linked_winner(
     parent: &Path,
     path: &Path,
+    stage: &Path,
     content: &[u8],
     error: impl Fn(std::io::Error) -> VaultError + Copy,
 ) -> Result<bool, VaultError> {
-    match std::fs::symlink_metadata(parent.join(".vkl")) {
-        Ok(metadata) if !metadata.is_dir() => return Ok(true),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(true),
-        _ => {}
-    }
-    let _lock = PublicationLock::acquire(parent, error)?;
-    let current = zeroize::Zeroizing::new(std::fs::read(path).map_err(error)?);
-    Ok(current.as_slice() == content)
+    let held = match std::fs::symlink_metadata(parent.join(".vkl")) {
+        Ok(metadata) => metadata.is_dir(),
+        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+    };
+    let _lock = if held {
+        Some(PublicationLock::acquire(parent, error)?)
+    } else {
+        None
+    };
+    still_holds_stage(path, stage, content).map_err(error)
 }
 
 /// Rename `from` to `to` unless `to` exists, reporting `false` when it does.
@@ -219,7 +244,7 @@ fn publish_local_file(
     let published = written.map_err(error).and_then(|()| {
         // A hard link is an atomic create-if-absent on its own, so it needs no lock.
         match std::fs::hard_link(&stage, path) {
-            Ok(()) => return confirm_linked_winner(parent, path, content, error),
+            Ok(()) => return confirm_linked_winner(parent, path, &stage, content, error),
             Err(err) if err.kind() == ErrorKind::AlreadyExists => return Ok(false),
             Err(err) if hard_link_unavailable(&err) => {
                 if !allow_rename {
@@ -814,6 +839,35 @@ mod tests {
 
         assert!(!linker.join().unwrap().unwrap());
         assert_eq!(fs::read(&key).unwrap(), b"renamer");
+    }
+
+    /// The renamer can also finish and release `.vkl` inside the linker's
+    /// link-to-check gap (another runtime's renamer, or this one's plain-rename
+    /// fallback, replaces the destination). The linker must still notice it
+    /// was displaced rather than report a second win.
+    #[test]
+    fn a_linker_displaced_by_a_renamer_that_already_released_does_not_also_win() {
+        let dir = tempfile::tempdir().unwrap();
+        let (stage, key) = (dir.path().join(".v00"), dir.path().join(".key"));
+        let error = |err: std::io::Error| VaultError::Other(err.to_string());
+        // Unix compares inodes, so even identical bytes from a renamer lose.
+        let renamed: &[u8] = if cfg!(unix) { b"linker" } else { b"renamer" };
+        fs::write(&stage, b"linker").unwrap();
+        {
+            let _lock = PublicationLock::acquire(dir.path(), error).unwrap();
+            assert!(!key.exists());
+            fs::hard_link(&stage, &key).unwrap();
+            fs::write(dir.path().join("renamed"), renamed).unwrap();
+            fs::rename(dir.path().join("renamed"), &key).unwrap();
+        }
+        assert!(!dir.path().join(".vkl").exists());
+        assert!(!confirm_linked_winner(dir.path(), &key, &stage, b"linker", error).unwrap());
+        assert_eq!(fs::read(&key).unwrap(), renamed);
+
+        // Undisturbed, the same check confirms the link.
+        fs::remove_file(&key).unwrap();
+        fs::hard_link(&stage, &key).unwrap();
+        assert!(confirm_linked_winner(dir.path(), &key, &stage, b"linker", error).unwrap());
     }
 
     /// The native fallback refuses to replace an existing destination.

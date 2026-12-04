@@ -20,8 +20,13 @@ vi.mock('node:fs/promises', () => ({
     }),
   ),
   link: vi.fn(() => Promise.resolve(undefined)),
-  // No `.vkl` publication lock is present.
-  lstat: vi.fn(() => Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }))),
+  // No `.vkl` publication lock is present. After a link, the destination and
+  // its private stage are one inode (the linker's own-file check stats both).
+  lstat: vi.fn((_file: string, options?: { bigint?: boolean }) =>
+    options?.bigint === true
+      ? Promise.resolve({ dev: 1n, ino: 1n })
+      : Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
+  ),
   readFile: vi.fn(),
   // No sealed records unless a test lists some.
   readdir: vi.fn(() => Promise.resolve([])),

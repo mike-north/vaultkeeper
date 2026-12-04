@@ -8,7 +8,11 @@ import { promisify } from 'node:util'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { FileBackend } from '../../../src/backend/file-backend.js'
 import { FilesystemError } from '../../../src/errors.js'
-import { canonicalProcessIdentityEnvironment } from '../../../src/util/publication-lock.js'
+import {
+  canonicalProcessIdentityEnvironment,
+  withPublicationLock,
+} from '../../../src/util/publication-lock.js'
+import { publishFile } from '../../../src/util/publish-file.js'
 
 vi.mock('node:fs/promises', async (importOriginal) => ({
   ...(await importOriginal<typeof import('node:fs/promises')>()),
@@ -262,6 +266,32 @@ describe('file backend without hard links', () => {
       expect(result).toMatchObject({ code: 'ENOTSUP' })
       await expect(fs.stat(path.join(dir, '.key'))).rejects.toMatchObject({ code: 'ENOENT' })
       expect(await fs.readdir(path.join(dir, 'signing-keys'))).toEqual([])
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  // A renamer that checked the destination absent under `.vkl` before the
+  // link can rename over the linked file and release the lock before the
+  // linker looks at `.vkl`. The linker must still see that it was displaced.
+  it('a linker displaced by a renamer that already released the lock does not also win', async () => {
+    const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'vk-link-race-')))
+    try {
+      const actual = await vi.importActual<typeof fs>('node:fs/promises')
+      const destination = path.join(dir, '.key')
+      vi.mocked(fs.link).mockImplementationOnce(async (stage, target) => {
+        await withPublicationLock(dir, async () => {
+          await expect(actual.lstat(destination)).rejects.toMatchObject({ code: 'ENOENT' })
+          await actual.link(stage, target)
+          await actual.writeFile(path.join(dir, 'renamed'), 'renamer')
+          await actual.rename(path.join(dir, 'renamed'), destination)
+        })
+        await expect(actual.lstat(path.join(dir, '.vkl'))).rejects.toMatchObject({
+          code: 'ENOENT',
+        })
+      })
+      await expect(publishFile(destination, 'linker', 'key', 'atomic')).resolves.toBe(false)
+      expect(await fs.readFile(destination, 'utf8')).toBe('renamer')
     } finally {
       await fs.rm(dir, { recursive: true, force: true })
     }

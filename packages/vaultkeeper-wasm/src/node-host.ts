@@ -140,23 +140,41 @@ async function renameFallbackMayBeActive(dir: string): Promise<boolean> {
 }
 
 /**
- * A linker takes no lock, but a fallback writer may have checked the
- * destination absent under `.vkl` before this link and then rename over it.
- * Once any such writer has left the lock the destination is final: report a
- * win only if it still holds this candidate, so the caller re-reads the
- * renamer's file instead of using its own.
+ * Whether `path` is still the file this writer linked from `stage`. The inode
+ * decides; a filesystem that reports no inode numbers compares bytes.
  */
-async function confirmLinkedWinner(path: string, content: Uint8Array): Promise<boolean> {
+async function stillHoldsStage(path: string, stage: string, content: Uint8Array): Promise<boolean> {
+  const current = await lstat(path, { bigint: true })
+  const own = await lstat(stage, { bigint: true })
+  if (own.ino !== 0n) return current.dev === own.dev && current.ino === own.ino
+  const bytes = await readFile(path)
+  try {
+    return bytes.equals(content)
+  } finally {
+    bytes.fill(0)
+  }
+}
+
+/**
+ * A linker takes no lock, but a fallback writer may have checked the
+ * destination absent under `.vkl` before this link and then rename over it,
+ * possibly releasing the lock again before this check runs. So a link alone
+ * never decides the winner: the destination must still be this writer's own
+ * inode, or the caller re-reads the renamer's file instead of using its own.
+ *
+ * That check is final once `.vkl` has been seen free after the link. A renamer
+ * that checked before the link held `.vkl` continuously until it renamed, and
+ * a renamer that checks after the link finds the destination present. While
+ * `.vkl` is held, wait for it and decide inside.
+ */
+async function confirmLinkedWinner(
+  path: string,
+  stage: string,
+  content: Uint8Array,
+): Promise<boolean> {
   const dir = dirname(path)
-  if (!(await renameFallbackMayBeActive(dir))) return true
-  return withPublicationLock(dir, async () => {
-    const current = await readFile(path)
-    try {
-      return current.equals(content)
-    } finally {
-      current.fill(0)
-    }
-  })
+  if (!(await renameFallbackMayBeActive(dir))) return stillHoldsStage(path, stage, content)
+  return withPublicationLock(dir, () => stillHoldsStage(path, stage, content))
 }
 
 /**
@@ -277,7 +295,7 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
           }
           throw err
         }
-        return await confirmLinkedWinner(path, content)
+        return await confirmLinkedWinner(path, stage.path, content)
       } catch (err) {
         if (err instanceof LockingNotSupportedError) throw err
         throw toHostFilesystemError(err, path)
