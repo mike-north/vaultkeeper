@@ -22,7 +22,7 @@ function printVerifyHelp(): void {
       'Verifies a detached signature fully offline: no config, no backend, no key\n' +
       'store — only the public key, the payload on stdin, and the signature file.\n\n' +
       'Signature format (any standard JOSE library can produce a compatible one):\n' +
-      '  algorithm  = EdDSA (Ed25519)\n' +
+      '  algorithm  = ML-DSA-87 (FIPS 204, post-quantum)\n' +
       '  encoding   = base64url, no padding (RFC 7515)\n' +
       '  detachment = detached payload, RFC 7797 b64:false, crit:["b64"]\n\n' +
       'Options:\n' +

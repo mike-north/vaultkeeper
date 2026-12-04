@@ -132,9 +132,9 @@ fn vault_error_fields_round_trips_context_values() {
             VaultError::InvalidAlgorithm {
                 message: "m".into(),
                 algorithm: "RS256".into(),
-                allowed: vec!["EdDSA".into()],
+                allowed: vec!["ML-DSA-87".into()],
             },
-            json!({ "algorithm": "RS256", "allowed": ["EdDSA"] }),
+            json!({ "algorithm": "RS256", "allowed": ["ML-DSA-87"] }),
         ),
         (
             VaultError::Setup {

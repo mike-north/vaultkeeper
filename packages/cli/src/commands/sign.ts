@@ -14,7 +14,7 @@ function printSignHelp(): void {
       'signature to stdout (nothing else) — human status goes to stderr, so the\n' +
       'signature is safe to redirect (`... | vaultkeeper sign --name k > sig`).\n\n' +
       'Signature format (verifiable by any standard JOSE library):\n' +
-      '  algorithm  = EdDSA (Ed25519)\n' +
+      '  algorithm  = ML-DSA-87 (FIPS 204, post-quantum)\n' +
       '  encoding   = base64url, no padding (RFC 7515)\n' +
       '  detachment = detached payload, RFC 7797 b64:false, crit:["b64"]\n' +
       '  output     = compact JWS <protected>..<signature>\n\n' +

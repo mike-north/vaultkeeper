@@ -265,7 +265,7 @@ impl SecretBackend for FileBackend {
 }
 
 /// Signing keys are a distinct resource from secrets (see [`SigningBackend`]'s
-/// docs): each Ed25519 private key is sealed as its own AES-256-GCM envelope
+/// docs): each ML-DSA-87 private key is sealed as its own AES-256-GCM envelope
 /// under `<config_dir>/signing/`, never under this backend's `file/` secret
 /// storage or `keys.enc`, and never returned from `sign_with_key` — only
 /// signature bytes leave this backend. See the private
@@ -449,6 +449,22 @@ mod tests {
                 .unwrap()
                 .insert(path.to_path_buf(), content.to_vec());
             Ok(())
+        }
+        async fn write_file_if_absent(
+            &self,
+            path: &Path,
+            content: &[u8],
+            _mode: u32,
+        ) -> Result<bool, VaultError> {
+            use std::collections::hash_map::Entry;
+
+            match self.files.lock().unwrap().entry(path.to_path_buf()) {
+                Entry::Occupied(_) => Ok(false),
+                Entry::Vacant(entry) => {
+                    entry.insert(content.to_vec());
+                    Ok(true)
+                }
+            }
         }
         async fn file_exists(&self, path: &Path) -> Result<bool, VaultError> {
             if self.deny_exists.lock().unwrap().contains(path) {
@@ -756,7 +772,7 @@ mod tests {
         let backend = FileBackend::new(host);
 
         backend
-            .generate_signing_key("release-key", crate::types::SigningAlgorithm::EdDsa)
+            .generate_signing_key("release-key", crate::types::SigningAlgorithm::MlDsa87)
             .await
             .unwrap();
 
@@ -765,8 +781,8 @@ mod tests {
         let signature = backend.sign_with_key("release-key", message).await.unwrap();
 
         let verifying_key =
-            crate::signing::ed25519::parse_public_key_pem(&public_key.public_key_pem).unwrap();
-        assert!(crate::signing::ed25519::verify(
+            crate::signing::ml_dsa::parse_public_key_pem(&public_key.public_key_pem).unwrap();
+        assert!(crate::signing::ml_dsa::verify(
             &verifying_key,
             message,
             &signature
