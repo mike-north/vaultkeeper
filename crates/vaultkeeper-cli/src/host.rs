@@ -1185,14 +1185,18 @@ mod tests {
             symlink(&previous, dir.path().join(&name)).unwrap();
             previous = name;
         }
-        // The kernel agrees on both sides of the boundary.
-        assert_eq!(fs::read(dir.path().join("link40")).unwrap(), b"old");
-        assert_eq!(
-            fs::read(dir.path().join("link41"))
-                .unwrap_err()
-                .raw_os_error(),
-            Some(libc::ELOOP)
-        );
+        // Linux's kernel agrees on both sides of the boundary. macOS stops
+        // at 32 links per lookup, so only the host resolver is checked there.
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(fs::read(dir.path().join("link40")).unwrap(), b"old");
+            assert_eq!(
+                fs::read(dir.path().join("link41"))
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::ELOOP)
+            );
+        }
 
         host.write_file(&dir.path().join("link40"), b"forty", 0o600)
             .await

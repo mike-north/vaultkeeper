@@ -116,9 +116,12 @@ await test(
         await symlink(previous, join(directory, `link${String(hop)}`))
         previous = `link${String(hop)}`
       }
-      // The kernel agrees on both sides of the boundary.
-      assert.equal(await readFile(join(directory, 'link40'), 'utf8'), 'old')
-      await assert.rejects(readFile(join(directory, 'link41')), { code: 'ELOOP' })
+      // Linux's kernel agrees on both sides of the boundary. macOS stops at 32
+      // links per lookup, so only the host resolver is checked there.
+      if (process.platform === 'linux') {
+        assert.equal(await readFile(join(directory, 'link40'), 'utf8'), 'old')
+        await assert.rejects(readFile(join(directory, 'link41')), { code: 'ELOOP' })
+      }
 
       await host.writeFile(join(directory, 'link40'), Buffer.from('forty'), 0o600)
       assert.equal(await readFile(target, 'utf8'), 'forty')
