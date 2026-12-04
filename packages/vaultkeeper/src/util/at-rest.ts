@@ -85,6 +85,27 @@ export function authenticateGcm(key: Buffer, encoded: string, path = ''): boolea
   }
 }
 
+/** Canonical padded standard base64, as the Rust core's strict decoder accepts. */
+const STRICT_BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u
+
+/**
+ * Whether `encoded` is structurally an `iv:authTag:ciphertext` envelope:
+ * three strict base64 parts with a 12-byte IV and a 16-byte tag. Mirrors the
+ * Rust core's envelope parser, so both runtimes skip key lookups for the same
+ * malformed entries.
+ *
+ * @internal
+ */
+export function isGcmEnvelope(encoded: string): boolean {
+  const parts = encoded.split(':')
+  if (parts.length !== 3 || !parts.every((part) => STRICT_BASE64.test(part))) return false
+  const [iv = '', authTag = ''] = parts
+  return (
+    Buffer.byteLength(iv, 'base64') === GCM_IV_BYTES &&
+    Buffer.byteLength(authTag, 'base64') === GCM_TAG_LENGTH_BITS / 8
+  )
+}
+
 /** Decrypt to zeroizable bytes; callers own and must clear the returned buffer. */
 function decryptGcmBuffer(key: Buffer, encoded: string, path: string): Buffer {
   const parts = encoded.split(':')

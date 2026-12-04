@@ -41,6 +41,7 @@ import {
   decryptGcm,
   authenticateGcm,
   getOrCreateWrapKey,
+  isGcmEnvelope,
   readRegularFile,
   replaceFile,
   writeFileIfAbsent,
@@ -149,7 +150,11 @@ function decodeEntryId(encodedId: string): string | undefined {
     return undefined
   }
   try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(Buffer.from(encodedId, 'hex'))
+    // Keep a leading U+FEFF: it is part of the ID, which the Rust backend
+    // also preserves, and stripping it would name a different entry.
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(
+      Buffer.from(encodedId, 'hex'),
+    )
   } catch {
     return undefined
   }
@@ -263,8 +268,8 @@ export class FileBackend implements ListableBackend, SigningBackend {
   readonly displayName = 'Encrypted File Store'
 
   readonly #storageDir: string
-  /** Config root containing Rust-native signing wrapping state, when known. */
-  readonly #configDir: string | undefined
+  /** Config root containing Rust-native signing wrapping state. */
+  readonly #configDir: string
   /** Directory holding encrypted signing-key private material. */
   readonly #signingDir: string
   /**
@@ -278,12 +283,15 @@ export class FileBackend implements ListableBackend, SigningBackend {
    * @param storageDir - Directory in which encrypted secrets are stored.
    *   Sourced from `BackendConfig.path`. Defaults to `<configDir>/file`.
    * @param configDir - Resolved config directory, used to compute the
-   *   default `storageDir` when one is not explicitly provided. Ignored when
-   *   `storageDir` is given. Defaults to `getDefaultConfigDir()`.
+   *   default `storageDir` when one is not explicitly provided, and to locate
+   *   the native signing directory and wrapping keys whose entries a secret
+   *   operation must never claim. Defaults to `getDefaultConfigDir()`, also
+   *   when `storageDir` is given, so an explicit storage path keeps that
+   *   protection.
    */
   constructor(storageDir?: string, configDir?: string) {
     this.#storageDir = resolveStorageDir(storageDir, configDir)
-    this.#configDir = configDir ?? (storageDir === undefined ? getDefaultConfigDir() : undefined)
+    this.#configDir = configDir ?? getDefaultConfigDir()
     this.#legacyStorageDir = storageDir === undefined ? legacyStorageDir() : undefined
     this.#signingDir = path.join(this.#storageDir, SIGNING_DIR_NAME)
   }
@@ -541,28 +549,41 @@ export class FileBackend implements ListableBackend, SigningBackend {
 
   /**
    * Decide who owns an established `.enc` entry. Mirrors Rust's
-   * `classify_legacy`: an envelope that authenticates under the store's own
-   * key is a secret. Otherwise it is not a secret when it authenticates as a
-   * native signing identity, when the store is the live signing directory, or
-   * while a `.keys.wrap.r` repair candidate may own its ciphertext. Any other
-   * envelope is a damaged secret, retaining ordinary corruption semantics.
+   * `classify_legacy`. In the live signing directory, or while a
+   * `.keys.wrap.r` repair candidate may own its ciphertext, only
+   * authentication under the store's own key proves the entry is a secret.
+   * Elsewhere only a positive native-signing proof reserves it, so ordinary
+   * operations do not depend on reading `.key`, and a malformed envelope (a
+   * damaged secret) needs no key lookup at all. If the signing wrapping key
+   * cannot be read, authenticating under the store's own key still proves a
+   * secret; otherwise that error stands.
    */
   async #classifyEstablished(
     storageDir: string,
     encoded: string,
     entryPath: string,
-  ): Promise<'secret' | 'damaged-secret' | 'reserved'> {
-    if (await this.#authenticateSecretEntry(storageDir, encoded, entryPath)) {
-      return 'secret'
-    }
+  ): Promise<'secret' | 'reserved'> {
+    const wellFormed = isGcmEnvelope(encoded)
     if (
-      (await this.#isNativeSigningEnvelope(encoded)) ||
       (await this.#sharesSigningDirectory(storageDir)) ||
       (await this.#repairCandidateMayExist())
     ) {
-      return 'reserved'
+      return wellFormed && (await this.#authenticateSecretEntry(storageDir, encoded, entryPath))
+        ? 'secret'
+        : 'reserved'
     }
-    return 'damaged-secret'
+    if (!wellFormed) return 'secret'
+    try {
+      return (await this.#isNativeSigningEnvelope(encoded)) ? 'reserved' : 'secret'
+    } catch (err) {
+      const provenSecret = await this.#authenticateSecretEntry(
+        storageDir,
+        encoded,
+        entryPath,
+      ).catch(() => false)
+      if (provenSecret) return 'secret'
+      throw err
+    }
   }
 
   /** Authenticate an envelope with the directory's existing secret key only. */
@@ -598,9 +619,6 @@ export class FileBackend implements ListableBackend, SigningBackend {
    * a secret, so new and unauthenticated entries use `.sec`.
    */
   async #sharesSigningDirectory(storageDir: string): Promise<boolean> {
-    if (this.#configDir === undefined) {
-      return false
-    }
     const signingDir = path.join(this.#configDir, NATIVE_SIGNING_DIR_NAME)
     if (path.resolve(storageDir) === path.resolve(signingDir)) {
       return true
@@ -635,9 +653,6 @@ export class FileBackend implements ListableBackend, SigningBackend {
    * signing ciphertext and must be preserved.
    */
   async #repairCandidateMayExist(): Promise<boolean> {
-    if (this.#configDir === undefined) {
-      return false
-    }
     try {
       await fs.access(path.join(this.#configDir, NATIVE_WRAP_REPAIR_FILE))
       return true
@@ -651,9 +666,6 @@ export class FileBackend implements ListableBackend, SigningBackend {
    * material, under the active wrapping key or a pending repair candidate.
    */
   async #isNativeSigningEnvelope(encoded: string): Promise<boolean> {
-    if (this.#configDir === undefined) {
-      return false
-    }
     for (const name of [NATIVE_WRAP_FILE, NATIVE_WRAP_REPAIR_FILE]) {
       if (await this.#authenticatesNativeSigning(path.join(this.#configDir, name), encoded)) {
         return true

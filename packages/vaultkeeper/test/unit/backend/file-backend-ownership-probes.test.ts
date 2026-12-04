@@ -16,13 +16,23 @@ import * as path from 'node:path'
 const decryptGcmSpy = vi.hoisted(() => vi.fn())
 /** Every wrapping-key buffer handed to the backend, to check it is zeroed. */
 const issuedKeys = vi.hoisted(() => new Array<Buffer>())
+/** Paths whose no-follow read fails with EACCES, modeling an unreadable file as root. */
+const deniedReads = vi.hoisted(() => new Set<string>())
 
 vi.mock('../../../src/util/at-rest.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../src/util/at-rest.js')>()
+  const { toFilesystemError } = await import('../../../src/errors.js')
   decryptGcmSpy.mockImplementation(actual.decryptGcm)
   return {
     ...actual,
     decryptGcm: decryptGcmSpy,
+    readRegularFile: (...args: Parameters<typeof actual.readRegularFile>) => {
+      if (deniedReads.has(args[0])) {
+        const denied = Object.assign(new Error('Permission denied'), { code: 'EACCES' })
+        return Promise.reject(toFilesystemError(denied, args[1], args[0], 'read'))
+      }
+      return actual.readRegularFile(...args)
+    },
     getOrCreateWrapKey: async (...args: Parameters<typeof actual.getOrCreateWrapKey>) => {
       const key = await actual.getOrCreateWrapKey(...args)
       issuedKeys.push(key)
@@ -216,6 +226,114 @@ describe('FileBackend ownership mirrors the Rust layout rules', () => {
       await expect(fs.access(entry)).rejects.toMatchObject({ code: 'ENOENT' })
       await expect(backend.exists('legacy')).resolves.toBe(false)
     } finally {
+      await fs.rm(configDir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('FileBackend classification outside shared or repair-pending layouts', () => {
+  async function configuredStore(): Promise<{
+    configDir: string
+    storageDir: string
+    backend: FileBackend
+  }> {
+    const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-classify-'))
+    const storageDir = path.join(configDir, 'isolated')
+    return { configDir, storageDir, backend: new FileBackend(storageDir, configDir) }
+  }
+
+  it('enumerates, checks, and deletes entries without reading .key', async () => {
+    const { configDir, storageDir, backend } = await configuredStore()
+    const keyPath = path.join(storageDir, '.key')
+    try {
+      await backend.store('alpha', 'value')
+      deniedReads.add(keyPath)
+      await expect(backend.exists('alpha')).resolves.toBe(true)
+      await expect(backend.list()).resolves.toEqual(['alpha'])
+      await expect(backend.delete('alpha')).resolves.toBeUndefined()
+      await expect(backend.exists('alpha')).resolves.toBe(false)
+    } finally {
+      deniedReads.delete(keyPath)
+      await fs.rm(configDir, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps authenticated secrets usable when the signing wrapping key is unreadable', async () => {
+    const { configDir, storageDir, backend } = await configuredStore()
+    try {
+      await backend.store('alpha', 'value')
+      const foreign = path.join(storageDir, `${hexId('foreign')}.enc`)
+      await fs.writeFile(foreign, encryptGcm(crypto.randomBytes(32), 'x'), { mode: 0o600 })
+      // A directory cannot be read as a key, even by a privileged process.
+      await fs.mkdir(path.join(configDir, '.keys.wrap'))
+
+      await expect(backend.retrieve('alpha')).resolves.toBe('value')
+      await expect(backend.exists('alpha')).resolves.toBe(true)
+      await expect(backend.list()).resolves.toEqual(['alpha'])
+      await backend.store('alpha', 'updated')
+      await expect(backend.retrieve('alpha')).resolves.toBe('updated')
+      await backend.delete('alpha')
+      // Ownership the store's key cannot prove still fails closed.
+      await expect(backend.retrieve('foreign')).rejects.toBeInstanceOf(FilesystemError)
+      await expect(fs.access(foreign)).resolves.toBeUndefined()
+    } finally {
+      await fs.rm(configDir, { recursive: true, force: true })
+    }
+  })
+
+  it('diagnoses and removes a malformed entry without consulting wrapping keys', async () => {
+    const { configDir, storageDir, backend } = await configuredStore()
+    const entry = path.join(storageDir, `${hexId('legacy')}.enc`)
+    try {
+      await backend.store('legacy', 'initial')
+      await fs.writeFile(entry, 'x:y:z', { mode: 0o600 })
+      await fs.mkdir(path.join(configDir, '.keys.wrap'))
+
+      await expect(backend.retrieve('legacy')).rejects.toBeInstanceOf(DecryptionError)
+      await backend.delete('legacy')
+      await expect(backend.exists('legacy')).resolves.toBe(false)
+    } finally {
+      await fs.rm(configDir, { recursive: true, force: true })
+    }
+  })
+
+  it('lists an id with a leading U+FEFF as itself', async () => {
+    const { configDir, backend } = await configuredStore()
+    try {
+      await backend.store('\uFEFFshared', 'bom')
+      await backend.store('shared', 'plain')
+      const listed = await backend.list()
+      expect(listed.sort()).toEqual(['shared', '\uFEFFshared'].sort())
+      for (const id of listed) {
+        await expect(backend.retrieve(id)).resolves.toBe(id === 'shared' ? 'plain' : 'bom')
+      }
+    } finally {
+      await fs.rm(configDir, { recursive: true, force: true })
+    }
+  })
+
+  it('protects default-config signing state when only a storage path is given', async () => {
+    const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-default-config-'))
+    const signingDir = path.join(configDir, 'signing')
+    await fs.mkdir(signingDir, { recursive: true })
+    const identity = path.join(signingDir, `${hexId('ident')}.enc`)
+    const identityEnvelope = encryptGcm(crypto.randomBytes(32), 'private-key-sentinel')
+    await fs.writeFile(identity, identityEnvelope, { mode: 0o600 })
+    vi.stubEnv('VAULTKEEPER_CONFIG_DIR', configDir)
+    try {
+      const { BackendRegistry } = await import('../../../src/backend/registry.js')
+      await import('../../../src/backend/register-builtins.js')
+      const backend = BackendRegistry.create('file', {
+        type: 'file',
+        enabled: true,
+        path: signingDir,
+      })
+      await backend.store('ident', 'secret')
+      await expect(fs.readFile(identity, 'utf8')).resolves.toBe(identityEnvelope)
+      await backend.delete('ident')
+      await expect(fs.readFile(identity, 'utf8')).resolves.toBe(identityEnvelope)
+    } finally {
+      vi.unstubAllEnvs()
       await fs.rm(configDir, { recursive: true, force: true })
     }
   })
