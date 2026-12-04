@@ -183,7 +183,13 @@ export class KeychainBackend implements ListableBackend {
     }
   }
 
-  /** Add a new item after a confirmed miss. The default keychain rejects duplicate creates. */
+  /**
+   * Add a new item after a confirmed miss. The default keychain rejects duplicate creates.
+   *
+   * A value too large for one interactive command line is created as an empty placeholder,
+   * then filled through the same native update path used for replacements. If filling it
+   * fails, the placeholder is deleted so no empty credential is left behind.
+   */
   private async addNew(service: string, secret: string, encodedBytes: number): Promise<void> {
     // The interactive tokenizer treats each line as a command. Existing updates use argv metadata.
     if (service.includes('\n') || service.includes('\r')) {
@@ -191,16 +197,38 @@ export class KeychainBackend implements ListableBackend {
     }
     const prefix = `add-generic-password -a "${ACCOUNT}" -s ${quoteKeychainArgument(service)} -w "`
     const suffix = '"\n'
-    checkCommandSize(Buffer.byteLength(prefix) + encodedBytes + Buffer.byteLength(suffix) - 1)
+    const fixedBytes = Buffer.byteLength(prefix) + Buffer.byteLength(suffix) - 1
+    checkCommandSize(fixedBytes)
+    const fitsInline = fixedBytes + encodedBytes <= MAX_INTERACTIVE_COMMAND_BYTES
     await this.confirmMissing(service)
     // Even an empty password has an explicit token. Keep the script on
     // stdin and exclude the tool's potentially sensitive output from errors.
     const result = await execCommandFull('security', ['-i'], {
-      stdin: `${prefix}${encodeKeychainValue(secret)}${suffix}`,
+      stdin: `${prefix}${fitsInline ? encodeKeychainValue(secret) : ''}${suffix}`,
     })
     checkKeychainLocked(result.stderr)
     if (result.exitCode !== 0 || result.stderr.includes('add-generic-password: returned ')) {
       throw new ExecError('macOS Keychain write failed', 'security')
+    }
+    if (fitsInline) {
+      return
+    }
+    try {
+      const lookup = await execCommandFull('security', [
+        'find-generic-password',
+        '-a',
+        ACCOUNT,
+        '-s',
+        service,
+      ])
+      const target = lookup.exitCode === 0 ? keychainPath(lookup.stdout) : undefined
+      if (target === undefined) {
+        throw new ExecError('Failed to identify the keychain containing the item', 'security')
+      }
+      await this.updateExisting(target, service, secret, encodedBytes)
+    } catch (error) {
+      await execCommandFull('security', ['delete-generic-password', '-a', ACCOUNT, '-s', service])
+      throw error
     }
   }
 
