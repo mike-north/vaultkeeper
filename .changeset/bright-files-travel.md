@@ -11,3 +11,10 @@ while preserving authenticated signing envelopes left in configured or implicit 
 Read, list, update, and delete the secret-only filenames emitted by the Rust file backend so
 configured stores remain interoperable between the WASM and TypeScript packages without exposing
 or deleting same-name native signing identities.
+Native CLI and WASM users who had `backends[].path` set were previously storing secrets in the
+default `<configDir>/file` directory, which is no longer read for them; move the `*.enc` files and
+the `.key` file from `<configDir>/file` into the configured directory (while it has no `.key` of
+its own) to keep them, or remove `path` to keep using the default store.
+Custom WASM hosts that do not implement `canonicalizePath` now fail with `ENOTSUP` for an explicit
+`backends[].path`, and once `.keys.wrap` exists they write new entries in the implicit default store
+with the `.sec` suffix, which older releases cannot read.
