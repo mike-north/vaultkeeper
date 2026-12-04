@@ -39,6 +39,41 @@ function hardLinksUnavailable(error: unknown): boolean {
   )
 }
 
+/**
+ * Whether a writer may be inside the `.vkl`-guarded rename fallback. Only a
+ * directory can be a lock; anything uninspectable is treated as one.
+ */
+async function renameFallbackMayBeActive(dir: string): Promise<boolean> {
+  try {
+    return (await fs.lstat(path.join(dir, '.vkl'))).isDirectory()
+  } catch (error) {
+    return !hasErrorCode(error, 'ENOENT')
+  }
+}
+
+/**
+ * A linker takes no lock, but a writer on a volume without hard links (or one
+ * that cannot link) may have checked the destination absent under `.vkl`
+ * before this link and then rename over it. Once any such writer has left the
+ * lock, the destination is final: report a win only if it still holds this
+ * candidate, so a displaced linker adopts the renamer's file.
+ */
+async function confirmLinkedWinner(
+  destination: string,
+  content: Buffer | string,
+): Promise<boolean> {
+  const dir = path.dirname(destination)
+  if (!(await renameFallbackMayBeActive(dir))) return true
+  return withPublicationLock(dir, async () => {
+    const current = await fs.readFile(destination)
+    try {
+      return current.equals(typeof content === 'string' ? Buffer.from(content) : content)
+    } finally {
+      current.fill(0)
+    }
+  })
+}
+
 /** Publish a complete file. Replacement is reserved for updates to existing state. */
 export async function publishFile(
   destination: string,
@@ -80,13 +115,15 @@ export async function publishFile(
     if (mode === 'replace') return await replace()
 
     // A hard link is an atomic create-if-absent on its own, so it needs no lock.
+    let linked = false
     try {
       await fs.link(privatePath, destination)
-      return true
+      linked = true
     } catch (error) {
       if (hasErrorCode(error, 'EEXIST')) return false
       if (mode !== 'ordinary' || !hardLinksUnavailable(error)) throw error
     }
+    if (linked) return await confirmLinkedWinner(destination, content)
     // Without hard links, check-then-rename is only safe under the `.vkl` lock.
     return await withPublicationLock(path.dirname(destination), async () => {
       try {

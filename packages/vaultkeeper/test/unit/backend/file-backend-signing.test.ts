@@ -215,6 +215,55 @@ describe('FileBackend signing contract', () => {
     expect(await reopened.getPublicKey(otherId)).toEqual(await other.getPublicKey(otherId))
   })
 
+  // Parity with the Rust core's open_key_for_write_unless_sealed: the master key
+  // seals both secrets and signing identities, so neither kind of write may
+  // replace or recreate it while either kind of record exists.
+  it.each([
+    { key: 'malformed', record: 'secret' },
+    { key: 'malformed', record: 'signing' },
+    { key: 'missing', record: 'secret' },
+    { key: 'missing', record: 'signing' },
+  ])(
+    'enrollment refuses a $key master key while a $record record exists',
+    async ({ key, record }) => {
+      const keyPath = path.join(storageDir, '.key')
+      if (record === 'secret') {
+        await backend.store('existing', 'value')
+      } else {
+        await backend.generateSigningKey('signing-key:existing', 'ML-DSA-87')
+      }
+      const original = await fs.readFile(keyPath)
+      if (key === 'malformed') {
+        await fs.appendFile(keyPath, '\n')
+      } else {
+        await fs.unlink(keyPath)
+      }
+
+      const error: unknown = await backend
+        .generateSigningKey(ID, 'ML-DSA-87')
+        .catch((err: unknown) => err)
+      expect(error).toBeInstanceOf(DecryptionError)
+      expect(error).toMatchObject({ path: keyPath })
+      expect(error instanceof Error ? error.message : '').toContain('sealed records depend on it')
+      if (key === 'malformed') {
+        expect(await fs.readFile(keyPath)).toEqual(Buffer.concat([original, Buffer.from('\n')]))
+      } else {
+        await expect(fs.stat(keyPath)).rejects.toMatchObject({ code: 'ENOENT' })
+      }
+      await expect(fs.stat(signingKeyFile(storageDir, ID))).rejects.toMatchObject({
+        code: 'ENOENT',
+      })
+
+      // Restoring the original key recovers every existing record.
+      await fs.writeFile(keyPath, original, { mode: 0o600 })
+      if (record === 'secret') {
+        expect(await backend.retrieve('existing')).toBe('value')
+      } else {
+        expect((await backend.getPublicKey('signing-key:existing')).algorithm).toBe('ML-DSA-87')
+      }
+    },
+  )
+
   it('a non-ENOENT probe failure surfaces a typed FilesystemError, never a silent overwrite', async () => {
     // Make the signing-key directory path a regular FILE so that probing for a
     // key underneath it fails with ENOTDIR (a non-ENOENT error) rather than

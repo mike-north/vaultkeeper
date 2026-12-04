@@ -89,6 +89,67 @@ fn publication_stage_name(ticket: u64) -> String {
     name
 }
 
+/// A linker takes no lock, but a writer that cannot link may have found the
+/// destination absent under `.vkl` before this link and then rename over it.
+/// Once any such writer has left the lock the destination is final: report a
+/// win only if it still holds this candidate, so the caller re-reads the
+/// renamer's file instead of using its own. Only a directory can be a lock;
+/// an entry that cannot be inspected is treated as one.
+fn confirm_linked_winner(
+    parent: &Path,
+    path: &Path,
+    content: &[u8],
+    error: impl Fn(std::io::Error) -> VaultError + Copy,
+) -> Result<bool, VaultError> {
+    match std::fs::symlink_metadata(parent.join(".vkl")) {
+        Ok(metadata) if !metadata.is_dir() => return Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        _ => {}
+    }
+    let _lock = PublicationLock::acquire(parent, error)?;
+    let current = zeroize::Zeroizing::new(std::fs::read(path).map_err(error)?);
+    Ok(current.as_slice() == content)
+}
+
+/// Rename `from` to `to` unless `to` exists, reporting `false` when it does.
+/// The `.vkl` lock already serializes vaultkeeper's own renamers; refusing to
+/// replace also protects a linker's file published without the lock. Where
+/// the kernel or filesystem has no such primitive, fall back to a plain rename.
+fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<bool> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let source = std::ffi::CString::new(from.as_os_str().as_encoded_bytes())?;
+        let target = std::ffi::CString::new(to.as_os_str().as_encoded_bytes())?;
+        // SAFETY: both NUL-terminated pathnames remain live for the call.
+        #[cfg(target_os = "linux")]
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                source.as_ptr(),
+                libc::AT_FDCWD,
+                target.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        // SAFETY: both NUL-terminated pathnames remain live for the call.
+        #[cfg(target_os = "macos")]
+        let result =
+            unsafe { libc::renamex_np(source.as_ptr(), target.as_ptr(), libc::RENAME_EXCL) };
+        if result == 0 {
+            return Ok(true);
+        }
+        let err = std::io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EEXIST) => return Ok(false),
+            // No kernel support, or a filesystem that cannot honor the flag.
+            Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP) => {}
+            _ => return Err(err),
+        }
+    }
+    std::fs::rename(from, to).map(|()| true)
+}
+
 /// Write a private stage, then select a single winner without exposing a
 /// partial destination. Ordinary storage also supports guarded rename.
 fn publish_local_file(
@@ -158,7 +219,7 @@ fn publish_local_file(
     let published = written.map_err(error).and_then(|()| {
         // A hard link is an atomic create-if-absent on its own, so it needs no lock.
         match std::fs::hard_link(&stage, path) {
-            Ok(()) => return Ok(true),
+            Ok(()) => return confirm_linked_winner(parent, path, content, error),
             Err(err) if err.kind() == ErrorKind::AlreadyExists => return Ok(false),
             Err(err) if hard_link_unavailable(&err) => {
                 if !allow_rename {
@@ -175,9 +236,9 @@ fn publish_local_file(
         match std::fs::symlink_metadata(path) {
             Ok(_) => Ok(false),
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                std::fs::rename(&stage, path).map_err(error)?;
-                stage_consumed = true;
-                Ok(true)
+                let renamed = rename_no_replace(&stage, path).map_err(error)?;
+                stage_consumed = renamed;
+                Ok(renamed)
             }
             Err(err) => Err(error(err)),
         }
@@ -720,6 +781,57 @@ mod tests {
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         assert_eq!(fs::read(&key).unwrap(), b"first");
+    }
+
+    /// A renamer that found the destination absent under `.vkl` will still
+    /// rename over a file a lock-free linker publishes meanwhile (another
+    /// runtime's renamer may lack a no-replace rename). The linker must wait for
+    /// the lock and then defer to whatever the destination finally holds.
+    #[test]
+    fn a_linker_that_races_a_renamer_inside_the_lock_adopts_the_renamer() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join(".key");
+        let lock =
+            PublicationLock::acquire(dir.path(), |err| VaultError::Other(err.to_string())).unwrap();
+        assert!(!key.exists());
+        let linker = {
+            let key = key.clone();
+            std::thread::spawn(move || publish_local_file(&key, b"linker", 0o600, false))
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !key.exists() {
+            assert!(std::time::Instant::now() < deadline, "linker never linked");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            !linker.is_finished(),
+            "linker must wait for the renamer's lock"
+        );
+        fs::write(dir.path().join("renamed"), b"renamer").unwrap();
+        fs::rename(dir.path().join("renamed"), &key).unwrap();
+        drop(lock);
+
+        assert!(!linker.join().unwrap().unwrap());
+        assert_eq!(fs::read(&key).unwrap(), b"renamer");
+    }
+
+    /// The native fallback refuses to replace an existing destination.
+    #[test]
+    fn rename_fallback_never_replaces_an_existing_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let (stage, key) = (dir.path().join("stage"), dir.path().join(".key"));
+        fs::write(&stage, b"second").unwrap();
+        fs::write(&key, b"first").unwrap();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            assert!(!rename_no_replace(&stage, &key).unwrap());
+            assert_eq!(fs::read(&key).unwrap(), b"first");
+            assert!(stage.exists());
+        }
+        fs::remove_file(&key).unwrap();
+        assert!(rename_no_replace(&stage, &key).unwrap());
+        assert_eq!(fs::read(&key).unwrap(), b"second");
     }
 
     /// Regression test for PR #135 review feedback: `file_exists` must map a

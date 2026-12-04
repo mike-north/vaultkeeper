@@ -286,7 +286,33 @@ fn identify_owner_scope() -> String {
     let output = std::process::Command::new("/usr/sbin/ioreg")
         .args(["-rd1", "-c", "IOPlatformExpertDevice"])
         .output();
-    machine_scope(output, "\"IOPlatformUUID\" = ", "darwin")
+    let machine = machine_scope(output, "\"IOPlatformUUID\" = ", "darwin");
+    let boot = std::process::Command::new("/usr/sbin/sysctl")
+        .args(["-n", "kern.bootsessionuuid"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default();
+    with_boot_session(machine, &boot)
+}
+
+/// A machine ID alone cannot tell cloned VMs apart, so a macOS scope also
+/// names the boot session: `darwin:<IOPlatformUUID>:<kern.bootsessionuuid>`,
+/// identical to the TypeScript runtimes. Without both parts no owner is ever
+/// treated as local, and a marker in the earlier machine-only format never
+/// compares equal, so it is never reclaimed automatically.
+#[cfg(any(target_os = "macos", test))]
+fn with_boot_session(machine: String, boot: &str) -> String {
+    let boot = boot.trim().to_ascii_lowercase();
+    let valid = boot.len() == 36
+        && boot
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-');
+    if machine.is_empty() || !valid {
+        return String::new();
+    }
+    format!("{machine}:{boot}")
 }
 
 #[cfg(windows)]
@@ -792,6 +818,47 @@ mod tests {
         assert!(lock.join("priorOwnerMarker").exists());
     }
 
+    /// A planted FIFO in place of the owner marker would block a blocking
+    /// open (and then a read) forever. It must be refused promptly instead.
+    #[test]
+    fn a_fifo_marker_does_not_block_acquisition() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join(LOCK);
+        fs::create_dir(&lock).unwrap();
+        let fifo =
+            std::ffi::CString::new(lock.join("priorOwnerMarker").as_os_str().as_encoded_bytes())
+                .unwrap();
+        // SAFETY: the NUL-terminated pathname remains live for the call.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let started = Instant::now();
+        assert_stuck(
+            acquire_briefly(dir.path()),
+            dir.path(),
+            "an unreadable owner marker",
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// A macOS scope names the boot session, so a clone of the same machine
+    /// (or a marker in the earlier machine-only format) is never local.
+    #[test]
+    fn macos_scope_names_the_boot_session_and_rejects_legacy_markers() {
+        let machine = "darwin:00000000-0000-0000-0000-0000000000aa".to_owned();
+        let boot = "11111111-2222-3333-4444-555555555555";
+        let scope = with_boot_session(machine.clone(), &format!("{}\n", boot.to_uppercase()));
+        assert_eq!(scope, format!("{machine}:{boot}"));
+        assert_eq!(with_boot_session(machine.clone(), "garbage"), "");
+        assert_eq!(with_boot_session(String::new(), boot), "");
+        // A PID beyond the allocation range is never live, yet a legacy or
+        // other-boot owner still is not reclaimed.
+        for owner in [
+            machine.clone(),
+            format!("{machine}:99999999-2222-3333-4444-555555555555"),
+        ] {
+            assert!(!owner_can_be_reclaimed(i32::MAX, &owner, "", &scope));
+        }
+    }
+
     #[test]
     fn retry_pause_uses_equal_jitter_under_an_exponential_ceiling() {
         assert_eq!(retry_pause_ms(0, 0), RETRY_PAUSE_MS / 2);
@@ -839,7 +906,9 @@ impl LockDirectory {
         let flags = if write {
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL
         } else {
-            libc::O_RDONLY | libc::O_NOFOLLOW
+            // A planted FIFO must not block the open; the type check below
+            // then refuses it before any read.
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK
         };
         // SAFETY: the parent descriptor and NUL-terminated pathname remain live.
         let fd =
@@ -848,7 +917,14 @@ impl LockDirectory {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: openat returned a live, uniquely owned file descriptor.
-        Ok(unsafe { fs::File::from_raw_fd(fd) })
+        let file = unsafe { fs::File::from_raw_fd(fd) };
+        if !write && !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "lock marker is not a regular file",
+            ));
+        }
+        Ok(file)
     }
 
     fn fd(&self) -> std::os::fd::RawFd {

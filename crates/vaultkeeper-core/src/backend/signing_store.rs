@@ -754,6 +754,29 @@ mod tests {
         );
     }
 
+    /// A missing `.keys.wrap` cannot be recreated under existing sealed
+    /// records either: a fresh key could never open them.
+    #[tokio::test]
+    async fn enrollment_refuses_to_recreate_a_missing_wrap_key_under_sealed_records() {
+        let wrap_path = PathBuf::from("/test/config").join(KEY_WRAP_FILE);
+        for record in ["keys.enc", "signing/existing.enc"] {
+            let host = TestHost::new();
+            let record = host.config_dir().join(record);
+            host.files
+                .lock()
+                .unwrap()
+                .insert(record, b"sealed".to_vec());
+
+            let err = get_signing_seal_key(&host, true).await.unwrap_err();
+            assert!(
+                matches!(&err, VaultError::Decryption { message, .. }
+                    if message.contains("Refusing to create a new key")),
+                "{err:?}"
+            );
+            assert!(!host.file_exists(&wrap_path).await.unwrap());
+        }
+    }
+
     #[tokio::test]
     async fn signing_key_and_secret_with_the_same_name_coexist_without_collision() {
         use crate::backend::{FileBackend, SecretBackend};

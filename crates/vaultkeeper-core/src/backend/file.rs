@@ -24,6 +24,8 @@ use std::sync::Arc;
 const KEY_FILE: &str = ".key";
 /// Shared candidate used to select one replacement for malformed key material.
 const KEY_REPAIR_FILE: &str = ".k.r";
+/// Where the TypeScript `FileBackend` seals signing identities under `.key`.
+const TS_SIGNING_DIR: &str = "signing-keys";
 const GCM_IV_BYTES: usize = 12;
 #[cfg(test)]
 const GCM_KEY_BYTES: usize = 32;
@@ -175,6 +177,9 @@ impl SecretBackend for FileBackend {
         let storage_dir = self.storage_dir();
         let key_path = storage_dir.join(KEY_FILE);
         let repair_path = storage_dir.join(KEY_REPAIR_FILE);
+        // The TypeScript library seals its signing identities under this same
+        // master key, in `signing-keys/` beside the secret entries.
+        let ts_signing_dir = storage_dir.join(TS_SIGNING_DIR);
         let key = open_key_for_write_unless_sealed(
             self.host.as_ref(),
             &key_path,
@@ -182,7 +187,7 @@ impl SecretBackend for FileBackend {
             Publication::Ordinary,
             SealedRecords {
                 files: &[],
-                dirs: &[&storage_dir],
+                dirs: &[&storage_dir, &ts_signing_dir],
             },
         )
         .await?;
@@ -395,6 +400,7 @@ mod tests {
         deny_read: Mutex<HashSet<PathBuf>>,
         deny_delete: Mutex<HashSet<PathBuf>>,
         deny_exists: Mutex<HashSet<PathBuf>>,
+        deny_list: Mutex<HashSet<PathBuf>>,
     }
 
     #[async_trait::async_trait]
@@ -493,6 +499,14 @@ mod tests {
             Ok(())
         }
         async fn list_dir(&self, path: &Path) -> Result<Vec<String>, VaultError> {
+            if self.deny_list.lock().unwrap().contains(path) {
+                return Err(VaultError::Filesystem {
+                    message: format!("Permission denied listing {}", path.display()),
+                    path: path.display().to_string(),
+                    permission: "read".to_string(),
+                    code: None,
+                });
+            }
             let files = self.files.lock().unwrap();
             let prefix = path.to_path_buf();
             Ok(files
@@ -526,6 +540,7 @@ mod tests {
             deny_read: Mutex::new(HashSet::new()),
             deny_delete: Mutex::new(HashSet::new()),
             deny_exists: Mutex::new(HashSet::new()),
+            deny_list: Mutex::new(HashSet::new()),
         }
     }
 
@@ -610,6 +625,60 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    /// A missing master key is no different: a fresh key cannot open the
+    /// records already sealed under the lost one, so a write must not create
+    /// it while any record (including a TS signing identity) exists.
+    #[tokio::test]
+    async fn writing_refuses_to_recreate_a_missing_master_key_under_existing_records() {
+        for record in ["existing.enc", "signing-keys/identity.pem.enc"] {
+            let host = make_test_host();
+            let backend = FileBackend::new(host.clone());
+            host.files
+                .lock()
+                .unwrap()
+                .insert(backend.storage_dir().join(record), b"sealed".to_vec());
+            let key_path = backend.storage_dir().join(KEY_FILE);
+
+            let err = backend.store("another", "value").await.unwrap_err();
+            assert!(
+                matches!(&err, VaultError::Decryption { message, .. }
+                    if message.contains("Missing key material")
+                        && message.contains("Refusing to create a new key")),
+                "{err:?}"
+            );
+            assert!(!host.file_exists(&key_path).await.unwrap());
+            assert!(!backend.exists("another").await.unwrap());
+        }
+
+        // A first store into an empty directory still creates the key.
+        let backend = FileBackend::new(make_test_host());
+        backend.store("first", "value").await.unwrap();
+        assert_eq!(backend.retrieve("first").await.unwrap(), "value");
+    }
+
+    /// A directory that cannot be listed may hold records, so it must never
+    /// be treated as empty when deciding whether a key may be repaired.
+    #[tokio::test]
+    async fn an_unlistable_record_directory_fails_closed() {
+        let host = make_test_host();
+        let backend = FileBackend::new(host.clone());
+        let key_path = backend.storage_dir().join(KEY_FILE);
+        let malformed = vec![9; GCM_KEY_BYTES - 1];
+        host.files
+            .lock()
+            .unwrap()
+            .insert(key_path.clone(), malformed.clone());
+        host.deny_list.lock().unwrap().insert(backend.storage_dir());
+
+        let err = backend.store("record", "secret").await.unwrap_err();
+        assert!(
+            matches!(&err, VaultError::Decryption { message, .. }
+                if message.contains("could not be listed")),
+            "{err:?}"
+        );
+        assert_eq!(host.read_file(&key_path).await.unwrap(), malformed);
     }
 
     #[tokio::test]

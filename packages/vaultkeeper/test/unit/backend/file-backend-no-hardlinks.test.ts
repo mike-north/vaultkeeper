@@ -35,7 +35,11 @@ async function localPublicationScope(): Promise<string> {
   ])
   const machine = /"IOPlatformUUID"\s*=\s*"([0-9A-Fa-f-]+)"/.exec(stdout)?.[1]
   if (machine === undefined) throw new TypeError('The fixture requires a local machine ID')
-  return `darwin:${machine.toLowerCase()}`
+  const { stdout: session } = await promisify(execFile)('/usr/sbin/sysctl', [
+    '-n',
+    'kern.bootsessionuuid',
+  ])
+  return `darwin:${machine.toLowerCase()}:${session.trim().toLowerCase()}`
 }
 
 /** Start a child that exits shortly and stays unreaped (a zombie) until `stop` runs. */

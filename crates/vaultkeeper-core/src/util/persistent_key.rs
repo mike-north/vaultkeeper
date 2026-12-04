@@ -101,30 +101,42 @@ pub(crate) struct SealedRecords<'a> {
 
 impl SealedRecords<'_> {
     /// Name one existing record, or `None` when nothing depends on the key yet.
-    async fn first(&self, host: &dyn HostPlatform) -> Result<Option<String>, VaultError> {
+    ///
+    /// Fails closed: a record file or directory that cannot be inspected is
+    /// reported as a dependent record, because treating an unreadable
+    /// directory as empty would let a repair destroy the key its records need.
+    async fn first(&self, host: &dyn HostPlatform) -> Option<String> {
         for file in self.files {
-            if host.file_exists(file).await? {
-                return Ok(Some(file.display().to_string()));
+            match host.file_exists(file).await {
+                Ok(false) => {}
+                Ok(true) => return Some(file.display().to_string()),
+                Err(err) => {
+                    return Some(format!(
+                        "{} (could not be inspected: {err})",
+                        file.display()
+                    ));
+                }
             }
         }
         for dir in self.dirs {
-            if let Some(name) = host
-                .list_dir(dir)
-                .await?
-                .into_iter()
-                .find(|name| name.ends_with(".enc"))
-            {
-                return Ok(Some(dir.join(name).display().to_string()));
+            match host.list_dir(dir).await {
+                Ok(names) => {
+                    if let Some(name) = names.into_iter().find(|name| name.ends_with(".enc")) {
+                        return Some(dir.join(name).display().to_string());
+                    }
+                }
+                Err(err) => return Some(format!("{} (could not be listed: {err})", dir.display())),
             }
         }
-        Ok(None)
+        None
     }
 }
 
-/// [`open_key_for_write`] that repairs a malformed key only while no sealed
-/// record depends on it. Replacing the key under an existing record would
-/// make that record permanently undecryptable, so that case fails closed
-/// with the original typed [`VaultError::Decryption`].
+/// [`open_key_for_write`] that creates or repairs a key only while no sealed
+/// record depends on it. Replacing a malformed key, or creating a fresh key in
+/// place of a missing one, under an existing record would make that record
+/// permanently undecryptable, so both cases fail closed with a typed
+/// [`VaultError::Decryption`].
 pub(crate) async fn open_key_for_write_unless_sealed(
     host: &dyn HostPlatform,
     path: &Path,
@@ -132,19 +144,33 @@ pub(crate) async fn open_key_for_write_unless_sealed(
     publication: Publication,
     sealed: SealedRecords<'_>,
 ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-    match open_key_for_write(host, path, None, publication).await {
-        Err(VaultError::Decryption { message, path: key }) => match sealed.first(host).await? {
-            None => open_key_for_write(host, path, Some(repair_path), publication).await,
-            Some(record) => Err(VaultError::Decryption {
-                message: format!(
-                    "{message}. Refusing to replace it because sealed records depend on it \
-                     (for example {record}); restore the original key file from a backup"
-                ),
-                path: key,
-            }),
-        },
-        result => result,
+    let (message, malformed) = match read_key_if_present(host, path).await {
+        Ok(Some(key)) => return Ok(key),
+        Ok(None) => ("Missing key material".to_string(), false),
+        Err(VaultError::Decryption { message, .. }) => (message, true),
+        Err(err) => return Err(err),
+    };
+    let Some(record) = sealed.first(host).await else {
+        let repair = malformed.then_some(repair_path);
+        return open_key_for_write(host, path, repair, publication).await;
+    };
+    let refusal = if malformed {
+        "replace it"
+    } else {
+        "create a new key"
+    };
+    // A concurrent writer may have created or repaired the key, then sealed
+    // its first record under it, since the read above.
+    if let Ok(Some(key)) = read_key_if_present(host, path).await {
+        return Ok(key);
     }
+    Err(VaultError::Decryption {
+        message: format!(
+            "{message}. Refusing to {refusal} because sealed records depend on it \
+             (for example {record}); restore the original key file from a backup"
+        ),
+        path: path.display().to_string(),
+    })
 }
 
 fn generate_key() -> Result<Zeroizing<Vec<u8>>, VaultError> {

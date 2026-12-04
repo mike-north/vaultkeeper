@@ -36,7 +36,7 @@ import {
   InvalidAlgorithmError,
   InvalidKeyMaterialError,
 } from '../errors.js'
-import { encryptGcm, decryptGcm, getOrCreateWrapKey, readWrapKey } from '../util/at-rest.js'
+import { encryptGcm, decryptGcm, openWrapKeyUnlessSealed, readWrapKey } from '../util/at-rest.js'
 import { publishFile } from '../util/publish-file.js'
 import { getDefaultConfigDir } from '../config.js'
 import type { ListableBackend, SigningBackend } from './types.js'
@@ -125,15 +125,20 @@ async function ensureStorageDir(storageDir: string): Promise<void> {
   }
 }
 
-/** Ordinary secrets and signing identities share one wrapping key and repair candidate. */
+/**
+ * Ordinary secrets and signing identities share one wrapping key and repair
+ * candidate. Both kinds of record are sealed under it, so the key is never
+ * created or repaired while either exists.
+ */
 async function getOrCreateKey(
   storageDir: string,
   publication: WrapKeyPublication = 'ordinary',
 ): Promise<Buffer> {
-  return getOrCreateWrapKey(
+  return openWrapKeyUnlessSealed(
     path.join(storageDir, KEY_FILE),
     publication,
     path.join(storageDir, KEY_REPAIR_FILE),
+    { dirs: [storageDir, path.join(storageDir, SIGNING_DIR_NAME)] },
   )
 }
 

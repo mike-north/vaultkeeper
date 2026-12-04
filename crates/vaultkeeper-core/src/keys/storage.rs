@@ -1963,6 +1963,37 @@ mod tests {
         );
     }
 
+    /// A missing `.keys.wrap` is not recreated under enrolled signing keys.
+    #[tokio::test]
+    async fn first_state_write_refuses_to_recreate_a_missing_wrap_key_sealing_signing_keys() {
+        let host = TestHost::new();
+        let wrap_path = host.config_dir().join(KEY_WRAP_FILE);
+        host.write_file(
+            &host.config_dir().join("signing").join("enrolled.enc"),
+            b"sealed",
+            0o600,
+        )
+        .await
+        .unwrap();
+
+        let err = save_key_state(
+            &host,
+            &KeyStateSnapshot {
+                current: make_key("k-new-cccc", 0x33, 1_705_314_600),
+                previous: None,
+                grace_period_expires_at_ms: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, VaultError::Decryption { message, .. }
+                if message.contains("Refusing to create a new key")),
+            "{err:?}"
+        );
+        assert!(!host.file_exists(&wrap_path).await.unwrap());
+    }
+
     /// AC4: a genuine read failure (not "missing") on an existing wrap key
     /// must propagate as the host's typed `VaultError::Filesystem`, not be
     /// swallowed or panic.

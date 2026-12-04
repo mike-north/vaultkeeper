@@ -20,8 +20,11 @@ vi.mock('node:fs/promises', () => ({
     }),
   ),
   link: vi.fn(() => Promise.resolve(undefined)),
+  // No `.vkl` publication lock is present.
+  lstat: vi.fn(() => Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }))),
   readFile: vi.fn(),
-  readdir: vi.fn(),
+  // No sealed records unless a test lists some.
+  readdir: vi.fn(() => Promise.resolve([])),
   writeFile: vi.fn(),
 }))
 

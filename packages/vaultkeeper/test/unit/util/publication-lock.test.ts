@@ -1,7 +1,9 @@
 /** The `.vkl` lock that serializes the rename fallback on filesystems without hard links. */
+import { execFile } from 'node:child_process'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { publishFile } from '../../../src/util/publish-file.js'
 import {
@@ -92,6 +94,19 @@ describe('publication lock', () => {
     await expect(fs.lstat(path.join(lock, 'priorOwnerMarker'))).resolves.toBeDefined()
   })
 
+  it.skipIf(process.platform === 'win32')(
+    'does not block on a FIFO planted as the owner marker',
+    async () => {
+      const lock = path.join(dir, '.vkl')
+      await fs.mkdir(lock)
+      await promisify(execFile)('mkfifo', [path.join(lock, 'priorOwnerMarker')])
+      const started = Date.now()
+      const error = await timeoutFrom(withPublicationLock(dir, () => Promise.resolve(), 50))
+      expect(error.message).toContain('an unreadable owner marker')
+      expect(Date.now() - started).toBeLessThan(5_000)
+    },
+  )
+
   it('publishes by hard link without waiting on a stuck lock', async () => {
     await fs.writeFile(path.join(dir, '.vkl'), 'planted')
     const started = Date.now()
@@ -103,5 +118,60 @@ describe('publication lock', () => {
     )
     expect(Date.now() - started).toBeLessThan(5_000)
     expect(await fs.readFile(path.join(dir, '.key'), 'utf8')).toBe('first')
+  })
+
+  // A renamer that found the destination absent under `.vkl` will still rename
+  // over a file a lock-free linker publishes meanwhile. The linker must wait
+  // for the lock and then defer to whatever the destination finally holds.
+  it('a linker that races a renamer inside the lock adopts the renamer as winner', async () => {
+    const destination = path.join(dir, '.key')
+    let checkedAbsent = (): void => undefined
+    const renamerChecked = new Promise<void>((resolve) => {
+      checkedAbsent = resolve
+    })
+    let proceed = (): void => undefined
+    const linkerStarted = new Promise<void>((resolve) => {
+      proceed = resolve
+    })
+    const renamer = withPublicationLock(dir, async () => {
+      await expect(fs.lstat(destination)).rejects.toMatchObject({ code: 'ENOENT' })
+      checkedAbsent()
+      await linkerStarted
+      // Give the linker time to link and reach its lock check.
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      await fs.writeFile(path.join(dir, 'renamed'), 'renamer')
+      await fs.rename(path.join(dir, 'renamed'), destination)
+      return true
+    })
+    await renamerChecked
+    const linker = publishFile(destination, 'linker', 'key', 'atomic')
+    proceed()
+
+    await expect(renamer).resolves.toBe(true)
+    await expect(linker).resolves.toBe(false)
+    expect(await fs.readFile(destination, 'utf8')).toBe('renamer')
+  })
+
+  it('a linker still wins when the renamer that held the lock saw its file', async () => {
+    const destination = path.join(dir, '.key')
+    let release = (): void => undefined
+    const released = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let entered = (): void => undefined
+    const holding = new Promise<void>((resolve) => {
+      entered = resolve
+    })
+    const holder = withPublicationLock(dir, async () => {
+      entered()
+      await released
+    })
+    await holding
+    const linker = publishFile(destination, 'linker', 'key', 'atomic')
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    release()
+    await holder
+    await expect(linker).resolves.toBe(true)
+    expect(await fs.readFile(destination, 'utf8')).toBe('linker')
   })
 })

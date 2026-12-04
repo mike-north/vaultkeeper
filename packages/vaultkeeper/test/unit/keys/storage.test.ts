@@ -15,7 +15,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { FilesystemError } from '../../../src/errors.js'
-import { loadKeyState, saveKeyState } from '../../../src/keys/storage.js'
+import { initializeKeyState, loadKeyState, saveKeyState } from '../../../src/keys/storage.js'
 import type { KeyMaterial, KeyStateSnapshot } from '../../../src/keys/types.js'
 
 const renameBarrier = vi.hoisted(() => ({
@@ -378,6 +378,48 @@ describe('corrupt / tampered state fails closed', () => {
     await expect(loadKeyState(dir)).rejects.toMatchObject({ name: 'DecryptionError' })
     await expect(saveKeyState(dir, { current })).rejects.toMatchObject({ name: 'DecryptionError' })
     expect(await fs.readFile(wrapPath)).toEqual(Buffer.alloc(7, 0xab))
+  })
+})
+
+// `.keys.wrap` seals keys.enc and the Rust core's `signing/*.enc` identities in
+// the same config directory. Initialization must never replace or recreate it
+// underneath them (parity with the Rust core's open_key_for_write_unless_sealed).
+describe('initializeKeyState never replaces a wrapping key under sealed records', () => {
+  it.each([
+    { wrap: 'malformed', record: 'keys.enc' },
+    { wrap: 'malformed', record: path.join('signing', 'enrolled.enc') },
+    { wrap: 'missing', record: 'keys.enc' },
+    { wrap: 'missing', record: path.join('signing', 'enrolled.enc') },
+  ])('refuses a $wrap wrapping key while $record exists', async ({ wrap, record }) => {
+    const wrapPath = path.join(dir, '.keys.wrap')
+    await fs.mkdir(path.join(dir, 'signing'), { recursive: true })
+    await fs.writeFile(path.join(dir, record), 'sealed', { mode: 0o600 })
+    if (wrap === 'malformed') await fs.writeFile(wrapPath, Buffer.alloc(7, 0xab), { mode: 0o600 })
+
+    const error: unknown = await initializeKeyState(dir, { current: makeKey('k-new', 0x22) }).catch(
+      (err: unknown) => err,
+    )
+    expect(error).toMatchObject({ name: 'DecryptionError', path: wrapPath })
+    const message = error instanceof Error ? error.message : ''
+    expect(message).toContain(
+      wrap === 'malformed' ? 'Refusing to replace it' : 'Refusing to create a new key',
+    )
+    expect(message).toContain('sealed records depend on it')
+    if (wrap === 'malformed') {
+      expect(await fs.readFile(wrapPath)).toEqual(Buffer.alloc(7, 0xab))
+    } else {
+      await expect(fs.stat(wrapPath)).rejects.toMatchObject({ code: 'ENOENT' })
+    }
+    await expect(fs.stat(`${wrapPath}.r`)).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('still repairs a malformed wrapping key with nothing sealed under it', async () => {
+    const wrapPath = path.join(dir, '.keys.wrap')
+    await fs.writeFile(wrapPath, Buffer.alloc(7, 0xab), { mode: 0o600 })
+    const snapshot = { current: makeKey('k-new', 0x22) }
+    expect(await initializeKeyState(dir, snapshot)).toEqual(snapshot)
+    expect((await fs.readFile(wrapPath)).byteLength).toBe(32)
+    expect(await loadKeyState(dir)).toEqual(snapshot)
   })
 })
 

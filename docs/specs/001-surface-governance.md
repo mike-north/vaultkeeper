@@ -400,15 +400,33 @@ the existing duplicate-key error. Rust hosts provide this operation through
 error, so enrollment requires a host that implements atomic publication. The
 Node WASM host also provides this primitive through
 `WasmHostPlatform.writeFileIfAbsent` for shared wrapping-key initialization.
-Built-in hosts use same-directory hard links for no-replace publication. On a
-filesystem without hard links, they publish ordinary storage and key state by
-renaming a private sibling after checking the destination while holding the
-same lock used for link publication. The lock is published as a complete
-directory containing its writer's unique marker. After an interruption, a local
-writer can reclaim the marker of a process whose exit it can verify. Signing enrollment requires
+Built-in hosts use same-directory hard links for no-replace publication. A hard
+link is already an atomic create-if-absent, so link publication takes no lock.
+On a filesystem without hard links, they publish ordinary storage and key state
+by renaming a private sibling after checking the destination while holding the
+`.vkl` publication lock; only this rename fallback takes the lock. The native
+CLI's rename refuses to replace an existing destination where the platform
+offers it (`renameat2(RENAME_NOREPLACE)` on Linux, `renamex_np(RENAME_EXCL)` on
+macOS). Because a renamer in another runtime, or on a platform without that
+primitive, can still rename over a file linked after its check, a linker that
+finds `.vkl` present waits for the lock and reports success only if the
+destination still holds its own bytes; otherwise it adopts the file the renamer
+installed. The lock is published as a complete directory containing its
+writer's unique marker, read without following symlinks or blocking on special
+files and capped at 256 bytes. After an interruption, a local writer can
+reclaim the marker of a process whose exit it can verify in the same boot and
+PID namespace (Linux) or boot session (macOS). A lock that stays held for the
+10-second wait budget fails with a typed filesystem error (`permission: 'lock'`,
+code `EEXIST`) that names the `.vkl` path and its owner, and says the lock can
+be deleted when no vaultkeeper process is using that directory. Signing enrollment requires
 hard-link support on the built-in hosts when it publishes an identity or must
 create or repair its wrapping key. Repair of a malformed key during a write
-selects one complete candidate atomically. Opening existing sealed state
+selects one complete candidate atomically. A write never repairs a malformed
+key, nor creates one in place of a missing key, while a record sealed under it
+exists (`file/*.enc` and `file/signing-keys/*.enc` for the file store's `.key`;
+`keys.enc` and `signing/*.enc` for `.keys.wrap`), or while a record location
+cannot be inspected; it fails with a typed decryption error instead, in every
+runtime. Opening existing sealed state
 never triggers repair. A later writer can finish an interrupted repair
 using that candidate after rechecking the active key. Each repairer installs a
 private staging file with the selected bytes, so reusing the shared candidate

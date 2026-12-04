@@ -49,7 +49,7 @@ import {
   TokenExpiredError,
   UsageLimitExceededError,
 } from '../index.js'
-import { canonicalProcessIdentityEnvironment } from '../publication-lock.js'
+import { canonicalProcessIdentityEnvironment, withPublicationLock } from '../publication-lock.js'
 
 /**
  * Permission-bit tests need a real POSIX filesystem and a non-root user
@@ -392,6 +392,91 @@ describe('@vaultkeeper/wasm SDK', () => {
       assert.equal(await host.publishFileIfAbsent?.(join(dir, '.key'), new Uint8Array([2])), false)
       assert.ok(Date.now() - started < 5_000)
       assert.deepEqual(await readFile(join(dir, '.key')), Buffer.from([1]))
+    })
+  })
+
+  it('a linker that races a renamer inside the lock adopts the renamer as winner', async () => {
+    await withTempDir(async (dir) => {
+      const host = createNodeHost(dir)
+      const destination = join(dir, '.key')
+      let checkedAbsent = (): void => undefined
+      const renamerChecked = new Promise<void>((resolve) => {
+        checkedAbsent = resolve
+      })
+      let proceed = (): void => undefined
+      const linkerStarted = new Promise<void>((resolve) => {
+        proceed = resolve
+      })
+      // A fallback writer found the destination absent under `.vkl` and will
+      // rename over whatever a lock-free linker publishes meanwhile.
+      const renamer = withPublicationLock(dir, async () => {
+        assert.equal(await host.fileExists(destination), false)
+        checkedAbsent()
+        await linkerStarted
+        await sleep(100)
+        await writeFile(join(dir, 'renamed'), Buffer.from([2]))
+        await rename(join(dir, 'renamed'), destination)
+      })
+      await renamerChecked
+      const linker = host.writeFileIfAbsent?.(destination, new Uint8Array([1]), 0o600)
+      proceed()
+      await renamer
+      assert.equal(await linker, false)
+      assert.deepEqual(await readFile(destination), Buffer.from([2]))
+    })
+  })
+
+  it(
+    'does not block on a FIFO planted as the publication lock owner marker',
+    { skip: process.platform === 'win32' },
+    async () => {
+      await withTempDir(async (dir) => {
+        const lock = join(dir, '.vkl')
+        await mkdir(lock)
+        await new Promise<void>((resolve, reject) => {
+          spawn('mkfifo', [join(lock, 'priorOwnerMarker')], { stdio: 'ignore' })
+            .on('error', reject)
+            .on('exit', (code) => {
+              if (code === 0) resolve()
+              else reject(new Error(`mkfifo exited ${String(code)}`))
+            })
+        })
+        const started = Date.now()
+        await assert.rejects(
+          withPublicationLock(dir, () => Promise.resolve(), 50),
+          (error: unknown) =>
+            error instanceof Error && error.message.includes('an unreadable owner marker'),
+        )
+        assert.ok(Date.now() - started < 5_000)
+      })
+    },
+  )
+
+  it('lists a missing directory as empty but surfaces every other listing failure', async () => {
+    await withTempDir(async (dir) => {
+      const host = createNodeHost(dir)
+      assert.deepEqual(await host.listDir(join(dir, 'missing')), [])
+      await writeFile(join(dir, 'occupied'), 'not a directory')
+      await assert.rejects(host.listDir(join(dir, 'occupied')), {
+        name: 'HostFilesystemError',
+        code: 'ENOTDIR',
+      })
+    })
+  })
+
+  it('refuses to repair a wrapping key when its record directory cannot be listed', async () => {
+    await withTempDir(async (dir) => {
+      const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+      const wrapPath = join(dir, '.keys.wrap')
+      await writeFile(wrapPath, Buffer.alloc(7, 0xab), { mode: 0o600 })
+      // `signing/` may hold identities sealed under `.keys.wrap`; an unlistable
+      // entry there must never be mistaken for an empty directory.
+      await writeFile(join(dir, 'signing'), 'not a directory')
+      await assert.rejects(createVaultKeeper(createNodeHost(dir), { skipDoctor: true }), {
+        vaultErrorCode: 'decryption',
+        message: /could not be listed/,
+      })
+      assert.deepEqual(await readFile(wrapPath), Buffer.alloc(7, 0xab))
     })
   })
 

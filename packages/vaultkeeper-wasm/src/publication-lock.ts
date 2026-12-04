@@ -123,7 +123,17 @@ async function identifyOwnerScope(): Promise<string> {
         'IOPlatformExpertDevice',
       ])
       const machine = /"IOPlatformUUID"\s*=\s*"([0-9A-Fa-f-]+)"/.exec(stdout)?.[1]
-      if (machine !== undefined) return `darwin:${machine.toLowerCase()}`
+      // A machine ID alone cannot tell cloned VMs apart, so the scope also
+      // names the boot session, in the same format as the native CLI. A marker
+      // in the earlier machine-only format never compares equal to it.
+      const { stdout: session } = await promisify(execFile)('/usr/sbin/sysctl', [
+        '-n',
+        'kern.bootsessionuuid',
+      ])
+      const boot = session.trim().toLowerCase()
+      if (machine?.length === 36 && /^[0-9a-f-]{36}$/.test(boot)) {
+        return `darwin:${machine.toLowerCase()}:${boot}`
+      }
     }
     if (process.platform === 'win32') {
       const root = process.env.SystemRoot
@@ -276,8 +286,14 @@ const methods = {
   rename: fs.rename,
   readDirectory: async (path) => (await fs.lstat(path)).isDirectory() ? fs.readdir(path) : ['occupied'],
   readMarker: async (path, limit) => {
-    const file = await fs.open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    const file = await fs.open(
+      path,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
     try {
+      if (!(await file.stat()).isFile()) {
+        throw Object.assign(new Error('Lock marker is not a regular file'), { code: 'EINVAL' });
+      }
       const buffer = Buffer.alloc(limit);
       const { bytesRead } = await file.read(buffer, 0, limit, 0);
       return buffer.subarray(0, bytesRead).toString('utf8');
@@ -445,12 +461,18 @@ async function lockFilesystem(dir: string) {
 
 type LockFilesystem = Awaited<ReturnType<typeof lockFilesystem>>
 
-/** Read at most `MARKER_READ_LIMIT` bytes without following a planted symlink. */
+/**
+ * Read at most `MARKER_READ_LIMIT` bytes from a regular file, without following
+ * a planted symlink or blocking on a planted FIFO.
+ */
 async function readBoundedMarker(path: string): Promise<string> {
-  // Windows has no O_NOFOLLOW; the marker's lock directory is owner-only there.
-  const noFollow = process.platform === 'win32' ? 0 : fsConstants.O_NOFOLLOW
-  const file = await fs.open(path, fsConstants.O_RDONLY | noFollow)
+  // Windows has neither flag; the marker's lock directory is owner-only there.
+  const flags = process.platform === 'win32' ? 0 : fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK
+  const file = await fs.open(path, fsConstants.O_RDONLY | flags)
   try {
+    if (!(await file.stat()).isFile()) {
+      throw new PublicationLockFilesystemError('Lock marker is not a regular file', 'EINVAL')
+    }
     const buffer = Buffer.alloc(MARKER_READ_LIMIT)
     const { bytesRead } = await file.read(buffer, 0, MARKER_READ_LIMIT, 0)
     return buffer.subarray(0, bytesRead).toString('utf8')

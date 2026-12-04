@@ -21,7 +21,7 @@
 
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
-import { encryptGcm, decryptGcm, getOrCreateWrapKey, readWrapKey } from '../util/at-rest.js'
+import { encryptGcm, decryptGcm, openWrapKeyUnlessSealed, readWrapKey } from '../util/at-rest.js'
 import { hasErrorCode, publishFile } from '../util/publish-file.js'
 import { DecryptionError, FilesystemError, toFilesystemError } from '../errors.js'
 import type { KeyMaterial, KeyStateSnapshot } from './types.js'
@@ -255,7 +255,12 @@ async function persistKeyState(
   }
   const wrapKey = stateExists
     ? await readWrapKey(wrapPath)
-    : await getOrCreateWrapKey(wrapPath, 'ordinary', `${wrapPath}.r`)
+    : // `.keys.wrap` seals `keys.enc` and, for the Rust core sharing this
+      // config directory, every enrolled `signing/*.enc` identity.
+      await openWrapKeyUnlessSealed(wrapPath, 'ordinary', `${wrapPath}.r`, {
+        files: [statePath],
+        dirs: [path.join(configDir, 'signing')],
+      })
   let envelope: string
   try {
     envelope = encryptGcm(wrapKey, JSON.stringify(raw))

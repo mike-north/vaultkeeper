@@ -128,6 +128,38 @@ function toHostFilesystemError(err: unknown, path: string): HostFilesystemError 
 }
 
 /**
+ * Whether a writer may be inside the `.vkl`-guarded rename fallback. Only a
+ * directory can be a lock; anything uninspectable is treated as one.
+ */
+async function renameFallbackMayBeActive(dir: string): Promise<boolean> {
+  try {
+    return (await lstat(join(dir, '.vkl'))).isDirectory()
+  } catch (err) {
+    return !(isErrnoException(err) && err.code === 'ENOENT')
+  }
+}
+
+/**
+ * A linker takes no lock, but a fallback writer may have checked the
+ * destination absent under `.vkl` before this link and then rename over it.
+ * Once any such writer has left the lock the destination is final: report a
+ * win only if it still holds this candidate, so the caller re-reads the
+ * renamer's file instead of using its own.
+ */
+async function confirmLinkedWinner(path: string, content: Uint8Array): Promise<boolean> {
+  const dir = dirname(path)
+  if (!(await renameFallbackMayBeActive(dir))) return true
+  return withPublicationLock(dir, async () => {
+    const current = await readFile(path)
+    try {
+      return current.equals(content)
+    } finally {
+      current.fill(0)
+    }
+  })
+}
+
+/**
  * Create a Node.js host platform for the WASM module.
  *
  * Uses the standard vaultkeeper config directory:
@@ -227,7 +259,6 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
         // A hard link is an atomic create-if-absent on its own, so it needs no lock.
         try {
           await link(stage.path, path)
-          return true
         } catch (err) {
           if (isErrnoException(err)) {
             if (err.code === 'EEXIST') return false
@@ -246,6 +277,7 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
           }
           throw err
         }
+        return await confirmLinkedWinner(path, content)
       } catch (err) {
         if (err instanceof LockingNotSupportedError) throw err
         throw toHostFilesystemError(err, path)
@@ -362,8 +394,11 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
     async listDir(path: string): Promise<string[]> {
       try {
         return await readdir(path)
-      } catch {
-        return []
+      } catch (err) {
+        // Only a missing directory is empty. Anything else (EACCES, ENOTDIR)
+        // may hide sealed records that key repair must not overlook.
+        if (isErrnoException(err) && err.code === 'ENOENT') return []
+        throw toHostFilesystemError(err, path)
       }
     },
 

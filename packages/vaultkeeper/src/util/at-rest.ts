@@ -17,6 +17,7 @@
 
 import * as fs from 'node:fs/promises'
 import * as crypto from 'node:crypto'
+import * as path from 'node:path'
 import { toFilesystemError, DecryptionError } from '../errors.js'
 
 import { hasErrorCode, publishFile } from './publish-file.js'
@@ -112,20 +113,18 @@ async function readKeyIfPresent(keyPath: string): Promise<Buffer | undefined> {
 /** Enrollment requires a no-replace publisher with hard-link support. @internal */
 export type WrapKeyPublication = 'ordinary' | 'atomic'
 
-/** Open a key for a write, optionally repairing malformed material via a shared candidate. */
+/** Open a key for a write, creating it when absent. Malformed material is never replaced. */
 export async function getOrCreateWrapKey(
   keyPath: string,
   mode: WrapKeyPublication = 'ordinary',
-  repairPath?: string,
 ): Promise<Buffer> {
-  try {
-    const existing = await readKeyIfPresent(keyPath)
-    if (existing !== undefined) return existing
-  } catch (error) {
-    if (!(error instanceof DecryptionError) || repairPath === undefined) throw error
-    return repairWrapKey(keyPath, repairPath, mode)
-  }
+  const existing = await readKeyIfPresent(keyPath)
+  if (existing !== undefined) return existing
+  return createWrapKey(keyPath, mode)
+}
 
+/** Publish a fresh key, or adopt the one a concurrent creator published first. */
+async function createWrapKey(keyPath: string, mode: WrapKeyPublication): Promise<Buffer> {
   const candidate = crypto.randomBytes(GCM_KEY_BYTES)
   try {
     if (await publishFile(keyPath, candidate, 'wrapping key file', mode))
@@ -134,6 +133,85 @@ export async function getOrCreateWrapKey(
     candidate.fill(0)
   }
   return readWrapKey(keyPath)
+}
+
+/** Where the sealed records that depend on a key live. @internal */
+export interface SealedRecords {
+  /** Individual records sealed under the key. */
+  readonly files?: readonly string[]
+  /** Directories whose `*.enc` entries are sealed under the key. */
+  readonly dirs?: readonly string[]
+}
+
+/**
+ * Name one existing record, or `undefined` when nothing depends on the key yet.
+ * A location that cannot be inspected may hold records, so it counts as one.
+ */
+async function firstSealedRecord(sealed: SealedRecords): Promise<string | undefined> {
+  for (const file of sealed.files ?? []) {
+    try {
+      await fs.lstat(file)
+      return file
+    } catch (error) {
+      if (!hasErrorCode(error, 'ENOENT'))
+        return `${file} (could not be inspected: ${String(error)})`
+    }
+  }
+  for (const dir of sealed.dirs ?? []) {
+    let names: string[]
+    try {
+      names = await fs.readdir(dir)
+    } catch (error) {
+      if (hasErrorCode(error, 'ENOENT')) continue
+      return `${dir} (could not be listed: ${String(error)})`
+    }
+    const record = names.find((name) => name.endsWith('.enc'))
+    if (record !== undefined) return path.join(dir, record)
+  }
+  return undefined
+}
+
+/**
+ * {@link getOrCreateWrapKey} that creates or repairs a key only while no sealed
+ * record depends on it. Replacing a malformed key, or creating a fresh one in
+ * place of a missing key, under an existing record would make that record
+ * permanently undecryptable, so both cases fail closed with a typed
+ * {@link DecryptionError}. Mirrors the Rust core's
+ * `open_key_for_write_unless_sealed`.
+ *
+ * @internal
+ */
+export async function openWrapKeyUnlessSealed(
+  keyPath: string,
+  mode: WrapKeyPublication,
+  repairPath: string,
+  sealed: SealedRecords,
+): Promise<Buffer> {
+  let reason: string
+  let malformed: boolean
+  try {
+    const existing = await readKeyIfPresent(keyPath)
+    if (existing !== undefined) return existing
+    reason = 'Missing key material'
+    malformed = false
+  } catch (error) {
+    if (!(error instanceof DecryptionError)) throw error
+    reason = error.message
+    malformed = true
+  }
+  const record = await firstSealedRecord(sealed)
+  if (record === undefined) {
+    return malformed ? repairWrapKey(keyPath, repairPath, mode) : createWrapKey(keyPath, mode)
+  }
+  // A concurrent writer may have created or repaired the key, then sealed its
+  // first record under it, since the read above.
+  const raced = await readKeyIfPresent(keyPath).catch(() => undefined)
+  if (raced !== undefined) return raced
+  throw new DecryptionError(
+    `${reason}. Refusing to ${malformed ? 'replace it' : 'create a new key'} because sealed ` +
+      `records depend on it (for example ${record}); restore the original key file from a backup`,
+    keyPath,
+  )
 }
 
 /** All repairers install the same complete candidate, including after interruption. */
