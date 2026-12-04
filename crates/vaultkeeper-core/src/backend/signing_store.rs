@@ -5,12 +5,12 @@
 //! must never flow through [`super::SecretBackend::store`]/`retrieve`, never
 //! land in `keys.enc` (the vault key-state envelope; see
 //! `crate::keys::storage`), and never appear in a token's claims. Each
-//! Ed25519 private key is instead sealed as its own AES-256-GCM envelope
+//! ML-DSA-87 private key (its PKCS#8 seed-only PEM) is instead sealed as its own AES-256-GCM envelope
 //! under a `signing/` subdirectory of the host's config directory — a
 //! separate namespace from both the `file/` secret-storage directory and
 //! `keys.enc`.
 //!
-//! The seal key is HKDF-SHA256 derived from the same `.keys.wrap` material
+//! The seal key is HKDF-SHA384 derived from the same `.keys.wrap` material
 //! [`crate::keys::storage`] uses to wrap vault key state, but under a
 //! distinct HKDF `info` label ([`HKDF_INFO`]) — a separate cryptographic
 //! namespace, not merely a separate directory. This is what lets a signing
@@ -20,29 +20,26 @@
 //!
 //! Mirrors [`super::file::FileBackend`]'s `aes-gcm` + `base64ct` envelope
 //! discipline exactly: `iv:authTag:ciphertext` (each part base64), atomic
-//! write-to-temp-then-rename via [`HostPlatform::rename_file`]. Kept
+//! atomic no-replace publication via [`HostPlatform::write_file_if_absent`]. Kept
 //! self-contained (its own `encrypt_gcm`/`decrypt_gcm`, mirroring
 //! `crate::keys::storage`'s documented rationale) rather than reaching into
 //! `file.rs`'s private helpers, which keeps this module's on-disk contract
 //! independently reviewable.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use base64ct::{Base64, Encoding};
-use ed25519_dalek::SigningKey;
-use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
-use ed25519_dalek::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey};
 use hkdf::Hkdf;
-use sha2::Sha256;
+use sha2::{Sha256, Sha384};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::file::hex_encode;
 use crate::backend::HostPlatform;
 use crate::errors::VaultError;
-use crate::keys::storage::{KEY_WRAP_FILE, get_or_create_wrap_key};
-use crate::signing::ed25519::{kid_for_verifying_key, sign as ed25519_sign};
+use crate::keys::storage::{KEY_WRAP_FILE, WrapKeyPublication, get_or_create_wrap_key};
+use crate::signing::ml_dsa::{self, SigningKey};
 use crate::types::{SigningAlgorithm, SigningPublicKey};
 
 /// Subdirectory (of the host config dir) holding sealed signing-key private
@@ -59,7 +56,13 @@ const GCM_TAG_BYTES: usize = 16;
 /// (or any other derived-key consumer) sharing the same caller-facing `id`
 /// never collide, since they are sealed under cryptographically unrelated
 /// keys, not merely different directories.
-const HKDF_INFO: &[u8] = b"vaultkeeper-core/backend/file/signing-key/v1";
+const HKDF_INFO: &[u8] = b"vaultkeeper-core/backend/file/signing-key/v2";
+
+/// HKDF label of the pre-ML-DSA seal key (HKDF-SHA256), which sealed the
+/// classical Ed25519 signing keys of earlier versions. Used only by
+/// [`is_legacy_envelope`] to recognise such an entry and refuse it with
+/// replacement guidance. Nothing is ever sealed or signed under it.
+const LEGACY_HKDF_INFO_V1: &[u8] = b"vaultkeeper-core/backend/file/signing-key/v1";
 
 fn signing_dir(host: &dyn HostPlatform) -> PathBuf {
     host.config_dir().join(SIGNING_DIR)
@@ -155,20 +158,21 @@ fn decrypt_gcm(key: &[u8], encoded: &str) -> Result<Zeroizing<String>, VaultErro
     }
 }
 
-/// Derive the signing-key seal key: HKDF-SHA256 over the shared `.keys.wrap`
+/// Derive the signing-key seal key: HKDF-SHA384 over the shared `.keys.wrap`
 /// material (read-or-create, exactly like `crate::keys::storage`), expanded
 /// under [`HKDF_INFO`] — a namespace no other derivation in this codebase
 /// uses.
 async fn get_signing_seal_key(host: &dyn HostPlatform) -> Result<Vec<u8>, VaultError> {
     let wrap_path = host.config_dir().join(KEY_WRAP_FILE);
-    let mut wrap_key = get_or_create_wrap_key(host, &wrap_path).await?;
+    let mut wrap_key =
+        get_or_create_wrap_key(host, &wrap_path, WrapKeyPublication::RequireAtomic).await?;
 
-    let hk = Hkdf::<Sha256>::new(None, &wrap_key);
+    let hk = Hkdf::<Sha384>::new(None, &wrap_key);
     wrap_key.zeroize();
 
     let mut seal_key = vec![0u8; GCM_KEY_BYTES];
     // `expand` only fails when the requested output length exceeds HKDF's
-    // 255*HashLen limit (8160 bytes for SHA-256); a fixed 32-byte request
+    // 255*HashLen limit (12240 bytes for SHA-384); a fixed 32-byte request
     // can never hit that, so this is unreachable in practice but still
     // surfaced as a typed error rather than unwrapped, matching this
     // module's "never panic on bad input" contract.
@@ -177,24 +181,36 @@ async fn get_signing_seal_key(host: &dyn HostPlatform) -> Result<Vec<u8>, VaultE
     Ok(seal_key)
 }
 
-/// Atomic write-to-temp-then-rename, mirroring `keys::storage::save_key_state`.
-async fn write_atomic(
-    host: &dyn HostPlatform,
-    dest: &Path,
-    content: &[u8],
-) -> Result<(), VaultError> {
-    let mut suffix = [0u8; 4];
-    getrandom::fill(&mut suffix)
-        .map_err(|e| VaultError::Other(format!("Failed to generate temp suffix: {e}")))?;
-    let suffix_hex: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
-    let file_name = dest
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("signing-key");
-    let tmp_path = dest.with_file_name(format!("{file_name}.{suffix_hex}.tmp"));
+/// Whether `envelope` was sealed under the pre-ML-DSA (v1, HKDF-SHA256) seal
+/// key, i.e. it holds a classical Ed25519 key from an earlier version.
+///
+/// The decrypted plaintext is dropped (and zeroized) at once and never
+/// parsed: this only classifies the entry so it can be refused with
+/// guidance instead of a bare decryption error.
+async fn is_legacy_envelope(host: &dyn HostPlatform, envelope: &str) -> bool {
+    let wrap_path = host.config_dir().join(KEY_WRAP_FILE);
+    let Ok(mut wrap_key) =
+        get_or_create_wrap_key(host, &wrap_path, WrapKeyPublication::RequireAtomic).await
+    else {
+        return false;
+    };
+    let hk = Hkdf::<Sha256>::new(None, &wrap_key);
+    wrap_key.zeroize();
+    let mut legacy_key = vec![0u8; GCM_KEY_BYTES];
+    let derived = hk.expand(LEGACY_HKDF_INFO_V1, &mut legacy_key).is_ok();
+    let is_legacy = derived && decrypt_gcm(&legacy_key, envelope).is_ok();
+    legacy_key.zeroize();
+    is_legacy
+}
 
-    host.write_file(&tmp_path, content, 0o600).await?;
-    host.rename_file(&tmp_path, dest).await
+fn unsupported_key_error(id: &str) -> VaultError {
+    VaultError::InvalidKeyMaterial {
+        message: format!(
+            "The stored signing key for \"{id}\" is not a valid ML-DSA-87 private key. It may be \
+             corrupt or tampered, or it may be a classical (Ed25519) key from an earlier \
+             version, which is no longer supported: delete it and create a new key."
+        ),
+    }
 }
 
 /// Load and decrypt the PKCS#8 private key for `id`, or
@@ -227,37 +243,40 @@ async fn load_signing_key(host: &dyn HostPlatform, id: &str) -> Result<SigningKe
     let mut seal_key = get_signing_seal_key(host).await?;
     let pem = decrypt_gcm(&seal_key, &envelope);
     seal_key.zeroize();
-    let pem: Zeroizing<String> = pem.map_err(|e| VaultError::Decryption {
-        message: format!("Failed to decrypt signing key: {e}"),
-        path: path.display().to_string(),
-    })?;
+    let pem: Zeroizing<String> = match pem {
+        Ok(pem) => pem,
+        Err(_) if is_legacy_envelope(host, &envelope).await => {
+            return Err(unsupported_key_error(id));
+        }
+        Err(e) => {
+            return Err(VaultError::Decryption {
+                message: format!("Failed to decrypt signing key: {e}"),
+                path: path.display().to_string(),
+            });
+        }
+    };
 
-    SigningKey::from_pkcs8_pem(&pem).map_err(|_| VaultError::InvalidKeyMaterial {
-        message: format!(
-            "The stored signing key for \"{id}\" is not valid private key material \
-             (it may be corrupt or tampered)."
-        ),
-    })
+    ml_dsa::parse_private_key_pem(&pem).map_err(|_| unsupported_key_error(id))
 }
 
-/// Enroll a new Ed25519 signing keypair under `id`.
+/// Enroll a new ML-DSA-87 signing keypair under `id`.
 ///
 /// # Errors
 /// [`VaultError::SigningKeyAlreadyExists`] if a signing key already exists
 /// under `id`; [`VaultError::InvalidAlgorithm`] if `algorithm` is not
-/// `EdDSA` (the sole algorithm this backend supports today).
+/// `ML-DSA-87` (the sole algorithm this backend supports today).
 pub(crate) async fn generate_signing_key(
     host: &dyn HostPlatform,
     id: &str,
     algorithm: SigningAlgorithm,
 ) -> Result<(), VaultError> {
-    // `SigningAlgorithm` currently has exactly one variant (`EdDsa`); this
+    // `SigningAlgorithm` currently has exactly one variant (`MlDsa87`); this
     // match is exhaustive today and, if a second algorithm is ever added,
     // will fail to compile until this backend explicitly decides whether it
     // supports it — the correct place to add the `InvalidAlgorithm` branch
     // rather than a runtime default that could silently mis-handle it.
     match algorithm {
-        SigningAlgorithm::EdDsa => {}
+        SigningAlgorithm::MlDsa87 => {}
     }
 
     let path = signing_key_path(host, id);
@@ -272,22 +291,26 @@ pub(crate) async fn generate_signing_key(
         Err(e) => return Err(e),
     }
 
-    let mut seed = [0u8; 32];
-    getrandom::fill(&mut seed)
-        .map_err(|e| VaultError::Other(format!("Failed to generate signing key: {e}")))?;
-    let signing_key = SigningKey::from_bytes(&seed);
-    seed.zeroize();
-
-    let pem = signing_key
-        .to_pkcs8_pem(LineEnding::LF)
-        .map_err(|e| VaultError::Other(format!("Failed to encode signing key: {e}")))?;
+    let signing_key = ml_dsa::generate_signing_key()?;
+    let pem = ml_dsa::private_key_to_pem(&signing_key)?;
+    drop(signing_key);
 
     let mut seal_key = get_signing_seal_key(host).await?;
     let envelope = encrypt_gcm(&seal_key, &pem);
     seal_key.zeroize();
     let envelope = envelope?;
 
-    write_atomic(host, &path, envelope.as_bytes()).await
+    if host
+        .write_file_if_absent(&path, envelope.as_bytes(), 0o600)
+        .await?
+    {
+        Ok(())
+    } else {
+        Err(VaultError::SigningKeyAlreadyExists {
+            message: format!("Signing key already exists: {id}"),
+            id: id.to_string(),
+        })
+    }
 }
 
 /// Return the public half of the signing key stored under `id`.
@@ -299,16 +322,13 @@ pub(crate) async fn get_public_key(
     id: &str,
 ) -> Result<SigningPublicKey, VaultError> {
     let signing_key = load_signing_key(host, id).await?;
-    let verifying_key = signing_key.verifying_key();
-
-    let public_key_pem = verifying_key
-        .to_public_key_pem(LineEnding::LF)
-        .map_err(|e| VaultError::Other(format!("Failed to encode signing public key: {e}")))?;
-    let kid = kid_for_verifying_key(&verifying_key);
+    let verifying_key = ml_dsa::verifying_key(&signing_key);
+    let public_key_pem = ml_dsa::public_key_to_pem(&verifying_key)?;
+    let kid = ml_dsa::kid_for_verifying_key(&verifying_key);
 
     Ok(SigningPublicKey {
         public_key_pem,
-        algorithm: SigningAlgorithm::EdDsa,
+        algorithm: SigningAlgorithm::MlDsa87,
         kid,
     })
 }
@@ -324,7 +344,7 @@ pub(crate) async fn sign_with_key(
     data: &[u8],
 ) -> Result<Vec<u8>, VaultError> {
     let signing_key = load_signing_key(host, id).await?;
-    Ok(ed25519_sign(&signing_key, data))
+    Ok(ml_dsa::sign(&signing_key, data))
 }
 
 #[cfg(test)]
@@ -332,6 +352,7 @@ mod tests {
     use super::*;
     use crate::backend::{ExecOptions, ExecOutput, Platform};
     use std::collections::{HashMap, HashSet};
+    use std::path::Path;
     use std::sync::Mutex;
 
     struct TestHost {
@@ -339,10 +360,12 @@ mod tests {
         config_dir: PathBuf,
         deny_write: Mutex<HashSet<PathBuf>>,
         /// Deny every write whose parent directory equals this path,
-        /// regardless of filename — used to fail an atomic write's
-        /// unpredictable-suffix temp file without needing to guess the
-        /// random suffix `write_atomic` generates.
+        /// regardless of filename.
         deny_write_under: Mutex<Option<PathBuf>>,
+        /// Model a host that supports atomic publication in the signing directory
+        /// but cannot do it for the wrapping key in the config directory.
+        no_atomic_wrap: bool,
+        missing_key_barrier: Option<tokio::sync::Barrier>,
     }
 
     impl TestHost {
@@ -352,6 +375,8 @@ mod tests {
                 config_dir: PathBuf::from("/test/config"),
                 deny_write: Mutex::new(HashSet::new()),
                 deny_write_under: Mutex::new(None),
+                no_atomic_wrap: false,
+                missing_key_barrier: None,
             }
         }
     }
@@ -401,21 +426,44 @@ mod tests {
             Ok(())
         }
         async fn file_exists(&self, path: &Path) -> Result<bool, VaultError> {
-            Ok(self.files.lock().unwrap().contains_key(path))
+            let exists = self.files.lock().unwrap().contains_key(path);
+            if !exists && let Some(barrier) = &self.missing_key_barrier {
+                barrier.wait().await;
+            }
+            Ok(exists)
         }
         async fn delete_file(&self, path: &Path) -> Result<(), VaultError> {
             self.files.lock().unwrap().remove(path);
             Ok(())
         }
-        async fn rename_file(&self, from: &Path, to: &Path) -> Result<(), VaultError> {
-            let data = self
-                .files
-                .lock()
-                .unwrap()
-                .remove(from)
-                .ok_or_else(|| VaultError::Other(format!("Not found: {}", from.display())))?;
-            self.files.lock().unwrap().insert(to.to_path_buf(), data);
-            Ok(())
+        async fn write_file_if_absent(
+            &self,
+            path: &Path,
+            content: &[u8],
+            _mode: u32,
+        ) -> Result<bool, VaultError> {
+            use std::collections::hash_map::Entry;
+
+            if self.no_atomic_wrap && path.parent() == Some(self.config_dir()) {
+                return Err(VaultError::LockingNotSupported {
+                    message: "Atomic wrapping-key publication unavailable".to_owned(),
+                });
+            }
+            if self.deny_write_under.lock().unwrap().as_deref() == path.parent() {
+                return Err(VaultError::Filesystem {
+                    message: format!("Permission denied writing {}", path.display()),
+                    path: path.display().to_string(),
+                    permission: "write".to_string(),
+                    code: None,
+                });
+            }
+            match self.files.lock().unwrap().entry(path.to_path_buf()) {
+                Entry::Occupied(_) => Ok(false),
+                Entry::Vacant(entry) => {
+                    entry.insert(content.to_vec());
+                    Ok(true)
+                }
+            }
         }
         async fn list_dir(&self, path: &Path) -> Result<Vec<String>, VaultError> {
             let files = self.files.lock().unwrap();
@@ -439,6 +487,19 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn enrollment_requires_atomic_wrap_key_publication() {
+        let host = TestHost {
+            no_atomic_wrap: true,
+            ..TestHost::new()
+        };
+        let err = generate_signing_key(&host, "release", SigningAlgorithm::MlDsa87)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, VaultError::LockingNotSupported { .. }));
+        assert!(host.files.lock().unwrap().is_empty());
+    }
+
     // -----------------------------------------------------------------
     // AC1 — sign_with_key round-trips through the public key; wrong/absent
     // signing-key id returns a typed error, not a panic.
@@ -447,7 +508,7 @@ mod tests {
     #[tokio::test]
     async fn sign_with_key_produces_a_signature_verifiable_against_the_public_key() {
         let host = TestHost::new();
-        generate_signing_key(&host, "my-key", SigningAlgorithm::EdDsa)
+        generate_signing_key(&host, "my-key", SigningAlgorithm::MlDsa87)
             .await
             .unwrap();
 
@@ -456,13 +517,13 @@ mod tests {
         let signature = sign_with_key(&host, "my-key", message).await.unwrap();
 
         let verifying_key =
-            crate::signing::ed25519::parse_public_key_pem(&public_key.public_key_pem).unwrap();
-        assert!(crate::signing::ed25519::verify(
+            crate::signing::ml_dsa::parse_public_key_pem(&public_key.public_key_pem).unwrap();
+        assert!(crate::signing::ml_dsa::verify(
             &verifying_key,
             message,
             &signature
         ));
-        assert_eq!(public_key.algorithm, SigningAlgorithm::EdDsa);
+        assert_eq!(public_key.algorithm, SigningAlgorithm::MlDsa87);
     }
 
     #[tokio::test]
@@ -484,13 +545,46 @@ mod tests {
     #[tokio::test]
     async fn generate_signing_key_rejects_duplicate_id() {
         let host = TestHost::new();
-        generate_signing_key(&host, "dup", SigningAlgorithm::EdDsa)
+        generate_signing_key(&host, "dup", SigningAlgorithm::MlDsa87)
             .await
             .unwrap();
-        let err = generate_signing_key(&host, "dup", SigningAlgorithm::EdDsa)
+        let err = generate_signing_key(&host, "dup", SigningAlgorithm::MlDsa87)
             .await
             .unwrap_err();
         assert!(matches!(err, VaultError::SigningKeyAlreadyExists { id, .. } if id == "dup"));
+    }
+
+    #[tokio::test]
+    async fn concurrent_creation_has_one_winner_whose_public_key_is_persisted() {
+        // Gate both the absent identity probe and the absent wrapping-key probe.
+        let host = TestHost {
+            missing_key_barrier: Some(tokio::sync::Barrier::new(2)),
+            ..TestHost::new()
+        };
+        let id = "concurrent-key";
+        let enroll = || async {
+            generate_signing_key(&host, id, SigningAlgorithm::MlDsa87).await?;
+            get_public_key(&host, id).await
+        };
+        let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(enroll(), enroll())
+        })
+        .await
+        .expect("both enrollment attempts must finish");
+        let (winner, loser) = match (first, second) {
+            (Ok(key), Err(err)) | (Err(err), Ok(key)) => (key, err),
+            outcome => panic!("expected one successful enrollment, got {outcome:?}"),
+        };
+        assert!(matches!(loser, VaultError::SigningKeyAlreadyExists { .. }));
+
+        let reopened = TestHost {
+            files: Mutex::new(std::mem::take(&mut *host.files.lock().unwrap())),
+            ..TestHost::new()
+        };
+        let persisted = get_public_key(&reopened, id).await.unwrap();
+        assert_eq!(winner.public_key_pem, persisted.public_key_pem);
+        assert_eq!(winner.kid, persisted.kid);
+        assert_eq!(winner.algorithm, persisted.algorithm);
     }
 
     // -----------------------------------------------------------------
@@ -504,7 +598,7 @@ mod tests {
     #[tokio::test]
     async fn private_key_lives_only_under_signing_dir_not_keys_enc() {
         let host = TestHost::new();
-        generate_signing_key(&host, "secret-key-name", SigningAlgorithm::EdDsa)
+        generate_signing_key(&host, "secret-key-name", SigningAlgorithm::MlDsa87)
             .await
             .unwrap();
 
@@ -530,7 +624,7 @@ mod tests {
     #[tokio::test]
     async fn private_key_material_absent_from_the_sealed_entry_and_pem_only_reachable_via_load() {
         let host = TestHost::new();
-        generate_signing_key(&host, "leak-check", SigningAlgorithm::EdDsa)
+        generate_signing_key(&host, "leak-check", SigningAlgorithm::MlDsa87)
             .await
             .unwrap();
 
@@ -552,7 +646,9 @@ mod tests {
     async fn signing_seal_key_is_hkdf_derived_and_distinct_from_the_raw_wrap_key() {
         let host = TestHost::new();
         let wrap_path = host.config_dir().join(KEY_WRAP_FILE);
-        let wrap_key = get_or_create_wrap_key(&host, &wrap_path).await.unwrap();
+        let wrap_key = get_or_create_wrap_key(&host, &wrap_path, WrapKeyPublication::RequireAtomic)
+            .await
+            .unwrap();
         let seal_key = get_signing_seal_key(&host).await.unwrap();
 
         assert_eq!(seal_key.len(), GCM_KEY_BYTES);
@@ -581,7 +677,7 @@ mod tests {
             .store("shared-name", "the-secret-value")
             .await
             .unwrap();
-        generate_signing_key(host.as_ref(), "shared-name", SigningAlgorithm::EdDsa)
+        generate_signing_key(host.as_ref(), "shared-name", SigningAlgorithm::MlDsa87)
             .await
             .unwrap();
 
@@ -594,8 +690,8 @@ mod tests {
             .unwrap();
         let public_key = get_public_key(host.as_ref(), "shared-name").await.unwrap();
         let verifying_key =
-            crate::signing::ed25519::parse_public_key_pem(&public_key.public_key_pem).unwrap();
-        assert!(crate::signing::ed25519::verify(
+            crate::signing::ml_dsa::parse_public_key_pem(&public_key.public_key_pem).unwrap();
+        assert!(crate::signing::ml_dsa::verify(
             &verifying_key,
             b"msg",
             &signature
@@ -616,7 +712,7 @@ mod tests {
             public_key_after_delete.public_key_pem, public_key.public_key_pem,
             "the signing key must be unaffected by deleting the coexisting secret"
         );
-        assert!(crate::signing::ed25519::verify(
+        assert!(crate::signing::ml_dsa::verify(
             &verifying_key,
             b"msg",
             &signature_after_delete
@@ -628,25 +724,13 @@ mod tests {
     // signing/ file readable as a key.
     // -----------------------------------------------------------------
 
-    /// Structural guarantee: `write_atomic` only ever populates the temp
-    /// path via `write_file`, and only ever populates `dest` via
-    /// `rename_file`. So a write failure on the temp step can never leave a
-    /// partial/garbage entry at `dest` — `dest` is either fully absent or
-    /// (after a completed rename) fully the finished envelope. This test
-    /// forces that failure directly (denying the exact temp path
-    /// `write_atomic` will use) and asserts `dest` was never touched, and
-    /// that the signing-key API surfaces the failure to read it back as
-    /// `SigningKeyNotFound`, not a garbage key.
     #[tokio::test]
     async fn interrupted_write_leaves_no_partial_signing_file_readable_as_a_key() {
         let host = TestHost::new();
         let final_path = signing_key_path(&host, "interrupted");
-        assert!(!host.file_exists(&final_path).await.unwrap());
 
-        // Deny every write under signing/ (the temp file's random suffix is
-        // unpredictable, so intercept by directory rather than exact path).
         *host.deny_write_under.lock().unwrap() = final_path.parent().map(Path::to_path_buf);
-        let err = write_atomic(&host, &final_path, b"envelope-bytes")
+        let err = generate_signing_key(&host, "interrupted", SigningAlgorithm::MlDsa87)
             .await
             .unwrap_err();
         assert!(matches!(err, VaultError::Filesystem { .. }));
@@ -656,12 +740,10 @@ mod tests {
         assert!(matches!(err, VaultError::SigningKeyNotFound { .. }));
     }
 
-    /// A *successful* atomic write leaves no leftover `*.tmp` file behind —
-    /// the temp path is consumed by the rename, not merely copied.
     #[tokio::test]
     async fn successful_write_leaves_no_leftover_temp_file() {
         let host = TestHost::new();
-        generate_signing_key(&host, "clean-write", SigningAlgorithm::EdDsa)
+        generate_signing_key(&host, "clean-write", SigningAlgorithm::MlDsa87)
             .await
             .unwrap();
 
@@ -681,7 +763,7 @@ mod tests {
     #[tokio::test]
     async fn tampered_sealed_file_is_detected_not_a_garbage_key() {
         let host = TestHost::new();
-        generate_signing_key(&host, "tamper-me", SigningAlgorithm::EdDsa)
+        generate_signing_key(&host, "tamper-me", SigningAlgorithm::MlDsa87)
             .await
             .unwrap();
 
@@ -707,6 +789,45 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, VaultError::Decryption { .. }));
+    }
+
+    #[tokio::test]
+    async fn legacy_ed25519_entry_is_refused_with_replacement_guidance() {
+        // Seal an entry exactly as earlier versions did: HKDF-SHA256 under
+        // the v1 label, holding an Ed25519 PKCS#8 PEM.
+        const ED25519_PKCS8_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
+             MC4CAQAwBQYDK2VwBCIEIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f\n\
+             -----END PRIVATE KEY-----\n";
+        let host = TestHost::new();
+        let wrap_path = host.config_dir().join(KEY_WRAP_FILE);
+        let wrap_key = get_or_create_wrap_key(&host, &wrap_path, WrapKeyPublication::RequireAtomic)
+            .await
+            .unwrap();
+        let mut legacy_key = vec![0u8; GCM_KEY_BYTES];
+        Hkdf::<Sha256>::new(None, &wrap_key)
+            .expand(LEGACY_HKDF_INFO_V1, &mut legacy_key)
+            .unwrap();
+        let envelope = encrypt_gcm(&legacy_key, ED25519_PKCS8_PEM).unwrap();
+        let path = signing_key_path(&host, "legacy");
+        host.write_file(&path, envelope.as_bytes(), 0o600)
+            .await
+            .unwrap();
+
+        for err in [
+            get_public_key(&host, "legacy").await.unwrap_err(),
+            sign_with_key(&host, "legacy", b"data").await.unwrap_err(),
+        ] {
+            match err {
+                VaultError::InvalidKeyMaterial { message } => {
+                    assert!(message.contains("Ed25519"), "{message}");
+                    assert!(
+                        message.contains("delete it and create a new key"),
+                        "{message}"
+                    );
+                }
+                other => panic!("expected InvalidKeyMaterial, got {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]
@@ -744,14 +865,14 @@ mod tests {
         let host = Arc::new(TestHost::new());
         let backend = FileBackend::new(host);
         backend
-            .generate_signing_key("real-backend-key", SigningAlgorithm::EdDsa)
+            .generate_signing_key("real-backend-key", SigningAlgorithm::MlDsa87)
             .await
             .unwrap();
 
         let public_key = backend.get_public_key("real-backend-key").await.unwrap();
         let payload = b"vaultkeeper issue #289 real-backend round-trip coverage";
 
-        let jws = create_detached_jws(&backend, &public_key.kid, "real-backend-key", payload)
+        let jws = create_detached_jws(&backend, &public_key, "real-backend-key", payload)
             .await
             .unwrap();
 

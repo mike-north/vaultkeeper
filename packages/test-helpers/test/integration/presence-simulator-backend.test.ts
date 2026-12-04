@@ -72,7 +72,7 @@ describe('PresenceSimulatorBackend — negative path via VaultKeeper.sign (AC2, 
     const backend = PresenceSimulatorBackend.forTesting()
     const keeper = await VaultKeeper.init({ skipDoctor: true, backend })
 
-    await keeper.createSigningKey('doc-signer', 'EdDSA')
+    await keeper.createSigningKey('doc-signer', 'ML-DSA-87')
     const token = await keeper.authorizeSigningKey('doc-signer')
 
     const signWithKeySpy = vi.spyOn(backend, 'signWithKey')
@@ -89,7 +89,7 @@ describe('PresenceSimulatorBackend — positive path via VaultKeeper.sign (AC3, 
     const backend = PresenceSimulatorBackend.forTesting({ operations: { sign: 'grant' } })
     const keeper = await VaultKeeper.init({ skipDoctor: true, backend })
 
-    await keeper.createSigningKey('doc-signer', 'EdDSA')
+    await keeper.createSigningKey('doc-signer', 'ML-DSA-87')
     const token = await keeper.authorizeSigningKey('doc-signer')
 
     const { result } = await keeper.sign(

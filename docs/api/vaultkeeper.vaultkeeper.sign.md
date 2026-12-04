@@ -6,7 +6,7 @@
 
 Sign a caller-supplied payload with a signing-key capability token.
 
-The signature is produced backend-side via [SigningBackend.signWithKey()](./vaultkeeper.signingbackend.signwithkey.md) — the private key never leaves the backend and never appears in the token, the claims, or this process. The result is a detached-payload Compact JWS (RFC 7515 §7.2.2 + RFC 7797 `b64:false`<!-- -->, `crit:["b64"]`<!-- -->, `alg:EdDSA`<!-- -->) that any standards-compliant JOSE library can verify given the payload and the public key.
+The signature is produced backend-side via [SigningBackend.signWithKey()](./vaultkeeper.signingbackend.signwithkey.md) — the private key never leaves the backend and never appears in the token, the claims, or this process. The result is a detached-payload Compact JWS (RFC 7515 §7.2.2 + RFC 7797 `b64:false`<!-- -->, `crit:["b64"]`<!-- -->, `alg:ML-DSA-87`<!-- -->) that any standards-compliant JOSE library can verify given the payload and the public key.
 
 **Signature:**
 

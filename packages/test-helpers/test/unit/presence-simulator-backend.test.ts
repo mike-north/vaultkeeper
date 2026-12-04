@@ -78,7 +78,7 @@ describe('PresenceSimulatorBackend — capability vocabulary (AC1)', () => {
 
   it("'sign' outcome is scriptable independently of secret operations", async () => {
     const backend = PresenceSimulatorBackend.forTesting({ operations: { sign: 'refuse' } })
-    await backend.generateSigningKey('key-a', 'EdDSA')
+    await backend.generateSigningKey('key-a', 'ML-DSA-87')
     const data = Buffer.from('payload')
     await expect(backend.signWithKey('key-a', data)).rejects.toBeInstanceOf(PresenceDeclinedError)
   })
@@ -156,7 +156,7 @@ describe('PresenceSimulatorBackend — arm-per-call queue mode', () => {
   it('throws PresenceTimeoutError when the armed queue is exhausted (an unprimed demand)', async () => {
     const backend = PresenceSimulatorBackend.forTesting()
     backend.armPresence('sign', 'grant')
-    await backend.generateSigningKey('key-a', 'EdDSA')
+    await backend.generateSigningKey('key-a', 'ML-DSA-87')
     const data = Buffer.from('payload')
     await expect(backend.signWithKey('key-a', data)).resolves.toBeInstanceOf(Buffer)
     await expect(backend.signWithKey('key-a', data)).rejects.toBeInstanceOf(PresenceTimeoutError)

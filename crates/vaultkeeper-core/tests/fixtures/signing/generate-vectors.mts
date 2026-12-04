@@ -1,6 +1,6 @@
 /**
- * Generates the fixed Ed25519 test keypair and golden detached-JWS vectors
- * consumed by the Rust core's byte-exact wire-compatibility tests
+ * Generates the fixed ML-DSA-87 test keypair and golden detached-JWS vectors
+ * consumed by the Rust core's wire-compatibility tests
  * (`crates/vaultkeeper-core/src/signing/jws.rs`) and by the JS conformance
  * runner's cross-verification cases (issue #237, AC4).
  *
@@ -12,10 +12,16 @@
  * internally uses `jose` (`flattenedVerify`/`importSPKI`), so every vector is
  * genuinely jose-verified before being committed.
  *
- * Key generation and raw Ed25519 signing use Node's built-in `node:crypto`
+ * Key generation and raw ML-DSA-87 signing use Node's built-in `node:crypto`
  * (not the `jose` high-level envelope APIs, which do not expose a raw
  * detached-signing primitive) — this is the same underlying engine `jose`
- * itself delegates to for asymmetric operations on Node.
+ * itself delegates to for asymmetric operations on Node. Requires Node.js 24.7
+ * or newer (ML-DSA support).
+ *
+ * Node signs ML-DSA with the FIPS 204 *hedged* variant, so regenerating the
+ * vectors changes every signature even with the same key. The Rust tests
+ * therefore compare protected headers byte-for-byte and verify signatures,
+ * rather than comparing signature bytes.
  *
  * Usage (regenerates `vectors.json`; reuses the committed keypair if present
  * so vectors stay reproducible — delete the `.pem` files to force a fresh
@@ -25,7 +31,7 @@
  *
  * @see https://www.rfc-editor.org/rfc/rfc7515#section-7.2.2 (RFC 7515 §7.2.2 detached-payload Compact JWS)
  * @see https://www.rfc-editor.org/rfc/rfc7797 (RFC 7797 `b64:false` unencoded payload option)
- * @see https://www.rfc-editor.org/rfc/rfc8032 (RFC 8032 EdDSA / Ed25519)
+ * @see https://csrc.nist.gov/pubs/fips/204/final (FIPS 204 ML-DSA)
  */
 import { createHash, createPublicKey, generateKeyPairSync, sign as cryptoSign } from 'node:crypto'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
@@ -38,12 +44,12 @@ import {
 } from '../../../../../packages/vaultkeeper/src/access/jws.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
-const privateKeyPath = join(here, 'ed25519-test-key.pkcs8.pem')
-const publicKeyPath = join(here, 'ed25519-test-key.spki.pem')
+const privateKeyPath = join(here, 'ml-dsa-87-test-key.pkcs8.pem')
+const publicKeyPath = join(here, 'ml-dsa-87-test-key.spki.pem')
 const vectorsPath = join(here, 'vectors.json')
 
 /**
- * Compute the stable `kid` for an SPKI-DER public key: `base64url(sha256(der))`.
+ * Compute the stable `kid` for an SPKI-DER public key: `base64url(sha384(der))`.
  *
  * Mirrors `computeKid` in `packages/vaultkeeper/src/backend/file-backend.ts`
  * exactly — `kid` is always derived from the public key material, never an
@@ -51,7 +57,7 @@ const vectorsPath = join(here, 'vectors.json')
  * exercises kid derivation rather than masking it.
  */
 function computeKid(spkiDer: Buffer): string {
-  return createHash('sha256').update(spkiDer).digest('base64url')
+  return createHash('sha384').update(spkiDer).digest('base64url')
 }
 
 interface TestPayload {
@@ -76,7 +82,7 @@ function loadOrCreateKeypair(): { privateKeyPem: string; publicKeyPem: string } 
       publicKeyPem: readFileSync(publicKeyPath, 'utf8'),
     }
   }
-  const { privateKey, publicKey } = generateKeyPairSync('ed25519')
+  const { privateKey, publicKey } = generateKeyPairSync('ml-dsa-87')
   const privateKeyPem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
   const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' }).toString()
   writeFileSync(privateKeyPath, privateKeyPem)
@@ -100,7 +106,7 @@ async function main(): Promise<void> {
   const vectors: Vector[] = []
   for (const { name, bytes } of payloads) {
     const payload = Buffer.from(bytes)
-    const jws = await createDetachedJws(kid, payload, (data) =>
+    const jws = await createDetachedJws({ kid, algorithm: 'ML-DSA-87' }, payload, (data) =>
       Promise.resolve(cryptoSign(null, data, privateKeyPem)),
     )
 

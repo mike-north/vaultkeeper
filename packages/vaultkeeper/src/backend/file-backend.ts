@@ -36,13 +36,16 @@ import {
   InvalidAlgorithmError,
   InvalidKeyMaterialError,
 } from '../errors.js'
-import { encryptGcm, decryptGcm, getOrCreateWrapKey } from '../util/at-rest.js'
+import { encryptGcm, decryptGcm, getOrCreateWrapKey, writeFileIfAbsent } from '../util/at-rest.js'
 import { getDefaultConfigDir } from '../config.js'
 import type { ListableBackend, SigningBackend } from './types.js'
 import type { SigningAlgorithm, SigningPublicKey } from '../types.js'
+import type { WrapKeyPublication } from '../util/at-rest.js'
 
 const STORAGE_DIR_NAME = 'file'
 const KEY_FILE = '.key'
+/** All writers select the same repair candidate, with the same path budget as `.key`. */
+const KEY_REPAIR_FILE = '.k.r'
 /**
  * Subdirectory (under the secret storage dir) holding encrypted signing-key
  * private material. Kept separate from the `.enc` secret files so a signing key
@@ -53,11 +56,13 @@ const SIGNING_DIR_NAME = 'signing-keys'
 /** Namespace prefix for signing-key identifiers (see {@link SigningBackend}). */
 const SIGNING_KEY_PREFIX = 'signing-key:'
 /** Signing algorithms this backend can generate keys for. */
-const SUPPORTED_SIGNING_ALGORITHMS: readonly SigningAlgorithm[] = ['EdDSA']
+const SUPPORTED_SIGNING_ALGORITHMS: readonly SigningAlgorithm[] = ['ML-DSA-87']
+/** The `node:crypto` key type that backs `'ML-DSA-87'`. */
+const ML_DSA_87_KEY_TYPE = 'ml-dsa-87'
 
-/** Compute the stable kid for an SPKI-DER public key: base64url(sha256(der)). */
+/** Compute the stable kid for an SPKI-DER public key: base64url(sha384(der)). */
 function computeKid(spkiDer: Buffer): string {
-  return crypto.createHash('sha256').update(spkiDer).digest('base64url')
+  return crypto.createHash('sha384').update(spkiDer).digest('base64url')
 }
 
 /** Strip the namespace prefix to recover the caller-facing signing-key name. */
@@ -119,8 +124,16 @@ async function ensureStorageDir(storageDir: string): Promise<void> {
   }
 }
 
-async function getOrCreateKey(storageDir: string): Promise<Buffer> {
-  return getOrCreateWrapKey(path.join(storageDir, KEY_FILE))
+/** Ordinary secrets and signing identities share one wrapping key and repair candidate. */
+async function getOrCreateKey(
+  storageDir: string,
+  publication: WrapKeyPublication = 'sequential-fallback',
+): Promise<Buffer> {
+  return getOrCreateWrapKey(
+    path.join(storageDir, KEY_FILE),
+    publication,
+    path.join(storageDir, KEY_REPAIR_FILE),
+  )
 }
 
 /**
@@ -324,7 +337,7 @@ export class FileBackend implements ListableBackend, SigningBackend {
       }
       throw toFilesystemError(err, 'signing key', keyPath, 'read')
     }
-    const wrapKey = await getOrCreateKey(this.#storageDir)
+    const wrapKey = await getOrCreateKey(this.#storageDir, 'atomic')
     try {
       return decryptGcm(wrapKey, encoded)
     } catch (err) {
@@ -332,6 +345,8 @@ export class FileBackend implements ListableBackend, SigningBackend {
         `Failed to decrypt signing key: ${err instanceof Error ? err.message : String(err)}`,
         keyPath,
       )
+    } finally {
+      wrapKey.fill(0)
     }
   }
 
@@ -348,9 +363,7 @@ export class FileBackend implements ListableBackend, SigningBackend {
     try {
       await fs.mkdir(this.#signingDir, { recursive: true, mode: 0o700 })
     } catch (err) {
-      if (err instanceof Error && 'code' in err && err.code !== 'EEXIST') {
-        throw toFilesystemError(err, 'signing-key directory', this.#signingDir, 'create')
-      }
+      throw toFilesystemError(err, 'signing-key directory', this.#signingDir, 'create')
     }
 
     const keyPath = this.#signingKeyPath(id)
@@ -379,22 +392,20 @@ export class FileBackend implements ListableBackend, SigningBackend {
       )
     }
 
-    const { privateKey } = crypto.generateKeyPairSync('ed25519')
+    const { privateKey } = crypto.generateKeyPairSync(ML_DSA_87_KEY_TYPE)
     const pkcs8Pem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
-    const wrapKey = await getOrCreateKey(this.#storageDir)
-    const encrypted = encryptGcm(wrapKey, pkcs8Pem)
+    const wrapKey = await getOrCreateKey(this.#storageDir, 'atomic')
+    let encrypted: string
     try {
-      // wx: fail if the path was created between our probe and here (TOCTOU),
-      // so a concurrent enrollment can never be silently overwritten either.
-      await fs.writeFile(keyPath, encrypted, { mode: 0o600, flag: 'wx' })
-    } catch (err) {
-      if (err instanceof Error && 'code' in err && err.code === 'EEXIST') {
-        throw new SigningKeyAlreadyExistsError(
-          `Signing key already exists: ${displayKeyName(id)}`,
-          displayKeyName(id),
-        )
-      }
-      throw toFilesystemError(err, 'signing key', keyPath, 'write')
+      encrypted = encryptGcm(wrapKey, pkcs8Pem)
+    } finally {
+      wrapKey.fill(0)
+    }
+    if (!(await writeFileIfAbsent(keyPath, encrypted, 'signing key'))) {
+      throw new SigningKeyAlreadyExistsError(
+        `Signing key already exists: ${displayKeyName(id)}`,
+        displayKeyName(id),
+      )
     }
   }
 
@@ -402,21 +413,29 @@ export class FileBackend implements ListableBackend, SigningBackend {
    * Load, decrypt, and parse the private key for `id` into a `KeyObject`.
    *
    * A parse failure means the decrypted-at-rest material is corrupt or tampered
-   * (it decrypted cleanly but is not a valid PKCS#8 private key). It is
-   * translated into a typed {@link InvalidKeyMaterialError} — never allowed to
-   * surface as a raw Node crypto exception — and the message never echoes any
-   * part of the key material.
+   * (it decrypted cleanly but is not a valid PKCS#8 private key). A key of any
+   * type other than ML-DSA-87 — such as a classical Ed25519 key written by an
+   * earlier version — is refused the same way, so it can never be used to sign.
+   * Both are translated into a typed {@link InvalidKeyMaterialError} — never
+   * allowed to surface as a raw Node crypto exception — and the message never
+   * echoes any part of the key material.
    */
   async #loadSigningKeyObject(id: string): Promise<crypto.KeyObject> {
     const pkcs8Pem = await this.#loadSigningKeyPem(id)
+    let key: crypto.KeyObject | undefined
     try {
-      return crypto.createPrivateKey(pkcs8Pem)
+      key = crypto.createPrivateKey(pkcs8Pem)
     } catch {
+      key = undefined
+    }
+    if (key?.asymmetricKeyType !== ML_DSA_87_KEY_TYPE) {
       throw new InvalidKeyMaterialError(
-        `The stored signing key for "${displayKeyName(id)}" is not valid private key material ` +
-          '(it may be corrupt or tampered).',
+        `The stored signing key for "${displayKeyName(id)}" is not a valid ML-DSA-87 private key. ` +
+          'It may be corrupt or tampered, or it may be a classical (Ed25519) key from an earlier ' +
+          'version, which is no longer supported: delete it and create a new key.',
       )
     }
+    return key
   }
 
   async getPublicKey(id: string): Promise<SigningPublicKey> {
@@ -426,14 +445,15 @@ export class FileBackend implements ListableBackend, SigningBackend {
     const spkiDer = publicKey.export({ type: 'spki', format: 'der' })
     return {
       publicKeyPem,
-      algorithm: 'EdDSA',
+      algorithm: 'ML-DSA-87',
       kid: computeKid(spkiDer),
     }
   }
 
   async signWithKey(id: string, data: Buffer): Promise<Buffer> {
     const privateKey = await this.#loadSigningKeyObject(id)
-    // Ed25519: the algorithm is implicit in the key, so pass null.
+    // ML-DSA: the algorithm is implicit in the key, so pass null. Node signs
+    // with the FIPS 204 hedged variant and an empty context, as JOSE requires.
     return crypto.sign(null, data, privateKey)
   }
 }

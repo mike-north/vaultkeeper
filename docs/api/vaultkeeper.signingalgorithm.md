@@ -4,12 +4,19 @@
 
 ## SigningAlgorithm type
 
-A signing algorithm identifier from the strict JOSE registry (RFC 7518).
-
-Only `'EdDSA'` (Ed25519) is supported today; the identifier is intentionally a strict JOSE `alg` value so future algorithms (`'ES256'`<!-- -->, `'RS256'`<!-- -->, …) each bind to their proper curve/key type rather than an ambiguous label.
+A signing algorithm, identified by its fully-specified JOSE `alg` value.
 
 **Signature:**
 
 ```typescript
-type SigningAlgorithm = 'EdDSA';
+type SigningAlgorithm = 'ML-DSA-87';
 ```
+
+## Remarks
+
+Only post-quantum algorithms are supported. `'ML-DSA-87'` (FIPS 204, security category 5) is the CNSA 2.0 signature parameter set. Classical signatures (Ed25519, ECDSA, RSA) are deliberately absent: a quantum computer breaks them, so Vaultkeeper treats them as already compromised.
+
+Each value names exactly one algorithm and parameter set, so the JWS `alg` header alone decides which key type a signature binds to. More post-quantum algorithms may be added to this union later; code that switches on it should keep a default branch.
+
+Requires Node.js 24 or newer (ML-DSA support in `node:crypto`<!-- -->).
+
