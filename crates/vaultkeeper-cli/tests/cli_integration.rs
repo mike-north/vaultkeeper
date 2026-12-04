@@ -230,14 +230,27 @@ mod store_delete {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn first_store_at_path_limit() {
+    fn first_store_at_path_limit() -> Result<(), vaultkeeper_core::errors::VaultError> {
         use std::os::unix::ffi::OsStrExt;
 
         let root = TempDir::new().unwrap();
         let mut dir = root.path().to_path_buf();
+        let budget = 4083usize.saturating_sub(dir.as_os_str().as_bytes().len());
+        if budget == 1 || dir.as_os_str().as_bytes().len() > 4083 {
+            return Err(vaultkeeper_core::errors::VaultError::Filesystem {
+                message: "Storage path is too long for a safe temporary file name; use a shorter storage directory or set a shorter TMPDIR".to_string(),
+                path: dir.display().to_string(),
+                permission: "write".to_string(),
+                code: Some("ENAMETOOLONG".to_string()),
+            });
+        }
         while dir.as_os_str().as_bytes().len() < 4083 {
             let remaining = 4083 - dir.as_os_str().as_bytes().len() - 1;
-            dir.push("a".repeat(remaining.min(200)));
+            dir.push("a".repeat(if remaining == 201 {
+                199
+            } else {
+                remaining.min(200)
+            }));
         }
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("config.json"), r#"{"version":1,"backends":[{"type":"file","enabled":true}],"keyRotation":{"gracePeriodDays":7},"defaults":{"ttlMinutes":60,"trustTier":"3"}}"#).unwrap();
@@ -250,6 +263,7 @@ mod store_delete {
             .success();
         assert!(dir.join("file/.key").exists());
         assert!(dir.join("file/61.enc").exists());
+        Ok(())
     }
 
     #[test]
