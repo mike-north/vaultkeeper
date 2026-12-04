@@ -8,6 +8,7 @@ import { promisify } from 'node:util'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { FileBackend } from '../../../src/backend/file-backend.js'
 import { FilesystemError } from '../../../src/errors.js'
+import { openWrapKeyUnlessSealed } from '../../../src/util/at-rest.js'
 import {
   canonicalProcessIdentityEnvironment,
   withPublicationLock,
@@ -292,6 +293,37 @@ describe('file backend without hard links', () => {
       })
       await expect(publishFile(destination, 'linker', 'key', 'atomic')).resolves.toBe(false)
       expect(await fs.readFile(destination, 'utf8')).toBe('renamer')
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  // A linker L links its repair candidate to `.key.r`. Before L confirms the
+  // link, a peer adopts that candidate, installs it as `.key`, and deletes
+  // `.key.r`. L must not fail on the vanished candidate: it adopts the
+  // installed key like any other loser.
+  it('a repair linker whose candidate a peer installed and removed adopts the installed key', async () => {
+    const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'vk-repair-race-')))
+    try {
+      const actual = await vi.importActual<typeof fs>('node:fs/promises')
+      const keyPath = path.join(dir, '.key')
+      const repairPath = `${keyPath}.r`
+      await fs.writeFile(keyPath, Buffer.alloc(1))
+      let peer: Promise<Buffer> | undefined
+      vi.mocked(fs.link)
+        .mockImplementationOnce(async (stage, target) => {
+          await actual.link(stage, target)
+          peer = openWrapKeyUnlessSealed(keyPath, 'ordinary', repairPath, {})
+          await peer
+          await expect(actual.lstat(repairPath)).rejects.toMatchObject({ code: 'ENOENT' })
+        })
+        .mockImplementation(actual.link)
+      const linker = await openWrapKeyUnlessSealed(keyPath, 'ordinary', repairPath, {})
+      expect(peer).toBeDefined()
+      const installed = await fs.readFile(keyPath)
+      expect(installed).toHaveLength(32)
+      expect(linker).toEqual(installed)
+      expect(await peer).toEqual(installed)
     } finally {
       await fs.rm(dir, { recursive: true, force: true })
     }

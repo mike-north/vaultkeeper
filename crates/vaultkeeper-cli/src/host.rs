@@ -91,18 +91,31 @@ fn publication_stage_name(ticket: u64) -> String {
 
 /// Whether `path` is still the file this writer linked from `stage`. On Unix
 /// the inode decides; elsewhere (no stable file identity in std) the bytes do.
+/// A destination that is gone is not this writer's: a peer that adopted the
+/// linked file may already have consumed and removed it (a repair candidate),
+/// and the caller's adopt path handles the missing file.
 fn still_holds_stage(path: &Path, stage: &Path, content: &[u8]) -> std::io::Result<bool> {
+    let gone = |err: std::io::Error| match err.kind() {
+        std::io::ErrorKind::NotFound => Ok(false),
+        _ => Err(err),
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let current = std::fs::symlink_metadata(path)?;
+        let current = match std::fs::symlink_metadata(path) {
+            Ok(current) => current,
+            Err(err) => return gone(err),
+        };
         let own = std::fs::symlink_metadata(stage)?;
         if own.ino() != 0 {
             return Ok(current.dev() == own.dev() && current.ino() == own.ino());
         }
     }
     let _ = stage;
-    let current = zeroize::Zeroizing::new(std::fs::read(path)?);
+    let current = match std::fs::read(path) {
+        Ok(bytes) => zeroize::Zeroizing::new(bytes),
+        Err(err) => return gone(err),
+    };
     Ok(current.as_slice() == content)
 }
 
@@ -882,6 +895,38 @@ mod tests {
         fs::remove_file(&key).unwrap();
         fs::hard_link(&stage, &key).unwrap();
         assert!(confirm().unwrap());
+    }
+
+    /// A peer can adopt a linked repair candidate, install it, and delete the
+    /// candidate file before the linker confirms its link. The vanished
+    /// destination is not the linker's, and must not fail the publication:
+    /// the linker reports a loss and its caller's adopt path takes over.
+    #[test]
+    fn a_linker_whose_destination_a_peer_consumed_reports_a_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let repair = dir.path().join(".k.r");
+        let lock =
+            PublicationLock::acquire(dir.path(), |err| VaultError::Other(err.to_string())).unwrap();
+        let linker = {
+            let repair = repair.clone();
+            std::thread::spawn(move || publish_local_file(&repair, b"linker", 0o600, false))
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !repair.exists() {
+            assert!(std::time::Instant::now() < deadline, "linker never linked");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // The peer adopted the candidate, installed it, and removed it.
+        fs::remove_file(&repair).unwrap();
+        drop(lock);
+
+        assert!(!linker.join().unwrap().unwrap());
+        assert!(!repair.exists());
+
+        // Without a lock to wait for, the direct check agrees.
+        let stage = dir.path().join(".v00");
+        fs::write(&stage, b"linker").unwrap();
+        assert!(!still_holds_stage(&repair, &stage, b"linker").unwrap());
     }
 
     /// A writer whose link finds the destination present adopts it; while a

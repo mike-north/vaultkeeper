@@ -479,6 +479,31 @@ describe('@vaultkeeper/wasm SDK', () => {
     })
   })
 
+  // A peer can adopt a linked repair candidate, install it, and delete the
+  // candidate file before the linker confirms its link. The vanished
+  // destination is not the linker's and must not fail the publication: the
+  // linker reports a loss, and the core's adopt path takes over.
+  it('a linker whose destination a peer consumed reports a loss instead of failing', async (t) => {
+    await withTempDir(async (dir) => {
+      const host = createNodeHost(dir)
+      const destination = join(dir, '.k.r')
+      const actualLink = promises.link
+      const link = t.mock.method(promises, 'link', async (stage: string, target: string) => {
+        await actualLink(stage, target)
+        await rm(target)
+      })
+      syncBuiltinESMExports()
+      try {
+        assert.equal(await host.writeFileIfAbsent?.(destination, new Uint8Array([1]), 0o600), false)
+        assert.equal(link.mock.callCount(), 1)
+        assert.equal(await host.fileExists(destination), false)
+      } finally {
+        link.mock.restore()
+        syncBuiltinESMExports()
+      }
+    })
+  })
+
   it(
     'does not block on a FIFO planted as the publication lock owner marker',
     { skip: process.platform === 'win32' },

@@ -7,6 +7,7 @@
 
 import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
+import type { BigIntStats } from 'node:fs'
 import {
   lstat,
   mkdir,
@@ -141,13 +142,28 @@ async function renameFallbackMayBeActive(dir: string): Promise<boolean> {
 
 /**
  * Whether `path` is still the file this writer linked from `stage`. The inode
- * decides; a filesystem that reports no inode numbers compares bytes.
+ * decides; a filesystem that reports no inode numbers compares bytes. A
+ * destination that is gone is not this writer's: a peer that adopted the
+ * linked file may already have consumed and removed it (a repair candidate),
+ * and the caller's adopt path handles the missing file.
  */
 async function stillHoldsStage(path: string, stage: string, content: Uint8Array): Promise<boolean> {
-  const current = await lstat(path, { bigint: true })
+  let current: BigIntStats
+  try {
+    current = await lstat(path, { bigint: true })
+  } catch (err) {
+    if (isErrnoException(err) && err.code === 'ENOENT') return false
+    throw err
+  }
   const own = await lstat(stage, { bigint: true })
   if (own.ino !== 0n) return current.dev === own.dev && current.ino === own.ino
-  const bytes = await readFile(path)
+  let bytes: Buffer
+  try {
+    bytes = await readFile(path)
+  } catch (err) {
+    if (isErrnoException(err) && err.code === 'ENOENT') return false
+    throw err
+  }
   try {
     return bytes.equals(content)
   } finally {

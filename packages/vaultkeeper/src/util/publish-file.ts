@@ -1,5 +1,6 @@
 /** Publish complete owner-only files from a private stage in the same directory. */
 import { randomBytes } from 'node:crypto'
+import type { BigIntStats } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import { platform } from 'node:os'
 import * as path from 'node:path'
@@ -54,16 +55,31 @@ async function renameFallbackMayBeActive(dir: string): Promise<boolean> {
 /**
  * Whether `destination` is still the file this writer linked from `stage`. The
  * inode decides; a filesystem that reports no inode numbers compares bytes.
+ * A destination that is gone is not this writer's: a peer that adopted the
+ * linked file may already have consumed and removed it (a repair candidate),
+ * and the caller's adopt path handles the missing file.
  */
 async function stillHoldsStage(
   destination: string,
   stage: string,
   content: Buffer | string,
 ): Promise<boolean> {
-  const current = await fs.lstat(destination, { bigint: true })
+  let current: BigIntStats
+  try {
+    current = await fs.lstat(destination, { bigint: true })
+  } catch (error) {
+    if (hasErrorCode(error, 'ENOENT')) return false
+    throw error
+  }
   const own = await fs.lstat(stage, { bigint: true })
   if (own.ino !== 0n) return current.dev === own.dev && current.ino === own.ino
-  const bytes = await fs.readFile(destination)
+  let bytes: Buffer
+  try {
+    bytes = await fs.readFile(destination)
+  } catch (error) {
+    if (hasErrorCode(error, 'ENOENT')) return false
+    throw error
+  }
   try {
     return bytes.equals(typeof content === 'string' ? Buffer.from(content) : content)
   } finally {
