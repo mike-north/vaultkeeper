@@ -10,6 +10,7 @@
 /* eslint-disable @typescript-eslint/no-floating-promises -- node:test it() returns Promise but is not meant to be awaited inside describe() */
 /* eslint-disable n/no-unsupported-features/node-builtins -- test.describe is stable in our CI Node version */
 
+import { spawn } from 'node:child_process'
 import { describe, it } from 'node:test'
 import * as assert from 'node:assert/strict'
 import { promises } from 'node:fs'
@@ -17,6 +18,7 @@ import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { chmod, readFile, writeFile } from 'node:fs/promises'
 import { createCipheriv, createHash, randomBytes } from 'node:crypto'
 import {
@@ -58,6 +60,33 @@ function assertPermissionDeniedCode(code: string | undefined): void {
     code === 'EACCES' || code === 'EPERM',
     `expected a permission-denied errno (EACCES or EPERM), got: ${String(code)}`,
   )
+}
+
+/** Start a child that exits at once but stays unreaped (a zombie) until `stop` runs. */
+async function startUnreapedChild(): Promise<{ pid: number; startTime: string; stop: () => void }> {
+  // `sh` backgrounds a child that exits at once, then becomes `sleep`, which never reaps it.
+  const parent = spawn('sh', ['-c', 'true & echo $!; exec sleep 30'], {
+    stdio: ['ignore', 'pipe', 'ignore'],
+  })
+  const pid = await new Promise<number>((resolve, reject) => {
+    parent.stdout.once('data', (chunk: Buffer) => {
+      resolve(Number.parseInt(chunk.toString('utf8'), 10))
+    })
+    parent.once('error', reject)
+  })
+  for (let attempt = 0; attempt < 1000; attempt++) {
+    const stat = await readFile(`/proc/${String(pid)}/stat`, 'utf8')
+    const fields = stat
+      .slice(stat.lastIndexOf(')') + 1)
+      .trim()
+      .split(/\s+/)
+    if (fields[0] === 'Z') {
+      return { pid, startTime: fields[19] ?? '', stop: () => parent.kill() }
+    }
+    await sleep(10)
+  }
+  parent.kill()
+  throw new TypeError('The fixture child never became defunct')
 }
 
 async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
@@ -167,6 +196,34 @@ describe('@vaultkeeper/wasm SDK', () => {
       assert.deepEqual(await readFile(file), firstPublished ? firstContent : secondContent)
     })
   })
+
+  it(
+    'recovers a publication reservation left by an exited but unreaped writer',
+    { skip: process.platform !== 'linux' },
+    async () => {
+      const child = await startUnreapedChild()
+      try {
+        await withTempDir(async (dir) => {
+          const machine = (await readFile('/etc/machine-id', 'utf8')).trim()
+          const namespace = await promises.readlink('/proc/self/ns/pid')
+          const boot = (await readFile('/proc/sys/kernel/random/boot_id', 'utf8')).trim()
+          const lock = join(dir, '.vkl')
+          await mkdir(lock)
+          await writeFile(
+            join(lock, 'priorOwnerMarker'),
+            `${String(child.pid)}\nlinux|${machine}|${namespace}|${boot}\n${child.startTime}`,
+          )
+          const host = createNodeHost(dir)
+          assert.equal(
+            await host.publishFileIfAbsent?.(join(dir, '.key'), new Uint8Array([1, 2, 3])),
+            true,
+          )
+        })
+      } finally {
+        child.stop()
+      }
+    },
+  )
 
   it(
     'recovers an identified prior-Linux-boot publication reservation',

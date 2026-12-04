@@ -1,8 +1,9 @@
 /** File-backed secret storage must work on filesystems without hard links. */
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { FileBackend } from '../../../src/backend/file-backend.js'
@@ -35,6 +36,33 @@ async function localPublicationScope(): Promise<string> {
   const machine = /"IOPlatformUUID"\s*=\s*"([0-9A-Fa-f-]+)"/.exec(stdout)?.[1]
   if (machine === undefined) throw new TypeError('The fixture requires a local machine ID')
   return `darwin:${machine.toLowerCase()}`
+}
+
+/** Start a child that exits at once but stays unreaped (a zombie) until `stop` runs. */
+async function startUnreapedChild(): Promise<{ pid: number; startTime: string; stop: () => void }> {
+  // `sh` backgrounds a child that exits at once, then becomes `sleep`, which never reaps it.
+  const parent = spawn('sh', ['-c', 'true & echo $!; exec sleep 30'], {
+    stdio: ['ignore', 'pipe', 'ignore'],
+  })
+  const pid = await new Promise<number>((resolve, reject) => {
+    parent.stdout.once('data', (chunk: Buffer) => {
+      resolve(Number.parseInt(chunk.toString('utf8'), 10))
+    })
+    parent.once('error', reject)
+  })
+  for (let attempt = 0; attempt < 1000; attempt++) {
+    const stat = await fs.readFile(`/proc/${String(pid)}/stat`, 'utf8')
+    const fields = stat
+      .slice(stat.lastIndexOf(')') + 1)
+      .trim()
+      .split(/\s+/)
+    if (fields[0] === 'Z') {
+      return { pid, startTime: fields[19] ?? '', stop: () => parent.kill() }
+    }
+    await sleep(10)
+  }
+  parent.kill()
+  throw new TypeError('The fixture child never became defunct')
 }
 
 describe('file backend without hard links', () => {
@@ -78,6 +106,28 @@ describe('file backend without hard links', () => {
         await new FileBackend(dir).store('example', 'value')
         expect(await new FileBackend(dir).retrieve('example')).toBe('value')
       } finally {
+        await fs.rm(dir, { recursive: true, force: true })
+      }
+    },
+  )
+
+  it.skipIf(process.platform !== 'linux')(
+    'recovers a publication reservation left by an exited but unreaped writer',
+    async () => {
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-unreaped-publisher-'))
+      const lock = path.join(dir, '.vkl')
+      const child = await startUnreapedChild()
+      try {
+        const scope = await localPublicationScope()
+        await fs.mkdir(lock)
+        await fs.writeFile(
+          path.join(lock, 'priorOwnerMarker'),
+          `${String(child.pid)}\n${scope}\n${child.startTime}`,
+        )
+        await new FileBackend(dir).store('example', 'value')
+        expect(await new FileBackend(dir).retrieve('example')).toBe('value')
+      } finally {
+        child.stop()
         await fs.rm(dir, { recursive: true, force: true })
       }
     },

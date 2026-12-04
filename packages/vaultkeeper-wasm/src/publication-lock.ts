@@ -146,6 +146,32 @@ async function processIdentity(pid: number): Promise<string> {
   return ''
 }
 
+/**
+ * An exited process stays visible to signal zero until its parent reaps it.
+ * Its PID cannot be reused before then, so a defunct PID never names a live owner.
+ */
+async function processIsDefunct(pid: number): Promise<boolean> {
+  try {
+    if (process.platform === 'linux') {
+      const stat = await fs.readFile(`/proc/${String(pid)}/stat`, 'utf8')
+      const state = stat
+        .slice(stat.lastIndexOf(')') + 1)
+        .trim()
+        .charAt(0)
+      return state === 'Z' || state === 'X'
+    }
+    if (process.platform === 'darwin') {
+      const { stdout } = await promisify(execFile)('/bin/ps', ['-o', 'stat=', '-p', String(pid)], {
+        env: canonicalProcessIdentityEnvironment(),
+      })
+      return stdout.trim().startsWith('Z')
+    }
+  } catch {
+    // An unreadable or missing process is judged by identity and liveness below.
+  }
+  return false
+}
+
 /** Reclaim only a provably dead process incarnation or an identified prior boot. */
 async function ownerCanBeReclaimed(
   pid: number,
@@ -161,6 +187,7 @@ async function ownerCanBeReclaimed(
       ownerLinux.namespace === localLinux?.namespace &&
       ownerLinux.boot === localLinux.boot)
   if (sameRuntime) {
+    if (await processIsDefunct(pid)) return true
     const currentIdentity = await processIdentity(pid)
     if (ownerIdentity !== '' && currentIdentity !== '' && ownerIdentity !== currentIdentity)
       return true

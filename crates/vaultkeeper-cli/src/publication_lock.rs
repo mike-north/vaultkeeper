@@ -268,6 +268,42 @@ fn process_identity(_pid: i32) -> Option<String> {
     None
 }
 
+/// An exited process stays visible to signal zero until its parent reaps it.
+/// Its PID cannot be reused before then, so a defunct PID never names a live owner.
+#[cfg(target_os = "linux")]
+fn process_is_defunct(pid: i32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| {
+            let after_name = stat.get(stat.rfind(')')? + 1..)?;
+            after_name
+                .split_whitespace()
+                .next()
+                .map(|state| state == "Z" || state == "X")
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+fn process_is_defunct(pid: i32) -> bool {
+    std::process::Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .env("TZ", "UTC")
+        .env("LC_ALL", "C")
+        .output()
+        .is_ok_and(|output| {
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout)
+                    .trim()
+                    .starts_with('Z')
+        })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn process_is_defunct(_pid: i32) -> bool {
+    false
+}
+
 /// Reclaim only a dead incarnation in this runtime or this machine's prior boot.
 fn owner_can_be_reclaimed(pid: i32, owner_scope: &str, owner_identity: &str, scope: &str) -> bool {
     let owner_linux = parse_linux_owner_scope(owner_scope);
@@ -279,6 +315,9 @@ fn owner_can_be_reclaimed(pid: i32, owner_scope: &str, owner_identity: &str, sco
                 .is_some_and(|local| owner.namespace == local.namespace && owner.boot == local.boot)
         });
     if same_runtime {
+        if process_is_defunct(pid) {
+            return true;
+        }
         let current = process_identity(pid);
         return incarnation_can_be_reclaimed(
             owner_identity,
@@ -461,6 +500,46 @@ mod tests {
         .unwrap();
         let acquired = PublicationLock::acquire(dir.path()).unwrap();
         assert!(lock.join(&acquired.owner).is_file());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unreaped_local_owner_does_not_pin_native_publication() {
+        use std::io::BufRead;
+        // `sh` backgrounds a child that exits at once, then becomes `sleep`,
+        // which never reaps it. The child stays a zombie until `sleep` ends.
+        let mut parent = std::process::Command::new("sh")
+            .args(["-c", "true & echo $!; exec sleep 30"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        io::BufReader::new(parent.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let pid: i32 = line.trim().parse().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !process_is_defunct(pid) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child never became defunct"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let identity = process_identity(pid).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join(LOCK);
+        fs::create_dir(&lock).unwrap();
+        fs::write(
+            lock.join("priorOwnerMarker"),
+            format!("{pid}\n{}\n{identity}", local_owner_scope()),
+        )
+        .unwrap();
+        let acquired = PublicationLock::acquire(dir.path());
+        parent.kill().unwrap();
+        parent.wait().unwrap();
+        assert!(lock.join(&acquired.unwrap().owner).is_file());
     }
 
     #[test]
