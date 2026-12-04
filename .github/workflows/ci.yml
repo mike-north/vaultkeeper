@@ -31,6 +31,14 @@ jobs:
       - name: Test
         run: cargo test
 
+      - name: Verify committed CLI conformance corpus matches a fresh export (drift check)
+        run: |
+          cargo run -q -p vaultkeeper-conformance --bin export-conformance > /tmp/cli-cases-fresh.json
+          if ! diff -u packages/cli-tests/test/conformance/cases.json /tmp/cli-cases-fresh.json; then
+            echo "::error::packages/cli-tests/test/conformance/cases.json is stale. Regenerate it: cargo run -p vaultkeeper-conformance --bin export-conformance > packages/cli-tests/test/conformance/cases.json"
+            exit 1
+          fi
+
       - name: Verify committed backend conformance corpus matches a fresh export (drift check)
         # The Rust corpus in crates/vaultkeeper-conformance/src/backend_cases.rs
         # is the single source of truth; the JS conformance runner in
@@ -64,9 +72,8 @@ jobs:
 
       - name: Build vk-stub-* binaries
         # packages/cli-tests' StubTool axis conformance test (issue #313 AC3)
-        # resolves these from target/debug at test time, the same way the
-        # `vaultkeeper` binary itself is resolved by run-conformance.test.ts —
-        # built here (debug profile is enough; they're never shipped) so the
+        # resolves these from target/debug at test time. Build them here
+        # (debug profile is enough; they're never shipped) so the
         # TS job below can download and use them without a Cargo toolchain.
         run: cargo build -p vaultkeeper-stub-tools --bins
 
@@ -85,12 +92,8 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
-      - name: Upload Rust binary
-        uses: actions/upload-artifact@v4
-        with:
-          name: vaultkeeper-binary
-          path: target/release/vaultkeeper
-          retention-days: 1
+      - name: Run native CLI conformance against the release binary
+        run: CARGO_BIN_EXE_vaultkeeper="$PWD/target/release/vaultkeeper" cargo test -p vaultkeeper-conformance --test run_conformance all_conformance_cases_pass -- --exact
 
   keychain-conformance:
     name: macOS Keychain Backend Conformance
@@ -318,15 +321,6 @@ jobs:
       - run: pnpm check:api-docs
 
       - run: pnpm test:api-cache
-
-      - name: Download Rust binary
-        uses: actions/download-artifact@v4
-        with:
-          name: vaultkeeper-binary
-          path: target/release
-
-      - name: Make binary executable
-        run: chmod +x target/release/vaultkeeper
 
       - name: Download vk-stub-* binaries
         uses: actions/download-artifact@v4

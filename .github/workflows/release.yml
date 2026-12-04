@@ -43,12 +43,8 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
-      - name: Upload Rust binary
-        uses: actions/upload-artifact@v4
-        with:
-          name: vaultkeeper-binary
-          path: target/release/vaultkeeper
-          retention-days: 1
+      - name: Run native CLI conformance against the release binary
+        run: CARGO_BIN_EXE_vaultkeeper="$PWD/target/release/vaultkeeper" cargo test -p vaultkeeper-conformance --test run_conformance all_conformance_cases_pass -- --exact
 
   ci:
     name: Build & Check (Node ${{ matrix.node-version }})
@@ -80,15 +76,6 @@ jobs:
       - run: pnpm check:api-report
 
       - run: pnpm check:api-docs
-
-      - name: Download Rust binary
-        uses: actions/download-artifact@v4
-        with:
-          name: vaultkeeper-binary
-          path: target/release
-
-      - name: Make binary executable
-        run: chmod +x target/release/vaultkeeper
 
       # Standalone, non-workspace install of the pinned TypeScript compiler
       # versions used by the consumer-typecheck TS-version matrix (#125).

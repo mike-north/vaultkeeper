@@ -11,7 +11,7 @@ vaultkeeper is a polyglot monorepo (TypeScript + Rust) providing unified, policy
 - **`@vaultkeeper/wasm`** (`packages/vaultkeeper-wasm/`) — WASM-backed SDK for Node.js. Wraps the Rust core compiled to WebAssembly with a Node.js host platform bridge.
 - **`@vaultkeeper/test-helpers`** (`packages/test-helpers/`) — Test utilities: InMemoryBackend and TestVault for fast, hermetic tests.
 - **`@vaultkeeper/cli-test-helpers`** (`packages/cli-test-helpers/`) — CLI test harness: creates isolated temp config dirs for subprocess testing.
-- **`@vaultkeeper/cli-tests`** (`packages/cli-tests/`) — CLI user acceptance tests and conformance tests against the Rust binary.
+- **`@vaultkeeper/cli-tests`** (`packages/cli-tests/`) — CLI user acceptance tests and conformance tests against the built TypeScript CLI.
 
 ### Rust crates (`crates/`)
 
@@ -152,7 +152,7 @@ packages/vaultkeeper/test/
 
 packages/cli-tests/test/
   e2e/               # CLI user acceptance tests (subprocess)
-  conformance/       # Data-driven tests against the Rust CLI binary
+  conformance/       # Data-driven tests against the built TypeScript CLI
 ```
 
 Tests use vitest (except `@vaultkeeper/wasm` which uses `node:test`). Coverage collected with `v8`.
@@ -200,19 +200,22 @@ plain-`tsc`-only style is intentional rather than a convention to migrate away f
 
 - `crates/vaultkeeper-core/tests/` — unit tests (47 tests)
 - `crates/vaultkeeper-cli/tests/` — CLI integration tests (8 tests)
-- `crates/vaultkeeper-conformance/tests/` — conformance runner (19 cases)
+- `crates/vaultkeeper-conformance/tests/` — native CLI conformance runner
 
 ### Conformance testing
 
-Both CLIs (Rust native and TS) are tested against the same data-driven test cases:
+The CLI corpus lives in `crates/vaultkeeper-conformance/src/lib.rs`. The Rust runner in
+`crates/vaultkeeper-conformance/tests/` runs every case. CI exercises both debug and optimized native
+binaries. The runner in `packages/cli-tests/test/conformance/run-conformance.test.ts` launches the
+built TypeScript CLI for cases tagged with a shared contract and applies any TypeScript output
+expectations recorded in the case. Additional TypeScript-specific coverage lives in
+`packages/cli-tests/test/e2e/`.
 
-1. Cases defined in `crates/vaultkeeper-conformance/src/lib.rs`
-2. Exported as JSON via `cargo run -p export-conformance`
-3. JS runner in `packages/cli-tests/test/conformance/` loads `cases.json` and tests the Rust binary
-4. Rust runner in `crates/vaultkeeper-conformance/tests/` tests the same binary directly
-5. TS CLI tested via `packages/cli-tests/test/e2e/` (subprocess tests against `@vaultkeeper/cli`)
+Regenerate the committed export after changing CLI cases. CI compares it with a fresh export.
 
-The JS conformance runner skips gracefully (`describe.skipIf`) when the Rust binary isn't available.
+```sh
+cargo run -p vaultkeeper-conformance --bin export-conformance > packages/cli-tests/test/conformance/cases.json
+```
 
 ## TypeScript configuration
 
