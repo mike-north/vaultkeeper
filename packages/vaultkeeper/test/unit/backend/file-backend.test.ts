@@ -57,7 +57,7 @@ function mockFiles(resolve: (filePath: string) => string | Buffer | Error | unde
     const content = resolve(typeof target === 'string' ? target : '')
     if (content === undefined) return Promise.reject(noFile())
     if (content instanceof Error) return Promise.reject(content)
-    return Promise.resolve(content)
+    return Promise.resolve(typeof content === 'string' ? content : Buffer.from(content))
   })
 }
 
