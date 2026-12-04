@@ -11,7 +11,9 @@ use crate::backend::signing_store;
 use crate::backend::types::{HostPlatform, ListableBackend, SecretBackend, SigningBackend};
 use crate::errors::VaultError;
 use crate::types::{SigningAlgorithm, SigningPublicKey};
-use crate::util::persistent_key::{Publication, open_key_for_write, read_key};
+use crate::util::persistent_key::{
+    Publication, SealedRecords, open_key_for_write_unless_sealed, read_key,
+};
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use base64ct::{Base64, Encoding};
@@ -173,11 +175,15 @@ impl SecretBackend for FileBackend {
         let storage_dir = self.storage_dir();
         let key_path = storage_dir.join(KEY_FILE);
         let repair_path = storage_dir.join(KEY_REPAIR_FILE);
-        let key = open_key_for_write(
+        let key = open_key_for_write_unless_sealed(
             self.host.as_ref(),
             &key_path,
-            Some(&repair_path),
+            &repair_path,
             Publication::Ordinary,
+            SealedRecords {
+                files: &[],
+                dirs: &[&storage_dir],
+            },
         )
         .await?;
         let encrypted = encrypt_gcm(&key, secret)?;
@@ -305,6 +311,7 @@ impl ListableBackend for FileBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::persistent_key::open_key_for_write;
     use std::path::Path;
 
     #[test]
@@ -570,6 +577,39 @@ mod tests {
 
         let reopened = FileBackend::new(host);
         assert_eq!(reopened.retrieve("record").await.unwrap(), "secret");
+    }
+
+    /// Existing records are sealed under the current master key. A write must
+    /// not replace a malformed key underneath them, which would make every
+    /// one of them permanently undecryptable.
+    #[tokio::test]
+    async fn writing_refuses_to_replace_a_malformed_master_key_under_existing_records() {
+        let host = make_test_host();
+        let backend = FileBackend::new(host.clone());
+        backend.store("record", "secret").await.unwrap();
+        let key_path = backend.storage_dir().join(KEY_FILE);
+        let malformed = vec![7; GCM_KEY_BYTES - 1];
+        host.files
+            .lock()
+            .unwrap()
+            .insert(key_path.clone(), malformed.clone());
+
+        let err = backend.store("another", "value").await.unwrap_err();
+        assert!(
+            matches!(&err, VaultError::Decryption { message, path }
+                if message.contains("expected 32 bytes")
+                    && message.contains("sealed records depend on it")
+                    && *path == key_path.display().to_string()),
+            "{err:?}"
+        );
+        assert_eq!(host.read_file(&key_path).await.unwrap(), malformed);
+        assert!(!backend.exists("another").await.unwrap());
+        assert!(
+            !host
+                .file_exists(&backend.storage_dir().join(KEY_REPAIR_FILE))
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]

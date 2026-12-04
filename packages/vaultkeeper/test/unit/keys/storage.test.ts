@@ -344,6 +344,19 @@ describe('corrupt / tampered state fails closed', () => {
     await expect(loadKeyState(dir)).rejects.toMatchObject({ name: 'DecryptionError' })
   })
 
+  it('says how to recover from an unusable keys.enc', async () => {
+    await saveKeyState(dir, { current: makeKey('k-1-aaaa', 0x11) })
+    const statePath = path.join(dir, 'keys.enc')
+    await fs.writeFile(statePath, 'not-an-envelope', 'utf8')
+    const error: unknown = await loadKeyState(dir).catch((err: unknown) => err)
+    expect(error).toMatchObject({ name: 'DecryptionError', path: statePath })
+    const message = error instanceof Error ? error.message : ''
+    expect(message).toContain('will not replace it')
+    expect(message).toContain('Restore keys.enc and .keys.wrap from a backup')
+    expect(message).toContain('delete keys.enc to start a fresh key state')
+    expect(await fs.readFile(statePath, 'utf8')).toBe('not-an-envelope')
+  })
+
   it('rejects when the ciphertext fails authentication (tampered)', async () => {
     await saveKeyState(dir, { current: makeKey('k-1-aaaa', 0x11) })
     const statePath = path.join(dir, 'keys.enc')

@@ -100,6 +100,19 @@ function isRawKeyState(value: unknown): value is RawKeyState {
 }
 
 /**
+ * An existing `keys.enc` that cannot be authenticated or parsed fails closed:
+ * replacing it would discard its revocation state. Say how to recover.
+ */
+function unusableKeyState(reason: string, statePath: string): DecryptionError {
+  return new DecryptionError(
+    `${reason}. ${statePath} exists but cannot be authenticated or parsed with .keys.wrap, ` +
+      'so vaultkeeper will not replace it. Restore keys.enc and .keys.wrap from a backup, or ' +
+      'delete keys.enc to start a fresh key state; every token issued so far then stops working',
+    statePath,
+  )
+}
+
+/**
  * Load persisted key state from `configDir`, or `undefined` when no valid state
  * exists yet (first run).
  * @internal
@@ -134,6 +147,9 @@ export async function loadKeyState(configDir: string): Promise<KeyStateSnapshot 
   const wrapKey = await readWrapKey(path.join(configDir, KEY_WRAP_FILE))
   try {
     envelope = decryptGcm(wrapKey, envelope, statePath)
+  } catch (err) {
+    if (err instanceof DecryptionError) throw unusableKeyState(err.message, statePath)
+    throw err
   } finally {
     wrapKey.fill(0)
   }
@@ -142,15 +158,15 @@ export async function loadKeyState(configDir: string): Promise<KeyStateSnapshot 
   try {
     parsed = JSON.parse(envelope)
   } catch {
-    throw new DecryptionError('Invalid key state JSON', statePath)
+    throw unusableKeyState('Invalid key state JSON', statePath)
   }
 
   if (!isRawKeyState(parsed) || parsed.version !== 1) {
-    throw new DecryptionError('Invalid key state', statePath)
+    throw unusableKeyState('Invalid key state', statePath)
   }
 
   const current = deserializeKey(parsed.current)
-  if (current === undefined) throw new DecryptionError('Invalid current token key', statePath)
+  if (current === undefined) throw unusableKeyState('Invalid current token key', statePath)
 
   const snapshot: KeyStateSnapshot = { current }
 

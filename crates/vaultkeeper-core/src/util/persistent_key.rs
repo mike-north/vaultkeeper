@@ -92,6 +92,61 @@ pub(crate) async fn open_key_for_write(
     read_key(host, path).await
 }
 
+/// Where the sealed records that depend on a key live: individual files, and
+/// directories whose `*.enc` entries are sealed under it.
+pub(crate) struct SealedRecords<'a> {
+    pub(crate) files: &'a [&'a Path],
+    pub(crate) dirs: &'a [&'a Path],
+}
+
+impl SealedRecords<'_> {
+    /// Name one existing record, or `None` when nothing depends on the key yet.
+    async fn first(&self, host: &dyn HostPlatform) -> Result<Option<String>, VaultError> {
+        for file in self.files {
+            if host.file_exists(file).await? {
+                return Ok(Some(file.display().to_string()));
+            }
+        }
+        for dir in self.dirs {
+            if let Some(name) = host
+                .list_dir(dir)
+                .await?
+                .into_iter()
+                .find(|name| name.ends_with(".enc"))
+            {
+                return Ok(Some(dir.join(name).display().to_string()));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// [`open_key_for_write`] that repairs a malformed key only while no sealed
+/// record depends on it. Replacing the key under an existing record would
+/// make that record permanently undecryptable, so that case fails closed
+/// with the original typed [`VaultError::Decryption`].
+pub(crate) async fn open_key_for_write_unless_sealed(
+    host: &dyn HostPlatform,
+    path: &Path,
+    repair_path: &Path,
+    publication: Publication,
+    sealed: SealedRecords<'_>,
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    match open_key_for_write(host, path, None, publication).await {
+        Err(VaultError::Decryption { message, path: key }) => match sealed.first(host).await? {
+            None => open_key_for_write(host, path, Some(repair_path), publication).await,
+            Some(record) => Err(VaultError::Decryption {
+                message: format!(
+                    "{message}. Refusing to replace it because sealed records depend on it \
+                     (for example {record}); restore the original key file from a backup"
+                ),
+                path: key,
+            }),
+        },
+        result => result,
+    }
+}
+
 fn generate_key() -> Result<Zeroizing<Vec<u8>>, VaultError> {
     let mut candidate = Zeroizing::new(vec![0; KEY_BYTES]);
     getrandom::fill(&mut candidate)

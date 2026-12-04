@@ -41,7 +41,9 @@ use crate::errors::VaultError;
 use crate::keys::storage::KEY_WRAP_FILE;
 use crate::signing::ml_dsa::{self, SigningKey};
 use crate::types::{SigningAlgorithm, SigningPublicKey};
-use crate::util::persistent_key::{Publication, open_key_for_write, read_key};
+use crate::util::persistent_key::{
+    Publication, SealedRecords, open_key_for_write_unless_sealed, read_key,
+};
 
 /// Subdirectory (of the host config dir) holding sealed signing-key private
 /// material. Distinct from `file/` (secrets) and `keys.enc`/`.keys.wrap`
@@ -170,7 +172,21 @@ async fn get_signing_seal_key(
     let wrap_path = host.config_dir().join(KEY_WRAP_FILE);
     let wrap_key = if initialize {
         let repair_path = host.config_dir().join(".keys.wrap.r");
-        open_key_for_write(host, &wrap_path, Some(&repair_path), Publication::Signing).await?
+        // `.keys.wrap` also seals `keys.enc`, so neither that state nor an
+        // enrolled signing key may lose its key to a repair.
+        let key_state = host.config_dir().join("keys.enc");
+        let signing = signing_dir(host);
+        open_key_for_write_unless_sealed(
+            host,
+            &wrap_path,
+            &repair_path,
+            Publication::Signing,
+            SealedRecords {
+                files: &[&key_state],
+                dirs: &[&signing],
+            },
+        )
+        .await?
     } else {
         read_key(host, &wrap_path).await?
     };
@@ -358,6 +374,7 @@ pub(crate) async fn sign_with_key(
 mod tests {
     use super::*;
     use crate::backend::{ExecOptions, ExecOutput, Platform};
+    use crate::util::persistent_key::open_key_for_write;
     use std::collections::{HashMap, HashSet};
     use std::path::Path;
     use std::sync::Mutex;
@@ -695,6 +712,46 @@ mod tests {
         // the same seal key (HKDF is deterministic given the same IKM/info).
         let seal_key_again = get_signing_seal_key(&host, true).await.unwrap();
         assert_eq!(seal_key, seal_key_again);
+    }
+
+    /// `.keys.wrap` seals both `keys.enc` and every enrolled signing key, so
+    /// enrollment must not repair a malformed wrap key while either exists.
+    #[tokio::test]
+    async fn enrollment_refuses_to_replace_a_malformed_wrap_key_under_sealed_records() {
+        let wrap_path = PathBuf::from("/test/config").join(KEY_WRAP_FILE);
+        let malformed = vec![3; GCM_KEY_BYTES + 1];
+        for record in ["keys.enc", "signing/existing.enc"] {
+            let host = TestHost::new();
+            let record = host.config_dir().join(record);
+            host.files
+                .lock()
+                .unwrap()
+                .insert(record, b"sealed".to_vec());
+            host.files
+                .lock()
+                .unwrap()
+                .insert(wrap_path.clone(), malformed.clone());
+
+            let err = get_signing_seal_key(&host, true).await.unwrap_err();
+            assert!(
+                matches!(&err, VaultError::Decryption { message, .. }
+                    if message.contains("sealed records depend on it")),
+                "{err:?}"
+            );
+            assert_eq!(host.read_file(&wrap_path).await.unwrap(), malformed);
+        }
+
+        // With nothing sealed under it yet, enrollment may still repair it.
+        let host = TestHost::new();
+        host.files
+            .lock()
+            .unwrap()
+            .insert(wrap_path.clone(), malformed.clone());
+        get_signing_seal_key(&host, true).await.unwrap();
+        assert_eq!(
+            host.read_file(&wrap_path).await.unwrap().len(),
+            GCM_KEY_BYTES
+        );
     }
 
     #[tokio::test]

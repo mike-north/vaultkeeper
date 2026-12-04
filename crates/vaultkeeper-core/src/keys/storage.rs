@@ -21,7 +21,9 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::util::persistent_key::{Publication, open_key_for_write, read_if_present, read_key};
+use crate::util::persistent_key::{
+    Publication, SealedRecords, open_key_for_write_unless_sealed, read_if_present, read_key,
+};
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use base64ct::{Base64, Encoding};
@@ -1074,6 +1076,18 @@ async fn save_key_state_locked(
     })
 }
 
+/// An existing `keys.enc` that cannot be authenticated or parsed fails closed:
+/// replacing it would discard its revocation state. Say how to recover.
+fn unusable_key_state_message(state_path: &Path) -> String {
+    format!(
+        "Cannot load published key state: {} exists but cannot be authenticated or parsed \
+         with .keys.wrap, so vaultkeeper will not replace it. Restore keys.enc and .keys.wrap \
+         from a backup, or delete keys.enc to start a fresh key state; every token issued so \
+         far then stops working",
+        state_path.display()
+    )
+}
+
 pub(crate) async fn initialize_key_state(
     host: &dyn HostPlatform,
     snapshot: KeyStateSnapshot,
@@ -1085,7 +1099,7 @@ pub(crate) async fn initialize_key_state(
         return load_key_state(host)
             .await?
             .ok_or_else(|| VaultError::Decryption {
-                message: "Cannot load published key state".to_string(),
+                message: unusable_key_state_message(&state_path),
                 path: state_path.display().to_string(),
             });
     }
@@ -1095,7 +1109,7 @@ pub(crate) async fn initialize_key_state(
     load_key_state(host)
         .await?
         .ok_or_else(|| VaultError::Decryption {
-            message: "Cannot load published key state".to_string(),
+            message: unusable_key_state_message(&state_path),
             path: host.config_dir().join(KEY_STATE_FILE).display().to_string(),
         })
 }
@@ -1135,7 +1149,19 @@ async fn write_raw_state(
         read_key(host, &wrap_path).await?
     } else {
         let repair_path = host.config_dir().join(".keys.wrap.r");
-        open_key_for_write(host, &wrap_path, Some(&repair_path), Publication::Ordinary).await?
+        // Enrolled signing keys are sealed under the same `.keys.wrap`.
+        let signing = host.config_dir().join("signing");
+        open_key_for_write_unless_sealed(
+            host,
+            &wrap_path,
+            &repair_path,
+            Publication::Ordinary,
+            SealedRecords {
+                files: &[],
+                dirs: &[&signing],
+            },
+        )
+        .await?
     };
 
     let raw = RawKeyState {
@@ -1303,6 +1329,7 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> Option<i64> {
 mod tests {
     use super::*;
     use crate::backend::{ExecOptions, ExecOutput, Platform};
+    use crate::util::persistent_key::open_key_for_write;
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
@@ -1488,8 +1515,15 @@ mod tests {
             self.files.lock().unwrap().insert(to.to_path_buf(), data);
             Ok(())
         }
-        async fn list_dir(&self, _path: &Path) -> Result<Vec<String>, VaultError> {
-            Ok(Vec::new())
+        async fn list_dir(&self, path: &Path) -> Result<Vec<String>, VaultError> {
+            Ok(self
+                .files
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|file| file.parent() == Some(path))
+                .filter_map(|file| file.file_name()?.to_str().map(String::from))
+                .collect())
         }
         /// Real locking support (issue #322), simulating `O_EXCL` via a
         /// single `Mutex` critical section spanning the existence check and
@@ -1731,6 +1765,48 @@ mod tests {
         assert!(load_key_state(&host).await.unwrap().is_none());
     }
 
+    /// An existing but unusable `keys.enc` fails closed on initialization, and
+    /// the error says how to recover rather than only that loading failed.
+    #[tokio::test]
+    async fn initializing_over_an_unusable_state_names_the_recovery() {
+        let host = TestHost::new();
+        open_key_for_write(
+            &host,
+            &host.config_dir().join(KEY_WRAP_FILE),
+            None,
+            Publication::Ordinary,
+        )
+        .await
+        .unwrap();
+        let state_path = host.config_dir().join(KEY_STATE_FILE);
+        host.write_file(&state_path, b"not-an-envelope", 0o600)
+            .await
+            .unwrap();
+
+        let err = initialize_key_state(
+            &host,
+            KeyStateSnapshot {
+                current: make_key("k-new-bbbb", 0x22, 1_705_314_600),
+                previous: None,
+                grace_period_expires_at_ms: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, VaultError::Decryption { message, path }
+                if message.contains("will not replace it")
+                    && message.contains("Restore keys.enc and .keys.wrap from a backup")
+                    && message.contains("delete keys.enc to start a fresh key state")
+                    && *path == state_path.display().to_string()),
+            "{err:?}"
+        );
+        assert_eq!(
+            host.read_file(&state_path).await.unwrap(),
+            b"not-an-envelope"
+        );
+    }
+
     #[tokio::test]
     async fn truncated_store_degrades_to_no_state() {
         let host = TestHost::new();
@@ -1844,6 +1920,47 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, VaultError::Decryption { .. }));
+    }
+
+    /// Enrolled signing keys are sealed under the same `.keys.wrap`, so a first
+    /// token-state write must not repair a malformed wrap key underneath them.
+    #[tokio::test]
+    async fn first_state_write_refuses_to_replace_a_wrap_key_sealing_signing_keys() {
+        let host = TestHost::new();
+        let wrap_path = host.config_dir().join(KEY_WRAP_FILE);
+        host.write_file(&wrap_path, &[0xab; 7], 0o600)
+            .await
+            .unwrap();
+        host.write_file(
+            &host.config_dir().join("signing").join("enrolled.enc"),
+            b"sealed",
+            0o600,
+        )
+        .await
+        .unwrap();
+
+        let err = save_key_state(
+            &host,
+            &KeyStateSnapshot {
+                current: make_key("k-new-bbbb", 0x22, 1_705_314_600),
+                previous: None,
+                grace_period_expires_at_ms: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, VaultError::Decryption { message, .. }
+                if message.contains("sealed records depend on it")),
+            "{err:?}"
+        );
+        assert_eq!(host.read_file(&wrap_path).await.unwrap(), [0xab; 7]);
+        assert!(
+            !host
+                .file_exists(&host.config_dir().join(KEY_STATE_FILE))
+                .await
+                .unwrap()
+        );
     }
 
     /// AC4: a genuine read failure (not "missing") on an existing wrap key
