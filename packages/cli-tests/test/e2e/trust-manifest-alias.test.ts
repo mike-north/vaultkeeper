@@ -30,8 +30,8 @@ const TRUST_ONLY_CONFIG: VaultConfig = {
 }
 
 /** Independent digest used to describe the expected persisted trust identity. */
-function sha256Hex(content: string): string {
-  return createHash('sha256').update(content).digest('hex')
+function sha384Hex(content: string): string {
+  return createHash('sha384').update(content).digest('hex')
 }
 
 /**
@@ -115,7 +115,7 @@ describe.skipIf(RUST_BINARY === null || process.platform === 'win32')(
         const typescriptExecutable = path.join(root, 'typescript-executable')
         const nativeExecutable = path.join(root, 'native-executable')
         const typescriptBytes = 'typescript approved bytes'
-        const typescriptHash = sha256Hex(typescriptBytes)
+        const typescriptHash = sha384Hex(typescriptBytes)
         await fs.writeFile(typescriptExecutable, typescriptBytes)
         await fs.writeFile(nativeExecutable, 'native approved bytes')
 
@@ -155,7 +155,7 @@ describe.skipIf(RUST_BINARY === null || process.platform === 'win32')(
         await expect(fs.access(path.join(root, 'config'))).rejects.toMatchObject({ code: 'ENOENT' })
 
         const changedBytes = 'lexical sibling approved bytes'
-        const changedHash = sha256Hex(changedBytes)
+        const changedHash = sha384Hex(changedBytes)
         await fs.writeFile(typescriptExecutable, changedBytes)
         const lexicalConfigDir = path.join(root, 'config')
         await fs.mkdir(lexicalConfigDir)
