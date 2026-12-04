@@ -67,6 +67,10 @@ const NATIVE_SIGNING_HKDF_DERIVATIONS = [
   { digest: 'sha384', info: 'vaultkeeper-core/backend/file/signing-key/v2' },
   { digest: 'sha256', info: 'vaultkeeper-core/backend/file/signing-key/v1' },
 ] as const
+/** Rust-native signing directory and wrapping-key names under the config dir. */
+const NATIVE_SIGNING_DIR_NAME = 'signing'
+const NATIVE_WRAP_FILE = '.keys.wrap'
+const NATIVE_WRAP_REPAIR_FILE = '.keys.wrap.r'
 /** All writers select the same repair candidate, with the same path budget as `.key`. */
 const KEY_REPAIR_FILE = '.k.r'
 /**
@@ -246,17 +250,31 @@ export class FileBackend implements ListableBackend, SigningBackend {
         throw toFilesystemError(err, 'secret file', secretOnlyPath, 'read')
       }
       const establishedPath = getEntryPath(storageDir, id, SECRET_SUFFIX)
+      let encoded: string | undefined
       try {
-        const encoded = await fs.readFile(establishedPath, 'utf8')
-        if (await this.#isNativeSigningEnvelope(encoded)) {
-          // A native signing identity owns the established filename. Select
-          // the cross-runtime secret-only namespace instead of overwriting it.
-          entryPath = secretOnlyPath
-        }
+        encoded = await fs.readFile(establishedPath, 'utf8')
       } catch (readErr) {
         if (!(readErr instanceof Error && 'code' in readErr && readErr.code === 'ENOENT')) {
           throw toFilesystemError(readErr, 'secret file', establishedPath, 'read')
         }
+      }
+      if (encoded === undefined) {
+        // In the live signing directory the established filename is reserved
+        // for native signing enrollment, which may publish it concurrently.
+        if (await this.#sharesSigningDirectory(storageDir)) {
+          entryPath = secretOnlyPath
+        }
+      } else if (
+        !(await this.#authenticateSecretEntry(storageDir, encoded, establishedPath)) &&
+        ((await this.#isNativeSigningEnvelope(encoded)) ||
+          (await this.#sharesSigningDirectory(storageDir)) ||
+          (await this.#repairCandidateMayExist()))
+      ) {
+        // A native signing identity owns the established filename, or it may
+        // (shared signing directory, or a pending `.keys.wrap.r` repair whose
+        // key could own the ciphertext). Select the cross-runtime secret-only
+        // namespace instead of overwriting it.
+        entryPath = secretOnlyPath
       }
     }
     const encrypted = encryptGcm(key, secret)
@@ -398,11 +416,27 @@ export class FileBackend implements ListableBackend, SigningBackend {
           throw toFilesystemError(err, 'secret file', establishedPath, 'delete')
         }
       }
-    } else if (!(await this.#isNativeSigningEnvelope(encoded))) {
+    } else if (await this.#isNativeSigningEnvelope(encoded)) {
+      // A native signing identity owns the established filename; keep it.
+    } else if (await this.#sharesSigningDirectory(storageDir)) {
+      // In the live signing directory an unauthenticated established entry is
+      // reserved for signing recovery by layout; only `.sec` is ours.
+    } else if (secretOnlyExists) {
       // The older filename may become readable again when key repair or a
       // transient access fault clears. Preserve the current `.sec` value and
       // fail closed rather than reporting deletion that can later resurrect it.
       throw new DecryptionError('Failed to authenticate secret before deletion.', establishedPath)
+    } else if (!(await this.#repairCandidateMayExist())) {
+      // A corrupt secret with no newer copy: deleting it is the recovery path.
+      try {
+        await fs.unlink(establishedPath)
+        return true
+      } catch (err) {
+        if (err instanceof Error && 'code' in err && err.code === 'ENOENT') {
+          return false
+        }
+        throw toFilesystemError(err, 'secret file', establishedPath, 'delete')
+      }
     }
 
     if (!secretOnlyExists) {
@@ -529,12 +563,78 @@ export class FileBackend implements ListableBackend, SigningBackend {
     }
   }
 
-  /** Authenticate Rust-native signing ciphertext without exposing private key material. */
+  /**
+   * Whether `storageDir` resolves to the Rust-native signing directory
+   * (`<configDir>/signing`). Mirrors Rust's `SigningOverlap::Shared`: there,
+   * the established `.enc` name belongs to signing unless it authenticates as
+   * a secret, so new and unauthenticated entries use `.sec`.
+   */
+  async #sharesSigningDirectory(storageDir: string): Promise<boolean> {
+    if (this.#configDir === undefined) {
+      return false
+    }
+    const signingDir = path.join(this.#configDir, NATIVE_SIGNING_DIR_NAME)
+    if (path.resolve(storageDir) === path.resolve(signingDir)) {
+      return true
+    }
+    const resolve = async (target: string): Promise<string | undefined> => {
+      try {
+        const resolved = await fs.realpath(target)
+        return typeof resolved === 'string' ? resolved : undefined
+      } catch {
+        return undefined
+      }
+    }
+    const storageReal = await resolve(storageDir)
+    if (storageReal === undefined) {
+      return false
+    }
+    const signingReal = await resolve(signingDir)
+    if (signingReal !== undefined) {
+      return storageReal === signingReal
+    }
+    // The signing directory may not exist yet; compare against where it will be.
+    const configReal = await resolve(this.#configDir)
+    return (
+      configReal !== undefined && storageReal === path.join(configReal, NATIVE_SIGNING_DIR_NAME)
+    )
+  }
+
+  /**
+   * Mirrors Rust's `LegacyOwnership::Preserve`: while a `.keys.wrap.r` repair
+   * candidate exists (or its presence cannot be ruled out), an established
+   * entry that does not authenticate as a secret may be candidate-owned
+   * signing ciphertext and must be preserved.
+   */
+  async #repairCandidateMayExist(): Promise<boolean> {
+    if (this.#configDir === undefined) {
+      return false
+    }
+    try {
+      await fs.access(path.join(this.#configDir, NATIVE_WRAP_REPAIR_FILE))
+      return true
+    } catch (err) {
+      return !(err instanceof Error && 'code' in err && err.code === 'ENOENT')
+    }
+  }
+
+  /**
+   * Authenticate Rust-native signing ciphertext without exposing private key
+   * material, under the active wrapping key or a pending repair candidate.
+   */
   async #isNativeSigningEnvelope(encoded: string): Promise<boolean> {
     if (this.#configDir === undefined) {
       return false
     }
-    const wrapPath = path.join(this.#configDir, '.keys.wrap')
+    for (const name of [NATIVE_WRAP_FILE, NATIVE_WRAP_REPAIR_FILE]) {
+      if (await this.#authenticatesNativeSigning(path.join(this.#configDir, name), encoded)) {
+        return true
+      }
+    }
+    return false
+  }
+
+  async #authenticatesNativeSigning(wrapPath: string, encoded: string): Promise<boolean> {
     let wrapKey: Buffer
     try {
       wrapKey = await fs.readFile(wrapPath)

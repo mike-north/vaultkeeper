@@ -15,6 +15,7 @@ vi.mock('node:fs/promises', () => ({
   ),
   link: vi.fn(() => Promise.resolve(undefined)),
   readFile: vi.fn(),
+  realpath: vi.fn((target: string) => Promise.resolve(target)),
   readdir: vi.fn(),
   writeFile: vi.fn(),
 }))
