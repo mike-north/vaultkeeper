@@ -33,6 +33,17 @@ Description
 </th></tr></thead>
 <tbody><tr><td>
 
+[canonicalizePath(path)?](./wasm.wasmhostplatform.canonicalizepath.md)
+
+
+</td><td>
+
+_(Optional)_ Resolve an existing path through filesystem aliases. Return the input for a missing path and reject other lookup failures. Custom hosts need this method to use an explicit file storage path.
+
+
+</td></tr>
+<tr><td>
+
 [configDir()](./wasm.wasmhostplatform.configdir.md)
 
 
@@ -65,6 +76,8 @@ Description
 
 </td><td>
 
+Whether the directory entry exists, including a dangling symlink.
+
 
 </td></tr>
 <tr><td>
@@ -84,6 +97,17 @@ Perform an HTTP request through the host's networking stack (issue \#239). [crea
 
 
 </td><td>
+
+
+</td></tr>
+<tr><td>
+
+[lockTrustManifest(lockPath)?](./wasm.wasmhostplatform.locktrustmanifest.md)
+
+
+</td><td>
+
+_(Optional)_ Acquire exclusive access to the trust manifest at the supplied lock path. Return the resolved directory containing the acquired lock and a synchronous release function. Resolve aliases before waiting and use that directory for lock acquisition and release. The caller uses it for all manifest I/O in the transaction.
 
 
 </td></tr>
@@ -109,6 +133,17 @@ _(Optional)_ Optional interactive human-approval capability (issue \#239). Absen
 </td></tr>
 <tr><td>
 
+[publishFileIfAbsent(path, content)?](./wasm.wasmhostplatform.publishfileifabsent.md)
+
+
+</td><td>
+
+_(Optional)_ Atomically publish complete owner-only file contents. Resolve to false when the destination exists. Persistent initialization uses this method when supplied and otherwise calls [WasmHostPlatform.writeFileIfAbsent()](./wasm.wasmhostplatform.writefileifabsent.md)<!-- -->. The content is borrowed until the returned promise settles and may be cleared afterward. Copy it before retaining it beyond settlement.
+
+
+</td></tr>
+<tr><td>
+
 [readFile(path)](./wasm.wasmhostplatform.readfile.md)
 
 
@@ -127,21 +162,23 @@ _(Optional)_ Optional interactive human-approval capability (issue \#239). Absen
 </td></tr>
 <tr><td>
 
-[tryCreateLockFile(path, content)?](./wasm.wasmhostplatform.trycreatelockfile.md)
+[writeFile(path, content, mode)](./wasm.wasmhostplatform.writefile.md)
 
 
 </td><td>
 
-_(Optional)_ Create a lock file exclusively with owner-only permissions. Reject with code `EEXIST` if the path already exists. Required for key-state writes.
+Persist bytes with the given Unix mode, which may protect raw key material such as the file backend's `.key`<!-- -->. Apply and verify that mode before writing any bytes. ACLs must preserve the requested access restrictions from file creation. On Unix the Node host stages a fresh file beside the destination and publishes it by atomic rename; a destination symlink is followed and the file is replaced at the link's target, leaving the link in place, unless another user's link sits in a sticky, world-writable directory, which is refused. On macOS the Node host stages inside a directory whose inherited ACL it has cleared. Hosts on platforms without Unix mode bits may ignore the mode hint.
 
 
 </td></tr>
 <tr><td>
 
-[writeFile(path, content, mode)](./wasm.wasmhostplatform.writefile.md)
+[writeFileIfAbsent(path, content, mode)?](./wasm.wasmhostplatform.writefileifabsent.md)
 
 
 </td><td>
+
+_(Optional)_ Atomically publish a complete file. Resolves to false if the destination already exists. The content is borrowed until the returned promise settles. Reject with `LockingNotSupportedError` when this guarantee is unavailable.
 
 
 </td></tr>

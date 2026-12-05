@@ -2,11 +2,13 @@ import { describe, it, expect } from 'vitest'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { FilesystemError } from '../../../src/errors.js'
 import {
   loadManifest,
   saveManifest,
   addTrustedHash,
   isTrusted,
+  updateManifest,
 } from '../../../src/identity/manifest.js'
 import type { TrustManifest } from '../../../src/identity/types.js'
 
@@ -89,12 +91,58 @@ describe('saveManifest', () => {
     })
   })
 
-  it('overwrites the existing manifest', async () => {
+  it('keeps independent approvals from snapshots loaded before either save', async () => {
+    await withTempDir(async (dir) => {
+      const first = addTrustedHash(await loadManifest(dir), 'a', 'h1')
+      const second = addTrustedHash(await loadManifest(dir), 'b', 'h2')
+
+      await saveManifest(dir, first)
+      await saveManifest(dir, second)
+
+      const loaded = await loadManifest(dir)
+      expect(isTrusted(loaded, 'a', 'h1')).toBe(true)
+      expect(isTrusted(loaded, 'b', 'h2')).toBe(true)
+    })
+  })
+
+  it('keeps the existing tier and appends each hash once in approval order', async () => {
+    await withTempDir(async (dir) => {
+      const first: TrustManifest = new Map([['tool', { hashes: ['old'], trustTier: 2 }]])
+      const stale = addTrustedHash(await loadManifest(dir), 'tool', 'old')
+      const second = addTrustedHash(stale, 'tool', 'new')
+
+      await saveManifest(dir, first)
+      await saveManifest(dir, second)
+      await saveManifest(dir, second)
+
+      const loaded = await loadManifest(dir)
+      expect(loaded.get('tool')).toEqual({ hashes: ['old', 'new'], trustTier: 2 })
+    })
+  })
+
+  it('preserves an unreadable manifest and reports the read failure', async () => {
+    await withTempDir(async (dir) => {
+      const manifestPath = path.join(dir, 'trust-manifest.json')
+      const invalid = 'invalid manifest JSON'
+      await fs.writeFile(manifestPath, invalid)
+      const approvals = addTrustedHash(new Map(), 'tool', 'new')
+
+      await expect(saveManifest(dir, approvals)).rejects.toBeInstanceOf(FilesystemError)
+      expect(await fs.readFile(manifestPath, 'utf8')).toBe(invalid)
+    })
+  })
+})
+
+describe('updateManifest', () => {
+  it('can explicitly replace the existing manifest inside the locked update', async () => {
     await withTempDir(async (dir) => {
       const first: TrustManifest = new Map([['a', { hashes: ['h1'], trustTier: 2 }]])
       await saveManifest(dir, first)
-      const second: TrustManifest = new Map([['b', { hashes: ['h2'], trustTier: 3 }]])
-      await saveManifest(dir, second)
+      await updateManifest(dir, (current) => {
+        const updated = addTrustedHash(current, 'b', 'h2')
+        updated.delete('a')
+        return updated
+      })
       const loaded = await loadManifest(dir)
       expect(loaded.has('a')).toBe(false)
       expect(loaded.has('b')).toBe(true)

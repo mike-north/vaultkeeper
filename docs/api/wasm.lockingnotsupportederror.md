@@ -4,7 +4,9 @@
 
 ## LockingNotSupportedError class
 
-Thrown when a custom WASM host cannot acquire the exclusive lock required for key-state writes.
+Signals that the active host cannot provide exclusive locking or atomic publication without replacement.
+
+Publishing a new trust approval requires `WasmHostPlatform.lockTrustManifest`<!-- -->. Ordinary wrapping-key storage can fall back to sequential initialization when `WasmHostPlatform.writeFileIfAbsent` is unavailable. Revocation-state updates on WASM retain their sequential-ordering guarantee.
 
 **Signature:**
 

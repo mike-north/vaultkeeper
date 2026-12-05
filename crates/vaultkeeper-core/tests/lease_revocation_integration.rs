@@ -76,19 +76,18 @@ impl HostPlatform for TestHost {
             .insert(path.to_path_buf(), content.to_vec());
         Ok(())
     }
-    async fn try_create_lock_file(&self, path: &Path, content: &[u8]) -> Result<(), VaultError> {
+    async fn publish_file_if_absent(
+        &self,
+        path: &Path,
+        content: &[u8],
+    ) -> Result<bool, VaultError> {
         use std::collections::hash_map::Entry;
-        match self.files.lock().unwrap().entry(path.to_path_buf()) {
-            Entry::Vacant(entry) => {
-                entry.insert(content.to_vec());
-                Ok(())
-            }
-            Entry::Occupied(_) => Err(VaultError::Filesystem {
-                message: "Lock already held".to_string(),
-                path: path.display().to_string(),
-                permission: "lock".to_string(),
-                code: Some("EEXIST".to_string()),
-            }),
+        let mut files = self.files.lock().unwrap();
+        if let Entry::Vacant(entry) = files.entry(path.to_path_buf()) {
+            entry.insert(content.to_vec());
+            Ok(true)
+        } else {
+            Ok(false)
         }
     }
     async fn file_exists(&self, path: &Path) -> Result<bool, VaultError> {

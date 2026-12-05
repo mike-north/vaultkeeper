@@ -19,13 +19,23 @@
  * @internal
  */
 
-import { randomUUID } from 'node:crypto'
-import { setTimeout } from 'node:timers/promises'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
-import { encryptGcm, decryptGcm, getOrCreateWrapKey } from '../util/at-rest.js'
-import { DecryptionError, FilesystemError, VaultError, toFilesystemError } from '../errors.js'
-import { KeyManager } from './manager.js'
+import {
+  authenticatesUnderKeyFile,
+  encryptGcm,
+  decryptGcm,
+  openWrapKeyUnlessSealed,
+  readRegularFile,
+  readWrapKey,
+} from '../util/at-rest.js'
+import {
+  hasErrorCode,
+  makeOwnerOnlyDir,
+  publishFile,
+  settleExistingFile,
+} from '../util/publish-file.js'
+import { DecryptionError, FilesystemError, toFilesystemError } from '../errors.js'
 import type { KeyMaterial, KeyStateSnapshot } from './types.js'
 
 const KEY_STATE_FILE = 'keys.enc'
@@ -69,12 +79,15 @@ function isRawKeyMaterial(value: unknown): value is RawKeyMaterial {
 
 function deserializeKey(raw: RawKeyMaterial): KeyMaterial | undefined {
   const bytes = Buffer.from(raw.key, 'base64')
-  try {
-    const createdAt = new Date(raw.createdAt)
-    if (bytes.byteLength !== 32 || Number.isNaN(createdAt.getTime())) return undefined
-    return { id: raw.id, key: new Uint8Array(bytes), createdAt }
-  } finally {
+  const createdAt = new Date(raw.createdAt)
+  if (bytes.byteLength !== 32 || Number.isNaN(createdAt.getTime())) {
     bytes.fill(0)
+    return undefined
+  }
+  return {
+    id: raw.id,
+    key: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+    createdAt,
   }
 }
 
@@ -99,64 +112,92 @@ function isRawKeyState(value: unknown): value is RawKeyState {
 }
 
 /**
+ * An existing `keys.enc` that cannot be authenticated or parsed fails closed:
+ * replacing it would discard its revocation state. Say how to recover.
+ */
+function unusableKeyState(reason: string, statePath: string): DecryptionError {
+  return new DecryptionError(
+    `${reason}. ${statePath} exists but cannot be authenticated or parsed with .keys.wrap, ` +
+      'so vaultkeeper will not replace it. Restore keys.enc and .keys.wrap, together with the ' +
+      'signing/ identities sealed under .keys.wrap, from the same backup, or ' +
+      'delete keys.enc to start a fresh key state; every token issued so far then stops working',
+    statePath,
+  )
+}
+
+/**
  * Load persisted key state from `configDir`, or `undefined` when no valid state
- * exists yet (first run, or an unreadable/corrupt file).
+ * exists yet (first run).
  * @internal
  */
 export async function loadKeyState(configDir: string): Promise<KeyStateSnapshot | undefined> {
-  try {
-    return (await readKeyState(configDir))?.snapshot
-  } catch (err) {
-    if (err instanceof DecryptionError) return undefined
-    throw err
-  }
-}
-
-function isMissing(err: unknown): boolean {
-  return err instanceof Error && 'code' in err && err.code === 'ENOENT'
-}
-
-async function readKeyState(
-  configDir: string,
-): Promise<{ snapshot: KeyStateSnapshot; json: string } | undefined> {
   const statePath = path.join(configDir, KEY_STATE_FILE)
+
   let envelope: string
   try {
     envelope = await fs.readFile(statePath, 'utf8')
   } catch (err) {
-    if (isMissing(err)) return undefined
-    throw toFilesystemError(err, 'key state file', statePath, 'read')
+    if (hasErrorCode(err, 'ENOENT')) {
+      try {
+        // A dangling symlink occupies the destination even though reading it
+        // reports ENOENT; it must not trigger creation of a wrapping key.
+        await fs.lstat(statePath)
+      } catch (probeError) {
+        if (hasErrorCode(probeError, 'ENOENT')) return undefined
+        throw toFilesystemError(probeError, 'key state file', statePath, 'read')
+      }
+      // A concurrent publisher may have filled the path after the first read.
+      try {
+        envelope = await fs.readFile(statePath, 'utf8')
+      } catch (retryError) {
+        throw toFilesystemError(retryError, 'key state file', statePath, 'read')
+      }
+    } else {
+      throw toFilesystemError(err, 'key state file', statePath, 'read')
+    }
   }
 
-  const wrapPath = path.join(configDir, KEY_WRAP_FILE)
-  let wrapKey: Buffer
+  // A linker's initial `keys.enc` can appear after a rename-fallback
+  // initializer found it absent under `.vkl`; that initializer then renames
+  // over it. Adopting the displaced state would issue tokens under a key that
+  // no reopened process will know, so only a read made once `.vkl` is seen
+  // free (or inside it) is used.
+  envelope = await settleExistingFile(
+    statePath,
+    envelope,
+    async () => {
+      try {
+        return await fs.readFile(statePath, 'utf8')
+      } catch (err) {
+        throw toFilesystemError(err, 'key state file', statePath, 'read')
+      }
+    },
+    () => undefined,
+  )
+
+  const wrapKey = await readWrapKey(path.join(configDir, KEY_WRAP_FILE))
   try {
-    wrapKey = await fs.readFile(wrapPath)
+    envelope = decryptGcm(wrapKey, envelope, statePath)
   } catch (err) {
-    if (isMissing(err)) throw new DecryptionError('Wrapping key is missing', wrapPath)
-    throw toFilesystemError(err, 'wrapping key file', wrapPath, 'read')
-  }
-  let json: string
-  try {
-    json = decryptGcm(wrapKey, envelope, statePath)
+    if (err instanceof DecryptionError) throw unusableKeyState(err.message, statePath)
+    throw err
   } finally {
     wrapKey.fill(0)
   }
 
-  const corrupt = new DecryptionError('Invalid key state', statePath)
   let parsed: unknown
   try {
-    parsed = JSON.parse(json)
+    parsed = JSON.parse(envelope)
   } catch {
-    throw corrupt
+    throw unusableKeyState('Invalid key state JSON', statePath)
   }
-  if (!isRawKeyState(parsed) || parsed.version !== 1) throw corrupt
-  return { snapshot: snapshotFromRaw(parsed, corrupt), json }
-}
 
-function snapshotFromRaw(parsed: RawKeyState, corrupt: DecryptionError): KeyStateSnapshot {
+  if (!isRawKeyState(parsed) || parsed.version !== 1) {
+    throw unusableKeyState('Invalid key state', statePath)
+  }
+
   const current = deserializeKey(parsed.current)
-  if (current === undefined) throw corrupt
+  if (current === undefined) throw unusableKeyState('Invalid current token key', statePath)
 
   const snapshot: KeyStateSnapshot = { current }
 
@@ -177,161 +218,49 @@ function snapshotFromRaw(parsed: RawKeyState, corrupt: DecryptionError): KeyStat
   return snapshot
 }
 
-// The input has already passed JSON.parse. Scanning member boundaries lets
-// us retain the original JSON for lease metadata, including u64 values that
-// JavaScript numbers cannot represent exactly.
-function retainMetadata(json: string): string[] {
-  const retained: string[] = []
-  const first = json.indexOf('{') + 1
-  let start = first
-  let depth = 0
-  const keyFields = new Set(['version', 'current', 'previous', 'gracePeriodExpiresAt'])
-  for (const token of json.slice(first).matchAll(/"(?:[^"\\]|\\[\s\S])*"|[{}[\],]/g)) {
-    const index = first + token.index
-    if (depth === 0 && (token[0] === ',' || token[0] === '}')) {
-      const member = json.slice(start, index).trim()
-      const name = /^("(?:[^"\\]|\\[\s\S])*")\s*:/.exec(member)?.[1]
-      if (name !== undefined) {
-        const decoded: unknown = JSON.parse(name)
-        if (typeof decoded === 'string' && !keyFields.has(decoded)) retained.push(member)
-      }
-      start = index + 1
-    } else if (token[0] === '{' || token[0] === '[') {
-      depth++
-    } else if (token[0] === '}' || token[0] === ']') {
-      depth--
-    }
+/**
+ * Persist `snapshot` to `configDir`, creating the directory if necessary. The
+ * state file and its wrapping key are both written owner-only (`0o600`).
+ *
+ * Uses atomic write-then-rename so a concurrent {@link loadKeyState} never sees
+ * a half-written envelope.
+ * @internal
+ */
+export async function saveKeyState(configDir: string, snapshot: KeyStateSnapshot): Promise<void> {
+  if (!(await persistKeyState(configDir, snapshot, true))) {
+    const statePath = path.join(configDir, KEY_STATE_FILE)
+    throw new FilesystemError('Key state was initialized concurrently', statePath, 'write')
   }
-  return retained
 }
 
-async function withKeyStateLock<T>(configDir: string, operation: () => Promise<T>): Promise<T> {
+/** Publish initial token state and load the winner if another initializer got there first. */
+export async function initializeKeyState(
+  configDir: string,
+  snapshot: KeyStateSnapshot,
+): Promise<KeyStateSnapshot> {
+  if (await persistKeyState(configDir, snapshot, false)) return snapshot
+  const winner = await loadKeyState(configDir)
+  if (winner === undefined) {
+    throw new DecryptionError('Initial key state disappeared', path.join(configDir, KEY_STATE_FILE))
+  }
+  return winner
+}
+
+async function persistKeyState(
+  configDir: string,
+  snapshot: KeyStateSnapshot,
+  replace: boolean,
+): Promise<boolean> {
   // Creating the config directory can fail (e.g. its parent is read-only) on
   // the first `store`, which persists key state before any secret is written.
   // Surface a typed FilesystemError rather than leaking the raw Node
   // `EACCES: … mkdir '<path>'` text (issue #228).
   try {
-    await fs.mkdir(configDir, { recursive: true, mode: 0o700 })
+    await makeOwnerOnlyDir(configDir)
   } catch (err) {
     throw toFilesystemError(err, 'config directory', configDir, 'create')
   }
 
-  const lockPath = path.join(configDir, 'keys.enc.lock')
-  for (let attempt = 0; ; attempt++) {
-    try {
-      const lock = await fs.open(lockPath, 'wx', 0o600)
-      try {
-        await lock.close()
-      } catch (err) {
-        await fs.unlink(lockPath).catch(() => undefined)
-        throw err
-      }
-      break
-    } catch (err) {
-      if (!(err instanceof Error && 'code' in err && err.code === 'EEXIST')) {
-        throw toFilesystemError(err, 'key-state lock', lockPath, 'create')
-      }
-      if (attempt === 49) {
-        throw new FilesystemError(
-          'Timed out waiting for the key-state lock. If abandoned, remove it only after stopping all key-state writers.',
-          lockPath,
-          'lock',
-          err,
-        )
-      }
-      await setTimeout(2)
-    }
-  }
-
-  try {
-    return await operation()
-  } finally {
-    await fs.unlink(lockPath).catch(() => undefined)
-  }
-}
-
-/** Create an encrypted key store from a snapshot. @internal */
-export async function saveKeyState(configDir: string, snapshot: KeyStateSnapshot): Promise<void> {
-  await withKeyStateLock(configDir, async () => {
-    const statePath = path.join(configDir, KEY_STATE_FILE)
-    try {
-      await fs.stat(statePath)
-    } catch (err) {
-      if (!isMissing(err)) throw toFilesystemError(err, 'key state file', statePath, 'read')
-      await writeKeyState(configDir, snapshot)
-      return
-    }
-    throw new VaultError('Key state already exists; use vault rotation or revocation to update it')
-  })
-}
-
-/** Load or initialize the key manager, rechecking under the writer lock. @internal */
-export async function initializeKeyManager(configDir: string): Promise<KeyManager> {
-  const manager = new KeyManager()
-  const loaded = await readKeyState(configDir)
-  if (loaded !== undefined) {
-    manager.hydrate(loaded.snapshot)
-    return manager
-  }
-  return withKeyStateLock(configDir, async () => {
-    const existing = await readKeyState(configDir)
-    if (existing !== undefined) {
-      manager.hydrate(existing.snapshot)
-    } else {
-      await manager.init()
-      const snapshot = manager.snapshot()
-      try {
-        await writeKeyState(configDir, snapshot)
-      } catch (err) {
-        snapshot.current.key.fill(0)
-        throw err
-      }
-    }
-    return manager
-  })
-}
-
-/** Update authoritative key state under the shared writer lock. @internal */
-export async function mutateKeyManager(
-  configDir: string,
-  liveManager: KeyManager,
-  mutate: (manager: KeyManager) => void,
-): Promise<void> {
-  await withKeyStateLock(configDir, async () => {
-    const loaded = await readKeyState(configDir)
-    if (loaded === undefined) {
-      throw new DecryptionError('Key state is missing', path.join(configDir, KEY_STATE_FILE))
-    }
-    const manager = new KeyManager(false)
-    manager.hydrate(loaded.snapshot)
-    let updated: KeyStateSnapshot | undefined
-    let published = false
-    try {
-      mutate(manager)
-      updated = manager.snapshot()
-      await writeKeyState(configDir, updated, retainMetadata(loaded.json))
-      liveManager.hydrate(updated)
-      published = true
-    } finally {
-      const adopted = published ? liveManager.snapshot() : undefined
-      const kept = [adopted?.current, adopted?.previous]
-      for (const key of [
-        loaded.snapshot.current,
-        loaded.snapshot.previous,
-        updated?.current,
-        updated?.previous,
-      ]) {
-        if (key !== undefined && !kept.includes(key)) key.key.fill(0)
-      }
-    }
-  })
-}
-
-async function writeKeyState(
-  configDir: string,
-  snapshot: KeyStateSnapshot,
-  metadata: string[] = [],
-): Promise<void> {
   const raw: RawKeyState = {
     version: 1,
     current: serializeKey(snapshot.current),
@@ -341,32 +270,50 @@ async function writeKeyState(
     raw.gracePeriodExpiresAt = snapshot.gracePeriodExpiresAt
   }
 
-  const wrapKey = await getOrCreateWrapKey(path.join(configDir, KEY_WRAP_FILE))
+  const statePath = path.join(configDir, KEY_STATE_FILE)
+  const wrapPath = path.join(configDir, KEY_WRAP_FILE)
+  // An update must use the already-established key if the state exists.
+  let stateExists = false
+  if (replace) {
+    try {
+      await fs.lstat(statePath)
+      stateExists = true
+    } catch (err) {
+      if (!hasErrorCode(err, 'ENOENT')) {
+        throw toFilesystemError(err, 'key state file', statePath, 'read')
+      }
+    }
+  }
+  const wrapKey = stateExists
+    ? await readWrapKey(wrapPath)
+    : // `.keys.wrap` seals `keys.enc` and, for the Rust core sharing this
+      // config directory, every enrolled `signing/*.enc` and `signing/*.sig`
+      // identity. A configured file store can share that directory; a secret
+      // it sealed at an `.enc` name under its own `.key` does not count.
+      await openWrapKeyUnlessSealed(wrapPath, 'ordinary', `${wrapPath}.r`, {
+        files: [statePath],
+        dirs: [
+          {
+            path: path.join(configDir, 'signing'),
+            suffixes: ['.enc', '.sig'],
+            isForeign: async (entryPath) => {
+              if (!entryPath.endsWith('.enc')) return false
+              const entry = await readRegularFile(entryPath, 'signing entry')
+              if (entry === undefined) return false
+              return authenticatesUnderKeyFile(
+                path.join(path.dirname(entryPath), '.key'),
+                entry.toString('utf8'),
+              )
+            },
+          },
+        ],
+      })
   let envelope: string
   try {
-    const keys = JSON.stringify(raw)
-    const json = metadata.length === 0 ? keys : `${keys.slice(0, -1)},${metadata.join(',')}}`
-    envelope = encryptGcm(wrapKey, json)
+    envelope = encryptGcm(wrapKey, JSON.stringify(raw))
   } finally {
     wrapKey.fill(0)
   }
 
-  const statePath = path.join(configDir, KEY_STATE_FILE)
-  const tmpPath = `${statePath}.${randomUUID()}.tmp`
-  // Keep the write and the rename in separate try/catch blocks so the reported
-  // FilesystemError path matches whichever step actually failed: the temp file
-  // on a write failure (e.g. EACCES/ENOSPC creating it), the final state file
-  // on a rename failure. A single shared catch would always blame `statePath`.
-  try {
-    await fs.writeFile(tmpPath, envelope, { encoding: 'utf8', mode: 0o600 })
-  } catch (err) {
-    await fs.unlink(tmpPath).catch(() => undefined)
-    throw toFilesystemError(err, 'key state file', tmpPath, 'write')
-  }
-  try {
-    await fs.rename(tmpPath, statePath)
-  } catch (err) {
-    await fs.unlink(tmpPath).catch(() => undefined)
-    throw toFilesystemError(err, 'key state file', statePath, 'write')
-  }
+  return publishFile(statePath, envelope, 'key state file', stateExists ? 'replace' : 'ordinary')
 }

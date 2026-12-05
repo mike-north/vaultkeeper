@@ -1,4 +1,4 @@
-//! User-acceptance tests for `vaultkeeper run` (issue #279).
+//! User-acceptance tests for `vaultkeeper run` and store-to-run round trips.
 //!
 //! These exercise the real subprocess paths end to end — the compiled
 //! `vaultkeeper` binary launching a real child process — never a mocked or
@@ -12,6 +12,8 @@
 
 use std::fs;
 use std::io::{Read, Write};
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -83,10 +85,206 @@ fn single_secret_profile() -> serde_json::Value {
     })
 }
 
+#[test]
+fn store_preserves_significant_trailing_input() {
+    let dir = run_test_env(&single_secret_profile());
+    for (input, raw, expected) in [
+        ("value \t", false, "value \t"),
+        ("value \t\r\n", false, "value \t"),
+        ("value\n\n", false, "value\n"),
+        ("value \t\r\n", true, "value \t\r\n"),
+        ("\u{feff}value\r", true, "\u{feff}value\r"),
+    ] {
+        let mut command = Command::new(vk_bin());
+        command
+            .env("VAULTKEEPER_CONFIG_DIR", dir.path())
+            .args(["store", "--name", "greeting"]);
+        if raw {
+            command.arg("--raw");
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        let output = Command::new(vk_bin())
+            .env("VAULTKEEPER_CONFIG_DIR", dir.path())
+            .args(["run", "--profile", "uat", "--", "printenv", "GREETING"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, format!("{expected}\n").as_bytes());
+    }
+}
+
+#[test]
+fn store_rejects_whitespace_only_input_without_overwriting_a_usable_secret() {
+    let dir = run_test_env(&single_secret_profile());
+    store_secret(&dir, "greeting", "original");
+
+    // A value made entirely of whitespace cannot be authorized as a secret.
+    for (flags, input) in [(&[][..], " \t\n"), (&["--raw"][..], " \t\u{a0}\n")] {
+        let mut child = Command::new(vk_bin())
+            .env("VAULTKEEPER_CONFIG_DIR", dir.path())
+            .args(["store", "--name", "greeting"])
+            .args(flags)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("No secret provided on stdin"));
+    }
+
+    let output = Command::new(vk_bin())
+        .env("VAULTKEEPER_CONFIG_DIR", dir.path())
+        .args(["run", "--profile", "uat", "--", "printenv", "GREETING"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"original\n");
+}
+
 fn empty_profile() -> serde_json::Value {
     serde_json::json!({ "version": 1, "name": "uat", "entries": {} })
 }
 
+/// Point the existing profile fixture at a caller-selected directory.
+fn configure_file_path(dir: &TempDir, storage: &Path) {
+    let config_path = dir.path().join("config.json");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    config["backends"][0]["path"] = serde_json::to_value(storage).unwrap();
+    fs::write(config_path, config.to_string()).unwrap();
+}
+
+/// Exercise the native reader through profile materialization in the child environment.
+fn assert_profile_secret(dir: &TempDir, expected: &[u8]) {
+    let output = Command::new(vk_bin())
+        .env("VAULTKEEPER_CONFIG_DIR", dir.path())
+        .args([
+            "run",
+            "--profile",
+            "uat",
+            "--",
+            "sh",
+            "-c",
+            "printf %s \"$GREETING\"",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, expected);
+}
+
+/// Optional signing storage must not make either kind of healthy file store unavailable.
+#[test]
+fn inaccessible_signing_path_does_not_block_secret_io() {
+    for explicit_path in [false, true] {
+        let dir = run_test_env(&single_secret_profile());
+        if explicit_path {
+            configure_file_path(&dir, &dir.path().join("isolated"));
+        }
+        store_secret(&dir, "greeting", "before");
+        // Establish the token key state first: creating it is refused while
+        // an unlistable signing directory could hold records sealed under it.
+        assert_profile_secret(&dir, b"before");
+        let blocked = dir.path().join("blocked");
+        let target = blocked.join("signing");
+        fs::create_dir_all(&target).unwrap();
+        symlink(&target, dir.path().join("signing")).unwrap();
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o0)).unwrap();
+        // A privileged process can still traverse the target.
+        if fs::canonicalize(&target).is_err() {
+            assert_profile_secret(&dir, b"before");
+            store_secret(&dir, "greeting", "after");
+            assert_profile_secret(&dir, b"after");
+        }
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+/// Taking a signing alias must preserve the established secret entry and its filename.
+#[test]
+fn signing_alias_change_preserves_an_existing_secret() {
+    let dir = run_test_env(&single_secret_profile());
+    let storage = dir.path().join("isolated");
+    configure_file_path(&dir, &storage);
+    store_secret(&dir, "greeting", "before");
+    assert_profile_secret(&dir, b"before");
+
+    let signing = dir.path().join("signing");
+    symlink(&storage, &signing).unwrap();
+    assert_profile_secret(&dir, b"before");
+    store_secret(&dir, "greeting", "after");
+    assert_profile_secret(&dir, b"after");
+    assert!(storage.join("6772656574696e67.enc").exists());
+    assert!(!storage.join("6772656574696e67.sec").exists());
+
+    let output = Command::new(vk_bin())
+        .env("VAULTKEEPER_CONFIG_DIR", dir.path())
+        .args(["delete", "--name", "greeting"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(!storage.join("6772656574696e67.enc").exists());
+}
+
+/// Profile resolution reads the configured store, leaving the default untouched.
+#[test]
+fn configured_file_path_is_used_for_profile_retrieval() {
+    let dir = run_test_env(&single_secret_profile());
+    let config = serde_json::json!({
+        "version": 1,
+        "backends": [{ "type": "file", "enabled": true, "path": dir.path().join("isolated") }],
+        "keyRotation": { "gracePeriodDays": 7 },
+        "defaults": { "ttlMinutes": 60, "trustTier": 3 }
+    });
+    fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+    store_secret(&dir, "greeting", "configured-value");
+    let output = Command::new(vk_bin())
+        .env("VAULTKEEPER_CONFIG_DIR", dir.path())
+        .args([
+            "run",
+            "--profile",
+            "uat",
+            "--",
+            "sh",
+            "-c",
+            "printf %s \"$GREETING\"",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"configured-value");
+    assert!(!dir.path().join("file").exists());
+}
+
+/// An ad hoc entry that inherits elevated trust must be refused before launch.
 #[test]
 fn elevated_default_set_refuses_before_launching_child() {
     let dir = run_test_env(&empty_profile());

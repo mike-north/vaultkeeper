@@ -320,11 +320,14 @@ pub enum VaultError {
         mode: String,
     },
 
-    // --- Cross-process exclusive locking (issue #322) ---
-    /// [`crate::backend::HostPlatform::try_create_lock_file`] is not
-    /// implemented by the active host platform.
+    /// The active host cannot provide the requested exclusive lock or
+    /// atomic publication without replacement.
     ///
-    /// Persisted key-state writes require an exclusive lock.
+    /// Trust-manifest updates require a lock and return this error when one
+    /// is unavailable. Revocation-state storage retains its documented
+    /// sequential-ordering guarantee on hosts without lock-file creation.
+    /// Ordinary wrapping-key storage can use its sequential fallback when
+    /// atomic publication is unavailable.
     #[error("{message}")]
     LockingNotSupported { message: String },
 
@@ -754,7 +757,7 @@ pub fn all_variants_for_parity_test() -> Vec<VaultError> {
         VaultError::InvalidAlgorithm {
             message: "invalid algorithm".into(),
             algorithm: "RS256".into(),
-            allowed: vec!["EdDSA".into()],
+            allowed: vec!["ML-DSA-87".into()],
         },
         VaultError::Setup {
             message: "setup failed".into(),

@@ -434,6 +434,7 @@ export interface VaultResponse {
 
 // @public
 export interface WasmHostPlatform {
+    canonicalizePath?(path: string): Promise<string>;
     // (undocumented)
     configDir(): string;
     // (undocumented)
@@ -444,21 +445,24 @@ export interface WasmHostPlatform {
         stderr: Uint8Array;
         exitCode: number;
     }>;
-    // (undocumented)
     fileExists(path: string): Promise<boolean>;
     httpFetch(request: HttpFetchRequest): Promise<HttpFetchResponse>;
     // (undocumented)
     listDir(path: string): Promise<string[]>;
+    lockTrustManifest?(lockPath: string): Promise<{
+        directory: string;
+        release: () => void;
+    }>;
     // (undocumented)
     platform(): string;
     promptApproval?(context: ApprovalContext): Promise<boolean>;
+    publishFileIfAbsent?(path: string, content: Uint8Array): Promise<boolean>;
     // (undocumented)
     readFile(path: string): Promise<Uint8Array>;
     // (undocumented)
     renameFile(from: string, to: string): Promise<void>;
-    tryCreateLockFile?(path: string, content: Uint8Array): Promise<void>;
-    // (undocumented)
     writeFile(path: string, content: Uint8Array, mode: number): Promise<void>;
+    writeFileIfAbsent?(path: string, content: Uint8Array, mode: number): Promise<boolean>;
 }
 
 ```

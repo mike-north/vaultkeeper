@@ -2,7 +2,7 @@
 
 use crate::errors::VaultError;
 use crate::types::{SigningAlgorithm, SigningPublicKey};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Output from a subprocess execution.
 #[derive(Debug, Clone)]
@@ -133,11 +133,51 @@ pub trait HostPlatform: Send + Sync {
     /// On non-Unix platforms the mode hint may be ignored.
     async fn write_file(&self, path: &Path, content: &[u8], mode: u32) -> Result<(), VaultError>;
 
-    /// Check if a file exists.
+    /// Publish a complete file only if its destination does not already exist.
+    ///
+    /// Returns `true` on publication or `false` if the destination is occupied.
+    /// A failed write must leave the destination untouched. The default
+    /// reports [`VaultError::LockingNotSupported`] without writing anything.
+    async fn write_file_if_absent(
+        &self,
+        path: &Path,
+        _content: &[u8],
+        _mode: u32,
+    ) -> Result<bool, VaultError> {
+        Err(VaultError::LockingNotSupported {
+            message: format!(
+                "Atomic file creation is not supported for {}",
+                path.display()
+            ),
+        })
+    }
+
+    /// Check whether a directory entry exists, including a dangling symlink.
     async fn file_exists(&self, path: &Path) -> Result<bool, VaultError>;
+
+    /// Resolve a path to its canonical filesystem location if it exists.
+    ///
+    /// Return the input for a missing path and `None` when this host does not
+    /// support alias resolution. Virtual hosts without aliases can return
+    /// their input directly. Explicit file stores require this capability.
+    async fn canonicalize_path(&self, _path: &Path) -> Result<Option<PathBuf>, VaultError> {
+        Ok(None)
+    }
 
     /// Delete a file. Returns `Ok(())` if the file was deleted.
     async fn delete_file(&self, path: &Path) -> Result<(), VaultError>;
+
+    /// Publish complete bytes with owner-only permissions at an absent path.
+    /// Return `false` when the destination already exists. Implementations
+    /// must make the complete bytes visible atomically without replacement.
+    /// Hosts that cannot provide this guarantee fail closed on initialization.
+    async fn publish_file_if_absent(
+        &self,
+        path: &Path,
+        content: &[u8],
+    ) -> Result<bool, VaultError> {
+        self.write_file_if_absent(path, content, 0o600).await
+    }
 
     /// Replace `to` with `from`, e.g. for write-to-temp-then-rename
     /// persistence (see `keys::storage`). Real hosts (native, wasm) must
@@ -172,19 +212,70 @@ pub trait HostPlatform: Send + Sync {
     ///
     /// A caller that loses the race (the file already exists) gets
     /// [`VaultError::Filesystem`] with `permission: "lock"` and, when the
-    /// host can supply one, `code: Some("EEXIST".to_string())`, for contention.
+    /// host can supply one, `code: Some("EEXIST".to_string())` — that is the
+    /// specific shape callers match on to distinguish "someone else holds
+    /// this lock right now" from a genuine I/O failure (wrong permissions,
+    /// disk full, etc., which propagate as `Filesystem` with a different or
+    /// absent `code` and must not be treated as contention). The caller
+    /// decides whether to retry, and whether a sufficiently old lock counts
+    /// as abandoned and eligible for takeover — this primitive itself has no
+    /// concept of staleness.
     ///
-    /// The default returns [`VaultError::LockingNotSupported`]. Hosts must
-    /// implement exclusive creation and lock removal for persisted key-state
-    /// writes. Opening an existing store for reads does not require locking.
+    /// # Default implementation — fails closed, not a silent no-op
+    ///
+    /// The default implementation refuses with the dedicated
+    /// [`VaultError::LockingNotSupported`] variant (not `VaultError::Other`,
+    /// which callers must be able to treat as a genuine failure rather than
+    /// this specific "no locking on this host" signal) rather than silently
+    /// succeeding. A
+    /// permissive no-op default here (e.g. always returning `Ok(())`) would
+    /// let two overlapping writers on a host that never overrode this method
+    /// both believe they hold an exclusive lock — recreating exactly the
+    /// last-writer-wins bug issue #322 exists to fix, just one layer up.
+    /// Hosts that don't override this — every existing `HostPlatform`
+    /// implementation as of this change, including the WASM/JS bridge (see
+    /// `JsHostPlatform`'s doc comment in `crates/vaultkeeper-wasm` for why)
+    /// — fall back to the pre-existing, explicitly-documented
+    /// sequential-ordering-only guarantee documented on
+    /// `keys::storage::mutate_revocation_state`: writes are still correct
+    /// and fail-closed on a corrupt store, they just don't gain
+    /// cross-process mutual exclusion. `NativeHostPlatform`
+    /// (`crates/vaultkeeper-cli/src/host.rs`) overrides this with a real
+    /// `O_EXCL` file create.
     async fn try_create_lock_file(&self, path: &Path, content: &[u8]) -> Result<(), VaultError> {
         let _ = content;
         Err(VaultError::LockingNotSupported {
             message: format!(
                 "Exclusive lock-file creation is not supported by this host platform \
-                 (requested {}). Key-state writes require locking.",
+                 (requested {}). Locking is opt-in per host (see \
+                 HostPlatform::try_create_lock_file); the caller must proceed under the \
+                 pre-existing sequential-ordering-only guarantee rather than assume mutual \
+                 exclusion.",
                 path.display()
             ),
+        })
+    }
+
+    /// Acquire the exclusive trust-manifest lock for this config directory.
+    ///
+    /// `path` names the lock and `nonce` uniquely identifies this acquisition
+    /// for protocols that store an owner marker.
+    ///
+    /// Return the resolved directory containing the acquired lock and a guard
+    /// that holds it until dropped, including on error or cancellation. The
+    /// caller uses that directory for every manifest operation in the
+    /// transaction, so the host must resolve config aliases before waiting for
+    /// the lock and use the same resolved directory throughout acquisition
+    /// and release. Hosts sharing a config directory must use
+    /// the same interprocess locking protocol and atomic manifest rename.
+    /// Hosts without this capability cannot publish new trust approvals.
+    async fn lock_trust_manifest(
+        &self,
+        _path: &Path,
+        _nonce: &str,
+    ) -> Result<(PathBuf, Box<dyn Send>), VaultError> {
+        Err(VaultError::LockingNotSupported {
+            message: "Trust manifest locking is not supported by this host platform".to_string(),
         })
     }
 

@@ -217,7 +217,7 @@ export class TestVault {
    * @param name - Signing key name to enroll. Must not already exist and must
    *   not contain `':'`.
    * @param payload - The payload to sign. Strings are treated as UTF-8.
-   * @param algorithm - The JOSE signing algorithm. Defaults to `'EdDSA'`, the
+   * @param algorithm - The JOSE signing algorithm. Defaults to `'ML-DSA-87'`, the
    *   only algorithm `InMemoryBackend` currently supports.
    * @returns The detached compact JWS and the enrolled public key.
    * @throws {SigningKeyAlreadyExistsError} If a signing key already exists
@@ -227,7 +227,7 @@ export class TestVault {
   async signCeremony(
     name: string,
     payload: string | Buffer,
-    algorithm: SigningAlgorithm = 'EdDSA',
+    algorithm: SigningAlgorithm = 'ML-DSA-87',
   ): Promise<TestVaultSignCeremonyResult> {
     const publicKey = await this.keeper.createSigningKey(name, algorithm)
     const token = await this.keeper.authorizeSigningKey(name)
