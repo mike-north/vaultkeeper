@@ -10,6 +10,7 @@
 /* eslint-disable @typescript-eslint/no-floating-promises -- node:test it() returns Promise but is not meant to be awaited inside describe() */
 /* eslint-disable n/no-unsupported-features/node-builtins -- test.describe is stable in our CI Node version */
 
+import { spawn } from 'node:child_process'
 import { describe, it } from 'node:test'
 import * as assert from 'node:assert/strict'
 import { createCipheriv, createHash, hkdfSync, randomBytes } from 'node:crypto'
@@ -31,7 +32,7 @@ import {
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { setTimeout } from 'node:timers/promises'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { lockTrustManifest } from '../../host/trust-lock.js'
 import {
   VaultKeeper,
@@ -49,6 +50,7 @@ import {
   TokenExpiredError,
   UsageLimitExceededError,
 } from '../index.js'
+import { canonicalProcessIdentityEnvironment, withPublicationLock } from '../publication-lock.js'
 
 /**
  * Permission-bit tests need a real POSIX filesystem and a non-root user
@@ -71,6 +73,34 @@ function assertPermissionDeniedCode(code: string | undefined): void {
     code === 'EACCES' || code === 'EPERM',
     `expected a permission-denied errno (EACCES or EPERM), got: ${String(code)}`,
   )
+}
+
+/** Start a child that exits shortly and stays unreaped (a zombie) until `stop` runs. */
+async function startUnreapedChild(): Promise<{ pid: number; startTime: string; stop: () => void }> {
+  // `sh` backgrounds a short-lived child, then becomes `sleep`, which never reaps it.
+  // The child outlives the `exec`, so `sh` itself cannot reap it first.
+  const parent = spawn('sh', ['-c', 'sleep 0.2 & echo $!; exec sleep 30'], {
+    stdio: ['ignore', 'pipe', 'ignore'],
+  })
+  const pid = await new Promise<number>((resolve, reject) => {
+    parent.stdout.once('data', (chunk: Buffer) => {
+      resolve(Number.parseInt(chunk.toString('utf8'), 10))
+    })
+    parent.once('error', reject)
+  })
+  for (let attempt = 0; attempt < 1000; attempt++) {
+    const stat = await readFile(`/proc/${String(pid)}/stat`, 'utf8')
+    const fields = stat
+      .slice(stat.lastIndexOf(')') + 1)
+      .trim()
+      .split(/\s+/)
+    if (fields[0] === 'Z') {
+      return { pid, startTime: fields[19] ?? '', stop: () => parent.kill() }
+    }
+    await sleep(10)
+  }
+  parent.kill()
+  throw new TypeError('The fixture child never became defunct')
 }
 
 async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
@@ -155,6 +185,13 @@ async function readApprovedHashes(configDir: string, namespace: string): Promise
 }
 
 describe('@vaultkeeper/wasm SDK', () => {
+  it('canonicalizes the environment used to compare macOS process start times', () => {
+    assert.deepEqual(
+      canonicalProcessIdentityEnvironment({ TZ: 'Asia/Tokyo', LC_ALL: 'de_DE.UTF-8' }),
+      { TZ: 'UTC', LC_ALL: 'C' },
+    )
+  })
+
   it(
     'keeps overlapping first-use commits in their locked directories when a config alias is retargeted',
     { skip: process.platform === 'win32', timeout: 10_000 },
@@ -237,7 +274,7 @@ describe('@vaultkeeper/wasm SDK', () => {
             completed = true
           })
         try {
-          await setTimeout(200)
+          await sleep(200)
           assert.equal(completed, false, 'setup must wait for the canonical manifest lock')
         } finally {
           release()
@@ -279,6 +316,376 @@ describe('@vaultkeeper/wasm SDK', () => {
     })
   })
 
+  it(
+    'recovers a publication reservation left by an exited but unreaped writer',
+    { skip: process.platform !== 'linux' },
+    async (t) => {
+      // Only the rename fallback takes the `.vkl` lock, so reject hard links.
+      t.mock.method(promises, 'link', () =>
+        Promise.reject(Object.assign(new Error('hard links unavailable'), { code: 'ENOTSUP' })),
+      )
+      syncBuiltinESMExports()
+      const child = await startUnreapedChild()
+      try {
+        await withTempDir(async (dir) => {
+          const machine = (await readFile('/etc/machine-id', 'utf8')).trim()
+          const namespace = await promises.readlink('/proc/self/ns/pid')
+          const boot = (await readFile('/proc/sys/kernel/random/boot_id', 'utf8')).trim()
+          const lock = join(dir, '.vkl')
+          await mkdir(lock)
+          await writeFile(
+            join(lock, 'priorOwnerMarker'),
+            `${String(child.pid)}\nlinux|${machine}|${namespace}|${boot}\n${child.startTime}`,
+          )
+          const host = createNodeHost(dir)
+          assert.equal(
+            await host.publishFileIfAbsent?.(join(dir, '.key'), new Uint8Array([1, 2, 3])),
+            true,
+          )
+        })
+      } finally {
+        child.stop()
+        t.mock.restoreAll()
+        syncBuiltinESMExports()
+      }
+    },
+  )
+
+  it(
+    'never reclaims a live owner recorded with another boot ID, and names the stuck lock',
+    { skip: process.platform !== 'linux' },
+    async (t) => {
+      t.mock.method(promises, 'link', () =>
+        Promise.reject(Object.assign(new Error('hard links unavailable'), { code: 'ENOTSUP' })),
+      )
+      syncBuiltinESMExports()
+      // Skip the wait budget: every clock read is a further 4 seconds on.
+      let now = Date.now()
+      t.mock.method(Date, 'now', () => (now += 4_000))
+      try {
+        await withTempDir(async (dir) => {
+          // A shared machine ID (cloned VM, baked image) does not prove the owner's boot ended.
+          const machine = (await readFile('/etc/machine-id', 'utf8')).trim()
+          const namespace = await promises.readlink('/proc/self/ns/pid')
+          const scope = `linux|${machine}|${namespace}|another-boot`
+          const lock = join(dir, '.vkl')
+          await mkdir(lock)
+          await writeFile(
+            join(lock, 'priorOwnerMarker'),
+            `${String(process.pid)}\n${scope}\nother-start`,
+          )
+          const vault = createTestVault(dir)
+          await assert.rejects(vault, (error: unknown) => {
+            assert.ok(error instanceof FilesystemError)
+            assert.equal(error.path, join(dir, '.vkl'))
+            assert.equal(error.code, 'EEXIST')
+            assert.match(error.message, new RegExp(`held by PID ${String(process.pid)} in scope`))
+            assert.match(error.message, /can be deleted/)
+            return true
+          })
+          assert.deepEqual(await readdir(lock), ['priorOwnerMarker'])
+        })
+      } finally {
+        t.mock.restoreAll()
+        syncBuiltinESMExports()
+      }
+    },
+  )
+
+  it('publishes by hard link without waiting on a stuck publication lock', async () => {
+    await withTempDir(async (dir) => {
+      await writeFile(join(dir, '.vkl'), 'planted')
+      const host = createNodeHost(dir)
+      const started = Date.now()
+      assert.equal(await host.publishFileIfAbsent?.(join(dir, '.key'), new Uint8Array([1])), true)
+      assert.equal(await host.publishFileIfAbsent?.(join(dir, '.key'), new Uint8Array([2])), false)
+      assert.ok(Date.now() - started < 5_000)
+      assert.deepEqual(await readFile(join(dir, '.key')), Buffer.from([1]))
+    })
+  })
+
+  it('a linker that races a renamer inside the lock adopts the renamer as winner', async () => {
+    await withTempDir(async (dir) => {
+      const host = createNodeHost(dir)
+      const destination = join(dir, '.key')
+      let checkedAbsent = (): void => undefined
+      const renamerChecked = new Promise<void>((resolve) => {
+        checkedAbsent = resolve
+      })
+      let proceed = (): void => undefined
+      const linkerStarted = new Promise<void>((resolve) => {
+        proceed = resolve
+      })
+      // A fallback writer found the destination absent under `.vkl` and will
+      // rename over whatever a lock-free linker publishes meanwhile.
+      const renamer = withPublicationLock(dir, async () => {
+        assert.equal(await host.fileExists(destination), false)
+        checkedAbsent()
+        await linkerStarted
+        await sleep(100)
+        await writeFile(join(dir, 'renamed'), Buffer.from([2]))
+        await rename(join(dir, 'renamed'), destination)
+      })
+      await renamerChecked
+      const linker = host.writeFileIfAbsent?.(destination, new Uint8Array([1]), 0o600)
+      proceed()
+      await renamer
+      assert.equal(await linker, false)
+      assert.deepEqual(await readFile(destination), Buffer.from([2]))
+    })
+  })
+
+  // A writer whose link fails with EEXIST adopts the existing file; while a
+  // renamer that checked before that file appeared still holds `.vkl`, the
+  // file is about to be replaced and must not be read yet.
+  it('an adopter waits for a pending rename before reading the destination', async () => {
+    await withTempDir(async (dir) => {
+      const host = createNodeHost(dir)
+      const destination = join(dir, '.key')
+      await writeFile(destination, Buffer.from([1]))
+      let entered = (): void => undefined
+      const holding = new Promise<void>((resolve) => {
+        entered = resolve
+      })
+      const renamer = withPublicationLock(dir, async () => {
+        entered()
+        await sleep(100)
+        await writeFile(join(dir, 'renamed'), Buffer.from([2]))
+        await rename(join(dir, 'renamed'), destination)
+      })
+      await holding
+      assert.equal(await host.publishFileIfAbsent?.(destination, new Uint8Array([3])), false)
+      assert.deepEqual(await readFile(destination), Buffer.from([2]))
+      await renamer
+    })
+  })
+
+  // The renamer can also finish and release `.vkl` inside the linker's
+  // link-to-check gap; the linker must still notice it was displaced.
+  it('a linker displaced by a renamer that already released the lock does not also win', async (t) => {
+    await withTempDir(async (dir) => {
+      const host = createNodeHost(dir)
+      const destination = join(dir, '.key')
+      const actualLink = promises.link
+      const link = t.mock.method(promises, 'link', async (stage: string, target: string) => {
+        await withPublicationLock(dir, async () => {
+          assert.equal(await host.fileExists(destination), false)
+          await actualLink(stage, target)
+          await writeFile(join(dir, 'renamed'), Buffer.from([2]))
+          await rename(join(dir, 'renamed'), destination)
+        })
+        assert.equal(await host.fileExists(join(dir, '.vkl')), false)
+      })
+      syncBuiltinESMExports()
+      try {
+        assert.equal(await host.writeFileIfAbsent?.(destination, new Uint8Array([1]), 0o600), false)
+        assert.equal(link.mock.callCount(), 1)
+        assert.deepEqual(await readFile(destination), Buffer.from([2]))
+      } finally {
+        link.mock.restore()
+        syncBuiltinESMExports()
+      }
+    })
+  })
+
+  // A peer can adopt a linked repair candidate, install it, and delete the
+  // candidate file before the linker confirms its link. The vanished
+  // destination is not the linker's and must not fail the publication: the
+  // linker reports a loss, and the core's adopt path takes over.
+  it('a linker whose destination a peer consumed reports a loss instead of failing', async (t) => {
+    await withTempDir(async (dir) => {
+      const host = createNodeHost(dir)
+      const destination = join(dir, '.k.r')
+      const actualLink = promises.link
+      const link = t.mock.method(promises, 'link', async (stage: string, target: string) => {
+        await actualLink(stage, target)
+        await rm(target)
+      })
+      syncBuiltinESMExports()
+      try {
+        assert.equal(await host.writeFileIfAbsent?.(destination, new Uint8Array([1]), 0o600), false)
+        assert.equal(link.mock.callCount(), 1)
+        assert.equal(await host.fileExists(destination), false)
+      } finally {
+        link.mock.restore()
+        syncBuiltinESMExports()
+      }
+    })
+  })
+
+  // The core opens an existing key for a write with a plain read. While a
+  // renamer that found the key absent still holds `.vkl`, the key it reads
+  // (a linker's) is about to be replaced: the read must wait and re-read.
+  // Initial `keys.enc` is published the same way, and adopting a displaced
+  // token state would make the tokens issued under it fail after reopen.
+  // The `.vkl` probe must also follow a `symlink/..` spelling of the
+  // directory the way the kernel (and the lock) does.
+  for (const { name, spelled } of [
+    { name: '.key', spelled: false },
+    { name: 'keys.enc', spelled: false },
+    { name: '.key', spelled: true },
+  ]) {
+    const label = `${name}${spelled ? ' via a symlink/.. spelling' : ''}`
+    it(`a read of ${label} waits for a pending rename and returns the renamed file`, async () => {
+      await withTempDir(async (root) => {
+        let dir = root
+        let readDir = root
+        if (spelled) {
+          dir = join(root, 'real', 'vault')
+          await mkdir(join(root, 'real', 'sub'), { recursive: true })
+          await mkdir(dir)
+          await symlink(join('real', 'sub'), join(root, 'hop'))
+          readDir = `${root}/hop/../vault`
+        }
+        const host = createNodeHost(dir)
+        const destination = join(dir, name)
+        await writeFile(destination, Buffer.from([1]))
+        let entered = (): void => undefined
+        const holding = new Promise<void>((resolve) => {
+          entered = resolve
+        })
+        let release = (): void => undefined
+        const released = new Promise<void>((resolve) => {
+          release = resolve
+        })
+        const renamer = withPublicationLock(dir, async () => {
+          entered()
+          await released
+          await writeFile(join(dir, 'renamed'), Buffer.from([2]))
+          await rename(join(dir, 'renamed'), destination)
+        })
+        await holding
+        let settled = false
+        const read = host.readFile(`${readDir}/${name}`).finally(() => {
+          settled = true
+        })
+        await sleep(100)
+        assert.equal(settled, false)
+        release()
+        await renamer
+        assert.deepEqual(await read, new Uint8Array([2]))
+      })
+    })
+  }
+
+  // A restrictive umask strips owner bits from a fresh directory's 0o700
+  // mode. Left as 0o300, `file/` could not be listed by its non-root owner
+  // and the core's sealed-record scan would refuse the first store.
+  it('restores owner access to directories it creates under a restrictive umask', async () => {
+    await withTempDir(async (dir) => {
+      const host = createNodeHost(dir)
+      const previous = process.umask(0o400)
+      try {
+        await host.writeFile(join(dir, 'a', 'b', '.keep'), new Uint8Array(), 0o600)
+        assert.equal(
+          await host.publishFileIfAbsent?.(join(dir, 'c', '.key'), new Uint8Array([1])),
+          true,
+        )
+      } finally {
+        process.umask(previous)
+      }
+      for (const created of ['a', join('a', 'b'), 'c']) {
+        assert.equal((await stat(join(dir, created))).mode & 0o777, 0o700, created)
+      }
+      // A directory that already existed keeps its permissions.
+      await chmod(join(dir, 'c'), 0o300)
+      process.umask(0o400)
+      try {
+        await host.writeFile(join(dir, 'c', 'd', '.keep'), new Uint8Array(), 0o600)
+      } finally {
+        process.umask(previous)
+      }
+      assert.equal((await stat(join(dir, 'c'))).mode & 0o777, 0o300)
+      assert.equal((await stat(join(dir, 'c', 'd'))).mode & 0o777, 0o700)
+      await chmod(join(dir, 'c'), 0o700)
+    })
+  })
+
+  // Only key reads wait for `.vkl`. A lock that cannot be reclaimed must not
+  // stall every other read in the vault directory.
+  it('a non-key read does not wait for a held publication lock', async () => {
+    await withTempDir(async (dir) => {
+      const host = createNodeHost(dir)
+      const entry = join(dir, 'entry.enc')
+      await writeFile(entry, Buffer.from([7]))
+      let entered = (): void => undefined
+      const holding = new Promise<void>((resolve) => {
+        entered = resolve
+      })
+      let release = (): void => undefined
+      const released = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      const holder = withPublicationLock(dir, async () => {
+        entered()
+        await released
+      })
+      await holding
+      try {
+        const started = Date.now()
+        assert.deepEqual(await host.readFile(entry), new Uint8Array([7]))
+        assert.ok(Date.now() - started < 1_000)
+      } finally {
+        release()
+        await holder
+      }
+    })
+  })
+
+  it(
+    'does not block on a FIFO planted as the publication lock owner marker',
+    { skip: process.platform === 'win32' },
+    async () => {
+      await withTempDir(async (dir) => {
+        const lock = join(dir, '.vkl')
+        await mkdir(lock)
+        await new Promise<void>((resolve, reject) => {
+          spawn('mkfifo', [join(lock, 'priorOwnerMarker')], { stdio: 'ignore' })
+            .on('error', reject)
+            .on('exit', (code) => {
+              if (code === 0) resolve()
+              else reject(new Error(`mkfifo exited ${String(code)}`))
+            })
+        })
+        const started = Date.now()
+        await assert.rejects(
+          withPublicationLock(dir, () => Promise.resolve(), 50),
+          (error: unknown) =>
+            error instanceof Error && error.message.includes('an unreadable owner marker'),
+        )
+        assert.ok(Date.now() - started < 5_000)
+      })
+    },
+  )
+
+  it('lists a missing directory as empty but surfaces every other listing failure', async () => {
+    await withTempDir(async (dir) => {
+      const host = createNodeHost(dir)
+      assert.deepEqual(await host.listDir(join(dir, 'missing')), [])
+      await writeFile(join(dir, 'occupied'), 'not a directory')
+      await assert.rejects(host.listDir(join(dir, 'occupied')), {
+        name: 'HostFilesystemError',
+        code: 'ENOTDIR',
+      })
+    })
+  })
+
+  it('refuses to repair a wrapping key when its record directory cannot be listed', async () => {
+    await withTempDir(async (dir) => {
+      const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+      const wrapPath = join(dir, '.keys.wrap')
+      await writeFile(wrapPath, Buffer.alloc(7, 0xab), { mode: 0o600 })
+      // `signing/` may hold identities sealed under `.keys.wrap`; an unlistable
+      // entry there must never be mistaken for an empty directory.
+      await writeFile(join(dir, 'signing'), 'not a directory')
+      await assert.rejects(createVaultKeeper(createNodeHost(dir), { skipDoctor: true }), {
+        vaultErrorCode: 'decryption',
+        message: /could not be listed/,
+      })
+      assert.deepEqual(await readFile(wrapPath), Buffer.alloc(7, 0xab))
+    })
+  })
+
   it('publishes the initial wrapping key and locks first-use trust through the same WASM host bridge', async () => {
     await withTempDir(async (dir) => {
       const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
@@ -315,12 +722,113 @@ describe('@vaultkeeper/wasm SDK', () => {
         { skipDoctor: true },
       )
       try {
-        assert.deepEqual(publishedPaths, [join(dir, '.keys.wrap')])
+        assert.deepEqual(publishedPaths, [join(dir, '.keys.wrap'), join(dir, 'keys.enc')])
         await vault.setup('s', 'v', { executablePath: executable.path })
         assert.deepEqual(lockedPaths, [join(dir, 'trust-manifest.json.lock')])
         assert.deepEqual(await readApprovedHashes(dir, executable.path), [executable.hash])
       } finally {
         vault.free()
+      }
+    })
+  })
+
+  it('reopens tokens from two first initializers on a volume without hard links', async (t) => {
+    await withTempDir(async (dir) => {
+      const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+      const link = t.mock.method(promises, 'link', () =>
+        Promise.reject(Object.assign(new Error('hard links unavailable'), { code: 'ENOTSUP' })),
+      )
+      const rename = t.mock.method(promises, 'rename')
+      syncBuiltinESMExports()
+
+      // Both Rust initializers must read absence before either publishes.
+      let misses = 0
+      let resume = (): void => undefined
+      const bothMissing = new Promise<void>((resolve) => {
+        resume = resolve
+      })
+      const open = () => {
+        const host = createNodeHost(dir)
+        return createVaultKeeper(
+          {
+            ...host,
+            async readFile(path: string): Promise<Uint8Array> {
+              try {
+                return await host.readFile(path)
+              } catch (error) {
+                if (path === join(dir, '.keys.wrap') && misses < 2) {
+                  if (++misses === 2) resume()
+                  await bothMissing
+                }
+                throw error
+              }
+            },
+          },
+          { skipDoctor: true },
+        )
+      }
+
+      try {
+        const [first, second] = await Promise.all([open(), open()])
+        try {
+          const [firstToken, secondToken] = await Promise.all([
+            first.setup('first', 'first value', { skipTrust: true }),
+            second.setup('second', 'second value', { skipTrust: true }),
+          ])
+          const reopened = await open()
+          try {
+            for (const [token, expected] of [
+              [firstToken, 'first value'],
+              [secondToken, 'second value'],
+            ]) {
+              assert.ok(token)
+              const authorization = reopened.authorize(token)
+              try {
+                assert.equal(authorization.readSecret(), expected)
+              } finally {
+                authorization.free()
+              }
+            }
+          } finally {
+            reopened.free()
+          }
+        } finally {
+          first.free()
+          second.free()
+        }
+        const destinations = rename.mock.calls.map(({ arguments: args }) => args[1])
+        assert.equal(destinations.filter((path) => path === join(dir, '.keys.wrap')).length, 1)
+        assert.equal(destinations.filter((path) => path === join(dir, 'keys.enc')).length, 1)
+      } finally {
+        rename.mock.restore()
+        link.mock.restore()
+        syncBuiltinESMExports()
+      }
+    })
+  })
+
+  it('built-in hard-link fallback writes borrowed bytes through an exclusive stage', async (t) => {
+    await withTempDir(async (dir) => {
+      const actualWriteFile = promises.writeFile.bind(promises)
+      const ordinaryWrite = t.mock.method(promises, 'writeFile', actualWriteFile)
+      const link = t.mock.method(promises, 'link', () =>
+        Promise.reject(Object.assign(new Error('hard links unavailable'), { code: 'ENOTSUP' })),
+      )
+      syncBuiltinESMExports()
+      try {
+        const host = createNodeHost(dir)
+        const content = new Uint8Array([1, 2, 3, 4])
+        assert.equal(await host.publishFileIfAbsent?.(join(dir, '.key'), content), true)
+        assert.deepEqual(await readFile(join(dir, '.key')), Buffer.from(content))
+        assert.equal(
+          ordinaryWrite.mock.callCount(),
+          0,
+          'the built-in fallback must not create an owned copy via writeFile',
+        )
+      } finally {
+        link.mock.restore()
+        ordinaryWrite.mock.restore()
+        syncBuiltinESMExports()
       }
     })
   })
@@ -455,6 +963,62 @@ describe('@vaultkeeper/wasm SDK', () => {
     })
   })
 
+  it('honors custom filesystem methods assigned directly to the built-in host', async () => {
+    await withTempDir(async (dir) => {
+      const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+      const host = createNodeHost(dir)
+      delete host.writeFileIfAbsent
+      const files = new Map<string, Uint8Array>()
+
+      host.fileExists = (path: string) => Promise.resolve(files.has(path))
+      host.readFile = (path: string): Promise<Uint8Array> => {
+        const content = files.get(path)
+        if (content !== undefined) return Promise.resolve(content)
+        return Promise.reject(Object.assign(new Error('missing file'), { code: 'ENOENT' }))
+      }
+      host.writeFile = (path: string, content: Uint8Array): Promise<void> => {
+        files.set(path, content)
+        return Promise.resolve()
+      }
+      host.renameFile = (from: string, to: string): Promise<void> => {
+        const content = files.get(from)
+        assert.ok(content)
+        files.set(to, content)
+        files.delete(from)
+        return Promise.resolve()
+      }
+      host.deleteFile = (path: string): Promise<void> => {
+        files.delete(path)
+        return Promise.resolve()
+      }
+
+      try {
+        const first = await createVaultKeeper(host, { skipDoctor: true })
+        let token: string
+        try {
+          token = await first.setup('example', 'value', { skipTrust: true })
+        } finally {
+          first.free()
+        }
+        const reopened = await createVaultKeeper(host, { skipDoctor: true })
+        try {
+          const auth = reopened.authorize(token)
+          try {
+            assert.equal(auth.readSecret(), 'value')
+          } finally {
+            auth.free()
+          }
+        } finally {
+          reopened.free()
+        }
+        assert.ok(files.size > 0)
+        assert.deepEqual(await readdir(dir), [])
+      } finally {
+        for (const content of files.values()) content.fill(0)
+      }
+    })
+  })
+
   for (const state of ['fresh', 'repair']) {
     it(
       `initializes a ${state} vault at the macOS path boundary`,
@@ -462,11 +1026,11 @@ describe('@vaultkeeper/wasm SDK', () => {
       async () => {
         await withTempDir(async (dir) => {
           let target = dir
-          while (Buffer.byteLength(target) < 990) {
-            const remaining = 989 - Buffer.byteLength(target)
+          while (Buffer.byteLength(target) < 1003) {
+            const remaining = 1002 - Buffer.byteLength(target)
             target = join(target, 'a'.repeat(remaining === 201 ? 199 : Math.min(remaining, 200)))
           }
-          assert.equal(Buffer.byteLength(target), 990)
+          assert.equal(Buffer.byteLength(target), 1003)
           await mkdir(target, { recursive: true })
           const keyPath = join(target, '.keys.wrap')
           const candidate = Buffer.alloc(32, 0x42)
@@ -486,6 +1050,33 @@ describe('@vaultkeeper/wasm SDK', () => {
       },
     )
   }
+
+  it(
+    'initializes at the macOS path boundary when hard links are unavailable',
+    { skip: process.platform !== 'darwin' },
+    async (t) => {
+      await withTempDir(async (dir) => {
+        let target = dir
+        while (Buffer.byteLength(target) < 1003) {
+          const remaining = 1002 - Buffer.byteLength(target)
+          target = join(target, 'a'.repeat(remaining === 201 ? 199 : Math.min(remaining, 200)))
+        }
+        await mkdir(target, { recursive: true })
+        const link = t.mock.method(promises, 'link', () =>
+          Promise.reject(Object.assign(new Error('hard links unavailable'), { code: 'ENOTSUP' })),
+        )
+        syncBuiltinESMExports()
+        try {
+          const vault = await createTestVault(target)
+          vault.dispose()
+          assert.equal((await readFile(join(target, '.keys.wrap'))).byteLength, 32)
+        } finally {
+          link.mock.restore()
+          syncBuiltinESMExports()
+        }
+      })
+    },
+  )
 
   it('resumes an interrupted wrapping-key repair during WASM initialization', async () => {
     await withTempDir(async (dir) => {

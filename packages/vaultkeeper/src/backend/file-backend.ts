@@ -40,12 +40,13 @@ import {
   encryptGcm,
   decryptGcm,
   authenticateGcm,
-  getOrCreateWrapKey,
   isGcmEnvelope,
+  openWrapKeyUnlessSealed,
   readRegularFile,
+  readWrapKey,
   replaceFile,
-  writeFileIfAbsent,
 } from '../util/at-rest.js'
+import { makeOwnerOnlyDir, publishFile } from '../util/publish-file.js'
 import { getDefaultConfigDir } from '../config.js'
 import type { ListableBackend, SigningBackend } from './types.js'
 import type { SigningAlgorithm, SigningPublicKey } from '../types.js'
@@ -222,7 +223,7 @@ async function unlinkIfPresent(entryPath: string): Promise<boolean> {
 
 async function ensureStorageDir(storageDir: string): Promise<void> {
   try {
-    await fs.mkdir(storageDir, { recursive: true, mode: 0o700 })
+    await makeOwnerOnlyDir(storageDir)
   } catch (err) {
     // With `recursive: true`, mkdir never throws EEXIST for a directory that
     // already exists — that case resolves silently. An EEXIST here means
@@ -238,20 +239,48 @@ async function ensureStorageDir(storageDir: string): Promise<void> {
   }
 }
 
-/** Ordinary secrets and signing identities share one wrapping key and repair candidate. */
+/**
+ * Ordinary secrets and signing identities share one wrapping key and repair
+ * candidate. Both kinds of record are sealed under it, so the key is never
+ * created or repaired while either exists.
+ *
+ * @param isSigningEntry - Whether an established `.enc` entry in
+ * `storageDir` is proven to be a Rust-native signing identity: it
+ * authenticates under the seal key derived from `.keys.wrap` or its
+ * `.keys.wrap.r` repair candidate, so it is not sealed under this key.
+ * Mirrors Rust. Failing to authenticate under this store's own key is no
+ * such proof (while that key is missing or malformed nothing authenticates
+ * under it), so an entry it cannot prove still counts as a record.
+ */
 async function getOrCreateKey(
   storageDir: string,
-  publication: WrapKeyPublication = 'sequential-fallback',
+  isSigningEntry: (entryPath: string) => Promise<boolean>,
+  publication: WrapKeyPublication = 'ordinary',
 ): Promise<Buffer> {
-  // Creation publishes by hard link and repair by rename, which never write
-  // through a link, and the key and its repair candidate are read without
-  // following one (see readRegularFile).
-  return getOrCreateWrapKey(
+  // Creation publishes by hard link (or a `.vkl`-guarded rename) and repair by
+  // rename, which never write through a link, and the key and its repair
+  // candidate are read without following one (see readRegularFile).
+  return openWrapKeyUnlessSealed(
     path.join(storageDir, KEY_FILE),
     publication,
     path.join(storageDir, KEY_REPAIR_FILE),
+    {
+      dirs: [
+        {
+          path: storageDir,
+          suffixes: [SECRET_SUFFIX, SECRET_ONLY_SUFFIX],
+          isForeign: isSigningEntry,
+        },
+        { path: path.join(storageDir, SIGNING_DIR_NAME), suffixes: [SECRET_SUFFIX] },
+      ],
+    },
     { noFollow: true },
   )
+}
+
+/** Read the store's existing key without following a link, never creating one. */
+async function readStoreKey(storageDir: string): Promise<Buffer> {
+  return readWrapKey(path.join(storageDir, KEY_FILE), { noFollow: true })
 }
 
 /**
@@ -334,7 +363,9 @@ export class FileBackend implements ListableBackend, SigningBackend {
         entryPath = secretOnlyPath
       }
     }
-    const key = await getOrCreateKey(storageDir)
+    const key = await getOrCreateKey(storageDir, (entryPath) =>
+      this.#isProvenSigningEntry(entryPath),
+    )
     let encrypted: string
     try {
       encrypted = encryptGcm(key, secret)
@@ -366,7 +397,8 @@ export class FileBackend implements ListableBackend, SigningBackend {
         continue
       }
 
-      const key = await getOrCreateKey(storageDir)
+      // Reading never creates or repairs the key the entry was sealed under.
+      const key = await readStoreKey(storageDir)
       try {
         return decryptGcm(key, encoded, entryPath)
       } catch (err) {
@@ -678,6 +710,30 @@ export class FileBackend implements ListableBackend, SigningBackend {
     return false
   }
 
+  /**
+   * Whether the established `.enc` entry at `entryPath`, read without
+   * following a link, is proven to be a Rust-native signing identity: it
+   * authenticates under the seal key derived from `.keys.wrap` or from the
+   * `.keys.wrap.r` repair candidate. Used while the store's own key is missing
+   * or malformed, so the ownership classifier (which reserves anything that
+   * does not authenticate under that key) cannot be used: every real secret
+   * would be reserved. Any error, or a missing wrapping key, proves nothing.
+   */
+  async #isProvenSigningEntry(entryPath: string): Promise<boolean> {
+    if (!entryPath.endsWith(SECRET_SUFFIX)) return false
+    const data = await readRegularEntry(entryPath, 'secret file')
+    if (data === undefined) return false
+    const encoded = data.toString('utf8')
+    for (const name of [NATIVE_WRAP_FILE, NATIVE_WRAP_REPAIR_FILE]) {
+      const proven = await this.#authenticatesNativeSigning(
+        path.join(this.#configDir, name),
+        encoded,
+      ).catch(() => false)
+      if (proven) return true
+    }
+    return false
+  }
+
   async #authenticatesNativeSigning(wrapPath: string, encoded: string): Promise<boolean> {
     let wrapKey: Buffer
     try {
@@ -741,7 +797,7 @@ export class FileBackend implements ListableBackend, SigningBackend {
       }
       throw toFilesystemError(err, 'signing key', keyPath, 'read')
     }
-    const wrapKey = await getOrCreateKey(this.#storageDir, 'atomic')
+    const wrapKey = await readStoreKey(this.#storageDir)
     try {
       return decryptGcm(wrapKey, encoded)
     } catch (err) {
@@ -765,7 +821,7 @@ export class FileBackend implements ListableBackend, SigningBackend {
     }
     await ensureStorageDir(this.#storageDir)
     try {
-      await fs.mkdir(this.#signingDir, { recursive: true, mode: 0o700 })
+      await makeOwnerOnlyDir(this.#signingDir)
     } catch (err) {
       throw toFilesystemError(err, 'signing-key directory', this.#signingDir, 'create')
     }
@@ -798,14 +854,18 @@ export class FileBackend implements ListableBackend, SigningBackend {
 
     const { privateKey } = crypto.generateKeyPairSync(ML_DSA_87_KEY_TYPE)
     const pkcs8Pem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
-    const wrapKey = await getOrCreateKey(this.#storageDir, 'atomic')
+    const wrapKey = await getOrCreateKey(
+      this.#storageDir,
+      (entryPath) => this.#isProvenSigningEntry(entryPath),
+      'atomic',
+    )
     let encrypted: string
     try {
       encrypted = encryptGcm(wrapKey, pkcs8Pem)
     } finally {
       wrapKey.fill(0)
     }
-    if (!(await writeFileIfAbsent(keyPath, encrypted, 'signing key'))) {
+    if (!(await publishFile(keyPath, encrypted, 'signing key'))) {
       throw new SigningKeyAlreadyExistsError(
         `Signing key already exists: ${displayKeyName(id)}`,
         displayKeyName(id),

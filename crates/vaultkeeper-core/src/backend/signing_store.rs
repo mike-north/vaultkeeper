@@ -19,8 +19,8 @@
 //! even if the configured secret directory resolves to `signing/`.
 //!
 //! Mirrors [`super::file::FileBackend`]'s `aes-gcm` + `base64ct` envelope
-//! discipline exactly: `iv:authTag:ciphertext` (each part base64), with atomic
-//! no-replace publication via [`HostPlatform::write_file_if_absent`]. Kept
+//! discipline exactly: `iv:authTag:ciphertext` (each part base64). Enrollment
+//! uses atomic no-replace publication via [`HostPlatform::write_file_if_absent`]. Kept
 //! self-contained (its own `encrypt_gcm`/`decrypt_gcm`, mirroring
 //! `crate::keys::storage`'s documented rationale) rather than reaching into
 //! `file.rs`'s private helpers, which keeps this module's on-disk contract
@@ -38,9 +38,13 @@ use zeroize::{Zeroize, Zeroizing};
 use super::file::{authenticates_secret_envelope, hex_encode};
 use crate::backend::HostPlatform;
 use crate::errors::VaultError;
-use crate::keys::storage::{KEY_WRAP_FILE, WrapKeyPublication, get_or_create_wrap_key};
+use crate::keys::storage::KEY_WRAP_FILE;
 use crate::signing::ml_dsa::{self, SigningKey};
 use crate::types::{SigningAlgorithm, SigningPublicKey};
+use crate::util::persistent_key::{
+    FileStoreSecrets, Publication, SealedDir, SealedRecords, open_key_for_write_unless_sealed,
+    read_if_present, read_key,
+};
 
 /// Subdirectory (of the host config dir) holding sealed signing-key private
 /// material. Distinct from `file/` (secrets) and `keys.enc`/`.keys.wrap`
@@ -185,12 +189,39 @@ fn derive_signing_seal_key(wrap_key: &[u8]) -> Result<Zeroizing<Vec<u8>>, VaultE
     Ok(seal_key)
 }
 
-/// Signing operations can initialize wrapping state when no key exists yet.
-async fn get_signing_seal_key(host: &dyn HostPlatform) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+/// Derive the signing-key seal key from the shared `.keys.wrap` material,
+/// which is initialized or repaired only during enrollment.
+async fn get_signing_seal_key(
+    host: &dyn HostPlatform,
+    initialize: bool,
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     let wrap_path = host.config_dir().join(KEY_WRAP_FILE);
-    let wrap_key = Zeroizing::new(
-        get_or_create_wrap_key(host, &wrap_path, WrapKeyPublication::RequireAtomic).await?,
-    );
+    let wrap_key = if initialize {
+        let repair_path = host.config_dir().join(".keys.wrap.r");
+        // `.keys.wrap` also seals `keys.enc`, so neither that state nor an
+        // enrolled signing key may lose its key to a repair.
+        let key_state = host.config_dir().join("keys.enc");
+        let signing = signing_dir(host);
+        open_key_for_write_unless_sealed(
+            host,
+            &wrap_path,
+            &repair_path,
+            Publication::Signing,
+            SealedRecords {
+                files: &[&key_state],
+                dirs: &[SealedDir {
+                    path: &signing,
+                    suffixes: &[LEGACY_SIGNING_SUFFIX, SIGNING_ONLY_SUFFIX],
+                    // A configured file store can share this directory. Its
+                    // established-name secrets are sealed under its own key.
+                    foreign: Some(&FileStoreSecrets),
+                }],
+            },
+        )
+        .await?
+    } else {
+        read_key(host, &wrap_path).await?
+    };
     derive_signing_seal_key(&wrap_key)
 }
 
@@ -202,15 +233,11 @@ pub(super) async fn authenticates_envelope(
     envelope: &str,
 ) -> Result<bool, VaultError> {
     let wrap_path = host.config_dir().join(KEY_WRAP_FILE);
-    let wrap_key = match host.read_file(&wrap_path).await {
-        Ok(key) => Zeroizing::new(key),
-        Err(error) => {
-            return match host.file_exists(&wrap_path).await {
-                Ok(false) => Ok(false),
-                Ok(true) | Err(_) => Err(error),
-            };
-        }
+    // Settled read: a concurrent enrollment may be publishing this key.
+    let Some(wrap_key) = read_if_present(host, &wrap_path).await? else {
+        return Ok(false);
     };
+    let wrap_key = Zeroizing::new(wrap_key);
     if wrap_key.len() != GCM_KEY_BYTES {
         return Ok(false);
     }
@@ -265,15 +292,11 @@ async fn read_repair_candidate(
     let mut candidate_name = wrap_path.as_os_str().to_os_string();
     candidate_name.push(".r");
     let candidate_path = PathBuf::from(candidate_name);
-    let wrap_key = match host.read_file(&candidate_path).await {
-        Ok(key) => Zeroizing::new(key),
-        Err(error) => {
-            return match host.file_exists(&candidate_path).await {
-                Ok(false) => Ok(None),
-                Ok(true) | Err(_) => Err(error),
-            };
-        }
+    // Settled read: a concurrent enrollment may be publishing this key.
+    let Some(wrap_key) = read_if_present(host, &candidate_path).await? else {
+        return Ok(None);
     };
+    let wrap_key = Zeroizing::new(wrap_key);
     Ok((wrap_key.len() == GCM_KEY_BYTES).then_some(wrap_key))
 }
 
@@ -320,7 +343,7 @@ pub(super) async fn envelope_authentication_state(
 async fn is_legacy_envelope(host: &dyn HostPlatform, envelope: &str) -> bool {
     let wrap_path = host.config_dir().join(KEY_WRAP_FILE);
     // Read only: classifying an entry must never create or repair the key.
-    if let Ok(wrap_key) = host.read_file(&wrap_path).await {
+    if let Ok(Some(wrap_key)) = read_if_present(host, &wrap_path).await {
         let wrap_key = Zeroizing::new(wrap_key);
         if authenticates_legacy_envelope(&wrap_key, envelope) {
             return true;
@@ -390,6 +413,9 @@ async fn load_signing_key(host: &dyn HostPlatform, id: &str) -> Result<SigningKe
             });
         }
         if !authenticates_as_signing {
+            // A missing or malformed wrapping key, which reading never
+            // recreates, is the more useful diagnosis than ownership.
+            read_key(host, &host.config_dir().join(KEY_WRAP_FILE)).await?;
             return Err(VaultError::Decryption {
                 message: "Failed to authenticate signing key ownership".to_string(),
                 path: path.display().to_string(),
@@ -397,7 +423,16 @@ async fn load_signing_key(host: &dyn HostPlatform, id: &str) -> Result<SigningKe
         }
     }
 
-    let mut seal_key = get_signing_seal_key(host).await?;
+    // Reading never creates or repairs the wrapping key. An identity sealed
+    // by an earlier version under a pending repair candidate still gets
+    // replacement guidance while the active key is unusable.
+    let mut seal_key = match get_signing_seal_key(host, false).await {
+        Ok(seal_key) => seal_key,
+        Err(_) if is_legacy_envelope(host, &envelope).await => {
+            return Err(unsupported_key_error(id));
+        }
+        Err(error) => return Err(error),
+    };
     let pem = decrypt_gcm(&seal_key, &envelope);
     seal_key.zeroize();
     let pem: Zeroizing<String> = match pem {
@@ -485,7 +520,7 @@ pub(crate) async fn generate_signing_key(
     let pem = ml_dsa::private_key_to_pem(&signing_key)?;
     drop(signing_key);
 
-    let seal_key = get_signing_seal_key(host).await?;
+    let seal_key = get_signing_seal_key(host, true).await?;
     let envelope = encrypt_gcm(&seal_key, &pem)?;
     drop(seal_key);
 
@@ -590,6 +625,7 @@ pub(crate) async fn sign_with_key(
 mod tests {
     use super::*;
     use crate::backend::{ExecOptions, ExecOutput, Platform};
+    use crate::util::persistent_key::open_key_for_write;
     use std::collections::{HashMap, HashSet};
     use std::path::Path;
     use std::sync::Mutex;
@@ -677,6 +713,20 @@ mod tests {
                 .unwrap()
                 .insert(path.to_path_buf(), content.to_vec());
             Ok(())
+        }
+        async fn publish_file_if_absent(
+            &self,
+            path: &Path,
+            content: &[u8],
+        ) -> Result<bool, VaultError> {
+            use std::collections::hash_map::Entry;
+            let mut files = self.files.lock().unwrap();
+            if let Entry::Vacant(entry) = files.entry(path.to_path_buf()) {
+                entry.insert(content.to_vec());
+                Ok(true)
+            } else {
+                Ok(false)
+            }
         }
         async fn file_exists(&self, path: &Path) -> Result<bool, VaultError> {
             let exists = self.files.lock().unwrap().contains_key(path);
@@ -767,6 +817,20 @@ mod tests {
     // AC1 — sign_with_key round-trips through the public key; wrong/absent
     // signing-key id returns a typed error, not a panic.
     // -----------------------------------------------------------------
+
+    #[tokio::test]
+    async fn reading_signing_record_does_not_replace_missing_wrapping_key() {
+        let host = TestHost::new();
+        generate_signing_key(&host, "record", SigningAlgorithm::MlDsa87)
+            .await
+            .unwrap();
+        let path = host.config_dir().join(KEY_WRAP_FILE);
+        host.delete_file(&path).await.unwrap();
+
+        assert!(matches!(get_public_key(&host, "record").await,
+            Err(VaultError::Decryption { message, .. }) if message.contains("Missing key material")));
+        assert!(!host.file_exists(&path).await.unwrap());
+    }
 
     #[tokio::test]
     async fn sign_with_key_produces_a_signature_verifiable_against_the_public_key() {
@@ -906,7 +970,7 @@ mod tests {
         let enc_path = signing_key_path(&host, "raced");
         // A concurrent enrollment's sealed identity, published at `.enc`
         // after the same-id secret was deleted.
-        let seal_key = get_signing_seal_key(&host).await.unwrap();
+        let seal_key = get_signing_seal_key(&host, true).await.unwrap();
         let concurrent = encrypt_gcm(&seal_key, "concurrent-identity")
             .unwrap()
             .into_bytes();
@@ -999,10 +1063,8 @@ mod tests {
     async fn signing_seal_key_is_hkdf_derived_and_distinct_from_the_raw_wrap_key() {
         let host = TestHost::new();
         let wrap_path = host.config_dir().join(KEY_WRAP_FILE);
-        let wrap_key = get_or_create_wrap_key(&host, &wrap_path, WrapKeyPublication::RequireAtomic)
-            .await
-            .unwrap();
-        let seal_key = get_signing_seal_key(&host).await.unwrap();
+        let seal_key = get_signing_seal_key(&host, true).await.unwrap();
+        let wrap_key = read_key(&host, &wrap_path).await.unwrap();
 
         assert_eq!(seal_key.len(), GCM_KEY_BYTES);
         assert_ne!(
@@ -1013,8 +1075,119 @@ mod tests {
 
         // Deterministic: deriving again from the same wrap material yields
         // the same seal key (HKDF is deterministic given the same IKM/info).
-        let seal_key_again = get_signing_seal_key(&host).await.unwrap();
+        let seal_key_again = get_signing_seal_key(&host, true).await.unwrap();
         assert_eq!(seal_key, seal_key_again);
+    }
+
+    /// A well-formed envelope sealed under a key no test holds. A directory
+    /// entry that is not an envelope cannot be sealed under any key, so it
+    /// would not count as a record.
+    fn sealed_envelope() -> String {
+        let mut lost = [0u8; GCM_KEY_BYTES];
+        getrandom::fill(&mut lost).unwrap();
+        encrypt_gcm(&lost, "sealed").unwrap()
+    }
+
+    /// `.keys.wrap` seals both `keys.enc` and every enrolled signing key, so
+    /// enrollment must not repair a malformed wrap key while either exists.
+    #[tokio::test]
+    async fn enrollment_refuses_to_replace_a_malformed_wrap_key_under_sealed_records() {
+        let wrap_path = PathBuf::from("/test/config").join(KEY_WRAP_FILE);
+        let malformed = vec![3; GCM_KEY_BYTES + 1];
+        for record in ["keys.enc", "signing/existing.enc"] {
+            let host = TestHost::new();
+            let record = host.config_dir().join(record);
+            host.files
+                .lock()
+                .unwrap()
+                .insert(record, sealed_envelope().into_bytes());
+            host.files
+                .lock()
+                .unwrap()
+                .insert(wrap_path.clone(), malformed.clone());
+
+            let err = get_signing_seal_key(&host, true).await.unwrap_err();
+            assert!(
+                matches!(&err, VaultError::Decryption { message, .. }
+                    if message.contains("sealed records depend on it")),
+                "{err:?}"
+            );
+            assert_eq!(host.read_file(&wrap_path).await.unwrap(), malformed);
+        }
+
+        // With nothing sealed under it yet, enrollment may still repair it.
+        let host = TestHost::new();
+        host.files
+            .lock()
+            .unwrap()
+            .insert(wrap_path.clone(), malformed.clone());
+        get_signing_seal_key(&host, true).await.unwrap();
+        assert_eq!(
+            host.read_file(&wrap_path).await.unwrap().len(),
+            GCM_KEY_BYTES
+        );
+    }
+
+    /// A missing `.keys.wrap` cannot be recreated under existing sealed
+    /// records either: a fresh key could never open them.
+    #[tokio::test]
+    async fn enrollment_refuses_to_recreate_a_missing_wrap_key_under_sealed_records() {
+        let wrap_path = PathBuf::from("/test/config").join(KEY_WRAP_FILE);
+        // `.sig` identities, selected when a same-id secret owns `.enc`, are
+        // sealed under the same key as `.enc` identities.
+        for record in ["keys.enc", "signing/existing.enc", "signing/existing.sig"] {
+            let host = TestHost::new();
+            let record = host.config_dir().join(record);
+            host.files
+                .lock()
+                .unwrap()
+                .insert(record, sealed_envelope().into_bytes());
+
+            let err = get_signing_seal_key(&host, true).await.unwrap_err();
+            assert!(
+                matches!(&err, VaultError::Decryption { message, .. }
+                    if message.contains("Refusing to create a new key")),
+                "{err:?}"
+            );
+            assert!(!host.file_exists(&wrap_path).await.unwrap());
+        }
+    }
+
+    /// A configured file store can share the signing directory. A secret it
+    /// sealed at an established `.enc` name under its own `.key` does not
+    /// depend on `.keys.wrap`, so it does not block the first enrollment;
+    /// the enrollment takes the signing-only filename beside it.
+    #[tokio::test]
+    async fn file_store_secrets_in_the_signing_directory_do_not_block_first_enrollment() {
+        let host = TestHost::new();
+        seed_secret_at_established_name(&host, "shared");
+        let wrap_path = host.config_dir().join(KEY_WRAP_FILE);
+        assert!(!host.file_exists(&wrap_path).await.unwrap());
+
+        generate_signing_key(&host, "shared", SigningAlgorithm::MlDsa87)
+            .await
+            .unwrap();
+        assert!(host.file_exists(&wrap_path).await.unwrap());
+        assert!(
+            host.file_exists(&signing_only_key_path(&host, "shared"))
+                .await
+                .unwrap()
+        );
+        get_public_key(&host, "shared").await.unwrap();
+
+        // An established-name envelope that authenticates under neither key
+        // still fails closed.
+        let host = TestHost::new();
+        host.files.lock().unwrap().insert(
+            signing_key_path(&host, "unknown"),
+            sealed_envelope().into_bytes(),
+        );
+        let err = get_signing_seal_key(&host, true).await.unwrap_err();
+        assert!(
+            matches!(&err, VaultError::Decryption { message, .. }
+                if message.contains("Refusing to create a new key")),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]
@@ -1154,7 +1327,7 @@ mod tests {
              -----END PRIVATE KEY-----\n";
         let host = TestHost::new();
         let wrap_path = host.config_dir().join(KEY_WRAP_FILE);
-        let wrap_key = get_or_create_wrap_key(&host, &wrap_path, WrapKeyPublication::RequireAtomic)
+        let wrap_key = open_key_for_write(&host, &wrap_path, None, Publication::Signing)
             .await
             .unwrap();
         let mut legacy_key = vec![0u8; GCM_KEY_BYTES];

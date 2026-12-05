@@ -59,6 +59,15 @@ export interface ApprovalContext {
  */
 export interface WasmHostPlatform {
   /**
+   * Atomically publish complete owner-only file contents. Resolve to false
+   * when the destination exists. Persistent initialization uses this method
+   * when supplied and otherwise calls {@link WasmHostPlatform.writeFileIfAbsent}.
+   * The content is borrowed until the returned promise settles and may be
+   * cleared afterward. Copy it before retaining it beyond settlement.
+   */
+  publishFileIfAbsent?(path: string, content: Uint8Array): Promise<boolean>
+
+  /**
    * @param options - Optional stdin/env/cwd (issue #239). Omitting `options`
    *   (or all of its fields) preserves the exact pre-#239 exec behavior.
    */
@@ -83,11 +92,11 @@ export interface WasmHostPlatform {
   writeFile(path: string, content: Uint8Array, mode: number): Promise<void>
   /**
    * Atomically publish a complete file. Resolves to false if the destination
-   * already exists. The caller retains ownership of the input bytes.
-   * Reject with `LockingNotSupportedError` when atomic publication is
-   * unavailable, so ordinary key-state storage can use its sequential fallback.
+   * already exists. The content is borrowed until the returned promise settles.
+   * Reject with `LockingNotSupportedError` when this guarantee is unavailable.
    */
   writeFileIfAbsent?(path: string, content: Uint8Array, mode: number): Promise<boolean>
+  /** Whether the directory entry exists, including a dangling symlink. */
   fileExists(path: string): Promise<boolean>
   /**
    * Resolve an existing path through filesystem aliases. Return the input for

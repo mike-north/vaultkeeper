@@ -3,6 +3,7 @@
 //! Matches the command surface and output format of the TypeScript CLI.
 
 mod host;
+mod publication_lock;
 mod usage;
 
 use clap::{ArgGroup, Parser, Subcommand};

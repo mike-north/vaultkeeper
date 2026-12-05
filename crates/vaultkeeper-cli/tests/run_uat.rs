@@ -206,6 +206,9 @@ fn inaccessible_signing_path_does_not_block_secret_io() {
             configure_file_path(&dir, &dir.path().join("isolated"));
         }
         store_secret(&dir, "greeting", "before");
+        // Establish the token key state first: creating it is refused while
+        // an unlistable signing directory could hold records sealed under it.
+        assert_profile_secret(&dir, b"before");
         let blocked = dir.path().join("blocked");
         let target = blocked.join("signing");
         fs::create_dir_all(&target).unwrap();

@@ -10,12 +10,14 @@
  *
  * @see https://github.com/mike-north/vaultkeeper/issues/59
  */
+import * as crypto from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { FilesystemError } from '../../../src/errors.js'
-import { loadKeyState, saveKeyState } from '../../../src/keys/storage.js'
+import { initializeKeyState, loadKeyState, saveKeyState } from '../../../src/keys/storage.js'
+import { encryptGcm } from '../../../src/util/at-rest.js'
 import type { KeyMaterial, KeyStateSnapshot } from '../../../src/keys/types.js'
 
 const renameBarrier = vi.hoisted(() => ({
@@ -356,14 +358,28 @@ describe('encryption at rest and file permissions', () => {
   })
 })
 
-describe('corrupt / tampered state degrades safely', () => {
-  it('returns undefined for a non-envelope (garbage) state file', async () => {
+describe('corrupt / tampered state fails closed', () => {
+  it('rejects a non-envelope (garbage) state file', async () => {
     await saveKeyState(dir, { current: makeKey('k-1-aaaa', 0x11) })
     await fs.writeFile(path.join(dir, 'keys.enc'), 'not-an-envelope', 'utf8')
-    expect(await loadKeyState(dir)).toBeUndefined()
+    await expect(loadKeyState(dir)).rejects.toMatchObject({ name: 'DecryptionError' })
   })
 
-  it('returns undefined when the ciphertext fails authentication (tampered)', async () => {
+  it('says how to recover from an unusable keys.enc', async () => {
+    await saveKeyState(dir, { current: makeKey('k-1-aaaa', 0x11) })
+    const statePath = path.join(dir, 'keys.enc')
+    await fs.writeFile(statePath, 'not-an-envelope', 'utf8')
+    const error: unknown = await loadKeyState(dir).catch((err: unknown) => err)
+    expect(error).toMatchObject({ name: 'DecryptionError', path: statePath })
+    const message = error instanceof Error ? error.message : ''
+    expect(message).toContain('will not replace it')
+    expect(message).toContain('together with the signing/ identities sealed under .keys.wrap')
+    expect(message).toContain('from the same backup')
+    expect(message).toContain('delete keys.enc to start a fresh key state')
+    expect(await fs.readFile(statePath, 'utf8')).toBe('not-an-envelope')
+  })
+
+  it('rejects when the ciphertext fails authentication (tampered)', async () => {
     await saveKeyState(dir, { current: makeKey('k-1-aaaa', 0x11) })
     const statePath = path.join(dir, 'keys.enc')
     const envelope = await fs.readFile(statePath, 'utf8')
@@ -372,29 +388,108 @@ describe('corrupt / tampered state degrades safely', () => {
     const tampered = Buffer.from(ct ?? '', 'base64')
     if (tampered.length > 0) tampered[0] ^= 0xff
     await fs.writeFile(statePath, `${iv ?? ''}:${tag ?? ''}:${tampered.toString('base64')}`, 'utf8')
-    expect(await loadKeyState(dir)).toBeUndefined()
+    await expect(loadKeyState(dir)).rejects.toMatchObject({ name: 'DecryptionError' })
   })
 
-  it('recovers from a corrupt (wrong-length) wrapping key by regenerating it', async () => {
-    // First save establishes both keys.enc and a valid .keys.wrap.
-    await saveKeyState(dir, { current: makeKey('k-old-aaaa', 0x11) })
-
-    // Truncate the wrapping key to a non-32-byte length, as a partial write or
-    // disk corruption would. The old state is now unrecoverable (load degrades
-    // to "no state") — but a subsequent save must not throw "Invalid key
-    // length"; it regenerates the wrap key and persists fresh state.
+  it('leaves an invalid wrapping key unchanged', async () => {
+    const current = makeKey('k-old-aaaa', 0x11)
+    await saveKeyState(dir, { current })
     const wrapPath = path.join(dir, '.keys.wrap')
     await fs.writeFile(wrapPath, Buffer.alloc(7, 0xab), { mode: 0o600 })
 
-    // Load degrades gracefully rather than crashing.
-    expect(await loadKeyState(dir)).toBeUndefined()
+    await expect(loadKeyState(dir)).rejects.toMatchObject({ name: 'DecryptionError' })
+    await expect(saveKeyState(dir, { current })).rejects.toMatchObject({ name: 'DecryptionError' })
+    expect(await fs.readFile(wrapPath)).toEqual(Buffer.alloc(7, 0xab))
+  })
+})
 
-    // Save succeeds (no throw) and the freshly wrapped state round-trips.
-    const fresh = makeKey('k-new-bbbb', 0x22)
-    await saveKeyState(dir, { current: fresh })
-    expect((await fs.stat(wrapPath)).size).toBe(32)
-    const loaded = await loadKeyState(dir)
-    expect(loaded?.current.id).toBe('k-new-bbbb')
+// `.keys.wrap` seals keys.enc and the Rust core's `signing/*.enc` identities in
+// the same config directory. Initialization must never replace or recreate it
+// underneath them (parity with the Rust core's open_key_for_write_unless_sealed).
+describe('initializeKeyState never replaces a wrapping key under sealed records', () => {
+  it.each([
+    { wrap: 'malformed', record: 'keys.enc' },
+    { wrap: 'malformed', record: path.join('signing', 'enrolled.enc') },
+    { wrap: 'missing', record: 'keys.enc' },
+    { wrap: 'missing', record: path.join('signing', 'enrolled.enc') },
+    // Native identities enrolled beside a same-id secret take `.sig`.
+    { wrap: 'missing', record: path.join('signing', 'enrolled.sig') },
+  ])('refuses a $wrap wrapping key while $record exists', async ({ wrap, record }) => {
+    const wrapPath = path.join(dir, '.keys.wrap')
+    await fs.mkdir(path.join(dir, 'signing'), { recursive: true })
+    // A directory entry must be an envelope to be sealed under any key.
+    const sealed = record === 'keys.enc' ? 'sealed' : encryptGcm(crypto.randomBytes(32), 'sealed')
+    await fs.writeFile(path.join(dir, record), sealed, { mode: 0o600 })
+    if (wrap === 'malformed') await fs.writeFile(wrapPath, Buffer.alloc(7, 0xab), { mode: 0o600 })
+
+    const error: unknown = await initializeKeyState(dir, { current: makeKey('k-new', 0x22) }).catch(
+      (err: unknown) => err,
+    )
+    expect(error).toMatchObject({ name: 'DecryptionError', path: wrapPath })
+    const message = error instanceof Error ? error.message : ''
+    expect(message).toContain(
+      wrap === 'malformed' ? 'Refusing to replace it' : 'Refusing to create a new key',
+    )
+    expect(message).toContain('sealed records depend on it')
+    expect(message).toContain('to abandon them, delete the records sealed under it')
+    expect(message).toContain(path.join(dir, 'keys.enc'))
+    expect(message).toContain(path.join(dir, 'signing', '*.enc'))
+    if (wrap === 'malformed') {
+      expect(await fs.readFile(wrapPath)).toEqual(Buffer.alloc(7, 0xab))
+    } else {
+      await expect(fs.stat(wrapPath)).rejects.toMatchObject({ code: 'ENOENT' })
+    }
+    await expect(fs.stat(`${wrapPath}.r`)).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('does not count a file-store secret sealed under its own key in a shared signing dir', async () => {
+    // A configured file store can share `signing/`; its `.enc` secrets are
+    // sealed under `signing/.key`, not `.keys.wrap`.
+    const signingDir = path.join(dir, 'signing')
+    await fs.mkdir(signingDir, { recursive: true })
+    const storeKey = crypto.randomBytes(32)
+    await fs.writeFile(path.join(signingDir, '.key'), storeKey, { mode: 0o600 })
+    await fs.writeFile(path.join(signingDir, 'secret.enc'), encryptGcm(storeKey, 'value'), {
+      mode: 0o600,
+    })
+    const snapshot = { current: makeKey('k-new', 0x22) }
+    expect(await initializeKeyState(dir, snapshot)).toEqual(snapshot)
+    expect(await loadKeyState(dir)).toEqual(snapshot)
+
+    // An envelope that does not authenticate under it still fails closed.
+    const other = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-shared-signing-'))
+    try {
+      await fs.mkdir(path.join(other, 'signing'))
+      await fs.writeFile(path.join(other, 'signing', '.key'), storeKey, { mode: 0o600 })
+      await fs.writeFile(
+        path.join(other, 'signing', 'identity.enc'),
+        encryptGcm(crypto.randomBytes(32), 'identity'),
+        { mode: 0o600 },
+      )
+      await expect(initializeKeyState(other, snapshot)).rejects.toThrow(
+        'Refusing to create a new key',
+      )
+    } finally {
+      await fs.rm(other, { recursive: true, force: true })
+    }
+  })
+
+  it('does not count a signing entry that is not an envelope', async () => {
+    await fs.mkdir(path.join(dir, 'signing'), { recursive: true })
+    await fs.writeFile(path.join(dir, 'signing', 'garbage.enc'), 'not an envelope', {
+      mode: 0o600,
+    })
+    const snapshot = { current: makeKey('k-new', 0x22) }
+    expect(await initializeKeyState(dir, snapshot)).toEqual(snapshot)
+  })
+
+  it('still repairs a malformed wrapping key with nothing sealed under it', async () => {
+    const wrapPath = path.join(dir, '.keys.wrap')
+    await fs.writeFile(wrapPath, Buffer.alloc(7, 0xab), { mode: 0o600 })
+    const snapshot = { current: makeKey('k-new', 0x22) }
+    expect(await initializeKeyState(dir, snapshot)).toEqual(snapshot)
+    expect((await fs.readFile(wrapPath)).byteLength).toBe(32)
+    expect(await loadKeyState(dir)).toEqual(snapshot)
   })
 })
 

@@ -362,12 +362,20 @@ await test(
       const target = join(directory, 'key')
       const fixture = Buffer.alloc(32, 1)
       await host.writeFile(target, fixture, 0o600)
-      assert.deepEqual(await readFile(target), fixture)
-      assert.equal((await stat(target)).mode & 0o777, 0o600)
-      assert.doesNotMatch(aclListing(target), /\n\s*\d+:/u)
+      // Master and wrapping keys are created without replacement; their
+      // stages must be just as free of inherited grants.
+      const linked = join(directory, '.key')
+      assert.equal(await host.publishFileIfAbsent?.(linked, fixture), true)
+      const exclusive = join(directory, '.keys.wrap')
+      assert.equal(await host.writeFileIfAbsent?.(exclusive, fixture, 0o600), true)
+      for (const published of [target, linked, exclusive]) {
+        assert.deepEqual(await readFile(published), fixture)
+        assert.equal((await stat(published)).mode & 0o777, 0o600)
+        assert.doesNotMatch(aclListing(published), /\n\s*\d+:/u)
+      }
       assert.deepEqual(aclListing(directory).split('\n').slice(1), parentAcl)
       assert.equal((await stat(directory)).mode & 0o777, 0o755)
-      assert.deepEqual(await readdir(directory), ['key'])
+      assert.deepEqual((await readdir(directory)).sort(), ['.key', '.keys.wrap', 'key'])
     })
   },
 )
@@ -436,11 +444,12 @@ await test(
           assert.equal(metadata.size, 32)
           assert.equal(metadata.mode & 0o777, 0o600)
         }
-        // Only `writeFile`-published keys are staged in an ACL-free directory.
-        // `.keys.wrap` is published by `writeFileIfAbsent`, which relies on its
-        // 0o600 creation mode alone, so it may carry an inherited ACL entry.
+        // Every key, whether replaced or created without replacement, is
+        // staged in an ACL-free directory.
         if (isMac) {
-          assert.doesNotMatch(aclListing(join(directory, 'file', '.key')), /\n\s*\d+:/u)
+          for (const path of [join(directory, '.keys.wrap'), join(directory, 'file', '.key')]) {
+            assert.doesNotMatch(aclListing(path), /\n\s*\d+:/u)
+          }
         }
       })
     }
@@ -458,10 +467,10 @@ await test(
       assert.equal(child.status, 1, child.stderr)
       assert.match(child.stderr, /FilesystemError/u)
       assert.match(child.stderr, /ERR_ACCESS_DENIED/u)
-      // Files published by `writeFileIfAbsent` (such as `.keys.wrap`) need no
-      // child process and may exist. What must hold is that no `writeFile`
-      // key was published and no staging entry was left behind.
+      // Every key publication needs the ACL utility, so no key may be
+      // published and no staging entry may be left behind.
       await assert.rejects(stat(join(directory, 'file', '.key')), { code: 'ENOENT' })
+      await assert.rejects(stat(join(directory, '.keys.wrap')), { code: 'ENOENT' })
       const entries = await readdir(directory, { recursive: true })
       assert.deepEqual(
         entries.filter((entry) => basename(entry).startsWith('.vk-')),

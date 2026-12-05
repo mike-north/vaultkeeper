@@ -44,7 +44,13 @@ vi.mock('node:fs/promises', async () => {
     lstat: vi.fn(),
     readFile: readFileMock,
     realpath: vi.fn((target: string) => Promise.resolve(target)),
-    readdir: vi.fn(),
+    // No sealed records unless a test lists some.
+    readdir: vi.fn(() => Promise.resolve([])),
+    // The `.vkl` publication lock (see util/publication-lock.ts).
+    chmod: vi.fn(() => Promise.resolve(undefined)),
+    mkdtemp: vi.fn((prefix: string) => Promise.resolve(`${prefix}fixture`)),
+    readlink: vi.fn(() => Promise.resolve('pid:[fixture]')),
+    rmdir: vi.fn(() => Promise.resolve(undefined)),
     rename: vi.fn(() => Promise.resolve(undefined)),
     writeFile: vi.fn(),
   }
@@ -70,9 +76,14 @@ function noFile(): Error {
  * `Error` exists but fails to read, and anything else is its content.
  */
 function mockFiles(resolve: (filePath: string) => string | Buffer | Error | undefined): void {
-  mockFs.lstat.mockImplementation((target) =>
-    resolve(String(target)) === undefined ? Promise.reject(noFile()) : Promise.resolve(regularFile),
-  )
+  mockFs.lstat.mockImplementation((target, options?: { bigint?: boolean }) => {
+    // After a link, the destination and its private stage are one inode
+    // (the linker's own-file check stats both with `bigint`).
+    if (options?.bigint === true) return Promise.resolve({ dev: 1n, ino: 1n })
+    return resolve(String(target)) === undefined
+      ? Promise.reject(noFile())
+      : Promise.resolve(regularFile)
+  })
   mockFs.readFile.mockImplementation((target) => {
     const content = resolve(typeof target === 'string' ? target : '')
     if (content === undefined) return Promise.reject(noFile())
