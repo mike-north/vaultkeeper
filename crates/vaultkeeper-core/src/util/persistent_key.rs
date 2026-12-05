@@ -1,0 +1,486 @@
+//! Read and initialize complete owner-only keys shared by persistent stores.
+
+use std::path::Path;
+
+use zeroize::Zeroizing;
+
+use crate::{VaultError, backend::HostPlatform};
+
+const KEY_BYTES: usize = 32;
+
+/// Resolve a missing read without treating an occupied directory entry as absent.
+pub(crate) async fn read_if_present(
+    host: &dyn HostPlatform,
+    path: &Path,
+) -> Result<Option<Vec<u8>>, VaultError> {
+    match host.read_file(path).await {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if matches!(&err, VaultError::Filesystem { code: Some(code), .. } if code != "ENOENT") => {
+            Err(err)
+        }
+        Err(original) => match host.file_exists(path).await {
+            Ok(false) => Ok(None),
+            // A concurrent publisher can fill the path between the failed
+            // read and the existence check.
+            Ok(true) => host.read_file(path).await.map(Some).map_err(|_| original),
+            Err(_) => Err(original),
+        },
+    }
+}
+
+/// Open an established key without mutating the storage behind a sealed record.
+pub(crate) async fn read_key(
+    host: &dyn HostPlatform,
+    path: &Path,
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    read_key_if_present(host, path)
+        .await?
+        .ok_or_else(|| VaultError::Decryption {
+            message: "Missing key material".to_string(),
+            path: path.display().to_string(),
+        })
+}
+
+async fn read_key_if_present(
+    host: &dyn HostPlatform,
+    path: &Path,
+) -> Result<Option<Zeroizing<Vec<u8>>>, VaultError> {
+    let Some(bytes) = read_if_present(host, path).await? else {
+        return Ok(None);
+    };
+    let key = Zeroizing::new(bytes);
+    if key.len() != KEY_BYTES {
+        return Err(VaultError::Decryption {
+            message: "Invalid key material: expected 32 bytes".to_string(),
+            path: path.display().to_string(),
+        });
+    }
+    Ok(Some(key))
+}
+
+/// Signing requires the dedicated atomic host operation, even on a host that
+/// supports only ordinary publication for token state.
+#[derive(Clone, Copy)]
+pub(crate) enum Publication {
+    Ordinary,
+    Signing,
+}
+
+/// Permit explicitly requested repair only while opening for a write.
+pub(crate) async fn open_key_for_write(
+    host: &dyn HostPlatform,
+    path: &Path,
+    repair_path: Option<&Path>,
+    publication: Publication,
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    match read_key_if_present(host, path).await {
+        Ok(Some(key)) => return Ok(key),
+        Ok(None) => (),
+        Err(err @ VaultError::Decryption { .. }) => {
+            return match repair_path {
+                Some(repair_path) => repair_key(host, path, repair_path, publication).await,
+                None => Err(err),
+            };
+        }
+        Err(err) => return Err(err),
+    }
+
+    let candidate = generate_key()?;
+    if publish(host, path, &candidate, publication).await? {
+        return Ok(candidate);
+    }
+    read_key(host, path).await
+}
+
+/// Where the sealed records that depend on a key live: individual files, and
+/// directories whose entries with given suffixes are sealed under it.
+pub(crate) struct SealedRecords<'a> {
+    pub(crate) files: &'a [&'a Path],
+    pub(crate) dirs: &'a [SealedDir<'a>],
+}
+
+/// A directory holding records sealed under a key.
+pub(crate) struct SealedDir<'a> {
+    pub(crate) path: &'a Path,
+    /// Filename suffixes of the records sealed under the key.
+    pub(crate) suffixes: &'a [&'a str],
+    /// Another key's records that can share this directory and a suffix.
+    /// Only an entry proven to belong to that other key is not counted;
+    /// anything that cannot be classified still counts as a dependent record.
+    pub(crate) foreign: Option<&'a dyn ForeignRecords>,
+}
+
+/// Classifies entries that share a directory and suffix with another key's
+/// records.
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+pub(crate) trait ForeignRecords: Sync {
+    /// Whether `path` is proven not to be sealed under the key being opened.
+    /// Return `false` whenever that cannot be established.
+    async fn owns(&self, host: &dyn HostPlatform, path: &Path) -> bool;
+}
+
+/// File-store secrets sealed under the `.key` beside them, which can share the
+/// signing directory with signing identities sealed under `.keys.wrap`. Only
+/// the established `.enc` name is shared; any other suffix is never a file
+/// store secret. The entry and its `.key` must both be the directory's own
+/// regular entries, not links to somewhere else.
+pub(crate) struct FileStoreSecrets;
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl ForeignRecords for FileStoreSecrets {
+    async fn owns(&self, host: &dyn HostPlatform, path: &Path) -> bool {
+        if !path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().ends_with(".enc"))
+        {
+            return false;
+        }
+        if crate::backend::file::ensure_unaliased_entry(host, path)
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        let Ok(Some(bytes)) = read_if_present(host, path).await else {
+            return false;
+        };
+        let Ok(envelope) = std::str::from_utf8(&bytes) else {
+            return false;
+        };
+        matches!(
+            crate::backend::file::authenticates_secret_envelope(host, path, envelope).await,
+            Ok(true)
+        )
+    }
+}
+
+impl SealedRecords<'_> {
+    /// Name one existing record, or `None` when nothing depends on the key yet.
+    ///
+    /// Fails closed: a record file or directory that cannot be inspected is
+    /// reported as a dependent record, because treating an unreadable
+    /// directory as empty would let a repair destroy the key its records need.
+    async fn first(&self, host: &dyn HostPlatform) -> Option<String> {
+        for file in self.files {
+            match host.file_exists(file).await {
+                Ok(false) => {}
+                Ok(true) => return Some(file.display().to_string()),
+                Err(err) => {
+                    return Some(format!(
+                        "{} (could not be inspected: {err})",
+                        file.display()
+                    ));
+                }
+            }
+        }
+        for dir in self.dirs {
+            let names = match host.list_dir(dir.path).await {
+                Ok(names) => names,
+                Err(err) => {
+                    return Some(format!(
+                        "{} (could not be listed: {err})",
+                        dir.path.display()
+                    ));
+                }
+            };
+            for name in names {
+                if !dir.suffixes.iter().any(|suffix| name.ends_with(suffix)) {
+                    continue;
+                }
+                let path = dir.path.join(&name);
+                // An entry that is gone, or is not an envelope at all, is not
+                // sealed under any key. One that cannot be read still counts.
+                match read_if_present(host, &path).await {
+                    Ok(None) => continue,
+                    Ok(Some(bytes)) if !crate::backend::file::is_encrypted_entry(&bytes) => {
+                        continue;
+                    }
+                    Ok(Some(_)) | Err(_) => {}
+                }
+                if let Some(foreign) = dir.foreign
+                    && foreign.owns(host, &path).await
+                {
+                    continue;
+                }
+                return Some(path.display().to_string());
+            }
+        }
+        None
+    }
+
+    /// Every location named for abandonment: each file, and each record
+    /// pattern in each directory.
+    fn locations(&self) -> String {
+        self.files
+            .iter()
+            .map(|file| file.display().to_string())
+            .chain(self.dirs.iter().flat_map(|dir| {
+                dir.suffixes
+                    .iter()
+                    .map(|suffix| dir.path.join(format!("*{suffix}")).display().to_string())
+            }))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// [`open_key_for_write`] that creates or repairs a key only while no sealed
+/// record depends on it. Replacing a malformed key, or creating a fresh key in
+/// place of a missing one, under an existing record would make that record
+/// permanently undecryptable, so both cases fail closed with a typed
+/// [`VaultError::Decryption`].
+pub(crate) async fn open_key_for_write_unless_sealed(
+    host: &dyn HostPlatform,
+    path: &Path,
+    repair_path: &Path,
+    publication: Publication,
+    sealed: SealedRecords<'_>,
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    let (message, malformed) = match read_key_if_present(host, path).await {
+        Ok(Some(key)) => return Ok(key),
+        Ok(None) => ("Missing key material".to_string(), false),
+        Err(VaultError::Decryption { message, .. }) => (message, true),
+        Err(err) => return Err(err),
+    };
+    let Some(record) = sealed.first(host).await else {
+        let repair = malformed.then_some(repair_path);
+        return open_key_for_write(host, path, repair, publication).await;
+    };
+    let refusal = if malformed {
+        "replace it"
+    } else {
+        "create a new key"
+    };
+    // A concurrent writer may have created or repaired the key, then sealed
+    // its first record under it, since the read above. Only a key that is
+    // still missing or malformed is refused below: any other failure (an
+    // unreadable file, a stuck publication lock) may hide a valid key, so it
+    // must surface as itself rather than as advice to delete sealed records.
+    match read_key_if_present(host, path).await {
+        Ok(Some(key)) => return Ok(key),
+        Ok(None) | Err(VaultError::Decryption { .. }) => {}
+        Err(err) => return Err(err),
+    }
+    Err(VaultError::Decryption {
+        message: format!(
+            "{message}. Refusing to {refusal} because sealed records depend on it \
+             (for example {record}); restore the original key file from a backup, or, to \
+             abandon them, delete the records sealed under it ({locations}; they cannot be \
+             decrypted without this key)",
+            locations = sealed.locations(),
+        ),
+        path: path.display().to_string(),
+    })
+}
+
+fn generate_key() -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    let mut candidate = Zeroizing::new(vec![0; KEY_BYTES]);
+    getrandom::fill(&mut candidate)
+        .map_err(|err| VaultError::Other(format!("Failed to generate key: {err}")))?;
+    Ok(candidate)
+}
+
+async fn publish(
+    host: &dyn HostPlatform,
+    path: &Path,
+    key: &[u8],
+    publication: Publication,
+) -> Result<bool, VaultError> {
+    match publication {
+        Publication::Ordinary => host.publish_file_if_absent(path, key).await,
+        Publication::Signing => host.write_file_if_absent(path, key, 0o600).await,
+    }
+}
+
+/// Select one complete key for every repairer. Keep the shared candidate until
+/// the active key is installed, so an interrupted installation can be resumed.
+async fn repair_key(
+    host: &dyn HostPlatform,
+    path: &Path,
+    repair_path: &Path,
+    publication: Publication,
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    let mut candidate = generate_key()?;
+    if !publish(host, repair_path, &candidate, publication).await? {
+        match read_key(host, repair_path).await {
+            Ok(selected) => candidate = selected,
+            Err(err) => return read_key(host, path).await.or(Err(err)),
+        }
+    }
+
+    let active = match read_key(host, path).await {
+        Ok(existing) => existing,
+        Err(VaultError::Decryption { .. }) => {
+            let stage = repair_stage_path(path)?;
+            if !publish(host, &stage, &candidate, publication).await? {
+                return Err(VaultError::Filesystem {
+                    message: "Key repair staging path already exists".to_string(),
+                    path: stage.display().to_string(),
+                    permission: "write".to_string(),
+                    code: Some("EEXIST".to_string()),
+                });
+            }
+            if let Err(err) = host.rename_file(&stage, path).await {
+                let _ = host.delete_file(&stage).await;
+                return Err(err);
+            }
+            candidate
+        }
+        Err(err) => return Err(err),
+    };
+    let _ = host.delete_file(repair_path).await;
+    Ok(active)
+}
+
+/// Select a private sibling for replacing malformed active key material.
+fn repair_stage_path(path: &Path) -> Result<std::path::PathBuf, VaultError> {
+    let mut suffix = [0; 2];
+    getrandom::fill(&mut suffix)
+        .map_err(|err| VaultError::Other(format!("Failed to generate key stage name: {err}")))?;
+    Ok(path.with_file_name(repair_stage_name(suffix)))
+}
+
+/// Encode every two-byte repair ticket as a distinct four-byte sibling name.
+fn repair_stage_name(suffix: [u8; 2]) -> String {
+    // The restricted first alphabet excludes prefixes used by persistent
+    // protocol entries and the native host's `.vXX` inner stages. The other
+    // twelve bits retain the full two-byte namespace without increasing the
+    // four-byte path budget shared with `.key` and `.k.r`.
+    const FIRST: &[u8; 16] = b"0123456789abcdfg";
+    const REST: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let ticket = u16::from_be_bytes(suffix);
+    let mut name = String::with_capacity(4);
+    name.push('.');
+    name.push(char::from(FIRST[usize::from(ticket >> 12)]));
+    name.push(char::from(REST[usize::from((ticket >> 6) & 0x3f)]));
+    name.push(char::from(REST[usize::from(ticket & 0x3f)]));
+    name
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{ExecOptions, ExecOutput, Platform};
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    /// A key that is missing on the first read, beside an existing sealed
+    /// record, then unreadable (EACCES) on the confirming re-read.
+    struct UnreadableOnRecheck {
+        reads: Mutex<usize>,
+        config_dir: PathBuf,
+    }
+
+    fn fs_error(path: &Path, code: &str) -> VaultError {
+        VaultError::Filesystem {
+            message: format!("{code}: {}", path.display()),
+            path: path.display().to_string(),
+            permission: "read".to_string(),
+            code: Some(code.to_string()),
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl HostPlatform for UnreadableOnRecheck {
+        async fn exec(
+            &self,
+            _cmd: &str,
+            _args: &[&str],
+            _options: ExecOptions<'_>,
+        ) -> Result<ExecOutput, VaultError> {
+            unreachable!()
+        }
+        async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
+            // The sealed record itself is unreadable, so it still counts.
+            if path.ends_with("record.enc") {
+                return Err(fs_error(path, "EACCES"));
+            }
+            let mut reads = self.reads.lock().unwrap();
+            *reads += 1;
+            Err(fs_error(
+                path,
+                if *reads == 1 { "ENOENT" } else { "EACCES" },
+            ))
+        }
+        async fn write_file(&self, _: &Path, _: &[u8], _: u32) -> Result<(), VaultError> {
+            unreachable!()
+        }
+        async fn file_exists(&self, _path: &Path) -> Result<bool, VaultError> {
+            Ok(false)
+        }
+        async fn delete_file(&self, _path: &Path) -> Result<(), VaultError> {
+            unreachable!()
+        }
+        async fn list_dir(&self, _path: &Path) -> Result<Vec<String>, VaultError> {
+            Ok(vec!["record.enc".to_string()])
+        }
+        fn platform(&self) -> Platform {
+            Platform::Linux
+        }
+        fn config_dir(&self) -> &Path {
+            &self.config_dir
+        }
+    }
+
+    /// The confirming re-read after finding a sealed record must not turn a
+    /// filesystem failure (which may hide a key a concurrent writer already
+    /// published) into a missing-key refusal that advises deleting records.
+    #[tokio::test]
+    async fn recheck_failure_is_not_reported_as_missing_key() {
+        let host = UnreadableOnRecheck {
+            reads: Mutex::new(0),
+            config_dir: PathBuf::from("/vault"),
+        };
+        let dir = Path::new("/vault/file");
+        let err = open_key_for_write_unless_sealed(
+            &host,
+            &dir.join(".key"),
+            &dir.join(".k.r"),
+            Publication::Ordinary,
+            SealedRecords {
+                files: &[],
+                dirs: &[SealedDir {
+                    path: dir,
+                    suffixes: &[".enc"],
+                    foreign: None,
+                }],
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, VaultError::Filesystem { code: Some(code), .. } if code == "EACCES"),
+            "{err:?}"
+        );
+        assert_eq!(*host.reads.lock().unwrap(), 2);
+    }
+
+    /// The replacement stage must fit anywhere `.key`, the shortest active
+    /// key filename, and its equally short repair candidate already fit.
+    #[test]
+    fn repair_stage_respects_shortest_key_path_budget() {
+        let active = Path::new("/vault/.key");
+        let stage = repair_stage_path(active).unwrap();
+        assert_ne!(stage, active);
+        assert!(stage.file_name().unwrap().len() <= ".key".len());
+    }
+
+    /// Every possible replacement name occupies a namespace distinct from
+    /// native host publication stages and persistent protocol entries. This
+    /// prevents a random repair ticket from becoming its own inner stage.
+    #[test]
+    fn repair_stage_namespace_is_disjoint_from_publication_protocol() {
+        let mut names = std::collections::HashSet::new();
+        for value in 0..=u16::MAX {
+            let name = repair_stage_name(value.to_be_bytes());
+            assert_eq!(name.len(), ".000".len());
+            assert!(names.insert(name.clone()), "duplicate repair stage {name}");
+            assert!(!name.to_ascii_lowercase().starts_with(".v"));
+            for reserved in [".key", ".k.r", ".vkl", ".enc"] {
+                assert!(!name.eq_ignore_ascii_case(reserved));
+            }
+        }
+    }
+}

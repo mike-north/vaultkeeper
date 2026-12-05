@@ -4,8 +4,9 @@
 ---
 
 Prevent deleting a current file-backed credential from exposing its retired legacy value.
-Preserve replacements stored while deleting linked or legacy-only credentials, and apply the same
-legacy deletion semantics to the WASM SDK and native Rust backend.
+Preserve replacements stored while deleting legacy-only credentials, and apply the same legacy
+deletion semantics (for both `.enc` and `.sec` entries) to the WASM SDK and native Rust backend.
+The `<hex id>.del` suppression marker holds no ciphertext and never blocks creating the store's key.
 
 **Behaviour change:** the fallback to the pre-0.x `$HOME/.vaultkeeper/file` store now applies only
 when vaultkeeper uses the machine-default config directory (matched by identity, so a trailing
@@ -19,10 +20,9 @@ reports the legacy error. While that fallback is active, `list` reports a failur
 current file store (other than the directory not existing) instead of returning legacy IDs whose
 suppression markers it could not read.
 
-File-backed `store` now reserves its staging file exclusively, so concurrent writes cannot publish
-one another's ciphertext, and removes the staging file when a write fails.
+The native Rust file backend (used by the WASM SDK) now reserves its staging file exclusively, so
+concurrent writes cannot publish one another's ciphertext, and removes the staging file when a
+write fails.
 
-**Host changes:** `fileExists` in the Node host (`createNodeHost`) and the native CLI host no
-longer follows symlinks: a dangling symlink now reports present, so deletion can remove it. The
-native CLI's fallback when `HOME` is unset now uses the account's home directory from the password
-database instead of `/tmp`.
+**Host changes:** the native CLI's fallback when `HOME` is unset now uses the account's home
+directory from the password database instead of `/tmp`.

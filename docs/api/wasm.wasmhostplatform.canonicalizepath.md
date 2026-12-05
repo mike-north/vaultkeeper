@@ -4,7 +4,7 @@
 
 ## WasmHostPlatform.canonicalizePath() method
 
-Resolve filesystem aliases when deletion compares storage directories.
+Resolve an existing path through filesystem aliases. Return the input for a missing path and reject other lookup failures. Custom hosts need this method to use an explicit file storage path or a legacy file store.
 
 **Signature:**
 

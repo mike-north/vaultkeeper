@@ -1,5 +1,5 @@
 /** A WASM delete must cover the legacy fallback used by the TypeScript SDK. */
-import { mkdir, mkdtemp, rm, symlink } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, rm, symlink } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
@@ -75,37 +75,41 @@ it('keeps a retired file credential absent from TypeScript after a WASM delete',
   }
 })
 
-it('masks an unresolvable current symlink before deleting the legacy credential', async () => {
+it('refuses an unresolvable current symlink without exposing the legacy credential', async () => {
   const home = await mkdtemp(join(tmpdir(), 'vk-delete-symlink-'))
   const configDir = isolateHome(home)
   try {
     expect(homedir()).toBe(home)
+    const legacyStore = join(home, '.vaultkeeper', 'file')
     const legacy = await VaultKeeper.init({
-      config: config(join(home, '.vaultkeeper', 'file')),
+      config: config(legacyStore),
       configDir,
       skipDoctor: true,
     })
     await legacy.store('rotated', 'retired-value')
 
     const currentStore = join(configDir, 'file')
-    const currentEntry = join(currentStore, `${Buffer.from('rotated').toString('hex')}.enc`)
+    const fileName = `${Buffer.from('rotated').toString('hex')}.enc`
+    const currentEntry = join(currentStore, fileName)
     await mkdir(currentStore, { recursive: true })
-    // A self-link reproduces Node's ELOOP result for access/read. Deletion
-    // must classify and unlink the directory entry without opening it.
+    // Both runtimes refuse a linked store entry rather than follow it, so a
+    // self-link can neither be deleted nor fall back to the legacy value.
     await symlink(currentEntry, currentEntry)
 
     const wasm = await createVaultKeeper({ skipDoctor: true }, configDir)
     try {
-      await wasm.delete('rotated')
-      await expect(wasm.retrieve('rotated')).rejects.toThrow('Secret not found')
+      await expect(wasm.delete('rotated')).rejects.toThrow()
+      await expect(wasm.retrieve('rotated')).rejects.toThrow()
     } finally {
       wasm.dispose()
     }
+    expect((await lstat(currentEntry)).isSymbolicLink()).toBe(true)
+    await expect(lstat(join(legacyStore, fileName))).resolves.toBeDefined()
 
     const reopened = await VaultKeeper.init({ config: config(), configDir, skipDoctor: true })
-    await expect(reopened.setup('rotated', { skipTrust: true })).rejects.toBeInstanceOf(
-      SecretNotFoundError,
-    )
+    await expect(reopened.setup('rotated', { skipTrust: true })).rejects.toMatchObject({
+      code: 'ELOOP',
+    })
   } finally {
     vi.unstubAllEnvs()
     await rm(home, { recursive: true, force: true })

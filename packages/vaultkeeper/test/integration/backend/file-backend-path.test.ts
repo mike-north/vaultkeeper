@@ -36,6 +36,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   return {
     ...actual,
     lstat: vi.fn(actual.lstat),
+    open: vi.fn(actual.open),
     readdir: vi.fn(actual.readdir),
     readFile: vi.fn(actual.readFile),
     rename: vi.fn(actual.rename),
@@ -409,169 +410,9 @@ describe('BackendConfig.path plumbing (file backend)', () => {
     await expect(backend.list()).resolves.toContain('key')
   })
 
-  it('removes a dangling current entry along with the legacy copy', async () => {
-    const backend = new FileBackend(undefined, defaultConfigDir)
-    const legacy = new FileBackend(path.join(fakeHome, '.vaultkeeper', 'file'))
-    await legacy.store('key', 'retired')
-    const currentDir = path.join(defaultConfigDir, 'file')
-    await fs.mkdir(currentDir, { recursive: true })
-    await fs.symlink(path.join(currentDir, 'missing'), path.join(currentDir, entryFile('key')))
-
-    await backend.delete('key')
-    await expect(backend.retrieve('key')).rejects.toBeInstanceOf(SecretNotFoundError)
-    await expect(backend.exists('key')).resolves.toBe(false)
-    await expect(backend.list()).resolves.not.toContain('key')
-  })
-
-  it('removes a self-referential current entry', async () => {
-    const backend = new FileBackend(undefined, fakeHome)
-    const currentDir = path.join(fakeHome, 'file')
-    const currentEntry = path.join(currentDir, entryFile('key'))
-    await fs.mkdir(currentDir, { recursive: true })
-    await fs.symlink(entryFile('key'), currentEntry)
-
-    await backend.delete('key')
-    await expect(fs.lstat(currentEntry)).rejects.toMatchObject({ code: 'ENOENT' })
-  })
-
-  it('removes a current link whose target has a non-directory component', async () => {
-    const backend = new FileBackend(undefined, fakeHome)
-    const currentDir = path.join(fakeHome, 'file')
-    const currentEntry = path.join(currentDir, entryFile('key'))
-    await fs.mkdir(currentDir, { recursive: true })
-    await fs.writeFile(path.join(currentDir, 'ordinary-file'), '')
-    await fs.symlink(path.join(currentDir, 'ordinary-file', 'child'), currentEntry)
-
-    await backend.delete('key')
-    await expect(fs.lstat(currentEntry)).rejects.toMatchObject({ code: 'ENOENT' })
-  })
-
-  it('preserves a replacement after deleting a current link to the legacy entry', async () => {
-    const backend = new FileBackend(undefined, defaultConfigDir)
-    const legacyDir = path.join(fakeHome, '.vaultkeeper', 'file')
-    const legacyEntry = path.join(legacyDir, entryFile('key'))
-    await backend.store('other', 'create-current-key')
-    // The legacy ciphertext must be readable via the current key while the
-    // directories retain distinct keys for the replacement test.
-    await backend.store('key', 'retired')
-    await new FileBackend(legacyDir).store('other', 'create-legacy-key')
-    const currentEntry = path.join(defaultConfigDir, 'file', entryFile('key'))
-    await fs.copyFile(currentEntry, legacyEntry)
-    await fs.unlink(currentEntry)
-    await fs.symlink(legacyEntry, currentEntry)
-    await expect(backend.retrieve('key')).resolves.toBe('retired')
-
-    const actualFs = await vi.importActual<typeof fs>('node:fs/promises')
-    vi.mocked(fs.unlink).mockImplementation(async (entryPath) => {
-      await actualFs.unlink(entryPath)
-      if (entryPath === legacyEntry) {
-        await expect(backend.retrieve('key')).rejects.toBeInstanceOf(SecretNotFoundError)
-        await backend.store('key', 'replacement')
-        await expect(backend.retrieve('key')).resolves.toBe('replacement')
-      }
-    })
-
-    await backend.delete('key')
-    await expect(backend.retrieve('key')).resolves.toBe('replacement')
-  })
-
-  it('does not release a retired legacy value after deletion moves its current link', async () => {
-    const backend = new FileBackend(undefined, defaultConfigDir)
-    const legacyDir = path.join(fakeHome, '.vaultkeeper', 'file')
-    const legacyEntry = path.join(legacyDir, entryFile('key'))
-    await backend.store('key', 'retired')
-    const currentEntry = path.join(defaultConfigDir, 'file', entryFile('key'))
-    await fs.mkdir(legacyDir, { recursive: true })
-    await fs.copyFile(path.join(defaultConfigDir, 'file', '.key'), path.join(legacyDir, '.key'))
-    await fs.copyFile(currentEntry, legacyEntry)
-    await fs.unlink(currentEntry)
-    await fs.symlink(legacyEntry, currentEntry)
-
-    const actualFs = await vi.importActual<typeof fs>('node:fs/promises')
-    let currentReadStarted: (() => void) | undefined
-    let resumeCurrentRead: (() => void) | undefined
-    const currentReadObserved = new Promise<void>((resolve) => {
-      currentReadStarted = resolve
-    })
-    const currentReadCanContinue = new Promise<void>((resolve) => {
-      resumeCurrentRead = resolve
-    })
-    vi.mocked(fs.readFile).mockImplementation(async (entryPath, options) => {
-      if (entryPath === currentEntry) {
-        currentReadStarted?.()
-        await currentReadCanContinue
-      }
-      return actualFs.readFile(entryPath, options)
-    })
-
-    let legacyDeleteStarted: (() => void) | undefined
-    let resumeLegacyDelete: (() => void) | undefined
-    const legacyDeleteObserved = new Promise<void>((resolve) => {
-      legacyDeleteStarted = resolve
-    })
-    const legacyDeleteCanContinue = new Promise<void>((resolve) => {
-      resumeLegacyDelete = resolve
-    })
-    vi.mocked(fs.unlink).mockImplementation(async (entryPath) => {
-      if (entryPath === legacyEntry) {
-        legacyDeleteStarted?.()
-        await legacyDeleteCanContinue
-      }
-      return actualFs.unlink(entryPath)
-    })
-
-    const read = backend.retrieve('key')
-    await currentReadObserved
-    const deletion = backend.delete('key')
-    await legacyDeleteObserved
-    resumeCurrentRead?.()
-    await expect(read).rejects.toBeInstanceOf(SecretNotFoundError)
-    resumeLegacyDelete?.()
-    await deletion
-  })
-
-  it('preserves a store started after link deletion becomes visible', async () => {
-    const backend = new FileBackend(undefined, defaultConfigDir)
-    const legacyDir = path.join(fakeHome, '.vaultkeeper', 'file')
-    const legacyEntry = path.join(legacyDir, entryFile('key'))
-    await backend.store('key', 'retired')
-    const currentEntry = path.join(defaultConfigDir, 'file', entryFile('key'))
-    await fs.mkdir(legacyDir, { recursive: true })
-    await fs.copyFile(currentEntry, legacyEntry)
-    await fs.unlink(currentEntry)
-    await fs.symlink(legacyEntry, currentEntry)
-
-    const actualFs = await vi.importActual<typeof fs>('node:fs/promises')
-    let deletionVisible: (() => void) | undefined
-    let resumeDelete: (() => void) | undefined
-    const deletionObserved = new Promise<void>((resolve) => {
-      deletionVisible = resolve
-    })
-    const deleteCanContinue = new Promise<void>((resolve) => {
-      resumeDelete = resolve
-    })
-    vi.mocked(fs.rename).mockImplementation(async (oldPath, newPath) => {
-      await actualFs.rename(oldPath, newPath)
-      if (oldPath === currentEntry && String(newPath).endsWith('.del')) {
-        deletionVisible?.()
-        await deleteCanContinue
-      }
-    })
-
-    const deletion = backend.delete('key')
-    await deletionObserved
-    await expect(backend.retrieve('key')).rejects.toBeInstanceOf(SecretNotFoundError)
-    await backend.store('key', 'replacement')
-    resumeDelete?.()
-    await deletion
-
-    await expect(backend.retrieve('key')).resolves.toBe('replacement')
-  })
-
   it('does not release fallback after a store follows an observed deletion', async () => {
     const backend = new FileBackend(undefined, defaultConfigDir)
     const currentDir = path.join(defaultConfigDir, 'file')
-    const currentEntry = path.join(currentDir, entryFile('key'))
     const legacySource = path.join(currentDir, entryFile('legacy-source'))
     const legacyDir = path.join(fakeHome, '.vaultkeeper', 'file')
     const legacyEntry = path.join(legacyDir, entryFile('key'))
@@ -579,7 +420,6 @@ describe('BackendConfig.path plumbing (file backend)', () => {
     await fs.mkdir(legacyDir, { recursive: true })
     await fs.copyFile(path.join(currentDir, '.key'), path.join(legacyDir, '.key'))
     await fs.copyFile(legacySource, legacyEntry)
-    await fs.symlink(path.join(currentDir, 'missing'), currentEntry)
 
     const actualFs = await vi.importActual<typeof fs>('node:fs/promises')
     let legacyReadStarted: (() => void) | undefined
@@ -591,14 +431,14 @@ describe('BackendConfig.path plumbing (file backend)', () => {
       resumeLegacyRead = resolve
     })
     let pauseLegacyRead = true
-    vi.mocked(fs.readFile).mockImplementation(async (entryPath, options) => {
-      const contents = await actualFs.readFile(entryPath, options)
+    vi.mocked(fs.open).mockImplementation(async (entryPath, flags, mode) => {
+      const handle = await actualFs.open(entryPath, flags, mode)
       if (entryPath === legacyEntry && pauseLegacyRead) {
         pauseLegacyRead = false
         legacyReadStarted?.()
         await legacyReadCanContinue
       }
-      return contents
+      return handle
     })
 
     let legacyDeleteStarted: (() => void) | undefined
@@ -701,12 +541,15 @@ describe('BackendConfig.path plumbing (file backend)', () => {
     const legacyReadCanContinue = new Promise<void>((resolve) => {
       resumeLegacyRead = resolve
     })
-    vi.mocked(fs.readFile).mockImplementation(async (entryPath, options) => {
-      if (entryPath === legacyEntry) {
+    // Pause only the reader's open; deletion's own probe of the entry runs.
+    let pauseLegacyRead = true
+    vi.mocked(fs.open).mockImplementation(async (entryPath, flags, mode) => {
+      if (entryPath === legacyEntry && pauseLegacyRead) {
+        pauseLegacyRead = false
         legacyReadStarted?.()
         await legacyReadCanContinue
       }
-      return actualFs.readFile(entryPath, options)
+      return actualFs.open(entryPath, flags, mode)
     })
 
     let markerPublicationStarted: (() => void) | undefined
@@ -737,28 +580,68 @@ describe('BackendConfig.path plumbing (file backend)', () => {
     await expect(read).resolves.toBe('replacement')
   })
 
-  it('preserves a replacement after deleting a legacy entry with a dangling current link', async () => {
-    const backend = new FileBackend(undefined, defaultConfigDir)
+  it('does not count a deletion marker as a sealed record when creating the store key', async () => {
     const legacyDir = path.join(fakeHome, '.vaultkeeper', 'file')
-    await new FileBackend(legacyDir).store('key', 'retired')
     const currentDir = path.join(defaultConfigDir, 'file')
-    await fs.mkdir(currentDir, { recursive: true })
-    await fs.symlink(path.join(currentDir, 'missing'), path.join(currentDir, entryFile('key')))
-    const actualFs = await vi.importActual<typeof fs>('node:fs/promises')
-    vi.mocked(fs.unlink).mockImplementation(async (entryPath) => {
-      await actualFs.unlink(entryPath)
-      if (entryPath === path.join(legacyDir, entryFile('key'))) {
-        await expect(
-          new FileBackend(undefined, defaultConfigDir).retrieve('key'),
-        ).rejects.toBeInstanceOf(SecretNotFoundError)
-        await new FileBackend(undefined, defaultConfigDir).store('key', 'replacement')
-      }
-    })
+    const deletionEntry = path.join(currentDir, `${Buffer.from('retired').toString('hex')}.del`)
+    await new FileBackend(legacyDir).store('retired', 'old')
+    const backend = new FileBackend(undefined, defaultConfigDir)
+
+    await backend.delete('retired')
+    await expect(fs.readFile(deletionEntry, 'utf8')).resolves.toBe('vaultkeeper:file-deleted:v1\n')
+    await expect(fs.lstat(path.join(currentDir, '.key'))).rejects.toMatchObject({ code: 'ENOENT' })
+
+    await backend.store('fresh', 'value')
+    await expect(backend.retrieve('fresh')).resolves.toBe('value')
+    await expect(backend.list()).resolves.toEqual(['fresh'])
+    await expect(backend.retrieve('retired')).rejects.toBeInstanceOf(SecretNotFoundError)
+  })
+
+  it('retires secret-only (.sec) entries in both locations', async () => {
+    const legacyDir = path.join(fakeHome, '.vaultkeeper', 'file')
+    const currentDir = path.join(defaultConfigDir, 'file')
+    const hexId = Buffer.from('key').toString('hex')
+    const backend = new FileBackend(undefined, defaultConfigDir)
+    await backend.store('key', 'current')
+    await fs.rename(path.join(currentDir, `${hexId}.enc`), path.join(currentDir, `${hexId}.sec`))
+    await new FileBackend(legacyDir).store('key', 'retired')
+    await fs.rename(path.join(legacyDir, `${hexId}.enc`), path.join(legacyDir, `${hexId}.sec`))
+    await expect(backend.retrieve('key')).resolves.toBe('current')
 
     await backend.delete('key')
-    await expect(new FileBackend(undefined, defaultConfigDir).retrieve('key')).resolves.toBe(
-      'replacement',
-    )
+
+    await expect(fs.lstat(path.join(currentDir, `${hexId}.sec`))).rejects.toMatchObject({
+      code: 'ENOENT',
+    })
+    await expect(fs.lstat(path.join(legacyDir, `${hexId}.sec`))).rejects.toMatchObject({
+      code: 'ENOENT',
+    })
+    await expect(backend.retrieve('key')).rejects.toBeInstanceOf(SecretNotFoundError)
+    await expect(backend.exists('key')).resolves.toBe(false)
+  })
+
+  it('refuses a linked current entry before touching either location', async () => {
+    const legacyDir = path.join(fakeHome, '.vaultkeeper', 'file')
+    const legacyEntry = path.join(legacyDir, entryFile('key'))
+    const currentDir = path.join(defaultConfigDir, 'file')
+    const currentEntry = path.join(currentDir, entryFile('key'))
+    const deletionEntry = path.join(currentDir, `${Buffer.from('key').toString('hex')}.del`)
+    await new FileBackend(legacyDir).store('key', 'retired')
+    await fs.mkdir(currentDir, { recursive: true })
+
+    for (const target of [path.join(currentDir, 'missing'), entryFile('key'), legacyEntry]) {
+      await fs.symlink(target, currentEntry)
+      const backend = new FileBackend(undefined, defaultConfigDir)
+
+      await expect(backend.delete('key')).rejects.toMatchObject({
+        name: FilesystemError.name,
+        code: 'ELOOP',
+      })
+      expect((await fs.lstat(currentEntry)).isSymbolicLink()).toBe(true)
+      await expect(fs.lstat(legacyEntry)).resolves.toBeDefined()
+      await expect(fs.lstat(deletionEntry)).rejects.toMatchObject({ code: 'ENOENT' })
+      await fs.unlink(currentEntry)
+    }
   })
 
   it('revokes the current value and suppresses the legacy copy when the legacy unlink fails', async () => {
@@ -767,8 +650,14 @@ describe('BackendConfig.path plumbing (file backend)', () => {
     const legacyEntry = path.join(legacyDir, entryFile('rotated-key'))
     const currentEntry = path.join(defaultConfigDir, 'file', entryFile('rotated-key'))
     await backend.store('rotated-key', 'current-value')
-    // A directory at the entry path makes the legacy unlink fail (EISDIR/EPERM).
-    await fs.mkdir(legacyEntry, { recursive: true })
+    await new FileBackend(legacyDir).store('rotated-key', 'retired-value')
+    const actualFs = await vi.importActual<typeof fs>('node:fs/promises')
+    vi.mocked(fs.unlink).mockImplementation(async (entryPath) => {
+      if (entryPath === legacyEntry) {
+        throw Object.assign(new Error('legacy entry is protected'), { code: 'EPERM' })
+      }
+      await actualFs.unlink(entryPath)
+    })
 
     await expect(backend.delete('rotated-key')).rejects.toMatchObject({
       name: FilesystemError.name,
@@ -780,10 +669,9 @@ describe('BackendConfig.path plumbing (file backend)', () => {
     await expect(reopened.retrieve('rotated-key')).rejects.toBeInstanceOf(SecretNotFoundError)
     await expect(reopened.exists('rotated-key')).resolves.toBe(false)
 
-    // Once the legacy store is repaired, a retired copy stays suppressed and a
-    // retry completes the cleanup.
-    await fs.rmdir(legacyEntry)
-    await new FileBackend(legacyDir).store('rotated-key', 'retired-value')
+    // Once the legacy store is repaired, the retired copy stays suppressed and
+    // a retry completes the cleanup.
+    vi.mocked(fs.unlink).mockImplementation(actualFs.unlink)
     await expect(reopened.retrieve('rotated-key')).rejects.toBeInstanceOf(SecretNotFoundError)
     await reopened.delete('rotated-key')
     await expect(fs.lstat(legacyEntry)).rejects.toMatchObject({ code: 'ENOENT' })
@@ -799,64 +687,32 @@ describe('BackendConfig.path plumbing (file backend)', () => {
     await new FileBackend(legacyDir).store('key', 'retired-value')
 
     const actualFs = await vi.importActual<typeof fs>('node:fs/promises')
-    vi.mocked(fs.lstat).mockImplementation((entryPath, options) => {
+    vi.mocked(fs.open).mockImplementation((entryPath, flags, mode) => {
       if (entryPath === legacyEntry) {
         return Promise.reject(
           Object.assign(new Error('legacy store is unreadable'), { code: 'EACCES' }),
         )
       }
-      return actualFs.lstat(entryPath, options)
+      return actualFs.open(entryPath, flags, mode)
     })
 
     await expect(backend.delete('key')).rejects.toMatchObject({
       name: FilesystemError.name,
       path: legacyEntry,
-      permission: 'delete',
+      code: 'EACCES',
     })
-    vi.mocked(fs.lstat).mockImplementation(actualFs.lstat)
+    vi.mocked(fs.open).mockImplementation(actualFs.open)
+    await expect(
+      actualFs.readFile(
+        path.join(defaultConfigDir, 'file', `${Buffer.from('key').toString('hex')}.del`),
+        'utf8',
+      ),
+    ).resolves.toBe('vaultkeeper:file-deleted:v1\n')
 
     await expect(actualFs.lstat(currentEntry)).rejects.toMatchObject({ code: 'ENOENT' })
     await expect(backend.retrieve('key')).rejects.toBeInstanceOf(SecretNotFoundError)
     await expect(backend.exists('key')).resolves.toBe(false)
     await expect(backend.list()).resolves.not.toContain('key')
-  })
-
-  it('preserves a replacement after a probe-failure delete of a dangling current link', async () => {
-    const backend = new FileBackend(undefined, defaultConfigDir)
-    const legacyDir = path.join(fakeHome, '.vaultkeeper', 'file')
-    const legacyEntry = path.join(legacyDir, entryFile('key'))
-    await new FileBackend(legacyDir).store('key', 'retired-value')
-    const currentDir = path.join(defaultConfigDir, 'file')
-    await fs.mkdir(currentDir, { recursive: true })
-    await fs.symlink(path.join(currentDir, 'missing'), path.join(currentDir, entryFile('key')))
-
-    const actualFs = await vi.importActual<typeof fs>('node:fs/promises')
-    vi.mocked(fs.lstat).mockImplementation((entryPath, options) => {
-      if (entryPath === legacyEntry) {
-        return Promise.reject(
-          Object.assign(new Error('legacy store is unreadable'), { code: 'EACCES' }),
-        )
-      }
-      return actualFs.lstat(entryPath, options)
-    })
-    // Once deletion is visible to readers, a client stores a replacement.
-    let replaced = false
-    vi.mocked(fs.rename).mockImplementation(async (oldPath, newPath) => {
-      await actualFs.rename(oldPath, newPath)
-      if (!replaced && String(newPath).endsWith('.del')) {
-        replaced = true
-        const reader = new FileBackend(undefined, defaultConfigDir)
-        await expect(reader.retrieve('key')).rejects.toBeInstanceOf(SecretNotFoundError)
-        await reader.store('key', 'replacement')
-      }
-    })
-
-    await expect(backend.delete('key')).rejects.toMatchObject({
-      name: FilesystemError.name,
-      path: legacyEntry,
-    })
-    expect(replaced).toBe(true)
-    await expect(backend.retrieve('key')).resolves.toBe('replacement')
   })
 
   it('surfaces a current-directory listing failure instead of resurfacing suppressed legacy ids', async () => {
@@ -888,26 +744,6 @@ describe('BackendConfig.path plumbing (file backend)', () => {
     })
   })
 
-  it('replaces a moved current link with the versioned deletion marker', async () => {
-    const backend = new FileBackend(undefined, defaultConfigDir)
-    const legacyDir = path.join(fakeHome, '.vaultkeeper', 'file')
-    await new FileBackend(legacyDir).store('key', 'retired-value')
-    const currentDir = path.join(defaultConfigDir, 'file')
-    const currentEntry = path.join(currentDir, entryFile('key'))
-    const deletionEntry = path.join(currentDir, `${Buffer.from('key', 'utf8').toString('hex')}.del`)
-    await fs.mkdir(currentDir, { recursive: true })
-    const target = path.join(customDir, 'elsewhere.enc')
-    await fs.writeFile(target, 'not-a-marker')
-    await fs.symlink(target, currentEntry)
-
-    await backend.delete('key')
-
-    const marker = await fs.lstat(deletionEntry)
-    expect(marker.isSymbolicLink()).toBe(false)
-    await expect(fs.readFile(deletionEntry, 'utf8')).resolves.toBe('vaultkeeper:file-deleted:v1\n')
-    await expect(backend.retrieve('key')).rejects.toBeInstanceOf(SecretNotFoundError)
-  })
-
   it('treats a differently-cased default config dir as the default on case-insensitive filesystems', async (ctx) => {
     await fs.mkdir(defaultConfigDir, { recursive: true })
     const recased = path.join(fakeHome, '.config', 'VaultKeeper')
@@ -923,42 +759,6 @@ describe('BackendConfig.path plumbing (file backend)', () => {
     // the TS SDK must too, or the two runtimes disagree about legacy cleanup.
     const backend = new FileBackend(undefined, recased)
     await expect(backend.retrieve('key')).resolves.toBe('retired-value')
-  })
-
-  it('keeps a retired value masked when legacy deletion fails behind a broken current link', async () => {
-    const backend = new FileBackend(undefined, defaultConfigDir)
-    const legacyDir = path.join(fakeHome, '.vaultkeeper', 'file')
-    const legacyEntry = path.join(legacyDir, entryFile('key'))
-    await new FileBackend(legacyDir).store('key', 'retired-value')
-    const currentDir = path.join(defaultConfigDir, 'file')
-    const currentEntry = path.join(currentDir, entryFile('key'))
-    await fs.mkdir(currentDir, { recursive: true })
-    await fs.symlink(entryFile('key'), currentEntry)
-
-    const actualFs = await vi.importActual<typeof fs>('node:fs/promises')
-    vi.mocked(fs.unlink).mockImplementation(async (entryPath) => {
-      if (entryPath === legacyEntry) {
-        throw Object.assign(new Error('legacy entry is protected'), { code: 'EPERM' })
-      }
-      await actualFs.unlink(entryPath)
-    })
-
-    await expect(backend.delete('key')).rejects.toMatchObject({
-      name: FilesystemError.name,
-      path: legacyEntry,
-      permission: 'delete',
-    })
-    await expect(backend.retrieve('key')).rejects.toBeInstanceOf(SecretNotFoundError)
-    await expect(backend.exists('key')).resolves.toBe(false)
-    await expect(backend.list()).resolves.not.toContain('key')
-
-    const explicitlyScoped = new FileBackend(currentDir)
-    await expect(explicitlyScoped.delete('key')).rejects.toBeInstanceOf(SecretNotFoundError)
-    await expect(backend.retrieve('key')).rejects.toBeInstanceOf(SecretNotFoundError)
-
-    vi.mocked(fs.unlink).mockImplementation(actualFs.unlink)
-    await backend.delete('key')
-    await expect(backend.retrieve('key')).rejects.toBeInstanceOf(SecretNotFoundError)
   })
 
   it('unlinks the entry once when the config directory already points at the legacy store', async () => {
