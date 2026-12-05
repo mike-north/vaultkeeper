@@ -755,11 +755,13 @@ describe('BackendConfig.path plumbing (file backend)', () => {
     )
   })
 
-  it('preserves the current value when the legacy unlink fails and permits a retry', async () => {
+  it('revokes the current value and suppresses the legacy copy when the legacy unlink fails', async () => {
     const backend = new FileBackend(undefined, defaultConfigDir)
     const legacyDir = path.join(fakeHome, '.vaultkeeper', 'file')
     const legacyEntry = path.join(legacyDir, entryFile('rotated-key'))
+    const currentEntry = path.join(defaultConfigDir, 'file', entryFile('rotated-key'))
     await backend.store('rotated-key', 'current-value')
+    // A directory at the entry path makes the legacy unlink fail (EISDIR/EPERM).
     await fs.mkdir(legacyEntry, { recursive: true })
 
     await expect(backend.delete('rotated-key')).rejects.toMatchObject({
@@ -767,13 +769,87 @@ describe('BackendConfig.path plumbing (file backend)', () => {
       path: legacyEntry,
       permission: 'delete',
     })
+    await expect(fs.lstat(currentEntry)).rejects.toMatchObject({ code: 'ENOENT' })
     const reopened = new FileBackend(undefined, defaultConfigDir)
-    await expect(reopened.retrieve('rotated-key')).resolves.toBe('current-value')
+    await expect(reopened.retrieve('rotated-key')).rejects.toBeInstanceOf(SecretNotFoundError)
+    await expect(reopened.exists('rotated-key')).resolves.toBe(false)
 
+    // Once the legacy store is repaired, a retired copy stays suppressed and a
+    // retry completes the cleanup.
     await fs.rmdir(legacyEntry)
     await new FileBackend(legacyDir).store('rotated-key', 'retired-value')
-    await reopened.delete('rotated-key')
     await expect(reopened.retrieve('rotated-key')).rejects.toBeInstanceOf(SecretNotFoundError)
+    await reopened.delete('rotated-key')
+    await expect(fs.lstat(legacyEntry)).rejects.toMatchObject({ code: 'ENOENT' })
+    await expect(reopened.retrieve('rotated-key')).rejects.toBeInstanceOf(SecretNotFoundError)
+  })
+
+  it('revokes the current value when the legacy entry cannot be probed', async () => {
+    const backend = new FileBackend(undefined, defaultConfigDir)
+    const legacyDir = path.join(fakeHome, '.vaultkeeper', 'file')
+    const legacyEntry = path.join(legacyDir, entryFile('key'))
+    const currentEntry = path.join(defaultConfigDir, 'file', entryFile('key'))
+    await backend.store('key', 'current-value')
+    await new FileBackend(legacyDir).store('key', 'retired-value')
+
+    const actualFs = await vi.importActual<typeof fs>('node:fs/promises')
+    vi.mocked(fs.lstat).mockImplementation((entryPath, options) => {
+      if (entryPath === legacyEntry) {
+        return Promise.reject(
+          Object.assign(new Error('legacy store is unreadable'), { code: 'EACCES' }),
+        )
+      }
+      return actualFs.lstat(entryPath, options)
+    })
+
+    await expect(backend.delete('key')).rejects.toMatchObject({
+      name: FilesystemError.name,
+      path: legacyEntry,
+      permission: 'delete',
+    })
+    vi.mocked(fs.lstat).mockImplementation(actualFs.lstat)
+
+    await expect(actualFs.lstat(currentEntry)).rejects.toMatchObject({ code: 'ENOENT' })
+    await expect(backend.retrieve('key')).rejects.toBeInstanceOf(SecretNotFoundError)
+    await expect(backend.exists('key')).resolves.toBe(false)
+    await expect(backend.list()).resolves.not.toContain('key')
+  })
+
+  it('replaces a moved current link with the versioned deletion marker', async () => {
+    const backend = new FileBackend(undefined, defaultConfigDir)
+    const legacyDir = path.join(fakeHome, '.vaultkeeper', 'file')
+    await new FileBackend(legacyDir).store('key', 'retired-value')
+    const currentDir = path.join(defaultConfigDir, 'file')
+    const currentEntry = path.join(currentDir, entryFile('key'))
+    const deletionEntry = path.join(currentDir, `${Buffer.from('key', 'utf8').toString('hex')}.del`)
+    await fs.mkdir(currentDir, { recursive: true })
+    const target = path.join(customDir, 'elsewhere.enc')
+    await fs.writeFile(target, 'not-a-marker')
+    await fs.symlink(target, currentEntry)
+
+    await backend.delete('key')
+
+    const marker = await fs.lstat(deletionEntry)
+    expect(marker.isSymbolicLink()).toBe(false)
+    await expect(fs.readFile(deletionEntry, 'utf8')).resolves.toBe('vaultkeeper:file-deleted:v1\n')
+    await expect(backend.retrieve('key')).rejects.toBeInstanceOf(SecretNotFoundError)
+  })
+
+  it('treats a differently-cased default config dir as the default on case-insensitive filesystems', async (ctx) => {
+    await fs.mkdir(defaultConfigDir, { recursive: true })
+    const recased = path.join(fakeHome, '.config', 'VaultKeeper')
+    const caseInsensitive = await fs.stat(recased).then(
+      () => true,
+      () => false,
+    )
+    // Only APFS/NTFS-style filesystems can exhibit the case-preserving bug.
+    if (!caseInsensitive) ctx.skip()
+
+    await new FileBackend(path.join(fakeHome, '.vaultkeeper', 'file')).store('key', 'retired-value')
+    // Native Rust `fs::canonicalize` treats this spelling as the default, so
+    // the TS SDK must too, or the two runtimes disagree about legacy cleanup.
+    const backend = new FileBackend(undefined, recased)
+    await expect(backend.retrieve('key')).resolves.toBe('retired-value')
   })
 
   it('keeps a retired value masked when legacy deletion fails behind a broken current link', async () => {

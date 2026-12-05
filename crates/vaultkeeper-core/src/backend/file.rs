@@ -210,8 +210,10 @@ impl FileBackend {
     /// canonicalization follows links. Comparing the resolved entry with the
     /// resolved parent plus its original filename therefore identifies a
     /// valid link without opening its payload. A current entry that exists but
-    /// cannot be canonicalized is a dangling, looping, or otherwise broken
-    /// link and must use the same atomic-move deletion path.
+    /// resolves to "not found" or a link loop is a dangling or self-referential
+    /// link and must use the same atomic-move deletion path. Any other
+    /// resolution failure (permissions, I/O) is not link evidence and
+    /// propagates, so deletion stops before touching either location.
     async fn current_entry_is_link(&self, entry_path: &Path) -> Result<bool, VaultError> {
         let canonical_storage = self.host.canonicalize_path(&self.storage_dir()).await?;
         let filename = entry_path
@@ -233,7 +235,8 @@ impl FileBackend {
                 Ok(normalized_entry != normalized_expected)
             }
             Ok(canonical_entry) => Ok(canonical_entry != expected_entry),
-            Err(_) => Ok(true),
+            Err(error) if is_unresolvable_link_error(&error) => Ok(true),
+            Err(error) => Err(error),
         }
     }
 
@@ -242,6 +245,12 @@ impl FileBackend {
     /// If another operation removes the link first, a standalone marker is
     /// sufficient. Other rename failures propagate without touching legacy
     /// storage so callers retain a retryable state.
+    ///
+    /// A successful move is always followed by republishing the versioned
+    /// marker over `.del`. Link classification relies on path resolution, so a
+    /// regular ciphertext file can be classified as a link (for example when a
+    /// host spells canonical paths differently). Replacing the moved entry
+    /// guarantees `.del` never retains ciphertext beside `.key`.
     async fn move_current_to_deletion_state(
         &self,
         id: &str,
@@ -252,13 +261,22 @@ impl FileBackend {
             .rename_file(entry_path, &self.deletion_path(id))
             .await
         {
-            Ok(()) => Ok(()),
+            Ok(()) => self.publish_deletion_marker(id).await,
             Err(rename_error) => match self.host.file_exists(entry_path).await {
                 Ok(false) => self.publish_deletion_marker(id).await,
                 Ok(true) | Err(_) => Err(rename_error),
             },
         }
     }
+}
+
+/// Whether a canonicalization failure proves the entry is a dangling or
+/// self-referential link. Hosts report these as `ENOENT` and `ELOOP`.
+fn is_unresolvable_link_error(error: &VaultError) -> bool {
+    matches!(
+        error,
+        VaultError::Filesystem { code: Some(code), .. } if code == "ENOENT" || code == "ELOOP"
+    )
 }
 
 fn encrypt_gcm(key: &[u8], plaintext: &str) -> Result<String, VaultError> {
@@ -455,7 +473,24 @@ impl SecretBackend for FileBackend {
         // a previously absent current entry after this point is newer and must
         // survive this delete.
         let current_exists = self.host.file_exists(&entry_path).await?;
-        let legacy_exists = self.host.file_exists(&legacy_entry_path).await?;
+        let legacy_exists = match self.host.file_exists(&legacy_entry_path).await {
+            Ok(exists) => exists,
+            Err(legacy_error) => {
+                // A broken legacy store (EACCES, ENOTDIR, ...) cannot make the
+                // requested id unrevocable. The marker suppresses any legacy
+                // copy for every reader, so the current entry is removed and
+                // the legacy failure is then surfaced: the id is no longer
+                // retrievable, but a copy may remain on disk and the caller
+                // must learn that cleanup was incomplete. If the marker cannot
+                // be published, the current entry is left untouched so the
+                // delete stays retryable without exposing the retired value.
+                self.publish_deletion_marker(id).await?;
+                if current_exists {
+                    self.delete_entry_if_present(&entry_path).await?;
+                }
+                return Err(legacy_error);
+            }
+        };
         if !current_exists && !legacy_exists {
             return Err(VaultError::SecretNotFound {
                 message: format!("Secret not found in file store: {id}"),
@@ -468,23 +503,38 @@ impl SecretBackend for FileBackend {
             false
         };
 
-        if !current_exists && legacy_exists {
+        let marker_published = if !current_exists && legacy_exists {
             // The persistent marker suppresses only the legacy location.
             // Any concurrent current `.enc` remains authoritative regardless
             // of whether it was published before or after this marker.
             self.publish_deletion_marker(id).await?;
+            true
         } else if current_is_link {
             // Moving the link is both its only removal event and publication
             // of durable fallback suppression. A store after this rename owns
             // the current path and is never touched by this delete.
             self.move_current_to_deletion_state(id, &entry_path).await?;
-        }
+            true
+        } else {
+            false
+        };
 
         if legacy_exists {
             // Retire fallback first so the current credential remains visible
-            // until its own unlink. A legacy failure therefore leaves the
-            // active value untouched and retryable.
-            self.delete_entry_if_present(&legacy_entry_path).await?;
+            // until its own unlink and fallback can never resurface between
+            // the two unlinks.
+            if let Err(legacy_error) = self.delete_entry_if_present(&legacy_entry_path).await {
+                // A legacy unlink failure must not leave the requested id
+                // retrievable. Suppress the legacy copy durably, remove the
+                // current entry this delete owns, then report the failure.
+                if !marker_published {
+                    self.publish_deletion_marker(id).await?;
+                }
+                if current_exists && !current_is_link {
+                    self.delete_entry_if_present(&entry_path).await?;
+                }
+                return Err(legacy_error);
+            }
         }
 
         if current_exists && !current_is_link {
@@ -651,6 +701,8 @@ mod tests {
         deny_exists: Mutex<HashSet<PathBuf>>,
         read_count: Mutex<usize>,
         canonical_paths: Mutex<HashMap<PathBuf, PathBuf>>,
+        /// Canonicalization failures by path, as the host's errno `code`.
+        canonical_errors: Mutex<HashMap<PathBuf, String>>,
         rename_count: Mutex<usize>,
         replacement_after_delete: Mutex<HashMap<PathBuf, Vec<u8>>>,
         insertion_after_delete: Mutex<HashMap<PathBuf, (PathBuf, Vec<u8>)>>,
@@ -794,6 +846,14 @@ mod tests {
             self.legacy_file_store_dir.as_deref()
         }
         async fn canonicalize_path(&self, path: &Path) -> Result<PathBuf, VaultError> {
+            if let Some(code) = self.canonical_errors.lock().unwrap().get(path) {
+                return Err(VaultError::Filesystem {
+                    message: format!("Failed to resolve {}", path.display()),
+                    path: path.display().to_string(),
+                    permission: "read".to_string(),
+                    code: Some(code.clone()),
+                });
+            }
             Ok(self
                 .canonical_paths
                 .lock()
@@ -815,6 +875,7 @@ mod tests {
             deny_exists: Mutex::new(HashSet::new()),
             read_count: Mutex::new(0),
             canonical_paths: Mutex::new(HashMap::new()),
+            canonical_errors: Mutex::new(HashMap::new()),
             rename_count: Mutex::new(0),
             replacement_after_delete: Mutex::new(HashMap::new()),
             insertion_after_delete: Mutex::new(HashMap::new()),
@@ -839,6 +900,7 @@ mod tests {
             deny_exists: Mutex::new(HashSet::new()),
             read_count: Mutex::new(0),
             canonical_paths: Mutex::new(HashMap::new()),
+            canonical_errors: Mutex::new(HashMap::new()),
             rename_count: Mutex::new(0),
             replacement_after_delete: Mutex::new(HashMap::new()),
             insertion_after_delete: Mutex::new(HashMap::new()),
@@ -1104,10 +1166,12 @@ mod tests {
         );
     }
 
-    /// A failed legacy unlink must leave the current credential visible so a
-    /// failed delete cannot partially hide the caller's active value.
+    /// A failed legacy unlink must not leave the requested id retrievable.
+    /// Deletion publishes the suppression marker, removes the current entry,
+    /// and then surfaces the legacy failure so the caller learns a retired
+    /// copy may remain on disk.
     #[tokio::test]
-    async fn file_backend_delete_preserves_current_when_legacy_unlink_fails() {
+    async fn file_backend_delete_suppresses_legacy_when_legacy_unlink_fails() {
         let host = make_test_host_with_legacy_store();
         let backend = FileBackend::new(host.clone());
         backend.store("rotated", "current").await.unwrap();
@@ -1131,16 +1195,134 @@ mod tests {
             Err(VaultError::Filesystem { .. })
         ));
 
-        assert!(host.files.lock().unwrap().contains_key(&current_entry));
-        assert!(backend.exists("rotated").await.unwrap());
-        assert_eq!(backend.retrieve("rotated").await.unwrap(), "current");
-        assert!(
-            backend
-                .list()
-                .await
+        {
+            let files = host.files.lock().unwrap();
+            assert!(!files.contains_key(&current_entry));
+            assert_eq!(
+                files
+                    .get(&backend.deletion_path("rotated"))
+                    .map(Vec::as_slice),
+                Some(DELETED_ENTRY_MARKER)
+            );
+        }
+        assert!(!backend.exists("rotated").await.unwrap());
+        assert!(matches!(
+            backend.retrieve("rotated").await,
+            Err(VaultError::SecretNotFound { .. })
+        ));
+    }
+
+    /// An unreadable legacy store (EACCES/ENOTDIR on the probe) must not make
+    /// the current credential unrevocable. The marker covers any legacy copy,
+    /// the current entry is removed, and the probe failure is still reported.
+    #[tokio::test]
+    async fn file_backend_delete_revokes_current_when_legacy_probe_fails() {
+        let host = make_test_host_with_legacy_store();
+        let backend = FileBackend::new(host.clone());
+        backend.store("rotated", "current").await.unwrap();
+        let current_entry = backend.entry_path("rotated");
+        let legacy_entry = host
+            .legacy_file_store_dir
+            .as_ref()
+            .unwrap()
+            .join(format!("{}.enc", hex_encode(b"rotated")));
+        host.deny_exists.lock().unwrap().insert(legacy_entry);
+
+        assert!(matches!(
+            backend.delete("rotated").await,
+            Err(VaultError::Filesystem { .. })
+        ));
+
+        {
+            let files = host.files.lock().unwrap();
+            assert!(!files.contains_key(&current_entry));
+            assert!(files.contains_key(&backend.deletion_path("rotated")));
+        }
+        assert!(matches!(
+            backend.retrieve("rotated").await,
+            Err(VaultError::SecretNotFound { .. })
+        ));
+    }
+
+    /// A canonicalization failure that is not link evidence (here EACCES) must
+    /// abort before either location is mutated instead of moving a regular
+    /// ciphertext file aside as if it were a link.
+    #[tokio::test]
+    async fn file_backend_delete_propagates_non_link_canonicalize_errors() {
+        let host = make_test_host_with_legacy_store();
+        let backend = FileBackend::new(host.clone());
+        backend.store("rotated", "current").await.unwrap();
+        let current_entry = backend.entry_path("rotated");
+        let legacy_entry = host
+            .legacy_file_store_dir
+            .as_ref()
+            .unwrap()
+            .join(format!("{}.enc", hex_encode(b"rotated")));
+        host.files
+            .lock()
+            .unwrap()
+            .insert(legacy_entry.clone(), b"retired".to_vec());
+        host.canonical_errors
+            .lock()
+            .unwrap()
+            .insert(current_entry.clone(), "EACCES".to_string());
+
+        assert!(matches!(
+            backend.delete("rotated").await,
+            Err(VaultError::Filesystem { .. })
+        ));
+
+        let files = host.files.lock().unwrap();
+        assert!(files.contains_key(&current_entry));
+        assert!(files.contains_key(&legacy_entry));
+        assert!(!files.contains_key(&backend.deletion_path("rotated")));
+    }
+
+    /// Whenever an entry is moved to `.del` (a dangling link, or a regular file
+    /// whose canonical spelling differs), the marker must replace it so `.del`
+    /// never retains decryptable ciphertext beside `.key`.
+    #[tokio::test]
+    async fn file_backend_moved_entry_never_leaves_ciphertext_in_deletion_marker() {
+        for misclassify in [
+            |host: &TestHost, entry: &Path| {
+                host.canonical_errors
+                    .lock()
+                    .unwrap()
+                    .insert(entry.to_path_buf(), "ENOENT".to_string());
+            },
+            |host: &TestHost, entry: &Path| {
+                host.canonical_paths.lock().unwrap().insert(
+                    entry.to_path_buf(),
+                    PathBuf::from("/differently/spelled.enc"),
+                );
+            },
+        ] {
+            let host = make_test_host_with_legacy_store();
+            let backend = FileBackend::new(host.clone());
+            backend.store("rotated", "current").await.unwrap();
+            let current_entry = backend.entry_path("rotated");
+            let legacy_entry = host
+                .legacy_file_store_dir
+                .as_ref()
                 .unwrap()
-                .contains(&"rotated".to_string())
-        );
+                .join(format!("{}.enc", hex_encode(b"rotated")));
+            host.files
+                .lock()
+                .unwrap()
+                .insert(legacy_entry, b"retired".to_vec());
+            misclassify(&host, &current_entry);
+
+            backend.delete("rotated").await.unwrap();
+
+            let files = host.files.lock().unwrap();
+            assert!(!files.contains_key(&current_entry));
+            assert_eq!(
+                files
+                    .get(&backend.deletion_path("rotated"))
+                    .map(Vec::as_slice),
+                Some(DELETED_ENTRY_MARKER)
+            );
+        }
     }
 
     /// Deletion must stop before touching legacy data when current-entry
@@ -1273,10 +1455,11 @@ mod tests {
 
         backend.delete("rotated").await.unwrap();
 
-        let files = host.files.lock().unwrap();
-        assert!(files.contains_key(&current_entry));
-        assert!(files.contains_key(&deletion_entry));
-        drop(files);
+        {
+            let files = host.files.lock().unwrap();
+            assert!(files.contains_key(&current_entry));
+            assert!(files.contains_key(&deletion_entry));
+        }
         assert_eq!(backend.retrieve("rotated").await.unwrap(), "replacement");
     }
 
@@ -1356,10 +1539,11 @@ mod tests {
 
         backend.delete("rotated").await.unwrap();
 
-        let files = host.files.lock().unwrap();
-        assert!(files.contains_key(&current_entry));
-        assert!(files.contains_key(&deletion_entry));
-        drop(files);
+        {
+            let files = host.files.lock().unwrap();
+            assert!(files.contains_key(&current_entry));
+            assert!(files.contains_key(&deletion_entry));
+        }
         assert_eq!(backend.retrieve("rotated").await.unwrap(), "replacement");
     }
 
@@ -1395,10 +1579,10 @@ mod tests {
         let backend = FileBackend::new(host.clone());
         let current_entry = backend.entry_path("rotated");
         let filename = current_entry.file_name().unwrap().to_string_lossy();
-        host.canonical_paths.lock().unwrap().insert(
-            backend.storage_dir(),
-            PathBuf::from("/tmp/demo/A/file"),
-        );
+        host.canonical_paths
+            .lock()
+            .unwrap()
+            .insert(backend.storage_dir(), PathBuf::from("/tmp/demo/A/file"));
         host.canonical_paths.lock().unwrap().insert(
             current_entry.clone(),
             PathBuf::from(format!(r"/tmp/demo/A\file/{filename}")),

@@ -17,7 +17,11 @@
  * the former default, `$HOME/.vaultkeeper/file`, and `list` includes IDs from
  * both directories. `store` targets the current directory. `delete` clears
  * both lookup locations, so deleting a newer record cannot expose a retired
- * record with the same ID.
+ * record with the same ID. If the legacy location cannot be probed or
+ * unlinked, `delete` still publishes the suppression marker and removes the
+ * current entry before surfacing the legacy error. The fallback applies only
+ * when the config directory is the machine default; a custom config directory
+ * never reads or deletes the legacy store.
  */
 
 import { realpathSync } from 'node:fs'
@@ -182,6 +186,17 @@ async function publishFileAt(
   }
 }
 
+/** Unlink a current entry this delete owns; a concurrent removal is success. */
+async function unlinkIfPresent(entryPath: string): Promise<void> {
+  try {
+    await fs.unlink(entryPath)
+  } catch (err) {
+    if (!(err instanceof Error && 'code' in err && err.code === 'ENOENT')) {
+      throw toFilesystemError(err, 'secret file', entryPath, 'delete')
+    }
+  }
+}
+
 /** Suppress legacy fallback when no current directory entry can be moved. */
 async function publishDeletionMarker(storageDir: string, id: string): Promise<void> {
   await publishFileAt(
@@ -193,10 +208,11 @@ async function publishDeletionMarker(storageDir: string, id: string): Promise<vo
 }
 
 /**
- * Move a current link out of the active namespace without following it.
- * The destination remains as durable evidence that an absent current entry
- * must not resume lookup in the retired legacy directory. A later store is
- * visible at `.enc` without removing that evidence.
+ * Move a current link out of the active namespace without following it,
+ * then replace it with the versioned marker. The destination remains as
+ * durable evidence that an absent current entry must not resume lookup in the
+ * retired legacy directory. A later store is visible at `.enc` without
+ * removing that evidence.
  */
 async function moveCurrentToDeletionState(storageDir: string, id: string): Promise<void> {
   const currentPath = getEntryPath(storageDir, id)
@@ -210,6 +226,9 @@ async function moveCurrentToDeletionState(storageDir: string, id: string): Promi
     }
     throw toFilesystemError(err, 'deletion marker', deletionPath, 'write')
   }
+  // Replace the moved link with the versioned marker so `.del` never keeps a
+  // reference to (or, if misclassified, the bytes of) any ciphertext.
+  await publishDeletionMarker(storageDir, id)
 }
 
 async function ensureStorageDir(storageDir: string): Promise<void> {
@@ -251,7 +270,11 @@ async function getOrCreateKey(
 function sameConfigDir(a: string, b: string): boolean {
   const canonical = (dir: string): string | undefined => {
     try {
-      return realpathSync(dir)
+      // `.native` returns the on-disk spelling on case-insensitive
+      // filesystems (APFS, NTFS), matching Rust's `fs::canonicalize`; the JS
+      // implementation keeps the caller's case and would misclassify
+      // `~/.config/VaultKeeper` as an isolated directory.
+      return realpathSync.native(dir)
     } catch {
       // A missing directory compares by spelling. Lexically collapsing `..`
       // could disagree with the kernel when a parent is a symlink, so such a
@@ -429,7 +452,17 @@ export class FileBackend implements ListableBackend, SigningBackend {
     try {
       legacyKind = await entryKind(legacyPath)
     } catch (err) {
-      throw toFilesystemError(err, 'secret file', legacyPath, 'delete')
+      // A broken legacy store (EACCES, ENOTDIR, ...) must not make the
+      // requested id unrevocable. The marker suppresses any legacy copy for
+      // every reader, so the current entry is removed and the probe failure is
+      // then surfaced: the id is no longer retrievable, but a copy may remain
+      // on disk and the caller must learn that cleanup was incomplete. If the
+      // marker cannot be published, the current entry is left untouched so
+      // the delete stays retryable without exposing the retired value.
+      const legacyError = toFilesystemError(err, 'secret file', legacyPath, 'delete')
+      await publishDeletionMarker(this.#storageDir, id)
+      if (currentKind !== 'missing') await unlinkIfPresent(currentPath)
+      throw legacyError
     }
 
     if (currentKind === 'missing' && legacyKind === 'missing') {
@@ -454,7 +487,15 @@ export class FileBackend implements ListableBackend, SigningBackend {
         await fs.unlink(legacyPath)
       } catch (err) {
         if (!(err instanceof Error && 'code' in err && err.code === 'ENOENT')) {
-          throw toFilesystemError(err, 'secret file', legacyPath, 'delete')
+          // A legacy unlink failure must not leave the requested id
+          // retrievable. Suppress the legacy copy durably, remove the current
+          // entry this delete owns, then report the failure.
+          const legacyError = toFilesystemError(err, 'secret file', legacyPath, 'delete')
+          if (!markerRequired) {
+            await publishDeletionMarker(this.#storageDir, id)
+            if (currentKind !== 'missing') await unlinkIfPresent(currentPath)
+          }
+          throw legacyError
         }
       }
     }
@@ -468,15 +509,7 @@ export class FileBackend implements ListableBackend, SigningBackend {
     // is newer and must survive; an entry present at the snapshot is removed
     // after the legacy copy so fallback can never resurface old data between
     // the two unlinks.
-    if (currentKind !== 'missing') {
-      try {
-        await fs.unlink(currentPath)
-      } catch (err) {
-        if (!(err instanceof Error && 'code' in err && err.code === 'ENOENT')) {
-          throw toFilesystemError(err, 'secret file', currentPath, 'delete')
-        }
-      }
-    }
+    if (currentKind !== 'missing') await unlinkIfPresent(currentPath)
   }
 
   async exists(id: string): Promise<boolean> {
