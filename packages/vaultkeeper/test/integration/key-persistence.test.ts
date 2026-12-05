@@ -24,6 +24,9 @@ import { VaultKeeper } from '../../src/vault.js'
 import { registerBuiltinBackends } from '../../src/backend/register-builtins.js'
 import { DecryptionError, KeyRevokedError, RotationInProgressError } from '../../src/errors.js'
 import { publishFile } from '../../src/util/publish-file.js'
+import { createToken } from '../../src/jwe/token.js'
+import type { VaultClaims } from '../../src/types.js'
+import { decodeProtectedHeader } from 'jose'
 
 vi.mock('node:fs/promises', async (original) => ({
   ...(await original<typeof fs>()),
@@ -130,6 +133,56 @@ describe('cross-process rotation guard (criterion 5)', () => {
   })
 })
 
+describe('same-process rotation (issue #382)', () => {
+  it('authorizes a pre-rotation token as previous while setup and authorize overlap', async () => {
+    const vault = await newProcess()
+    await vault.store(SECRET_NAME, SECRET_VALUE)
+    const oldJwe = await vault.setup(SECRET_NAME, { skipTrust: true })
+    const oldKid = decodeProtectedHeader(oldJwe).kid
+
+    // Overlap the rotation with token work on the same instance: in-flight
+    // crypto must not see the displaced key wiped underneath it.
+    const [, during] = await Promise.all([
+      vault.rotateKey(),
+      vault.authorize(oldJwe),
+      vault.setup(SECRET_NAME, { skipTrust: true }),
+    ])
+    expect(['current', 'previous']).toContain(during.vaultResponse.keyStatus)
+
+    const [after, newJwe] = await Promise.all([
+      vault.authorize(oldJwe),
+      vault.setup(SECRET_NAME, { skipTrust: true }),
+    ])
+    expect(after.vaultResponse.keyStatus).toBe('previous')
+    let secret: string | undefined
+    vault.getSecret(after.token).read((buf) => {
+      secret = buf.toString('utf8')
+    })
+    expect(secret).toBe(SECRET_VALUE)
+    expect((await vault.authorize(newJwe)).vaultResponse.keyStatus).toBe('current')
+
+    // Displaced buffers are wiped, never used as keys: a token sealed under
+    // an all-zero key for either kid must not authorize.
+    const now = Math.floor(Date.now() / 1000)
+    const claims = {
+      jti: 'forged',
+      exp: now + 3600,
+      iat: now,
+      sub: SECRET_NAME,
+      exe: 'dev',
+      use: null,
+      tid: 3,
+      ref: SECRET_NAME,
+    } satisfies VaultClaims
+    const newKid = decodeProtectedHeader(newJwe).kid
+    for (const kid of [oldKid, newKid]) {
+      expect(kid).toBeTypeOf('string')
+      const forged = await createToken(new Uint8Array(32), claims, { kid: kid ?? '' })
+      await expect(vault.authorize(forged)).rejects.toThrow()
+    }
+  })
+})
+
 describe('revoked-key error accuracy (criterion 4)', () => {
   it('surfaces KeyRevokedError when authorizing a token whose key was revoked', async () => {
     const minter = await newProcess()
@@ -162,39 +215,60 @@ describe('overlapping first use', () => {
     await publishFile(path.join(configDir, 'test-file'), 'content', 'test file')
     expect(chmodCalled).toBe(false)
   })
-  it.skipIf(process.platform === 'win32')('reopens owner-readable files under a restrictive umask', async () => {
-    await fs.mkdir(path.join(configDir, 'file'))
-    await fs.writeFile(path.join(configDir, 'config.json'), JSON.stringify({
-      version: 1,
-      backends: [{ type: 'file', enabled: true, path: path.join(configDir, 'file') }],
-      keyRotation: { gracePeriodDays: 7 },
-      defaults: { ttlMinutes: 60, trustTier: 3 },
-    }))
-    const fixture = fileURLToPath(new URL('../../scripts/restrictive-umask-test.mjs', import.meta.url))
-    await promisify(execFile)(process.execPath, [fixture, configDir])
-  })
+  it.skipIf(process.platform === 'win32')(
+    'reopens owner-readable files under a restrictive umask',
+    async () => {
+      await fs.mkdir(path.join(configDir, 'file'))
+      await fs.writeFile(
+        path.join(configDir, 'config.json'),
+        JSON.stringify({
+          version: 1,
+          backends: [{ type: 'file', enabled: true, path: path.join(configDir, 'file') }],
+          keyRotation: { gracePeriodDays: 7 },
+          defaults: { ttlMinutes: 60, trustTier: 3 },
+        }),
+      )
+      const fixture = fileURLToPath(
+        new URL('../../scripts/restrictive-umask-test.mjs', import.meta.url),
+      )
+      await promisify(execFile)(process.execPath, [fixture, configDir])
+    },
+  )
   // Without a pre-created `file/`, the backend creates it under the umask.
   // `0o400` would leave it `0o300`, which a non-root owner cannot list, so
   // the sealed-record scan would refuse the very first store.
-  it.skipIf(process.platform === 'win32')('creates a listable store directory under a restrictive umask', async () => {
-    const storeDir = path.join(configDir, 'file')
-    await fs.writeFile(path.join(configDir, 'config.json'), JSON.stringify({
-      version: 1,
-      backends: [{ type: 'file', enabled: true, path: storeDir }],
-      keyRotation: { gracePeriodDays: 7 },
-      defaults: { ttlMinutes: 60, trustTier: 3 },
-    }))
-    const fixture = fileURLToPath(new URL('../../scripts/restrictive-umask-test.mjs', import.meta.url))
-    await promisify(execFile)(process.execPath, [fixture, configDir])
-    expect((await fs.stat(storeDir)).mode & 0o777).toBe(0o700)
-  })
-  it.skipIf(process.platform === 'win32')('preserves a dangling state symlink without creating a wrapping key', async () => {
-    const state = path.join(configDir, 'keys.enc')
-    await fs.symlink('missing-target', state)
-    await expect(newProcess()).rejects.toMatchObject({ name: 'FilesystemError' })
-    expect(await fs.readlink(state)).toBe('missing-target')
-    await expect(fs.lstat(path.join(configDir, '.keys.wrap'))).rejects.toMatchObject({ code: 'ENOENT' })
-  })
+  it.skipIf(process.platform === 'win32')(
+    'creates a listable store directory under a restrictive umask',
+    async () => {
+      const storeDir = path.join(configDir, 'file')
+      await fs.writeFile(
+        path.join(configDir, 'config.json'),
+        JSON.stringify({
+          version: 1,
+          backends: [{ type: 'file', enabled: true, path: storeDir }],
+          keyRotation: { gracePeriodDays: 7 },
+          defaults: { ttlMinutes: 60, trustTier: 3 },
+        }),
+      )
+      const fixture = fileURLToPath(
+        new URL('../../scripts/restrictive-umask-test.mjs', import.meta.url),
+      )
+      await promisify(execFile)(process.execPath, [fixture, configDir])
+      expect((await fs.stat(storeDir)).mode & 0o777).toBe(0o700)
+    },
+  )
+  it.skipIf(process.platform === 'win32')(
+    'preserves a dangling state symlink without creating a wrapping key',
+    async () => {
+      const state = path.join(configDir, 'keys.enc')
+      await fs.symlink('missing-target', state)
+      await expect(newProcess()).rejects.toMatchObject({ name: 'FilesystemError' })
+      expect(await fs.readlink(state)).toBe('missing-target')
+      await expect(fs.lstat(path.join(configDir, '.keys.wrap'))).rejects.toMatchObject({
+        code: 'ENOENT',
+      })
+    },
+  )
 
   it('adopts state published between a missing read and the existence probe', async () => {
     await newProcess()

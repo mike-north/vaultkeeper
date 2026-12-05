@@ -6,7 +6,7 @@
 
 Signals that the active host cannot provide exclusive locking or atomic publication without replacement.
 
-Publishing a new trust approval requires `WasmHostPlatform.lockTrustManifest`<!-- -->. Ordinary wrapping-key storage can fall back to sequential initialization when `WasmHostPlatform.writeFileIfAbsent` is unavailable. Revocation-state updates on WASM retain their sequential-ordering guarantee.
+Publishing a new trust approval requires `WasmHostPlatform.lockTrustManifest`<!-- -->. Ordinary wrapping-key storage can fall back to sequential initialization when `WasmHostPlatform.writeFileIfAbsent` is unavailable. Rotating or revoking the token key requires `WasmHostPlatform.tryCreateLockFile`<!-- -->, the exclusive lock shared with the native CLI and the TypeScript library.
 
 **Signature:**
 

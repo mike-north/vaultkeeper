@@ -106,6 +106,36 @@ export interface WasmHostPlatform {
   canonicalizePath?(path: string): Promise<string>
   deleteFile(path: string): Promise<void>
   /**
+   * Create `path` exclusively (`O_CREAT | O_EXCL`, e.g. Node's
+   * `open(path, 'wx', 0o600)`) with owner-only permissions and write
+   * `content` to it. Reject with an error whose `code` is `EEXIST` when the
+   * path already exists. Where the filesystem supports it, prefer writing
+   * `content` to a temp sibling and hard-linking that to `path` (`link` also
+   * fails with `EEXIST`), so the lock never exists without its content.
+   *
+   * @remarks
+   * The core uses this as the cross-process lock (`keys.enc.lock`) for every
+   * update to existing key state: token-key rotation and revocation and lease
+   * revocations. It must exclude the native CLI and the TypeScript library,
+   * which create the same file the same way. Without this method those
+   * updates fail with `LockingNotSupportedError`; opening a vault and reading
+   * key state do not need it. {@link createNodeHost} implements it.
+   */
+  tryCreateLockFile?(path: string, content: Uint8Array): Promise<void>
+  /**
+   * Resolve to the modification time of `path` in milliseconds since the
+   * Unix epoch (for example Node's `stat(path).mtimeMs`), or `undefined` when
+   * it does not exist.
+   *
+   * @remarks
+   * The core uses it to reclaim a `keys.enc.lock` whose marker is empty or not
+   * a timestamp — left by a writer killed between creating the file and
+   * writing its marker — once the file is more than 30 seconds old. Without
+   * this method such a lock is never reclaimed automatically.
+   * {@link createNodeHost} implements it.
+   */
+  fileModifiedMs?(path: string): Promise<number | undefined>
+  /**
    * Acquire exclusive access to the trust manifest at the supplied lock path.
    * Return the resolved directory containing the acquired lock and a
    * synchronous release function. Resolve aliases before waiting and use that

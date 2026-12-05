@@ -237,9 +237,12 @@ pub trait HostPlatform: Send + Sync {
     /// the sole primitive an advisory cross-process lock is built on (issue
     /// #322): "holding the lock" *is* "having successfully created this
     /// file"; releasing it is an ordinary [`HostPlatform::delete_file`] call
-    /// on the same path. [`crate::keys::storage`]'s revocation-state
-    /// read-modify-write (`mutate_revocation_state`/`save_key_state`) is the
-    /// first, and currently only, caller.
+    /// on the same path. [`crate::keys::storage`] takes this lock for every
+    /// read-modify-write of an existing `keys.enc`: lease revocations
+    /// (`mutate_revocation_state`) and token-key rotation/revocation
+    /// (`VaultKeeper::rotate_key`/`revoke_key`). The lock file holds an
+    /// epoch-millisecond marker; release deletes it only while it still holds
+    /// the releasing writer's marker.
     ///
     /// # Contention
     ///
@@ -260,33 +263,43 @@ pub trait HostPlatform: Send + Sync {
     /// [`VaultError::LockingNotSupported`] variant (not `VaultError::Other`,
     /// which callers must be able to treat as a genuine failure rather than
     /// this specific "no locking on this host" signal) rather than silently
-    /// succeeding. A
-    /// permissive no-op default here (e.g. always returning `Ok(())`) would
-    /// let two overlapping writers on a host that never overrode this method
-    /// both believe they hold an exclusive lock — recreating exactly the
-    /// last-writer-wins bug issue #322 exists to fix, just one layer up.
-    /// Hosts that don't override this — every existing `HostPlatform`
-    /// implementation as of this change, including the WASM/JS bridge (see
-    /// `JsHostPlatform`'s doc comment in `crates/vaultkeeper-wasm` for why)
-    /// — fall back to the pre-existing, explicitly-documented
-    /// sequential-ordering-only guarantee documented on
-    /// `keys::storage::mutate_revocation_state`: writes are still correct
-    /// and fail-closed on a corrupt store, they just don't gain
-    /// cross-process mutual exclusion. `NativeHostPlatform`
-    /// (`crates/vaultkeeper-cli/src/host.rs`) overrides this with a real
-    /// `O_EXCL` file create.
+    /// succeeding. A permissive no-op default here (e.g. always returning
+    /// `Ok(())`) would let two overlapping writers both believe they hold an
+    /// exclusive lock — recreating exactly the last-writer-wins bug issue
+    /// #322 exists to fix, just one layer up.
+    ///
+    /// Key-state writes to an existing store propagate that error: on a host
+    /// that does not override this method, rotating or revoking the token key
+    /// and revoking a lease fail with `LockingNotSupported` (issue #382).
+    /// Reading key state and creating it for the first time (which uses
+    /// [`HostPlatform::publish_file_if_absent`]) do not need the lock.
+    /// `NativeHostPlatform` (`crates/vaultkeeper-cli/src/host.rs`) overrides
+    /// this with a real `O_EXCL` file create, and the WASM bridge forwards it
+    /// to the JS host's `tryCreateLockFile`.
     async fn try_create_lock_file(&self, path: &Path, content: &[u8]) -> Result<(), VaultError> {
         let _ = content;
         Err(VaultError::LockingNotSupported {
             message: format!(
                 "Exclusive lock-file creation is not supported by this host platform \
-                 (requested {}). Locking is opt-in per host (see \
-                 HostPlatform::try_create_lock_file); the caller must proceed under the \
-                 pre-existing sequential-ordering-only guarantee rather than assume mutual \
-                 exclusion.",
+                 (requested {}).",
                 path.display()
             ),
         })
+    }
+
+    /// When `path` was last modified, in milliseconds since the Unix epoch,
+    /// or `Ok(None)` when it does not exist or the host cannot tell.
+    ///
+    /// The key-state lock (see [`HostPlatform::try_create_lock_file`]) uses
+    /// it to reclaim a lock file whose marker is empty or not a timestamp —
+    /// left by a writer killed between creating the file and writing its
+    /// marker — once the file itself is older than the stale-lock threshold.
+    /// With the default `Ok(None)`, such a lock file is never reclaimed
+    /// automatically. `NativeHostPlatform` and the WASM bridge (through the
+    /// optional JS `fileModifiedMs`) implement it.
+    async fn file_modified_ms(&self, path: &Path) -> Result<Option<u64>, VaultError> {
+        let _ = path;
+        Ok(None)
     }
 
     /// Acquire the exclusive trust-manifest lock for this config directory.

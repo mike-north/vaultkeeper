@@ -324,8 +324,9 @@ pub enum VaultError {
     /// atomic publication without replacement.
     ///
     /// Trust-manifest updates require a lock and return this error when one
-    /// is unavailable. Revocation-state storage retains its documented
-    /// sequential-ordering guarantee on hosts without lock-file creation.
+    /// is unavailable. Updates to existing key state (token-key rotation and
+    /// revocation, lease revocations) also require lock-file creation and
+    /// return this error without it.
     /// Ordinary wrapping-key storage can use its sequential fallback when
     /// atomic publication is unavailable.
     #[error("{message}")]

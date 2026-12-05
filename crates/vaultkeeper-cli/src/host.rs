@@ -1133,12 +1133,21 @@ impl HostPlatform for NativeHostPlatform {
         Ok((directory, Box::new(guard)))
     }
 
-    /// `create_new(true)` atomically claims the revocation-state lock file
-    /// using `O_EXCL` on Unix and `CREATE_NEW` on Windows. A competing
+    /// Claim the key-state lock file `path` with `content` as its marker.
+    ///
+    /// Where the filesystem supports hard links, the marker is written to a
+    /// private temp sibling first and then linked into place: `link` fails
+    /// with `EEXIST` when the lock is held, and a lock file never exists
+    /// without its marker, even if this process is killed mid-acquisition.
+    /// Otherwise `create_new(true)` (`O_EXCL` on Unix, `CREATE_NEW` on
+    /// Windows) claims it and the marker is written afterwards; a lock left
+    /// empty that way is reclaimed by its modification time (see
+    /// [`HostPlatform::file_modified_ms`]). The parent directory is created
+    /// owner-only and the lock file is created with mode `0600`. A competing
     /// creator receives the typed contention signal.
     async fn try_create_lock_file(&self, path: &Path, content: &[u8]) -> Result<(), VaultError> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| VaultError::Filesystem {
+            create_dir_all_secure(parent).map_err(|e| VaultError::Filesystem {
                 message: format!("Failed to create directory {}: {e}", parent.display()),
                 path: parent.display().to_string(),
                 permission: "lock".to_string(),
@@ -1146,19 +1155,26 @@ impl HostPlatform for NativeHostPlatform {
             })?;
         }
 
-        let file = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-        {
+        let contention = || VaultError::Filesystem {
+            message: format!("Lock contention: {} is already held", path.display()),
+            path: path.display().to_string(),
+            permission: "lock".to_string(),
+            code: Some("EEXIST".to_string()),
+        };
+
+        match link_lock_file(path, content) {
+            Some(Ok(())) => return Ok(()),
+            Some(Err(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(contention());
+            }
+            // Hard links unavailable here: fall back to an exclusive create.
+            Some(Err(_)) | None => {}
+        }
+
+        let file = match owner_only_create_new().open(path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(VaultError::Filesystem {
-                    message: format!("Lock contention: {} is already held", path.display()),
-                    path: path.display().to_string(),
-                    permission: "lock".to_string(),
-                    code: Some("EEXIST".to_string()),
-                });
+                return Err(contention());
             }
             Err(e) => {
                 return Err(VaultError::Filesystem {
@@ -1171,6 +1187,30 @@ impl HostPlatform for NativeHostPlatform {
         };
 
         write_lock_file_contents(path, file, content)
+    }
+
+    /// The modification time of `path` from its metadata, in milliseconds
+    /// since the Unix epoch.
+    async fn file_modified_ms(&self, path: &Path) -> Result<Option<u64>, VaultError> {
+        let modified = match std::fs::metadata(path).and_then(|meta| meta.modified()) {
+            Ok(modified) => modified,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(VaultError::Filesystem {
+                    message: format!(
+                        "Failed to read the modification time of {}: {e}",
+                        path.display()
+                    ),
+                    path: path.display().to_string(),
+                    permission: "read".to_string(),
+                    code: None,
+                });
+            }
+        };
+        Ok(modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|since| u64::try_from(since.as_millis()).ok()))
     }
 
     fn platform(&self) -> Platform {
@@ -1190,6 +1230,50 @@ impl HostPlatform for NativeHostPlatform {
     fn legacy_file_store_dir(&self) -> Option<&Path> {
         self.legacy_file_store_dir.as_deref()
     }
+}
+
+/// `OpenOptions` that create a new file exclusively, owner-only (`0600`) on
+/// Unix from the moment it exists.
+fn owner_only_create_new() -> std::fs::OpenOptions {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+}
+
+/// Publish the lock file `path` holding `content` atomically: write a
+/// private temp sibling, then hard-link it to `path` (which fails with
+/// `AlreadyExists` when the lock is held), then remove the temp name.
+/// Returns `None` when the temp file cannot be prepared, so the caller falls
+/// back to an exclusive create.
+fn link_lock_file(path: &Path, content: &[u8]) -> Option<std::io::Result<()>> {
+    use std::io::Write;
+
+    let mut suffix = [0u8; 8];
+    getrandom::fill(&mut suffix).ok()?;
+    let suffix: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
+    let mut name = path.file_name()?.to_os_string();
+    name.push(format!(".{suffix}.tmp"));
+    let staged = path.with_file_name(name);
+
+    // A restrictive umask strips owner read from the creation mode; restore
+    // 0o600 so the writer can re-read its own marker.
+    let written = owner_only_create_new().open(&staged).and_then(|mut file| {
+        #[cfg(unix)]
+        apply_staging_mode(&file, 0o600)?;
+        file.write_all(content)
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&staged);
+        return None;
+    }
+    let linked = std::fs::hard_link(&staged, path);
+    let _ = std::fs::remove_file(&staged);
+    Some(linked)
 }
 
 /// Write `content` to an already-`create_new`-opened lock `file` at `path`,
@@ -3144,87 +3228,109 @@ mod tests {
         );
     }
 
-    /// AC10 (issue #322): a real `session revoke` and a real `rotateKey`
-    /// issued from two genuinely concurrent tasks — scheduled on separate OS
-    /// threads by a multi-worker tokio runtime, with no barrier forcing one
-    /// to complete before the other starts — against the same real
-    /// `NativeHostPlatform` config directory. This is a real overlapping
-    /// race, not two sequential calls dressed up as concurrent: both tasks'
-    /// `mutate_revocation_state`/`save_key_state` read-modify-write windows
-    /// are free to interleave on real disk I/O. Neither writer's mutation is
-    /// lost.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn ac10_genuinely_concurrent_revoke_and_rotate_lose_neither_mutation() {
-        use std::sync::Arc;
+    async fn open_vault(host: &NativeHostPlatform) -> vaultkeeper_core::VaultKeeper {
+        vaultkeeper_core::VaultKeeper::init(
+            host,
+            Some(vaultkeeper_core::vault::VaultKeeperOptions {
+                skip_doctor: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Issue #382: a vault opened before an operator revoked the token key
+    /// and recorded lease revocations cannot, by rotating later, bring the
+    /// revoked key back or roll back the newer lease metadata; nor can a
+    /// snapshot it took earlier be saved over the store.
+    #[tokio::test]
+    async fn stale_vault_cannot_restore_revoked_keys_or_lease_metadata() {
         use vaultkeeper_core::keys::{
-            KeyMaterial, KeyStateSnapshot, load_key_state, load_revocation_for_validation,
-            mutate_revocation_state, save_key_state,
+            load_key_state, load_revocation_for_validation, save_key_state,
         };
 
         let dir = tempfile::tempdir().unwrap();
-        let host = Arc::new(NativeHostPlatform::new(dir.path().to_path_buf()));
+        let host = NativeHostPlatform::new(dir.path().to_path_buf());
+        let mut stale = open_vault(&host).await;
+        let mut operator = open_vault(&host).await;
+        let snapshot = stale.key_manager_mut().snapshot().unwrap();
 
-        let seed = KeyMaterial {
-            id: "k-seed".to_string(),
-            key: vec![0x01; 32],
-            created_at: 1_705_314_600,
-        };
-        save_key_state(
-            host.as_ref(),
-            &KeyStateSnapshot {
-                current: seed,
-                previous: None,
-                grace_period_expires_at_ms: None,
-            },
-        )
-        .await
-        .unwrap();
-
-        let revoke_host = Arc::clone(&host);
-        let revoke_task = tokio::spawn(async move {
-            mutate_revocation_state(revoke_host.as_ref(), |state| {
-                state.revoke_jti("concurrent-revoke-jti", 9_999_999_999);
-            })
+        operator.revoke_key(&host).await.unwrap();
+        let replacement = operator.key_manager().get_current_key().unwrap().id.clone();
+        operator.revoke_lease_key(&host, "signer").await.unwrap();
+        operator
+            .revoke_lease_jti(&host, "revoked-lease", 9_999_999_999)
             .await
             .unwrap();
-        });
+        let revocation = load_revocation_for_validation(&host, 0).await.unwrap();
 
+        stale.rotate_key(&host).await.unwrap();
+        let persisted = load_key_state(&host).await.unwrap().unwrap();
+        assert_ne!(persisted.current.id, snapshot.current.id);
+        assert_eq!(persisted.previous.unwrap().id, replacement);
+        assert!(
+            stale
+                .key_manager_mut()
+                .find_key_by_id(&snapshot.current.id)
+                .is_none(),
+            "the stale vault must adopt the on-disk state, not keep the revoked key"
+        );
+
+        let err = save_key_state(&host, &snapshot).await.unwrap_err();
+        assert!(
+            matches!(&err, VaultError::Filesystem { code: Some(code), .. } if code == "EEXIST"),
+            "{err:?}"
+        );
+        let after = load_revocation_for_validation(&host, revocation.rev_state_gen)
+            .await
+            .unwrap();
+        assert!(after.rev_state_gen > revocation.rev_state_gen);
+        assert!(after.is_jti_revoked("revoked-lease"));
+        assert_eq!(after.min_generation_for("signer"), 1);
+    }
+
+    /// AC10 (issues #322, #382): a real `session revoke` and a real
+    /// `rotateKey` from two separately opened vaults, issued from two
+    /// genuinely concurrent tasks on a multi-worker runtime against the same
+    /// real `NativeHostPlatform` config directory. Both read-modify-write
+    /// under the shared key-state lock, so neither writer's mutation is lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ac10_genuinely_concurrent_revoke_and_rotate_lose_neither_mutation() {
+        use std::sync::Arc;
+        use vaultkeeper_core::keys::{load_key_state, load_revocation_for_validation};
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = NativeHostPlatform::new(dir.path().to_path_buf());
+        let mut rotation = open_vault(&host).await;
+        let mut revocation = open_vault(&host).await;
+        let original = rotation.key_manager().get_current_key().unwrap().id.clone();
+
+        let host = Arc::new(host);
         let rotate_host = Arc::clone(&host);
-        let rotate_task = tokio::spawn(async move {
-            save_key_state(
-                rotate_host.as_ref(),
-                &KeyStateSnapshot {
-                    current: KeyMaterial {
-                        id: "k-rotated".to_string(),
-                        key: vec![0x02; 32],
-                        created_at: 1_705_314_700,
-                    },
-                    previous: Some(KeyMaterial {
-                        id: "k-seed".to_string(),
-                        key: vec![0x01; 32],
-                        created_at: 1_705_314_600,
-                    }),
-                    // Fixed far-future timestamp — the grace period's exact
-                    // value is irrelevant to this test, only that a
-                    // `previous` key round-trips untouched by the
-                    // concurrent revoke.
-                    grace_period_expires_at_ms: Some(4_000_000_000_000),
-                },
-            )
-            .await
-            .unwrap();
+        let revoke_host = Arc::clone(&host);
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let rotate_barrier = Arc::clone(&barrier);
+        let rotate = tokio::spawn(async move {
+            rotate_barrier.wait().await;
+            rotation.rotate_key(rotate_host.as_ref()).await.unwrap();
         });
-
-        let (revoke_result, rotate_result) = tokio::join!(revoke_task, rotate_task);
-        revoke_result.unwrap();
-        rotate_result.unwrap();
+        let revoke = tokio::spawn(async move {
+            barrier.wait().await;
+            revocation
+                .revoke_lease_jti(revoke_host.as_ref(), "concurrent-revoke-jti", 9_999_999_999)
+                .await
+                .unwrap();
+        });
+        rotate.await.unwrap();
+        revoke.await.unwrap();
 
         let key_state = load_key_state(host.as_ref()).await.unwrap().unwrap();
         assert_eq!(
-            key_state.current.id, "k-rotated",
+            key_state.previous.unwrap().id,
+            original,
             "rotateKey's mutation must not be lost to a concurrent session revoke"
         );
-
         let revocation = load_revocation_for_validation(host.as_ref(), 0)
             .await
             .unwrap();
@@ -3335,6 +3441,69 @@ mod tests {
         .await
         .unwrap();
     }
+
+    /// A zero-byte lock file — left by a writer killed between creating
+    /// the file and writing its marker, or by power loss — does not block
+    /// key updates forever: once the file is older than the stale threshold
+    /// it is reclaimed by its modification time.
+    #[tokio::test]
+    async fn abandoned_empty_lock_file_is_reclaimed_by_its_age() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = NativeHostPlatform::new(dir.path().to_path_buf());
+        let mut vault = open_vault(&host).await;
+
+        let lock_path = dir.path().join("keys.enc.lock");
+        let lock = fs::File::create(&lock_path).unwrap();
+        lock.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120))
+            .unwrap();
+        drop(lock);
+
+        vault.revoke_key(&host).await.unwrap();
+        assert!(!lock_path.exists());
+    }
+
+    #[tokio::test]
+    async fn file_modified_ms_reports_the_modification_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = NativeHostPlatform::new(dir.path().to_path_buf());
+        let path = dir.path().join("f");
+        assert_eq!(host.file_modified_ms(&path).await.unwrap(), None);
+        let file = fs::File::create(&path).unwrap();
+        let then = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_700_000_000_123);
+        file.set_modified(then).unwrap();
+        drop(file);
+        assert_eq!(
+            host.file_modified_ms(&path).await.unwrap(),
+            Some(1_700_000_000_123)
+        );
+    }
+
+    /// The lock is created owner-only from the start, in an owner-only
+    /// directory, and leaves no temp file behind whether it wins or loses.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn try_create_lock_file_is_owner_only_and_leaves_no_temp_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let host = NativeHostPlatform::new(dir.path().to_path_buf());
+        let config = dir.path().join("fresh");
+        let lock_path = config.join("keys.enc.lock");
+
+        host.try_create_lock_file(&lock_path, b"1").await.unwrap();
+        host.try_create_lock_file(&lock_path, b"2")
+            .await
+            .unwrap_err();
+
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&lock_path), 0o600);
+        assert_eq!(mode(&config), 0o700);
+        let names: Vec<_> = fs::read_dir(&config)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, vec!["keys.enc.lock".to_string()]);
+    }
+
     /// Record inventories consume filenames, so a matching directory must
     /// never be opened, while a candidate that cannot be resolved for a
     /// reason other than absence is kept for the reader to report.

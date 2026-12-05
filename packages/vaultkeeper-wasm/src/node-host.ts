@@ -691,6 +691,65 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
       }
     },
 
+    async tryCreateLockFile(path: string, content: Uint8Array): Promise<void> {
+      try {
+        await makeOwnerOnlyDir(dirname(path))
+        // Publish atomically where hard links work: write the marker to a
+        // private temp sibling, then link it into place. `link` fails with
+        // EEXIST while the lock is held, and the lock never exists without
+        // its marker. The native CLI and the TypeScript library create the
+        // same `keys.enc.lock` the same way, so all three runtimes exclude
+        // each other.
+        const staged = `${path}.${randomBytes(8).toString('hex')}.tmp`
+        let linked: boolean
+        try {
+          const file = await open(staged, 'wx', 0o600)
+          try {
+            // A restrictive umask strips owner read; the writer must be
+            // able to re-read its own marker.
+            if (osPlatform() !== 'win32') await applyStagingMode(file, staged, 0o600)
+            await file.writeFile(content)
+          } finally {
+            await file.close()
+          }
+          await link(staged, path)
+          linked = true
+        } catch (err) {
+          if (isErrnoException(err) && err.code === 'EEXIST') throw err
+          linked = false
+        } finally {
+          await unlink(staged).catch(() => undefined)
+        }
+        if (linked) return
+        // No hard links here: `wx` is O_CREAT | O_EXCL, so exactly one
+        // creator wins. A lock left empty by a crash before the marker is
+        // written is reclaimed by its age (`fileModifiedMs`).
+        const lock = await open(path, 'wx', 0o600)
+        try {
+          try {
+            if (osPlatform() !== 'win32') await applyStagingMode(lock, path, 0o600)
+            await lock.writeFile(content)
+          } finally {
+            await lock.close()
+          }
+        } catch (err) {
+          await unlink(path).catch(() => undefined)
+          throw err
+        }
+      } catch (err) {
+        throw toHostFilesystemError(err, path)
+      }
+    },
+
+    async fileModifiedMs(path: string): Promise<number | undefined> {
+      try {
+        return (await stat(path)).mtimeMs
+      } catch (err) {
+        if (isErrnoException(err) && err.code === 'ENOENT') return undefined
+        throw toHostFilesystemError(err, path)
+      }
+    },
+
     async publishFileIfAbsent(path: string, content: Uint8Array): Promise<boolean> {
       try {
         if (this.writeFileIfAbsent !== undefined) {

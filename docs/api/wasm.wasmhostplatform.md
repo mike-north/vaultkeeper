@@ -82,6 +82,17 @@ Whether the directory entry exists, including a dangling symlink.
 </td></tr>
 <tr><td>
 
+[fileModifiedMs(path)?](./wasm.wasmhostplatform.filemodifiedms.md)
+
+
+</td><td>
+
+_(Optional)_ Resolve to the modification time of `path` in milliseconds since the Unix epoch (for example Node's `stat(path).mtimeMs`<!-- -->), or `undefined` when it does not exist.
+
+
+</td></tr>
+<tr><td>
+
 [httpFetch(request)](./wasm.wasmhostplatform.httpfetch.md)
 
 
@@ -179,6 +190,17 @@ _(Optional)_ Atomically publish complete owner-only file contents. Resolve to fa
 
 
 </td><td>
+
+
+</td></tr>
+<tr><td>
+
+[tryCreateLockFile(path, content)?](./wasm.wasmhostplatform.trycreatelockfile.md)
+
+
+</td><td>
+
+_(Optional)_ Create `path` exclusively (`O_CREAT | O_EXCL`<!-- -->, e.g. Node's `open(path, 'wx', 0o600)`<!-- -->) with owner-only permissions and write `content` to it. Reject with an error whose `code` is `EEXIST` when the path already exists. Where the filesystem supports it, prefer writing `content` to a temp sibling and hard-linking that to `path` (`link` also fails with `EEXIST`<!-- -->), so the lock never exists without its content.
 
 
 </td></tr>

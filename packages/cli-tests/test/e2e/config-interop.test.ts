@@ -18,8 +18,11 @@ import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import { createCliTestEnv } from '@vaultkeeper/cli-test-helpers'
 import type { CliTestEnv } from '@vaultkeeper/cli-test-helpers'
-import { loadConfig } from 'vaultkeeper'
-import { createVaultKeeper } from '@vaultkeeper/wasm'
+import { RotationInProgressError, VaultKeeper, loadConfig } from 'vaultkeeper'
+import {
+  RotationInProgressError as WasmRotationInProgressError,
+  createVaultKeeper,
+} from '@vaultkeeper/wasm'
 import { FileBackend } from '../../../vaultkeeper/src/backend/file-backend.js'
 
 /** Encode the AES-GCM envelope shared by Rust and TypeScript file storage. */
@@ -168,5 +171,88 @@ describe('configured file storage cross-package interop (issue #422)', () => {
     await expect(fs.readFile(path.join(storageDir, '736861726564.enc'), 'utf8')).resolves.toBe(
       signingEnvelope,
     )
+  })
+})
+
+describe('shared key state across the TypeScript and WASM SDKs (issue #382)', () => {
+  let env: CliTestEnv | undefined
+
+  afterEach(async () => {
+    await env?.cleanup()
+  })
+
+  it('preserves newer revocation metadata during rotation by an already-open SDK', async () => {
+    env = await createCliTestEnv()
+    const configDir = env.configDir
+    const stale = await VaultKeeper.init({ configDir, skipDoctor: true })
+    const wasm = await createVaultKeeper({ skipDoctor: true }, configDir)
+    const statePath = path.join(configDir, 'keys.enc')
+    const wrap = await fs.readFile(path.join(configDir, '.keys.wrap'))
+    // u64 values a JavaScript number cannot hold, and string content that a
+    // naive member split would cut in the wrong place.
+    const metadata =
+      '"jti":[{"jti":"brace } and comma ,","exp":18446744073709551615}],' +
+      '"keyGenerations":{"signer":18446744073709551615}'
+    async function readState(): Promise<string> {
+      const [iv, tag, ciphertext] = (await fs.readFile(statePath, 'utf8')).split(':')
+      if (iv === undefined || tag === undefined || ciphertext === undefined) return ''
+      const decipher = crypto.createDecipheriv('aes-256-gcm', wrap, Buffer.from(iv, 'base64'))
+      decipher.setAuthTag(Buffer.from(tag, 'base64'))
+      return decipher.update(ciphertext, 'base64', 'utf8') + decipher.final('utf8')
+    }
+    function current(state: unknown): unknown {
+      return typeof state === 'object' && state !== null && 'current' in state
+        ? state.current
+        : undefined
+    }
+
+    try {
+      const original = await readState()
+      await wasm.revokeKey()
+      const revoked = await readState()
+      const lease = revoked.indexOf(',"revStateGen"')
+      expect(lease).toBeGreaterThan(0)
+      await fs.writeFile(
+        statePath,
+        fileEnvelope(
+          wrap,
+          `${revoked.slice(0, lease)},"revStateGen":18446744073709551000,${metadata}}`,
+        ),
+      )
+
+      await stale.rotateKey()
+      const rotated = await readState()
+      expect(rotated).toContain(metadata)
+      expect(rotated).toContain('"revStateGen":18446744073709551001')
+      const rotatedKeys: unknown = JSON.parse(rotated)
+      expect(rotatedKeys).toHaveProperty('previous', current(JSON.parse(revoked)))
+      expect(rotatedKeys).not.toHaveProperty('previous', current(JSON.parse(original)))
+    } finally {
+      wrap.fill(0)
+      wasm.dispose()
+    }
+  })
+
+  it('permits only one rotation across competing WASM and TypeScript writers', async () => {
+    env = await createCliTestEnv()
+    const ts = await VaultKeeper.init({ configDir: env.configDir, skipDoctor: true })
+    const wasm = await createVaultKeeper({ skipDoctor: true }, env.configDir)
+    try {
+      const [tsResult, wasmResult] = await Promise.allSettled([ts.rotateKey(), wasm.rotateKey()])
+      expect([tsResult.status, wasmResult.status].sort()).toEqual(['fulfilled', 'rejected'])
+      // The loser must have loaded the winner's rotation under the lock — a
+      // lock timeout or an unrelated I/O error must not satisfy this test.
+      if (tsResult.status === 'rejected') {
+        expect(tsResult.reason).toBeInstanceOf(RotationInProgressError)
+      }
+      if (wasmResult.status === 'rejected') {
+        expect(wasmResult.reason).toBeInstanceOf(WasmRotationInProgressError)
+      }
+      await expect(fs.stat(path.join(env.configDir, 'keys.enc.lock'))).rejects.toMatchObject({
+        code: 'ENOENT',
+      })
+    } finally {
+      wasm.dispose()
+    }
   })
 })

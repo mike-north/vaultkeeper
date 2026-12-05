@@ -308,7 +308,7 @@ The configured secret backend is resolved lazily on first use, not during `init(
 
 Emergency key revocation — invalidates the previous key immediately.
 
-After revocation, any JWE that was encrypted with the revoked key will be permanently unreadable. A new encryption key is generated automatically so that `setup()` can be called immediately after revocation.
+After revocation, any JWE that was encrypted with the revoked key will be permanently unreadable. A new encryption key is generated automatically so that `setup()` can be called immediately after revocation. Like [VaultKeeper.rotateKey()](./vaultkeeper.vaultkeeper.rotatekey.md)<!-- -->, a persisted store is updated from its on-disk state under the key-state lock.
 
 
 </td></tr>
@@ -325,6 +325,8 @@ After revocation, any JWE that was encrypted with the revoked key will be perman
 Rotate the current encryption key.
 
 The previous key remains valid for decryption during the grace period configured in `keyRotation.gracePeriodDays`<!-- -->. JWEs presented during the grace period return a `rotatedJwt` in the `VaultResponse` so callers can persist the updated token.
+
+With a persisted key store, the rotation is applied to the key state on disk under the key-state lock shared with the native CLI and the WASM SDK, and this instance then adopts the result. An instance opened before another process revoked or rotated a key therefore cannot write the revoked key back, and sees a rotation another process already made.
 
 
 </td></tr>

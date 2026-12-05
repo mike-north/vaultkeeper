@@ -90,6 +90,21 @@ impl HostPlatform for TestHost {
             Ok(false)
         }
     }
+    /// Exclusive creation, like the native host's `O_EXCL` lock.
+    async fn try_create_lock_file(&self, path: &Path, content: &[u8]) -> Result<(), VaultError> {
+        match self.files.lock().unwrap().entry(path.to_path_buf()) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(content.to_vec());
+                Ok(())
+            }
+            std::collections::hash_map::Entry::Occupied(_) => Err(VaultError::Filesystem {
+                message: format!("Lock already held: {}", path.display()),
+                path: path.display().to_string(),
+                permission: "lock".to_string(),
+                code: Some("EEXIST".to_string()),
+            }),
+        }
+    }
     async fn file_exists(&self, path: &Path) -> Result<bool, VaultError> {
         Ok(self.files.lock().unwrap().contains_key(path))
     }
@@ -385,12 +400,9 @@ async fn ac9_encryption_key_revoke_does_not_reset_lease_revocation_state() {
 /// portion it does not own immediately before its own write
 /// (read-modify-write, not a blind overwrite).
 ///
-/// This does **not** cover genuinely concurrent/overlapping writers: there
-/// is no cross-process lock around the read-modify-write in
-/// `mutate_revocation_state`/`save_key_state` (see that function's
-/// concurrency-scope doc note), so two writers whose read-modify-write
-/// windows actually overlap can still race last-writer-wins. Tracked as a
-/// follow-up rather than covered here.
+/// Genuinely concurrent writers are serialized by the key-state lock both
+/// writers take; that is covered against real OS threads and a real
+/// filesystem in `crates/vaultkeeper-cli/src/host.rs`'s `ac10_*` tests.
 #[tokio::test]
 async fn ac10_sequential_revoke_and_rotate_clobber_neither_order() {
     // Order 1: revoke, then rotate.
