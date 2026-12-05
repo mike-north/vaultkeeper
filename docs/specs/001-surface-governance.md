@@ -416,6 +416,49 @@ whether membership is intentional.
   `isListableBackend`, `isPresenceCapableBackend`, `defaultBackendType`, `platformNativeBackendType`,
   `PresenceOperation`, `PresenceRequirementOptions`, the `Setup*` interactive types (`SetupQuestion`,
   `SetupChoice`, `SetupResult`).
+  YubiKey inventories derive membership from the record files, not from `metadata.json`. The
+  index is still rewritten best-effort after each store and delete, so readers that predate
+  record-derived inventory keep seeing new records. It is never read for membership. It is
+  consulted only as spelling evidence for legacy filenames that contain U+FFFD. Listing needs
+  neither a device touch nor successful decryption. A record is recognized by its envelope version
+  marker, so a truncated `2:` or `3:` record still counts and can be removed. Retired `1:`
+  (HKDF-SHA-256) records are listed so cleanup can find and delete them, but reads refuse them.
+  An ordinary ID is stored at `<hex UTF-8 id>.enc` as a version `2` envelope. An ID whose UTF-8
+  filename could have several JavaScript spellings (it contains U+FFFD, or in TypeScript an
+  unpaired surrogate) is stored as a version `3` envelope:
+  `3:<iv>:<tag>:<ciphertext>:<Base64 UTF-16LE id>`. Version `3` uses the same HKDF-SHA-384 key
+  as version `2` and authenticates the ID as GCM AAD. Its filename is `<hex WTF-8 id>.vk3` for
+  IDs up to 49 bytes, and `id-<SHA-384 hex of the UTF-16LE id>.enc` otherwise. An older reader
+  must upgrade to find or read a version `3` record. Rust addresses Unicode scalar IDs only. It
+  reports a record that belongs to a TypeScript-only unpaired-surrogate ID instead of dropping it.
+  A legacy U+FFFD filename identifies its record only when a unique index entry with the matching
+  filename names the requested spelling. Reads and stores refuse an ambiguous legacy record.
+  Delete removes it, unless the index assigns it to a different spelling.
+  When a legacy record assigned to the requested spelling and that ID's exact record both exist,
+  for example because an older client rewrote the legacy record after the upgrade, reads and stores
+  refuse with a decryption error naming the ambiguous generations, and delete removes both. Writers
+  must therefore upgrade together for IDs that contain U+FFFD or unpaired surrogates.
+  When any candidate cannot be read or identified, `list()` finishes the scan and then fails with
+  `InventoryIncompleteError` (TS, WASM) or `VaultError::InventoryIncomplete` (Rust), code
+  `inventory-incomplete`. The error carries the identified `ids` and the unidentified `paths`, so
+  one bad file neither hides the other records nor disappears silently.
+  A file with a record name is unidentified when it is shorter than a version marker, when its
+  hash-confirmed ID belongs at a compact name rather than the hashed name it occupies, or when its
+  compact-shaped name is not the canonical exact spelling of an ID. Only a record at its ID's
+  canonical path is listed, so every listed ID can be retrieved and deleted by that ID.
+  Stores write the complete record, and the `metadata.json` hint, to an owner-only (`0600`)
+  staging file beside the destination, flush it, and publish it by atomic rename. Staging names do not collide with other hosts'
+  staging prefixes. Replacing or deleting a symbolic link leaves its target alone.
+  Inventory uses a strict record listing: Rust `HostPlatform::list_dir_for_lowercase_lookup` and
+  the optional `WasmHostPlatform.listDirForLowercaseLookup`. Each returns the ASCII-lowercase
+  names, accepted by the caller's `include` filter, of regular files, including through symbolic
+  links. It also returns candidates whose type cannot be resolved for a reason other than absence,
+  so the backend can report them. A missing directory yields an empty list. Other directory
+  failures propagate. The default Rust implementation, and the WASM bridge when a custom host
+  lacks the method, fail closed with a `FilesystemError` of code `ENOTSUP`. Probes for whether an
+  unaddressable exact path is absent use the same strict listing. The native CLI host's
+  `list_dir` propagates per-entry errors instead of dropping them. The TypeScript backend treats
+  only `ENOENT` and `ENOTDIR` as an absent record path.
 - **Config & platform:** `VaultConfig`, `loadConfig`, `getDefaultConfigDir`, `getPlatformDefaultConfigDir`,
   `TrustTier`, `KeyStatus`, `Platform`.
 - **Doctor:** `runDoctor` / `VaultKeeper.doctor`, `RunDoctorOptions`, `PreflightResult`, `PreflightCheck`,

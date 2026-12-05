@@ -278,6 +278,14 @@ export function __testPromptApproval(host: any, action: string, detail: string):
 export function __testValidateClaims(claims_json: string, used_count: bigint): void;
 
 /**
+ * Diagnostic-only export listing a YubiKey record directory through the real
+ * `JsHostPlatform` bridge, so tests can confirm the strict-listing feature
+ * probe fails closed for hosts without `listDirForLowercaseLookup`. Not part
+ * of the SDK's public TypeScript API.
+ */
+export function __testYubikeyList(host: any): Promise<string[]>;
+
+/**
  * The canonical list of every machine-readable `vaultErrorCode` this WASM
  * binary can throw — the single source of truth for the error taxonomy (see
  * `ALL_ERROR_CODES` in `crates/vaultkeeper-core/src/errors.rs`).

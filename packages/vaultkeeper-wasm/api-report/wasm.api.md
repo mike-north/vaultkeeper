@@ -187,6 +187,13 @@ export class InvalidTokenError extends VaultError {
 }
 
 // @public
+export class InventoryIncompleteError extends VaultError {
+    constructor(message: string, ids: readonly string[], paths: readonly string[]);
+    readonly ids: readonly string[];
+    readonly paths: readonly string[];
+}
+
+// @public
 export class KeyRevokedError extends VaultError {
     constructor(message: string);
 }
@@ -450,6 +457,7 @@ export interface WasmHostPlatform {
     legacyFileStoreDir?(): string;
     // (undocumented)
     listDir(path: string): Promise<string[]>;
+    listDirForLowercaseLookup?(path: string, include: (name: string) => boolean): Promise<string[]>;
     lockTrustManifest?(lockPath: string): Promise<{
         directory: string;
         release: () => void;

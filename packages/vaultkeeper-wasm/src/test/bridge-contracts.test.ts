@@ -136,6 +136,7 @@ interface DiagnosticBindings {
   __testJsSecretBackendDelete: (host: unknown, id: string) => Promise<void>
   __testJsSecretBackendExists: (host: unknown, id: string) => Promise<boolean>
   __testJsSecretBackendList: (host: unknown) => Promise<string[]>
+  __testYubikeyList: (host: unknown) => Promise<string[]>
 }
 
 async function loadDiagnosticBindings(): Promise<DiagnosticBindings> {
@@ -287,6 +288,81 @@ describe('JsHostPlatform legacy file-store capability contract', () => {
       )
     })
   }
+})
+
+// ---------------------------------------------------------------------------
+// Strict record listing: Node host semantics and the bridge's feature probe
+// ---------------------------------------------------------------------------
+
+describe('createNodeHost().listDirForLowercaseLookup', () => {
+  it(
+    'keeps regular files and unresolvable candidates, never directories or dangling links',
+    { skip: process.platform === 'win32' },
+    async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'vk-list-'))
+      try {
+        await mkdir(join(dir, '616c706861.enc'))
+        await writeFile(join(dir, '62657461.enc'), 'entry')
+        await symlink('missing', join(dir, '63.enc'))
+        await symlink('a'.repeat(300), join(dir, '64.enc'))
+        await symlink('a'.repeat(300), join(dir, 'metadata.json'))
+        const host = createNodeHost(dir)
+        const listed = await host.listDirForLowercaseLookup?.(dir, (name) => name.endsWith('.enc'))
+        assert.deepEqual(listed?.sort(), ['62657461.enc', '64.enc'])
+      } finally {
+        await rm(dir, { recursive: true, force: true })
+      }
+    },
+  )
+
+  it('distinguishes a missing directory from an unreadable inventory', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'vk-list-'))
+    try {
+      const host = createNodeHost(dir)
+      assert.deepEqual(await host.listDirForLowercaseLookup?.(join(dir, 'missing'), () => true), [])
+      const file = join(dir, 'file')
+      await writeFile(file, 'not a directory')
+      await assert.rejects(
+        host.listDirForLowercaseLookup?.(file, () => true) ?? Promise.resolve(),
+        { code: 'ENOTDIR' },
+      )
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('__testYubikeyList — strict listing feature probe', () => {
+  it('lists records through a host that implements strict listing', async () => {
+    const bindings = await loadDiagnosticBindings()
+    const dir = await mkdtemp(join(tmpdir(), 'vk-list-'))
+    try {
+      await mkdir(join(dir, 'yubikey'))
+      await writeFile(join(dir, 'yubikey', '616c706861.enc'), '2:aXY=:dGFn:Y2lwaGVydGV4dA==')
+      assert.deepEqual(await bindings.__testYubikeyList(createNodeHost(dir)), ['alpha'])
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('fails closed for a host without listDirForLowercaseLookup', async () => {
+    const bindings = await loadDiagnosticBindings()
+    let ordinaryListings = 0
+    const host = {
+      ...baseHost(),
+      // An older host that reports an unreadable directory as empty.
+      listDir: () => {
+        ordinaryListings++
+        return Promise.resolve([])
+      },
+    }
+    const error: unknown = await bindings.__testYubikeyList(host).catch((e: unknown) => e)
+    assert.ok(isBridgeErrorShape(error))
+    const mapped = mapWasmError(error)
+    assert.ok(mapped instanceof FilesystemError)
+    assert.equal(mapped.code, 'ENOTSUP')
+    assert.equal(ordinaryListings, 0)
+  })
 })
 
 // ---------------------------------------------------------------------------

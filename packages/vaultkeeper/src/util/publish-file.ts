@@ -62,6 +62,39 @@ async function openStage(destination: string): Promise<{ stage: string; file: fs
   }
 }
 
+/**
+ * Make staged bytes durable before a link or rename can publish them, so a
+ * crash cannot leave the destination naming an empty or short file.
+ * Filesystems that do not implement `fsync` (some FUSE and network mounts),
+ * and Node's permission model, which disables `fsync` outright
+ * (`ERR_ACCESS_DENIED`), still publish atomically, just not durably.
+ * Mirrors the native CLI.
+ *
+ * On Windows, libuv implements `fsync` with `FlushFileBuffers` and its error
+ * table (`uv_translate_sys_error` in `src/win/error.c`) maps
+ * `ERROR_INVALID_FUNCTION`, which volumes without flush support return, to
+ * `EISDIR`, and `ERROR_NOT_SUPPORTED` to `ENOTSUP`. The stage is a regular
+ * file this writer just created, so `EISDIR` there can only mean the former.
+ */
+export function fsyncUnsupported(error: unknown, onWindows = platform() === 'win32'): boolean {
+  return (
+    ['EINVAL', 'ENOSYS', 'ENOTSUP', 'EOPNOTSUPP', 'ERR_ACCESS_DENIED'].some((code) =>
+      hasErrorCode(error, code),
+    ) ||
+    (onWindows && hasErrorCode(error, 'EISDIR'))
+  )
+}
+
+async function syncStage(file: fs.FileHandle): Promise<void> {
+  try {
+    await file.sync()
+  } catch (error) {
+    if (!fsyncUnsupported(error)) {
+      throw error
+    }
+  }
+}
+
 /** Whether ordinary storage can fall back to a guarded rename on this volume. */
 function hardLinksUnavailable(error: unknown): boolean {
   return (
@@ -195,6 +228,7 @@ export async function publishFile(
         }
       }
       await opened.file.writeFile(content)
+      await syncStage(opened.file)
     } catch (error) {
       await opened.file.close().catch(() => undefined)
       throw error

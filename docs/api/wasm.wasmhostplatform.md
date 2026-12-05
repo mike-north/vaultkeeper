@@ -113,6 +113,17 @@ _(Optional)_ Pre-\#99 file store shared with TypeScript clients, when one exists
 </td></tr>
 <tr><td>
 
+[listDirForLowercaseLookup(path, include)?](./wasm.wasmhostplatform.listdirforlowercaselookup.md)
+
+
+</td><td>
+
+_(Optional)_ List the names a backend can open as records, for inventories derived from the directory rather than from an index. Apply `include` to each entry name folded to ASCII lowercase before touching the entry, and resolve to the folded names of included entries that resolve to regular files, following symbolic links. Omit entries confirmed absent at the folded spelling and entries that are not regular files. Keep an entry whose resolution fails for another reason, so the reader reports that failure. Resolve to an empty list only for a missing directory and reject every other enumeration failure. The callback is valid until the returned promise settles.
+
+
+</td></tr>
+<tr><td>
+
 [lockTrustManifest(lockPath)?](./wasm.wasmhostplatform.locktrustmanifest.md)
 
 

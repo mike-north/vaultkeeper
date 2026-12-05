@@ -34,6 +34,7 @@ export {
   SigningKeyAlreadyExistsError,
   SigningNotSupportedError,
   DecryptionError,
+  InventoryIncompleteError,
   FetchError,
   SetupError,
   FilesystemError,

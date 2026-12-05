@@ -37,6 +37,7 @@ vi.mock('node:fs/promises', async () => {
           return Promise.resolve(undefined)
         }),
         chmod: vi.fn(() => Promise.resolve(undefined)),
+        sync: vi.fn(() => Promise.resolve(undefined)),
         close: vi.fn(() => Promise.resolve(undefined)),
       })
     }),

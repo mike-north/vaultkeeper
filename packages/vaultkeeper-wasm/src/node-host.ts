@@ -784,6 +784,40 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
       }
     },
 
+    async listDirForLowercaseLookup(
+      path: string,
+      include: (name: string) => boolean,
+    ): Promise<string[]> {
+      let entries: string[]
+      try {
+        entries = await readdir(path)
+      } catch (err) {
+        // A missing directory has no records. Any other failure is not an empty inventory.
+        if (isErrnoException(err) && err.code === 'ENOENT') return []
+        throw toHostFilesystemError(err, path)
+      }
+      const names = new Set<string>()
+      for (const name of entries) {
+        const canonical = name.replace(/[A-Z]/g, (letter) => letter.toLowerCase())
+        // Unrelated entries must not participate in record lookup or its failure modes.
+        if (!include(canonical)) continue
+        // Probe the spelling the core opens rather than assuming case folding.
+        try {
+          if ((await stat(join(path, canonical))).isFile()) names.add(canonical)
+        } catch (err) {
+          // A dangling or cyclic link, or an uppercase name on a case-sensitive
+          // volume, is unreachable. Keep any other failure for the reader to report.
+          if (
+            !isErrnoException(err) ||
+            (err.code !== 'ENOENT' && err.code !== 'ENOTDIR' && err.code !== 'ELOOP')
+          ) {
+            names.add(canonical)
+          }
+        }
+      }
+      return [...names]
+    },
+
     platform(): string {
       const p = osPlatform()
       if (p === 'darwin') return 'darwin'

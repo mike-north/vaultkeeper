@@ -56,6 +56,8 @@ fn is_uint8_array(value: &JsValue) -> bool {
 ///   manifest I/O) and `release` is a synchronous `() => void` (issue #389)
 /// - `renameFile(from, to)` → `Promise<void>`
 /// - `listDir(path)` → `Promise<string[]>`
+/// - `listDirForLowercaseLookup?(path, include)` → `Promise<string[]>` (strict
+///   record listing; inventories fail closed without it)
 /// - `platform()` → `string` ("darwin"|"linux"|"win32")
 /// - `configDir()` → `string`
 /// - `legacyFileStoreDir?()` → `string` (pre-#99 shared file store)
@@ -736,6 +738,55 @@ impl HostPlatform for JsHostPlatform {
         Ok(names)
     }
 
+    /// Probe for the host's optional strict record listing. A host without
+    /// it cannot distinguish an unreadable directory from an empty one, so
+    /// the bridge fails closed instead of using the ordinary `listDir`.
+    async fn list_dir_for_lowercase_lookup(
+        &self,
+        path: &Path,
+        include: Box<dyn for<'name> Fn(&'name str) -> bool + Send + Sync>,
+    ) -> Result<Vec<String>, VaultError> {
+        let list_fn = Reflect::get(&self.host, &JsValue::from_str("listDirForLowercaseLookup"))
+            .map_err(|e| fs_rejection_to_vault_error(&e, path, "read"))?;
+        if list_fn.is_undefined() {
+            return Err(VaultError::Filesystem {
+                message: format!(
+                    "Cannot list records in {}: the host does not implement \
+                     listDirForLowercaseLookup",
+                    path.display()
+                ),
+                path: path.display().to_string(),
+                permission: "read".to_string(),
+                code: Some("ENOTSUP".to_string()),
+            });
+        }
+        let list_fn = list_fn
+            .dyn_into::<Function>()
+            .map_err(|_| js_err("listDirForLowercaseLookup is not a function"))?;
+        let js_path = JsValue::from_str(&path.to_string_lossy());
+        // Keep the filter callable until the async host has finished enumerating names.
+        let include = Closure::<dyn Fn(JsValue) -> bool>::new(move |name: JsValue| {
+            name.as_string().is_some_and(|name| include(&name))
+        });
+        let promise = list_fn
+            .call2(&self.host, &js_path, include.as_ref())
+            .map_err(|e| fs_rejection_to_vault_error(&e, path, "read"))?;
+        let result = JsFuture::from(Promise::from(promise))
+            .await
+            .map_err(|e| fs_rejection_to_vault_error(&e, path, "read"))?;
+        if !js_sys::Array::is_array(&result) {
+            return Err(js_err("listDirForLowercaseLookup must resolve to an array"));
+        }
+        let entries = js_sys::Array::from(&result);
+        (0..entries.length())
+            .map(|index| {
+                entries.get(index).as_string().ok_or_else(|| {
+                    js_err("listDirForLowercaseLookup must resolve to an array of strings")
+                })
+            })
+            .collect()
+    }
+
     fn platform(&self) -> Platform {
         self.platform
     }
@@ -1388,6 +1439,21 @@ pub async fn __test_http_fetch(host: JsValue, request: JsValue) -> Result<JsValu
         .await
         .map_err(|e| vault_error_to_js(&e))?;
     http_response_to_js(&response).map_err(JsValue::from)
+}
+
+/// Diagnostic-only export listing a YubiKey record directory through the real
+/// `JsHostPlatform` bridge, so tests can confirm the strict-listing feature
+/// probe fails closed for hosts without `listDirForLowercaseLookup`. Not part
+/// of the SDK's public TypeScript API.
+#[wasm_bindgen(js_name = "__testYubikeyList")]
+pub async fn __test_yubikey_list(host: JsValue) -> Result<Vec<String>, JsValue> {
+    use vaultkeeper_core::backend::YubikeyBackend;
+
+    let js_host: Arc<dyn HostPlatform> = Arc::new(JsHostPlatform::new(host)?);
+    YubikeyBackend::new(js_host, false)
+        .list()
+        .await
+        .map_err(|e| vault_error_to_js(&e))
 }
 
 /// Diagnostic-only export exercising `HostPlatform::prompt_approval`

@@ -120,6 +120,26 @@ export interface WasmHostPlatform {
   lockTrustManifest?(lockPath: string): Promise<{ directory: string; release: () => void }>
   renameFile(from: string, to: string): Promise<void>
   listDir(path: string): Promise<string[]>
+  /**
+   * List the names a backend can open as records, for inventories derived
+   * from the directory rather than from an index. Apply `include` to each
+   * entry name folded to ASCII lowercase before touching the entry, and
+   * resolve to the folded names of included entries that resolve to regular
+   * files, following symbolic links. Omit entries confirmed absent at the
+   * folded spelling and entries that are not regular files. Keep an entry
+   * whose resolution fails for another reason, so the reader reports that
+   * failure. Resolve to an empty list only for a missing directory and
+   * reject every other enumeration failure. The callback is valid until the
+   * returned promise settles.
+   *
+   * @remarks
+   * Optional for compatibility with hosts written before this method. When
+   * it is absent, record inventories (YubiKey `list()`) fail closed with a
+   * `FilesystemError` whose code is `ENOTSUP`, because the ordinary
+   * {@link WasmHostPlatform.listDir} cannot be relied on to distinguish an
+   * unreadable directory from an empty one.
+   */
+  listDirForLowercaseLookup?(path: string, include: (name: string) => boolean): Promise<string[]>
   platform(): string
   configDir(): string
   /**
