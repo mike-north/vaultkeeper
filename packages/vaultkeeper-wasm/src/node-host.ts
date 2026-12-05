@@ -8,7 +8,7 @@
 import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import type { BigIntStats } from 'node:fs'
-import { constants } from 'node:fs'
+import { constants, realpathSync } from 'node:fs'
 import {
   chmod,
   link,
@@ -16,9 +16,9 @@ import {
   mkdir,
   open,
   readdir,
-  realpath,
   readFile,
   readlink,
+  realpath,
   rename,
   rmdir,
   stat,
@@ -436,6 +436,53 @@ async function writeFileSecureUnix(
 }
 
 /**
+ * Compare config directories by identity (trailing slash, `.` segments,
+ * symlinks). A missing directory resolves its nearest existing ancestor and
+ * re-appends the missing tail; a tail containing `..` never matches.
+ */
+function sameConfigDir(a: string, b: string): boolean {
+  const left = canonicalConfigDir(a)
+  return left !== undefined && left === canonicalConfigDir(b)
+}
+
+/**
+ * Resolve `dir` through the filesystem as far as it exists. `undefined` when
+ * no ancestor resolves, a lookup fails other than by absence, or the missing
+ * tail contains `..` (collapsing it lexically could disagree with the kernel
+ * once a parent is created as a symlink).
+ */
+function canonicalConfigDir(dir: string): string | undefined {
+  // Not `resolve`: it would collapse `..` lexically before the walk.
+  let current = isAbsolute(dir) ? dir : `${process.cwd()}${sep}${dir}`
+  const tail: string[] = []
+  for (;;) {
+    try {
+      // `.native` returns the on-disk spelling on case-insensitive
+      // filesystems (APFS, NTFS), matching Rust's `fs::canonicalize`; the JS
+      // implementation keeps the caller's case and would misclassify
+      // `~/.config/VaultKeeper` as an isolated directory.
+      return join(realpathSync.native(current), ...tail.reverse())
+    } catch (err) {
+      if (!(isErrnoException(err) && err.code === 'ENOENT')) return undefined
+    }
+    const name = basename(current)
+    const parent = dirname(current)
+    if (name === '..' || parent === current) return undefined
+    if (name !== '.' && name !== '') tail.push(name)
+    current = parent
+  }
+}
+
+/**
+ * The pre-#99 store under the account home, or `undefined` when the home is
+ * unknown: `os.homedir()` returns '' for an empty HOME, and a relative store
+ * would resolve against the cwd (and is rejected by the WASM bridge).
+ */
+function legacyFileStoreDirFor(home: string): string | undefined {
+  return home !== '' && isAbsolute(home) ? join(home, '.vaultkeeper', 'file') : undefined
+}
+
+/**
  * Decide a link outcome once no rename-fallback writer can still change it.
  *
  * A linker takes no lock, but a fallback writer may have checked the
@@ -467,6 +514,9 @@ async function afterRenameFallbackSettles<T>(dir: string, decide: () => Promise<
  */
 export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
   const configDir = configDirOverride ?? resolveConfigDir()
+  const legacyFileStoreDir = sameConfigDir(configDir, resolvePlatformConfigDir())
+    ? legacyFileStoreDirFor(homedir())
+    : undefined
 
   const host: WasmHostPlatform = {
     async exec(
@@ -562,6 +612,11 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
       let stage: PublicationStage
       try {
         await makeOwnerOnlyDir(dir)
+      } catch (err) {
+        // Report the directory that could not be created, as `writeFile` does.
+        throw toHostFilesystemError(err, dir)
+      }
+      try {
         stage = await openPublicationStage(parent, mode)
       } catch (err) {
         throw toHostFilesystemError(err, path)
@@ -762,6 +817,17 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
   }
   /** Immutable identities distinguish direct overrides on the returned host. */
   const builtInFilesystemMethods = Object.freeze({ ...host })
+  if (legacyFileStoreDir !== undefined) {
+    // Non-enumerable so `{ ...createNodeHost(), configDir }` does not inherit
+    // the machine-default store's legacy capability into a custom directory.
+    // The WASM bridge reads it by property lookup, which still sees it.
+    Object.defineProperty(host, 'legacyFileStoreDir', {
+      value: (): string => legacyFileStoreDir,
+      enumerable: false,
+      writable: true,
+      configurable: true,
+    })
+  }
   return host
 }
 
@@ -769,6 +835,11 @@ function resolveConfigDir(): string {
   const envDir = process.env.VAULTKEEPER_CONFIG_DIR
   if (envDir) return envDir
 
+  return resolvePlatformConfigDir()
+}
+
+/** Resolve the machine default without crossing an explicit config override. */
+function resolvePlatformConfigDir(): string {
   const p = osPlatform()
   const home = homedir()
   if (p === 'win32')

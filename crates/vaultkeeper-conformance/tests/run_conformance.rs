@@ -134,6 +134,8 @@ fn run_case(case: &ConformanceCase, bin: &std::path::Path) -> Result<(), String>
     let mut cmd = Command::new(bin);
     cmd.args(&args);
     cmd.env("VAULTKEEPER_CONFIG_DIR", dir.path());
+    cmd.env("HOME", dir.path());
+    cmd.env("USERPROFILE", dir.path());
 
     if let Some(ref stdin_data) = case.stdin {
         cmd.stdin(std::process::Stdio::piped());
