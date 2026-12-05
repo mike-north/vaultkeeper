@@ -166,6 +166,28 @@ describe('@vaultkeeper/wasm SDK', () => {
   })
 
   it(
+    'treats a differently-cased default config dir as the default on case-insensitive filesystems',
+    { skip: process.platform === 'win32' },
+    async (t) => {
+      await withTempDir(async (dir) => {
+        await mkdir(join(dir, '.config', 'vaultkeeper'), { recursive: true })
+        const recased = join(dir, '.config', 'VaultKeeper')
+        const caseInsensitive = await stat(recased).then(
+          () => true,
+          () => false,
+        )
+        // Only APFS/NTFS-style filesystems can exhibit the case-preserving bug.
+        if (!caseInsensitive) {
+          t.skip('filesystem is case-sensitive')
+          return
+        }
+        // Native Rust `fs::canonicalize` treats this spelling as the default.
+        assert.ok(createNodeHost(recased).legacyFileStoreDir !== undefined)
+      })
+    },
+  )
+
+  it(
     'keeps overlapping first-use commits in their locked directories when a config alias is retargeted',
     { skip: process.platform === 'win32', timeout: 10_000 },
     async () => {

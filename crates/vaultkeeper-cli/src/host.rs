@@ -57,14 +57,46 @@ impl NativeHostPlatform {
 
 /// Compare directories by identity: a trailing slash, `.` segments or a
 /// symlink to the same directory match. A directory that doesn't exist yet is
-/// compared by its absolute path.
+/// compared by its absolute path, unless its spelling contains `..`: on
+/// Windows `std::path::absolute` collapses `..` lexically, which can disagree
+/// with the kernel when a parent is a symlink, so such a spelling never
+/// matches (mirroring the TypeScript `sameConfigDir`).
 fn same_dir(a: &Path, b: &Path) -> bool {
-    let canonical = |dir: &Path| {
-        std::fs::canonicalize(dir)
-            .or_else(|_| std::path::absolute(dir))
-            .unwrap_or_else(|_| dir.to_path_buf())
+    let canonical = |dir: &Path| -> Option<PathBuf> {
+        if let Ok(resolved) = std::fs::canonicalize(dir) {
+            return Some(resolved);
+        }
+        if dir
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return None;
+        }
+        Some(std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf()))
     };
-    canonical(a) == canonical(b)
+    match canonical(a) {
+        Some(left) => canonical(b).is_some_and(|right| left == right),
+        None => false,
+    }
+}
+
+/// Symbolic errno for a canonicalization failure. Core `FileBackend` treats
+/// only `ENOENT` and `ELOOP` as evidence of a dangling or self-referential
+/// link; every other failure must stay distinguishable so it propagates.
+fn canonicalize_error_code(error: &std::io::Error) -> Option<String> {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        return Some("ENOENT".to_string());
+    }
+    #[cfg(unix)]
+    const LOOP_ERRNO: i32 = libc::ELOOP;
+    // ERROR_CANT_RESOLVE_FILENAME: a symbolic-link chain that cannot resolve.
+    #[cfg(windows)]
+    const LOOP_ERRNO: i32 = 1921;
+    #[cfg(any(unix, windows))]
+    if error.raw_os_error() == Some(LOOP_ERRNO) {
+        return Some("ELOOP".to_string());
+    }
+    error.raw_os_error().map(|code| code.to_string())
 }
 
 fn dirs_fallback() -> PathBuf {
@@ -828,7 +860,7 @@ impl HostPlatform for NativeHostPlatform {
             message: format!("Failed to resolve path {}: {error}", path.display()),
             path: path.display().to_string(),
             permission: "read".to_string(),
-            code: error.raw_os_error().map(|code| code.to_string()),
+            code: canonicalize_error_code(&error),
         })
     }
 }
@@ -907,6 +939,53 @@ mod tests {
         // A directory that doesn't exist yet still compares by its path.
         let missing = dir.path().join("missing");
         assert!(same_dir(&missing, &dir.path().join(".").join("missing")));
+        // ...unless its spelling contains `..`, which is never collapsed
+        // lexically (Windows `absolute` would), in either argument position.
+        let dotted = dir.path().join("other").join("..").join("missing");
+        assert!(!same_dir(&missing, &dotted));
+        assert!(!same_dir(&dotted, &missing));
+        assert!(!same_dir(&dotted, &dotted));
+        // An existing `..` spelling is resolved by the kernel and still matches.
+        let existing_dotted = real.join("..").join("vaultkeeper");
+        assert!(same_dir(&real, &existing_dotted));
+    }
+
+    /// The machine-default config dir is the only location that keeps the
+    /// legacy fallback, so a host built for it must offer the legacy store.
+    #[test]
+    fn platform_default_config_dir_has_legacy_home_store() {
+        let host = NativeHostPlatform::new(NativeHostPlatform::platform_default_config_dir());
+
+        assert_eq!(
+            host.legacy_file_store_dir(),
+            resolve_home_dir()
+                .map(|home| home.join(".vaultkeeper").join("file"))
+                .as_deref()
+        );
+        if resolve_home_dir().is_some() {
+            assert!(host.legacy_file_store_dir().is_some());
+        }
+    }
+
+    /// Canonicalization failures that prove a dangling or looping link get a
+    /// symbolic code; anything else stays distinguishable from them.
+    #[cfg(unix)]
+    #[test]
+    fn canonicalize_error_code_classifies_link_failures() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dangling = dir.path().join("dangling");
+        std::os::unix::fs::symlink(dir.path().join("absent"), &dangling).unwrap();
+        let looping = dir.path().join("loop");
+        std::os::unix::fs::symlink(&looping, &looping).unwrap();
+        let not_dir = dir.path().join("file");
+        fs::write(&not_dir, b"x").unwrap();
+
+        let code = |path: &Path| canonicalize_error_code(&fs::canonicalize(path).unwrap_err());
+        assert_eq!(code(&dangling).as_deref(), Some("ENOENT"));
+        assert_eq!(code(&looping).as_deref(), Some("ELOOP"));
+        let other = code(&not_dir.join("child"));
+        assert_ne!(other.as_deref(), Some("ENOENT"));
+        assert_ne!(other.as_deref(), Some("ELOOP"));
     }
 
     /// A caller-selected config directory is an isolation boundary and must
@@ -924,12 +1003,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unix_account_home_is_not_the_shared_tmp_fallback() {
+        // A uid without a passwd entry (common in minimal containers) yields
+        // `None`, which is itself the safe outcome; only `/tmp` is forbidden.
         let legacy_dir = unix_account_home_dir().map(|home| home.join(".vaultkeeper").join("file"));
         assert_ne!(
             legacy_dir,
             Some(PathBuf::from("/tmp").join(".vaultkeeper").join("file"))
         );
-        assert!(legacy_dir.is_some());
     }
 
     /// Overlapping first-use commits must keep the target selected by their

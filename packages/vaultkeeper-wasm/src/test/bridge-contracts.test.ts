@@ -162,6 +162,28 @@ describe('JsHostPlatform legacy file-store capability contract', () => {
       /legacyFileStoreDir requires canonicalizePath/,
     )
   })
+
+  for (const legacyDir of ['', 'relative/vk-legacy-file-store']) {
+    it(`fails closed when legacyFileStoreDir() returns ${JSON.stringify(legacyDir)}`, async () => {
+      const bindings = await loadDiagnosticBindings()
+      const host = {
+        ...baseHost(),
+        legacyFileStoreDir: () => legacyDir,
+        canonicalizePath: (path: string) => Promise.resolve(path),
+        httpFetch: () => Promise.resolve({ status: 200, headers: {}, body: new Uint8Array() }),
+      }
+
+      await assert.rejects(
+        () =>
+          bindings.__testHttpFetch(host, {
+            method: 'GET',
+            url: 'https://example.test/',
+            headers: {},
+          }),
+        /legacyFileStoreDir\(\) must return a non-empty absolute path/,
+      )
+    })
+  }
 })
 
 // ---------------------------------------------------------------------------

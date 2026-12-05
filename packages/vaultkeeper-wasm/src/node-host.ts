@@ -278,7 +278,11 @@ async function writeFileSecureUnix(
 function sameConfigDir(a: string, b: string): boolean {
   const canonical = (dir: string): string | undefined => {
     try {
-      return realpathSync(dir)
+      // `.native` returns the on-disk spelling on case-insensitive
+      // filesystems (APFS, NTFS), matching Rust's `fs::canonicalize`; the JS
+      // implementation keeps the caller's case and would misclassify
+      // `~/.config/VaultKeeper` as an isolated directory.
+      return realpathSync.native(dir)
     } catch {
       // A missing directory compares by spelling. Lexically collapsing `..`
       // could disagree with the kernel when a parent is a symlink, so such a

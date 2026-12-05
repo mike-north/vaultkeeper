@@ -7,6 +7,22 @@ import { createVaultKeeper } from '@vaultkeeper/wasm'
 import { SecretNotFoundError, VaultKeeper } from 'vaultkeeper'
 import type { VaultConfig } from 'vaultkeeper'
 
+/**
+ * Isolate every home-derived location, including Windows' `%APPDATA%`, and
+ * return the machine-default config directory under that isolated home. Only
+ * the machine default keeps the legacy fallback, so the tests must use it on
+ * every platform to exercise legacy cleanup at all.
+ */
+function isolateHome(home: string): string {
+  const appData = join(home, 'AppData', 'Roaming')
+  vi.stubEnv('HOME', home)
+  vi.stubEnv('USERPROFILE', home)
+  vi.stubEnv('APPDATA', appData)
+  return process.platform === 'win32'
+    ? join(appData, 'vaultkeeper')
+    : join(home, '.config', 'vaultkeeper')
+}
+
 /** Use the same config shape for default and explicitly scoped test clients. */
 function config(storagePath?: string): VaultConfig {
   return {
@@ -23,12 +39,10 @@ function config(storagePath?: string): VaultConfig {
 
 it('keeps a retired file credential absent from TypeScript after a WASM delete', async () => {
   const home = await mkdtemp(join(tmpdir(), 'vk-delete-interop-'))
-  vi.stubEnv('HOME', home)
-  vi.stubEnv('USERPROFILE', home)
+  const configDir = isolateHome(home)
   try {
     // Verify isolation before either client can touch the legacy store.
     expect(homedir()).toBe(home)
-    const configDir = join(home, '.config', 'vaultkeeper')
     const legacy = await VaultKeeper.init({
       config: config(join(home, '.vaultkeeper', 'file')),
       configDir,
@@ -63,11 +77,9 @@ it('keeps a retired file credential absent from TypeScript after a WASM delete',
 
 it('masks an unresolvable current symlink before deleting the legacy credential', async () => {
   const home = await mkdtemp(join(tmpdir(), 'vk-delete-symlink-'))
-  vi.stubEnv('HOME', home)
-  vi.stubEnv('USERPROFILE', home)
+  const configDir = isolateHome(home)
   try {
     expect(homedir()).toBe(home)
-    const configDir = join(home, '.config', 'vaultkeeper')
     const legacy = await VaultKeeper.init({
       config: config(join(home, '.vaultkeeper', 'file')),
       configDir,

@@ -12,3 +12,12 @@ when vaultkeeper uses the machine-default config directory (matched by identity,
 slash or a symlink to it still counts). With a custom config directory (`VAULTKEEPER_CONFIG_DIR`
 or `configDir`), secrets that exist only at the old location are no longer read, listed or
 deleted. Move them into `<configDir>/file`, or set the file backend's `path` to the old directory.
+
+If the old location cannot be probed or unlinked (for example `EACCES`), `delete` now still removes
+the current entry and records a suppression marker so the retired copy cannot resurface, then
+reports the legacy error.
+
+**Host changes:** `fileExists` in the Node host (`createNodeHost`) and the native CLI host no
+longer follows symlinks: a dangling symlink now reports present, so deletion can remove it. The
+native CLI's fallback when `HOME` is unset now uses the account's home directory from the password
+database instead of `/tmp`.

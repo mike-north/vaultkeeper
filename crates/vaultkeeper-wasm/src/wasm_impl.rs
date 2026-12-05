@@ -137,6 +137,13 @@ impl JsHostPlatform {
             let value = value
                 .as_string()
                 .ok_or_else(|| JsError::new("legacyFileStoreDir() must return a string"))?;
+            // Deletion unlinks inside this directory. A relative or empty
+            // spelling would resolve against the process cwd, so fail closed.
+            if !is_host_absolute_path(&value, platform) {
+                return Err(JsError::new(
+                    "legacyFileStoreDir() must return a non-empty absolute path",
+                ));
+            }
             Some(PathBuf::from(value))
         };
 
@@ -170,6 +177,22 @@ fn get_method(obj: &JsValue, name: &str) -> Result<Function, JsError> {
         .map_err(|_| JsError::new(&format!("Missing method: {name}")))?;
     val.dyn_into::<Function>()
         .map_err(|_| JsError::new(&format!("{name} is not a function")))
+}
+
+/// Whether a host-supplied path string is absolute under the host's own path
+/// rules. wasm32 `Path::is_absolute` follows Unix rules, so Windows drive
+/// (`C:\` or `C:/`) and UNC (`\\server`) spellings are checked lexically.
+fn is_host_absolute_path(value: &str, platform: Platform) -> bool {
+    if platform != Platform::Windows {
+        return value.starts_with('/');
+    }
+    let bytes = value.as_bytes();
+    let drive_absolute = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    let unc = value.starts_with("\\\\") || value.starts_with("//");
+    drive_absolute || unc
 }
 
 fn js_err(msg: &str) -> VaultError {
@@ -641,6 +664,12 @@ impl HostPlatform for JsHostPlatform {
         let callback = Reflect::get(&self.host, &JsValue::from_str("canonicalizePath"))
             .map_err(|error| fs_rejection_to_vault_error(&error, path, "read"))?;
         if callback.is_undefined() {
+            // Construction already requires the callback alongside a legacy
+            // store. If it disappeared since, lexical paths are not alias
+            // evidence: fail closed rather than treat them as canonical.
+            if self.legacy_file_store_dir.is_some() {
+                return Err(js_err("legacyFileStoreDir requires canonicalizePath"));
+            }
             return Ok(path.to_path_buf());
         }
         let callback = callback

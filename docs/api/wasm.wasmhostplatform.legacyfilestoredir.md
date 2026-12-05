@@ -15,3 +15,9 @@ legacyFileStoreDir?(): string;
 
 string
 
+## Remarks
+
+Must return a non-empty absolute path; any other value makes host construction fail closed.
+
+The capability travels with the host object, not with its config directory. [createNodeHost()](./wasm.createnodehost.md) grants it only when the config directory is the machine default, but spreading that host and overriding `configDir()` (for example `{ ...createNodeHost(), configDir: () => dir }`<!-- -->) inherits it, so file deletion through the new directory would also retire entries in the account's legacy store. Pass the directory to `createNodeHost(dir)` instead, or omit this property, to keep a custom directory isolated.
+
