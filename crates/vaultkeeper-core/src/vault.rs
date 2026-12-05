@@ -1,6 +1,6 @@
 //! VaultKeeper main struct — wires together all vaultkeeper subsystems.
 
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::backend::{
     ApprovalContext, HostPlatform, PresenceOperation, SecretBackend, SigningBackend,
@@ -10,7 +10,7 @@ use crate::config;
 use crate::errors::{ExecutableTrustRequiredReason, VaultError};
 use crate::identity::handles::{HandleId, HandleTable};
 use crate::jwe::{
-    CreateTokenOptions, block_token, create_token, decrypt_token, extract_kid, validate_claims,
+    CreateTokenOptions, block_token, create_token, decrypt_token, extract_kid, validate_claims_at,
 };
 use crate::keys::KeyManager;
 use crate::types::{
@@ -178,7 +178,6 @@ pub(crate) fn build_and_mint_claims(
     // success or error — so this helper never leaves a second unzeroized
     // heap copy behind (the caller owns the lifetime of its own copy).
     if let Some(val) = claims.val.as_mut() {
-        use zeroize::Zeroize;
         val.zeroize();
     }
     token
@@ -376,7 +375,8 @@ impl VaultKeeper {
                 None => {
                     key_manager.init()?;
                     let snapshot = key_manager.snapshot()?;
-                    crate::keys::save_key_state(host, &snapshot).await?;
+                    let winner = crate::keys::storage::initialize_key_state(host, snapshot).await?;
+                    key_manager.hydrate(winner);
                 }
             }
         } else {
@@ -417,43 +417,61 @@ impl VaultKeeper {
         &mut self.key_manager
     }
 
-    /// Rotate the current encryption key, then persist the new state so a
-    /// later process picks up the rotation (see `keys::storage`).
+    /// Rotate the current encryption key and persist the result so a later
+    /// process picks up the rotation (see `keys::storage`).
+    ///
+    /// With persisted keys, the rotation is applied to the key state on disk
+    /// under the shared key-state lock, not to this instance's in-memory
+    /// copy, and this instance then adopts the result (issue #382). A vault
+    /// opened before another process revoked or rotated a key therefore
+    /// cannot write the revoked key back, and a rotation another process
+    /// already made is seen: this call then fails with
+    /// [`VaultError::RotationInProgress`] while that rotation's grace period
+    /// is active. Requires a host that implements
+    /// [`HostPlatform::try_create_lock_file`]; otherwise it fails with
+    /// [`VaultError::LockingNotSupported`].
     pub async fn rotate_key(&mut self, host: &dyn HostPlatform) -> Result<(), VaultError> {
         let grace_period_ms =
             u64::from(self.config.key_rotation.grace_period_days) * 24 * 60 * 60 * 1000;
-        self.key_manager.rotate_key(grace_period_ms)?;
-        self.persist_key_state(host).await
+        self.update_key_manager(host, |manager| manager.rotate_key(grace_period_ms))
+            .await
     }
 
-    /// Emergency key revocation, then persist the new state so a later
-    /// process picks up the revocation (see `keys::storage`).
+    /// Emergency key revocation, persisted so a later process picks up the
+    /// revocation (see `keys::storage`). Like [`VaultKeeper::rotate_key`], it
+    /// revokes the key currently on disk, under the shared key-state lock,
+    /// and this instance adopts the result.
     pub async fn revoke_key(&mut self, host: &dyn HostPlatform) -> Result<(), VaultError> {
-        self.key_manager.revoke_key()?;
-        self.persist_key_state(host).await
+        self.update_key_manager(host, KeyManager::revoke_key).await
     }
 
-    /// Persist the current key state to the config dir when persistence is
-    /// enabled. A no-op for injected-config instances (in-memory keys).
-    async fn persist_key_state(&mut self, host: &dyn HostPlatform) -> Result<(), VaultError> {
+    /// Apply `mutate` to the authoritative key state: the persisted store
+    /// when persistence is enabled, otherwise this instance's in-memory keys.
+    async fn update_key_manager(
+        &mut self,
+        host: &dyn HostPlatform,
+        mutate: impl FnOnce(&mut KeyManager) -> Result<(), VaultError>,
+    ) -> Result<(), VaultError> {
         if !self.persist_keys {
-            return Ok(());
+            return mutate(&mut self.key_manager);
         }
-        let snapshot = self.key_manager.snapshot()?;
-        crate::keys::save_key_state(host, &snapshot).await
+        let (manager, released) = crate::keys::storage::mutate_key_state(host, mutate).await?;
+        // The update was published even if releasing the lock failed: adopt
+        // it first, so this instance never keeps using a key it just revoked.
+        self.key_manager = manager;
+        released
     }
 
     // --- Lease revocation store (issue #298) -------------------------------
 
     /// `session revoke --jti <JTI>` — revoke a single outstanding lease.
-    /// Read-modify-write, wrapped in the advisory cross-process lock
-    /// [`crate::keys::mutate_revocation_state`] acquires (issue #322): on a
-    /// host that implements locking (native), a `rotateKey`/`revokeKey` call
-    /// whose read-modify-write window genuinely overlaps this one loses
-    /// neither writer's own portion of `keys.enc`; on a host that doesn't
-    /// (see that function's doc comment for exactly which hosts and why),
-    /// this still holds only when the two calls are *sequenced* one after
-    /// the other. Also sweeps every `jti` entry already past its own `exp`
+    /// Read-modify-write, wrapped in the cross-process key-state lock
+    /// [`crate::keys::mutate_revocation_state`] acquires (issue #322): a
+    /// `rotateKey`/`revokeKey` call whose read-modify-write window genuinely
+    /// overlaps this one loses neither writer's own portion of `keys.enc`. A
+    /// host without [`HostPlatform::try_create_lock_file`] fails with
+    /// [`VaultError::LockingNotSupported`] rather than writing unlocked. Also
+    /// sweeps every `jti` entry already past its own `exp`
     /// before persisting (AC4) — bounded growth by construction. `exp` is
     /// the revoked token's own expiry, so the entry can never outlive the
     /// token it revokes.
@@ -615,7 +633,7 @@ impl VaultKeeper {
             .unwrap_or("file")
             .to_string();
 
-        let now = crate::util::time::now_secs();
+        let now = self.handle_table.expiry_time();
 
         let token = build_and_mint_claims(
             &self.key_manager,
@@ -850,7 +868,7 @@ impl VaultKeeper {
             .max(revocation.rev_state_gen);
         let kgen = revocation.min_generation_for(key_name);
 
-        let now = crate::util::time::now_secs();
+        let now = self.handle_table.expiry_time();
         let ttl_seconds = options
             .ttl_seconds
             .min(crate::profile::SIGNING_LEASE_MAX_TTL_SECONDS);
@@ -1042,6 +1060,38 @@ impl VaultKeeper {
         Ok(response)
     }
 
+    /// Validate the secret-token claims and charge their budget before issuing
+    /// a handle. The caller retains ownership of the decrypted value throughout
+    /// this fallible phase so it can scrub the value on any refusal.
+    fn approve_secret_claims(
+        &mut self,
+        claims: &VaultClaims,
+        is_current: bool,
+    ) -> Result<VaultResponse, VaultError> {
+        if claims.kty == Some(ClaimsKind::SigningKey) {
+            return Err(wrong_claims_kind_error("secret token", "signing-key lease"));
+        }
+
+        let now = self.handle_table.expiry_time();
+        let current_usage = self.handle_table.finite_usage(&claims.jti);
+        validate_claims_at(claims, current_usage, now)?;
+
+        // Preparing a replacement token can fail. Charge only authorizations
+        // whose response can be returned.
+        let response = self.prepare_response(claims, is_current)?;
+
+        if let Some(limit) = claims.use_limit {
+            let new_usage = self
+                .handle_table
+                .charge_finite_usage(&claims.jti, claims.exp, now)?;
+            if new_usage >= limit {
+                block_token(&claims.jti);
+            }
+        }
+
+        Ok(response)
+    }
+
     /// Decrypt a JWE token, validate its claims, and return an opaque
     /// capability [`HandleId`] together with the (secret-redacted) claims and
     /// key status. Tracks per-JTI usage counts and blocks tokens that exceed
@@ -1051,9 +1101,9 @@ impl VaultKeeper {
     /// — the raw secret never leaves core memory through this return value.
     /// It stays behind the returned handle, in a [`Zeroizing`] buffer, until
     /// [`VaultKeeper::read_secret`] consumes it exactly once. The handle's
-    /// lifetime is bound to the token's own `exp`/`use_limit` claims, not to
-    /// any interactive session — see `crate::identity::handles` for the full
-    /// eviction-policy rationale.
+    /// expiry comes from the token's `exp` claim. Its `use_limit` governs
+    /// future authorizations. See `crate::identity::handles` for the other
+    /// ways an issued handle can leave the table.
     ///
     /// Refuses a signing-key lease (`kty: SigningKey`) with
     /// [`VaultError::AuthorizationDenied`] (issue #300, AC5's "wrong kind, or
@@ -1066,26 +1116,13 @@ impl VaultKeeper {
         &mut self,
         jwe: &str,
     ) -> Result<(HandleId, VaultClaims, VaultResponse), VaultError> {
-        let (claims, is_current) = self.decrypt_claims(jwe)?;
+        let (mut claims, is_current) = self.decrypt_claims(jwe)?;
 
-        if claims.kty == Some(ClaimsKind::SigningKey) {
-            return Err(wrong_claims_kind_error("secret token", "signing-key lease"));
-        }
-
-        let current_usage = self.handle_table.current_usage(&claims.jti);
-        validate_claims(&claims, current_usage)?;
-
-        let response = self.prepare_response(&claims, is_current)?;
-
-        // Increment usage count
-        let new_usage = self.handle_table.record_usage(&claims.jti);
-
-        // If usage limit reached, block the token for future requests
-        if let Some(limit) = claims.use_limit
-            && new_usage >= limit
-        {
-            block_token(&claims.jti);
-        }
+        // A refusal skips the handoff to zeroizing handle storage. Scrub the
+        // value while this function still owns the decrypted allocation.
+        let response = self
+            .approve_secret_claims(&claims, is_current)
+            .inspect_err(|_| claims.val.zeroize())?;
 
         // The handle's expiry is bound to the token's own `exp` — a
         // long-lived, non-interactively-refreshed token (see the "Why
@@ -1153,7 +1190,7 @@ impl VaultKeeper {
     /// [`HandleId`] (issue #300) — the read side of the lease. `exp` and
     /// `use` are enforced by exactly one accounting authority, the same
     /// [`HandleTable`] [`VaultKeeper::authorize`] uses for secret tokens:
-    /// [`HandleTable::current_usage`]/[`HandleTable::record_usage`] track the
+    /// The handle table's expiry-aware finite-use records track the
     /// lease's `jti`-scoped use budget, and the handle this call installs
     /// carries the lease's own finite `exp` — there is no second,
     /// independently-maintained counter or expiry that could drift out of
@@ -1205,17 +1242,21 @@ impl VaultKeeper {
             return Err(wrong_claims_kind_error("signing-key lease", "secret token"));
         }
 
-        let current_usage = self.handle_table.current_usage(&claims.jti);
-        validate_claims(&claims, current_usage)?;
+        let now = self.handle_table.expiry_time();
+        let current_usage = self.handle_table.finite_usage(&claims.jti);
+        validate_claims_at(&claims, current_usage, now)?;
 
         self.validate_lease_revocation(host, &claims).await?;
 
         let response = self.prepare_response(&claims, is_current)?;
 
-        // Single accounting authority (AC6): the same `HandleTable` counter
-        // `authorize()` increments for secret tokens, keyed on this lease's
-        // own `jti` — there is no separate signing-lease-only counter.
-        let new_usage = self.handle_table.record_usage(&claims.jti);
+        // Secret tokens and signing leases share the expiry-aware budget table.
+        let new_usage = if claims.use_limit.is_some() {
+            self.handle_table
+                .charge_finite_usage(&claims.jti, claims.exp, now)?
+        } else {
+            0
+        };
         if let Some(limit) = claims.use_limit
             && new_usage >= limit
         {
@@ -1417,6 +1458,9 @@ mod mint_signing_lease_tests {
         config_dir: PathBuf,
         approve: bool,
         prompt_calls: AtomicUsize,
+        /// Fail `delete_file` for the key-state lock, like a release that
+        /// cannot remove the lock after the update was published.
+        fail_lock_delete: std::sync::atomic::AtomicBool,
     }
 
     impl TestHost {
@@ -1426,6 +1470,7 @@ mod mint_signing_lease_tests {
                 config_dir: PathBuf::from("/test/config"),
                 approve,
                 prompt_calls: AtomicUsize::new(0),
+                fail_lock_delete: std::sync::atomic::AtomicBool::new(false),
             }
         }
     }
@@ -1468,10 +1513,53 @@ mod mint_signing_lease_tests {
                 .insert(path.to_path_buf(), content.to_vec());
             Ok(())
         }
+        async fn publish_file_if_absent(
+            &self,
+            path: &Path,
+            content: &[u8],
+        ) -> Result<bool, VaultError> {
+            use std::collections::hash_map::Entry;
+            let mut files = self.files.lock().unwrap();
+            if let Entry::Vacant(entry) = files.entry(path.to_path_buf()) {
+                entry.insert(content.to_vec());
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+        /// Exclusive creation, like the native host's `O_EXCL` lock.
+        async fn try_create_lock_file(
+            &self,
+            path: &Path,
+            content: &[u8],
+        ) -> Result<(), VaultError> {
+            match self.files.lock().unwrap().entry(path.to_path_buf()) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(content.to_vec());
+                    Ok(())
+                }
+                std::collections::hash_map::Entry::Occupied(_) => Err(VaultError::Filesystem {
+                    message: format!("Lock already held: {}", path.display()),
+                    path: path.display().to_string(),
+                    permission: "lock".to_string(),
+                    code: Some("EEXIST".to_string()),
+                }),
+            }
+        }
         async fn file_exists(&self, path: &Path) -> Result<bool, VaultError> {
             Ok(self.files.lock().unwrap().contains_key(path))
         }
         async fn delete_file(&self, path: &Path) -> Result<(), VaultError> {
+            if self.fail_lock_delete.load(Ordering::SeqCst)
+                && path.file_name() == Some(std::ffi::OsStr::new("keys.enc.lock"))
+            {
+                return Err(VaultError::Filesystem {
+                    message: "simulated unlink failure".to_string(),
+                    path: path.display().to_string(),
+                    permission: "write".to_string(),
+                    code: Some("EIO".to_string()),
+                });
+            }
             self.files.lock().unwrap().remove(path);
             Ok(())
         }
@@ -1573,7 +1661,7 @@ mod mint_signing_lease_tests {
         ) -> Result<crate::types::SigningPublicKey, VaultError> {
             Ok(crate::types::SigningPublicKey {
                 public_key_pem: "PEM".to_string(),
-                algorithm: SigningAlgorithm::EdDsa,
+                algorithm: SigningAlgorithm::MlDsa87,
                 kid: format!("kid-for-{id}"),
             })
         }
@@ -1592,6 +1680,31 @@ mod mint_signing_lease_tests {
         )
         .await
         .expect("vault init")
+    }
+
+    /// A key change that was published but whose lock could not be released
+    /// reports the release failure, and the instance has already adopted the
+    /// published keys: it must not keep minting with the key it revoked.
+    #[tokio::test]
+    async fn key_change_is_adopted_even_when_releasing_the_lock_fails() {
+        let host = TestHost::new(false);
+        let mut vault = init_vault(&host).await;
+        let revoked = vault.key_manager().get_current_key().unwrap().id.clone();
+
+        host.fail_lock_delete.store(true, Ordering::SeqCst);
+        let err = vault.revoke_key(&host).await.unwrap_err();
+        assert!(
+            matches!(&err, VaultError::Filesystem { permission, message, .. }
+                if permission == "lock" && message.contains("was saved")),
+            "{err:?}"
+        );
+
+        let persisted = crate::keys::load_key_state(&host).await.unwrap().unwrap();
+        assert_ne!(persisted.current.id, revoked);
+        assert_eq!(
+            vault.key_manager().get_current_key().unwrap().id,
+            persisted.current.id
+        );
     }
 
     /// The signing-key name every [`base_options`] call resolves to.

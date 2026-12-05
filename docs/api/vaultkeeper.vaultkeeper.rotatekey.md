@@ -8,6 +8,8 @@ Rotate the current encryption key.
 
 The previous key remains valid for decryption during the grace period configured in `keyRotation.gracePeriodDays`<!-- -->. JWEs presented during the grace period return a `rotatedJwt` in the `VaultResponse` so callers can persist the updated token.
 
+With a persisted key store, the rotation is applied to the key state on disk under the key-state lock shared with the native CLI and the WASM SDK, and this instance then adopts the result. An instance opened before another process revoked or rotated a key therefore cannot write the revoked key back, and sees a rotation another process already made.
+
 **Signature:**
 
 ```typescript
@@ -19,5 +21,7 @@ Promise&lt;void&gt;
 
 ## Exceptions
 
-{<!-- -->RotationInProgressError<!-- -->} If a rotation is already in progress (i.e. a previous key is still within its grace period).
+{<!-- -->RotationInProgressError<!-- -->} If a rotation is already in progress (i.e. a previous key is still within its grace period), including one another process persisted after this instance was opened.
+
+{<!-- -->FilesystemError<!-- -->} If the key-state lock stays held by another writer for the whole wait budget (10 seconds).
 

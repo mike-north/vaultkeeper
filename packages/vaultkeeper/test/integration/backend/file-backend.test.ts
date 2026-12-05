@@ -157,4 +157,36 @@ describe('FileBackend integration', () => {
     expect(await backend.retrieve('multi-b')).toBe('secret-b')
     expect(await backend.retrieve('multi-c')).toBe('secret-c')
   })
+
+  it('reads, lists, and deletes the secret-only filename used by the Rust backend', async () => {
+    const storageDir = await fs.mkdtemp(path.join(osModule.tmpdir(), 'vaultkeeper-rust-entry-'))
+    const backend = new FileBackend(storageDir)
+    const id = 'shared'
+    const encodedId = Buffer.from(id, 'utf8').toString('hex')
+    const establishedPath = path.join(storageDir, `${encodedId}.enc`)
+    const secretOnlyPath = path.join(storageDir, `${encodedId}.sec`)
+
+    try {
+      // Rust selects `.sec` when its configured secret directory can overlap
+      // the native signing directory. The envelope and `.key` remain the
+      // ordinary cross-runtime file-backend format; only the namespace suffix
+      // distinguishes this entry from a native signing identity.
+      await backend.store(id, 'rust-written-value')
+      await fs.rename(establishedPath, secretOnlyPath)
+
+      await expect(backend.retrieve(id)).resolves.toBe('rust-written-value')
+      await expect(backend.exists(id)).resolves.toBe(true)
+      await expect(backend.list()).resolves.toEqual([id])
+
+      await backend.store(id, 'typescript-updated-value')
+      await expect(backend.retrieve(id)).resolves.toBe('typescript-updated-value')
+      await expect(fs.readFile(establishedPath)).rejects.toMatchObject({ code: 'ENOENT' })
+
+      await backend.delete(id)
+      await expect(backend.exists(id)).resolves.toBe(false)
+      await expect(fs.readFile(secretOnlyPath)).rejects.toMatchObject({ code: 'ENOENT' })
+    } finally {
+      await fs.rm(storageDir, { recursive: true, force: true })
+    }
+  })
 })

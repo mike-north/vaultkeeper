@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { delegatedFetch } from '../../../src/access/delegated-fetch.js'
 import type { FetchRequest } from '../../../src/access/types.js'
@@ -142,14 +143,307 @@ describe('delegatedFetch', () => {
   })
 
   describe('return value', () => {
-    it('returns the Response from fetch', async () => {
-      const expected = makeOkResponse('hello')
-      mockFetch.mockResolvedValueOnce(expected)
-      const request: FetchRequest = { url: 'https://example.com' }
+    it.each([204, 205, 304])('preserves null bodies and numeric status %i', async (status) => {
+      mockFetch.mockResolvedValueOnce(new Response(null, { status }))
 
-      const result = await delegatedFetch('s', request)
+      const result = await delegatedFetch('s', { url: 'https://example.com' })
 
-      expect(result).toBe(expected)
+      expect(result.status).toBe(status)
+      expect(result.ok).toBe(status !== 304)
+      expect(result.body).toBeNull()
+      await expect(result.text()).resolves.toBe('')
+    })
+
+    it('keeps media metadata for body operations', async () => {
+      mockFetch.mockResolvedValueOnce(
+        new Response('name=value', {
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        }),
+      )
+
+      const result = await delegatedFetch('synthetic-value', { url: 'https://example.com' })
+      const blob = await result.clone().blob()
+      expect(blob.type).toBe('application/x-www-form-urlencoded')
+      await expect(blob.text()).resolves.toBe('name=value')
+      // eslint-disable-next-line @typescript-eslint/no-deprecated -- Verify the native URL-encoded body operation.
+      const form = await result.formData()
+      expect(form.get('name')).toBe('value')
+    })
+
+    it('parses form bodies whose media type contains the secret', async () => {
+      mockFetch.mockResolvedValueOnce(
+        new Response('name=value&other=2', {
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        }),
+      )
+
+      const result = await delegatedFetch('form', { url: 'https://example.com' })
+      expect(result.headers.get('content-type')).toBe('application/x-www-[REDACTED]-urlencoded')
+      const copy = result.clone()
+      // eslint-disable-next-line @typescript-eslint/no-deprecated -- Verify the URL-encoded body operation.
+      const form = await result.formData()
+      expect(form.get('name')).toBe('value')
+      expect(form.get('other')).toBe('2')
+      // A clone's own clone carries the private media type too.
+      const nested = copy.clone()
+      // eslint-disable-next-line @typescript-eslint/no-deprecated -- Verify the URL-encoded body operation.
+      expect((await copy.formData()).get('name')).toBe('value')
+      // The blob type derives from the redacted header, never the original.
+      // `[REDACTED]` makes it an invalid MIME type, so the type is empty.
+      const blob = await nested.blob()
+      expect(blob.type).toBe('')
+      await expect(blob.text()).resolves.toBe('name=value&other=2')
+    })
+
+    it('parses multipart bodies whose boundary contains the secret, without exposing it', async () => {
+      const secret = 'synthetic-boundary-credential'
+      const boundary = `----${secret}`
+      const body = [
+        `--${boundary}`,
+        'Content-Disposition: form-data; name="field"',
+        '',
+        'value',
+        `--${boundary}--`,
+        '',
+      ].join('\r\n')
+      const contentType = `multipart/form-data; boundary=${boundary}`
+      mockFetch.mockResolvedValueOnce(
+        new Response(body, { headers: { 'Content-Type': contentType } }),
+      )
+
+      const result = await delegatedFetch(secret, { url: 'https://example.com' })
+      expect(result.headers.get('content-type')).toBe(
+        'multipart/form-data; boundary=----[REDACTED]',
+      )
+      const copy = result.clone()
+      // eslint-disable-next-line @typescript-eslint/no-deprecated -- Verify the multipart body operation.
+      expect((await result.formData()).get('field')).toBe('value')
+      // eslint-disable-next-line @typescript-eslint/no-deprecated -- Verify the multipart body operation.
+      expect((await copy.formData()).get('field')).toBe('value')
+
+      // The original media type is not reachable from the response instance.
+      for (const response of [result, copy]) {
+        for (const key of Reflect.ownKeys(response)) {
+          const value: unknown = Reflect.get(response, key)
+          if (typeof value === 'string') {
+            expect(value).not.toContain(secret)
+          }
+        }
+        expect([...response.headers].join('\n')).not.toContain(secret)
+      }
+    })
+
+    it('does not echo the private media type when form parsing fails', async () => {
+      const secret = 'synthetic-boundary-credential'
+      mockFetch.mockResolvedValueOnce(
+        new Response('not multipart', {
+          headers: { 'Content-Type': `multipart/form-data; boundary=${secret}` },
+        }),
+      )
+
+      const result = await delegatedFetch(secret, { url: 'https://example.com' })
+      // eslint-disable-next-line @typescript-eslint/no-deprecated -- Verify the multipart body operation.
+      const error: unknown = await result.formData().then(
+        () => undefined,
+        (reason: unknown) => reason,
+      )
+      expect(error).toBeInstanceOf(TypeError)
+      expect(String(error)).not.toContain(secret)
+      expect(error).not.toHaveProperty('cause')
+      expect(result.bodyUsed).toBe(true)
+    })
+
+    it('redacts secrets from header values, the reason phrase, and the URL', async () => {
+      const secret = 'synthetic/value+1'
+      const transport = new Response('body', {
+        status: 401,
+        statusText: `Rejected ${secret}`,
+        headers: [
+          ['Content-Type', 'text/plain; charset=utf-8'],
+          ['Cache-Control', 'no-store'],
+          ['X-Echo', `prefix ${secret} suffix`],
+          ['X-Percent', `k=${encodeURIComponent(secret).toLowerCase()}`],
+          ['X-Base64', Buffer.from(`user:${secret}`).toString('base64')],
+          ['Set-Cookie', `echo=${encodeURIComponent(secret)}`],
+          ['Set-Cookie', 'plain=1'],
+        ],
+      })
+      Object.defineProperty(transport, 'url', {
+        value: `https://example.com/v1?key=${encodeURIComponent(secret)}`,
+      })
+      mockFetch.mockResolvedValueOnce(transport)
+
+      const result = await delegatedFetch(secret, { url: 'https://example.com/v1?key={{secret}}' })
+
+      expect(result.status).toBe(401)
+      expect(result.statusText).toBe('Rejected [REDACTED]')
+      expect(result.url).toBe('https://example.com/v1?key=[REDACTED]')
+      expect(result.headers.get('content-type')).toBe('text/plain; charset=utf-8')
+      expect(result.headers.get('cache-control')).toBe('no-store')
+      expect(result.headers.get('x-echo')).toBe('prefix [REDACTED] suffix')
+      expect(result.headers.get('x-percent')).toBe('k=[REDACTED]')
+      expect(result.headers.get('x-base64')).toContain('[REDACTED]')
+      expect(result.headers.getSetCookie()).toEqual(['echo=[REDACTED]', 'plain=1'])
+      expect(result.clone().headers.get('x-echo')).toBe('prefix [REDACTED] suffix')
+      expect(result.clone().url).toBe('https://example.com/v1?key=[REDACTED]')
+      await expect(result.text()).resolves.toBe('body')
+    })
+
+    it('redacts a short secret in Basic credentials and an IDNA label in headers', async () => {
+      const shortSecret = 'abc'
+      const idnaSecret = 'synthetic-café-credential'
+      const { hostname } = new URL(`https://api-${idnaSecret}.example/`)
+      mockFetch.mockResolvedValueOnce(
+        new Response('body', {
+          headers: [
+            ['X-Basic', `Basic ${Buffer.from(`user:${shortSecret}`).toString('base64')}`],
+            ['X-Location', `https://${hostname}/result`],
+          ],
+        }),
+      )
+
+      const result = await delegatedFetch(
+        { short: shortSecret, idna: idnaSecret },
+        { url: 'https://api-{{secret:idna}}.example/result?k={{secret:short}}' },
+      )
+
+      expect(result.headers.get('x-basic')).toBe('Basic [REDACTED]')
+      expect(result.headers.get('x-location')).toBe('https://[REDACTED].example/result')
+      expect(result.url).not.toContain('xn--')
+      await expect(result.text()).resolves.toBe('body')
+    })
+
+    it('rebuilds the URL from the template so no secret suffix survives', async () => {
+      const secret = "a{b?c'd-SECRETTAIL"
+      const transport = new Response('body')
+      Object.defineProperty(transport, 'url', {
+        value: `https://example.com/a%7Bb?c%27d-SECRETTAIL`,
+      })
+      mockFetch.mockResolvedValueOnce(transport)
+
+      const result = await delegatedFetch(secret, { url: 'https://example.com/{{secret}}#frag' })
+
+      expect(result.url).toBe('https://example.com/[REDACTED]')
+      expect(result.clone().url).toBe('https://example.com/[REDACTED]')
+    })
+
+    it('keeps the template text for a URL whose host holds a placeholder', async () => {
+      mockFetch.mockResolvedValueOnce(new Response(null, { status: 204 }))
+
+      const result = await delegatedFetch(
+        { host: 'synthetic' },
+        { url: 'https://{{secret:host}}.example.com/x?q=1#frag' },
+      )
+
+      expect(result.url).toBe('https://[REDACTED].example.com/x?q=1')
+    })
+
+    it.each(['k/abcdefghij1234', 'P@ss', 'ab#cdefghijkl', 'q?abcdefgh'])(
+      'leaves unrelated headers and statusText intact for secret %j',
+      async (secret) => {
+        mockFetch.mockResolvedValueOnce(
+          new Response('body', {
+            statusText: 'OK',
+            headers: {
+              Connection: 'keep-alive',
+              'Keep-Alive': 'timeout=5',
+              'Access-Control-Allow-Origin': '*',
+              'X-Echo': `t=${secret}`,
+            },
+          }),
+        )
+
+        const result = await delegatedFetch(secret, { url: 'https://example.com/?k={{secret}}' })
+
+        expect(result.statusText).toBe('OK')
+        expect(result.headers.get('connection')).toBe('keep-alive')
+        expect(result.headers.get('keep-alive')).toBe('timeout=5')
+        expect(result.headers.get('access-control-allow-origin')).toBe('*')
+        expect(result.headers.get('x-echo')).toBe('t=[REDACTED]')
+      },
+    )
+
+    it('exposes a reason phrase that the Response constructor rejects', async () => {
+      const transport = new Response('body')
+      Object.defineProperty(transport, 'statusText', { value: 'Okay ✓ synthetic-key' })
+      mockFetch.mockResolvedValueOnce(transport)
+
+      const result = await delegatedFetch('synthetic-key', { url: 'https://example.com' })
+
+      expect(result.statusText).toBe('Okay ✓ [REDACTED]')
+      expect(result.clone().statusText).toBe('Okay ✓ [REDACTED]')
+      await expect(result.text()).resolves.toBe('body')
+    })
+
+    it('does not echo a metadata processing failure', async () => {
+      const secret = 'synthetic-metadata-secret'
+      const encoded = Buffer.from(secret).toString('base64')
+      const transport = new Response('body')
+      Object.defineProperty(transport, 'headers', {
+        get: () => {
+          throw new FetchError(`bad header ${secret} ${encoded}`, encoded)
+        },
+      })
+      mockFetch.mockResolvedValueOnce(transport)
+
+      const failure = delegatedFetch(secret, { url: 'https://example.com' })
+
+      await expect(failure).rejects.toThrow(
+        'Fetch failed for https://example.com: the response metadata could not be processed',
+      )
+    })
+
+    it('redacts encoded secret forms from a transport error', async () => {
+      const secret = 'synthetic-transport-secret'
+      const encoded = Buffer.from(secret).toString('base64')
+      mockFetch.mockRejectedValueOnce(new Error(`rejected ${encoded}`))
+
+      const failure = delegatedFetch(secret, { url: 'https://example.com' })
+
+      await expect(failure).rejects.toThrow(
+        'Fetch failed for https://example.com: rejected [REDACTED]',
+      )
+    })
+
+    it('redacts nested and whitespace-only secrets in a transport error', async () => {
+      const secrets = { a: 'abcKEY', b: 'abcKEY-123\ntail', c: '  ' }
+      mockFetch.mockRejectedValueOnce(new Error('rejected abcKEY-123\ntail and abcKEY here'))
+
+      const failure = delegatedFetch(secrets, { url: 'https://example.com' })
+
+      await expect(failure).rejects.toThrow(
+        'Fetch failed for https://example.com: rejected [REDACTED] and [REDACTED] here',
+      )
+    })
+
+    it('drops headers whose names contain a named secret', async () => {
+      mockFetch.mockResolvedValueOnce(
+        new Response(null, {
+          status: 204,
+          headers: { 'X-Synthetic-Key': 'present', 'X-Other': 'kept' },
+        }),
+      )
+
+      const result = await delegatedFetch(
+        { apiKey: 'synthetic-key', blank: ' ' },
+        { url: 'https://example.com' },
+      )
+
+      expect([...result.headers]).toEqual([['x-other', 'kept']])
+    })
+
+    it('exposes a stream that can fail after the response has been returned', async () => {
+      const stream = new TransformStream<Uint8Array>()
+      const writer = stream.writable.getWriter()
+      mockFetch.mockResolvedValueOnce(new Response(stream.readable))
+
+      const result = await delegatedFetch('s', { url: 'https://example.com' })
+      const interrupted = new FetchError('Synthetic interruption', 'https://example.com')
+      const bodyFailure = expect(result.arrayBuffer()).rejects.toBe(interrupted)
+      await writer.abort(interrupted)
+
+      expect(result.bodyUsed).toBe(true)
+      await bodyFailure
     })
   })
 

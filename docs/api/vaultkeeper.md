@@ -79,11 +79,11 @@ Thrown when no configured backend is available or reachable. Inspect `reason` fo
 
 </td><td>
 
-An opaque handle to authorized secret claims.
+An opaque handle to authorized secret or signing-key claims.
 
-A `CapabilityToken` is produced by [VaultKeeper.authorize()](./vaultkeeper.vaultkeeper.authorize.md) and deliberately exposes no readable data. The underlying claims — including the secret value — are held in a module-private `WeakMap` that this class does not reference, and its private fields keep any property from leaking them (`toString()` returns only a debug identifier). There is intentionally no public API for reading the claims directly.
+[VaultKeeper.authorize()](./vaultkeeper.vaultkeeper.authorize.md) and [VaultKeeper.authorizeSigningKey()](./vaultkeeper.vaultkeeper.authorizesigningkey.md) return tokens bound to the issuing `VaultKeeper` instance. Claims and issuer identity are held outside the token object. `toString()` returns only a debug identifier.
 
-To use the secret, pass the token to a [VaultKeeper](./vaultkeeper.vaultkeeper.md) access method — [VaultKeeper.getSecret()](./vaultkeeper.vaultkeeper.getsecret.md)<!-- -->, [VaultKeeper.fetch()](./vaultkeeper.vaultkeeper.fetch.md)<!-- -->, [VaultKeeper.exec()](./vaultkeeper.vaultkeeper.exec.md)<!-- -->, or [VaultKeeper.sign()](./vaultkeeper.vaultkeeper.sign.md) — which resolve the claims internally.
+Pass a secret token to the issuer's [VaultKeeper.getSecret()](./vaultkeeper.vaultkeeper.getsecret.md)<!-- -->, [VaultKeeper.fetch()](./vaultkeeper.vaultkeeper.fetch.md)<!-- -->, or [VaultKeeper.exec()](./vaultkeeper.vaultkeeper.exec.md) method. Pass a signing token to the issuer's [VaultKeeper.sign()](./vaultkeeper.vaultkeeper.sign.md) method.
 
 
 </td></tr>
@@ -201,7 +201,7 @@ Callers must re-approve the executable before a new token can be issued for it.
 
 </td><td>
 
-Thrown when a caller requests a signing key algorithm that is not a supported JOSE algorithm identifier. The signing algorithm registry uses strict JOSE identifiers (currently `'EdDSA'`<!-- -->); an unrecognized value is rejected rather than defaulted.
+Thrown when a caller requests a signing key algorithm that is not a supported JOSE algorithm identifier. The signing algorithm registry uses fully-specified JOSE identifiers (currently only the post-quantum `'ML-DSA-87'`<!-- -->); an unrecognized value is rejected rather than defaulted.
 
 
 </td></tr>
@@ -224,6 +224,17 @@ Thrown when signing-key material cannot be parsed. Two paths raise it. During ve
 </td><td>
 
 Thrown when a JWE string is invalid or cannot be processed — for example, it is structurally malformed (wrong number of segments, invalid Base64URL), decryption fails (wrong key, tampered ciphertext), or the decrypted payload does not match the expected claims schema.
+
+
+</td></tr>
+<tr><td>
+
+[InventoryIncompleteError](./vaultkeeper.inventoryincompleteerror.md)
+
+
+</td><td>
+
+Thrown by a record inventory (such as the YubiKey backend's `list()`<!-- -->) that scanned every candidate but could not identify all of them.
 
 
 </td></tr>
@@ -1095,9 +1106,7 @@ Options for the setup operation.
 
 </td><td>
 
-A signing algorithm identifier from the strict JOSE registry (RFC 7518).
-
-Only `'EdDSA'` (Ed25519) is supported today; the identifier is intentionally a strict JOSE `alg` value so future algorithms (`'ES256'`<!-- -->, `'RS256'`<!-- -->, …) each bind to their proper curve/key type rather than an ambiguous label.
+A signing algorithm, identified by its fully-specified JOSE `alg` value.
 
 
 </td></tr>

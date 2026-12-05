@@ -222,6 +222,17 @@ Thrown when a JWE string is invalid or cannot be processed — structurally malf
 </td></tr>
 <tr><td>
 
+[InventoryIncompleteError](./wasm.inventoryincompleteerror.md)
+
+
+</td><td>
+
+A record inventory scanned every candidate but could not identify all of them. `ids` holds every record the scan identified; `paths` holds each candidate that could not be read or whose ID could not be recovered. Cleanup driven by `ids` alone would miss the records at `paths`<!-- -->.
+
+
+</td></tr>
+<tr><td>
+
 [KeyRevokedError](./wasm.keyrevokederror.md)
 
 
@@ -249,9 +260,9 @@ Thrown when the encryption key used to create a JWE has been rotated out of the 
 
 </td><td>
 
-Thrown when the active host platform does not implement exclusive lock-file creation (`HostPlatform::try_create_lock_file` on the Rust side). This is the WASM/JS host bridge's own state as of issue \#322 — it has no locking primitive of its own to wire in yet — so any operation that depends on cross-process mutual exclusion instead falls back to the pre-existing sequential-ordering-only guarantee rather than actually blocking a concurrent writer.
+Signals that the active host cannot provide exclusive locking or atomic publication without replacement.
 
-Reserved for forward compatibility with hosts that surface locking errors directly: today the only production caller of `try_create_lock_file` (`acquire_lock` in `keys::storage`<!-- -->) absorbs this variant internally and degrades to unlocked operation, so no current SDK path actually throws this error.
+Publishing a new trust approval requires `WasmHostPlatform.lockTrustManifest`<!-- -->. Ordinary wrapping-key storage can fall back to sequential initialization when `WasmHostPlatform.writeFileIfAbsent` is unavailable. Rotating or revoking the token key requires `WasmHostPlatform.tryCreateLockFile`<!-- -->, the exclusive lock shared with the native CLI and the TypeScript library.
 
 
 </td></tr>

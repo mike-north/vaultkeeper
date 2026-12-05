@@ -2,7 +2,7 @@
 
 use crate::errors::VaultError;
 use crate::types::{SigningAlgorithm, SigningPublicKey};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Output from a subprocess execution.
 #[derive(Debug, Clone)]
@@ -133,11 +133,51 @@ pub trait HostPlatform: Send + Sync {
     /// On non-Unix platforms the mode hint may be ignored.
     async fn write_file(&self, path: &Path, content: &[u8], mode: u32) -> Result<(), VaultError>;
 
-    /// Check if a file exists.
+    /// Publish a complete file only if its destination does not already exist.
+    ///
+    /// Returns `true` on publication or `false` if the destination is occupied.
+    /// A failed write must leave the destination untouched. The default
+    /// reports [`VaultError::LockingNotSupported`] without writing anything.
+    async fn write_file_if_absent(
+        &self,
+        path: &Path,
+        _content: &[u8],
+        _mode: u32,
+    ) -> Result<bool, VaultError> {
+        Err(VaultError::LockingNotSupported {
+            message: format!(
+                "Atomic file creation is not supported for {}",
+                path.display()
+            ),
+        })
+    }
+
+    /// Check whether a directory entry exists, including a dangling symlink.
     async fn file_exists(&self, path: &Path) -> Result<bool, VaultError>;
+
+    /// Resolve a path to its canonical filesystem location if it exists.
+    ///
+    /// Return the input for a missing path and `None` when this host does not
+    /// support alias resolution. Virtual hosts without aliases can return
+    /// their input directly. Explicit file stores require this capability.
+    async fn canonicalize_path(&self, _path: &Path) -> Result<Option<PathBuf>, VaultError> {
+        Ok(None)
+    }
 
     /// Delete a file. Returns `Ok(())` if the file was deleted.
     async fn delete_file(&self, path: &Path) -> Result<(), VaultError>;
+
+    /// Publish complete bytes with owner-only permissions at an absent path.
+    /// Return `false` when the destination already exists. Implementations
+    /// must make the complete bytes visible atomically without replacement.
+    /// Hosts that cannot provide this guarantee fail closed on initialization.
+    async fn publish_file_if_absent(
+        &self,
+        path: &Path,
+        content: &[u8],
+    ) -> Result<bool, VaultError> {
+        self.write_file_if_absent(path, content, 0o600).await
+    }
 
     /// Replace `to` with `from`, e.g. for write-to-temp-then-rename
     /// persistence (see `keys::storage`). Real hosts (native, wasm) must
@@ -159,14 +199,50 @@ pub trait HostPlatform: Send + Sync {
     /// List filenames in a directory. Returns an empty vec if the dir doesn't exist.
     async fn list_dir(&self, path: &Path) -> Result<Vec<String>, VaultError>;
 
+    /// List the names a backend can open as records, for inventories that
+    /// derive membership from the directory rather than from an index.
+    ///
+    /// Apply `include` to each entry name folded to ASCII lowercase, before
+    /// touching the entry, and return the folded names of included entries
+    /// that resolve to regular files, following symbolic links. Omit entries
+    /// that are confirmed absent at the folded spelling (a dangling or
+    /// cyclic link, or an uppercase name on a case-sensitive volume) and
+    /// entries that resolve to anything other than a regular file. Keep an
+    /// entry whose resolution fails for any other reason, so the caller
+    /// reports that failure when it reads the record. A missing directory
+    /// yields an empty vec; every other enumeration failure, including a
+    /// failure reading one entry, is an error.
+    ///
+    /// The default fails closed: a host that cannot make these guarantees
+    /// must not let an unreadable directory look like an empty inventory.
+    async fn list_dir_for_lowercase_lookup(
+        &self,
+        path: &Path,
+        _include: Box<dyn for<'name> Fn(&'name str) -> bool + Send + Sync>,
+    ) -> Result<Vec<String>, VaultError> {
+        Err(VaultError::Filesystem {
+            message: format!(
+                "Cannot list records in {}: this host platform does not support strict \
+                 record listing",
+                path.display()
+            ),
+            path: path.display().to_string(),
+            permission: "read".to_string(),
+            code: Some("ENOTSUP".to_string()),
+        })
+    }
+
     /// Atomically create `path` if and only if it does not already exist
     /// (POSIX `O_EXCL` semantics), writing `content` as its bytes. This is
     /// the sole primitive an advisory cross-process lock is built on (issue
     /// #322): "holding the lock" *is* "having successfully created this
     /// file"; releasing it is an ordinary [`HostPlatform::delete_file`] call
-    /// on the same path. [`crate::keys::storage`]'s revocation-state
-    /// read-modify-write (`mutate_revocation_state`/`save_key_state`) is the
-    /// first, and currently only, caller.
+    /// on the same path. [`crate::keys::storage`] takes this lock for every
+    /// read-modify-write of an existing `keys.enc`: lease revocations
+    /// (`mutate_revocation_state`) and token-key rotation/revocation
+    /// (`VaultKeeper::rotate_key`/`revoke_key`). The lock file holds an
+    /// epoch-millisecond marker; release deletes it only while it still holds
+    /// the releasing writer's marker.
     ///
     /// # Contention
     ///
@@ -187,32 +263,65 @@ pub trait HostPlatform: Send + Sync {
     /// [`VaultError::LockingNotSupported`] variant (not `VaultError::Other`,
     /// which callers must be able to treat as a genuine failure rather than
     /// this specific "no locking on this host" signal) rather than silently
-    /// succeeding. A
-    /// permissive no-op default here (e.g. always returning `Ok(())`) would
-    /// let two overlapping writers on a host that never overrode this method
-    /// both believe they hold an exclusive lock — recreating exactly the
-    /// last-writer-wins bug issue #322 exists to fix, just one layer up.
-    /// Hosts that don't override this — every existing `HostPlatform`
-    /// implementation as of this change, including the WASM/JS bridge (see
-    /// `JsHostPlatform`'s doc comment in `crates/vaultkeeper-wasm` for why)
-    /// — fall back to the pre-existing, explicitly-documented
-    /// sequential-ordering-only guarantee documented on
-    /// `keys::storage::mutate_revocation_state`: writes are still correct
-    /// and fail-closed on a corrupt store, they just don't gain
-    /// cross-process mutual exclusion. `NativeHostPlatform`
-    /// (`crates/vaultkeeper-cli/src/host.rs`) overrides this with a real
-    /// `O_EXCL` file create.
+    /// succeeding. A permissive no-op default here (e.g. always returning
+    /// `Ok(())`) would let two overlapping writers both believe they hold an
+    /// exclusive lock — recreating exactly the last-writer-wins bug issue
+    /// #322 exists to fix, just one layer up.
+    ///
+    /// Key-state writes to an existing store propagate that error: on a host
+    /// that does not override this method, rotating or revoking the token key
+    /// and revoking a lease fail with `LockingNotSupported` (issue #382).
+    /// Reading key state and creating it for the first time (which uses
+    /// [`HostPlatform::publish_file_if_absent`]) do not need the lock.
+    /// `NativeHostPlatform` (`crates/vaultkeeper-cli/src/host.rs`) overrides
+    /// this with a real `O_EXCL` file create, and the WASM bridge forwards it
+    /// to the JS host's `tryCreateLockFile`.
     async fn try_create_lock_file(&self, path: &Path, content: &[u8]) -> Result<(), VaultError> {
         let _ = content;
         Err(VaultError::LockingNotSupported {
             message: format!(
                 "Exclusive lock-file creation is not supported by this host platform \
-                 (requested {}). Locking is opt-in per host (see \
-                 HostPlatform::try_create_lock_file); the caller must proceed under the \
-                 pre-existing sequential-ordering-only guarantee rather than assume mutual \
-                 exclusion.",
+                 (requested {}).",
                 path.display()
             ),
+        })
+    }
+
+    /// When `path` was last modified, in milliseconds since the Unix epoch,
+    /// or `Ok(None)` when it does not exist or the host cannot tell.
+    ///
+    /// The key-state lock (see [`HostPlatform::try_create_lock_file`]) uses
+    /// it to reclaim a lock file whose marker is empty or not a timestamp —
+    /// left by a writer killed between creating the file and writing its
+    /// marker — once the file itself is older than the stale-lock threshold.
+    /// With the default `Ok(None)`, such a lock file is never reclaimed
+    /// automatically. `NativeHostPlatform` and the WASM bridge (through the
+    /// optional JS `fileModifiedMs`) implement it.
+    async fn file_modified_ms(&self, path: &Path) -> Result<Option<u64>, VaultError> {
+        let _ = path;
+        Ok(None)
+    }
+
+    /// Acquire the exclusive trust-manifest lock for this config directory.
+    ///
+    /// `path` names the lock and `nonce` uniquely identifies this acquisition
+    /// for protocols that store an owner marker.
+    ///
+    /// Return the resolved directory containing the acquired lock and a guard
+    /// that holds it until dropped, including on error or cancellation. The
+    /// caller uses that directory for every manifest operation in the
+    /// transaction, so the host must resolve config aliases before waiting for
+    /// the lock and use the same resolved directory throughout acquisition
+    /// and release. Hosts sharing a config directory must use
+    /// the same interprocess locking protocol and atomic manifest rename.
+    /// Hosts without this capability cannot publish new trust approvals.
+    async fn lock_trust_manifest(
+        &self,
+        _path: &Path,
+        _nonce: &str,
+    ) -> Result<(PathBuf, Box<dyn Send>), VaultError> {
+        Err(VaultError::LockingNotSupported {
+            message: "Trust manifest locking is not supported by this host platform".to_string(),
         })
     }
 
@@ -221,6 +330,19 @@ pub trait HostPlatform: Send + Sync {
 
     /// Get config directory.
     fn config_dir(&self) -> &Path;
+
+    /// Return the pre-#99 file-store directory when this host shares storage
+    /// with clients that still consult `$HOME/.vaultkeeper/file`.
+    ///
+    /// Hosts return `None` when no legacy lookup location exists. A host that
+    /// returns `Some` must also override [`HostPlatform::canonicalize_path`]
+    /// with genuine filesystem alias resolution. File-backed deletion uses
+    /// both capabilities to retire every location that can expose a credential
+    /// with the requested id without unlinking one store twice. A file
+    /// backend with a configured storage path never consults this location.
+    fn legacy_file_store_dir(&self) -> Option<&Path> {
+        None
+    }
 }
 
 /// Abstraction interface for all secret storage backends.

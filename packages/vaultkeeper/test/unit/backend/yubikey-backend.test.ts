@@ -8,6 +8,7 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import * as crypto from 'node:crypto'
+import type { Dirent } from 'node:fs'
 import * as path from 'node:path'
 import type { ExecCommandResult } from '../../../src/util/exec.js'
 
@@ -16,12 +17,38 @@ vi.mock('../../../src/util/exec.js', () => ({
   execCommandFull: vi.fn(),
 }))
 
+const { openStage, writeStage, chmodStage, syncStage, closeStage, readInventoryDir } = vi.hoisted(
+  () => ({
+    openStage: vi.fn<
+      (
+        filename: string,
+        flags: string,
+        mode: number,
+      ) => Promise<{
+        writeFile: (content: string) => Promise<void>
+        chmod: (mode: number) => Promise<void>
+        sync: () => Promise<void>
+        close: () => Promise<void>
+      }>
+    >(),
+    writeStage: vi.fn<(_content: string) => Promise<void>>(),
+    chmodStage: vi.fn<(_mode: number) => Promise<void>>(),
+    syncStage: vi.fn<() => Promise<void>>(),
+    closeStage: vi.fn<() => Promise<void>>(),
+    readInventoryDir:
+      vi.fn<(path: string, options: { withFileTypes: true }) => Promise<Dirent[]>>(),
+  }),
+)
+
 vi.mock('node:fs/promises', () => ({
   mkdir: vi.fn(),
   access: vi.fn(),
+  open: openStage,
+  stat: vi.fn(() => Promise.resolve({ isFile: () => true })),
+  rename: vi.fn(),
   unlink: vi.fn(),
   readFile: vi.fn(),
-  writeFile: vi.fn(),
+  readdir: readInventoryDir,
 }))
 
 import * as fs from 'node:fs/promises'
@@ -38,6 +65,22 @@ import {
 
 const mockExecCommandFull = vi.mocked(execCommandFull)
 const mockFs = vi.mocked(fs)
+
+/** Model names returned by readdir for ordinary encrypted record files. */
+function regularEntries(...names: string[]): Dirent[] {
+  return names.map((name) => ({
+    name,
+    path: '',
+    parentPath: '',
+    isFile: () => true,
+    isDirectory: () => false,
+    isBlockDevice: () => false,
+    isCharacterDevice: () => false,
+    isSymbolicLink: () => false,
+    isFIFO: () => false,
+    isSocket: () => false,
+  }))
+}
 
 function makeResult(exitCode: number, stdout = '', stderr = ''): ExecCommandResult {
   return { exitCode, stdout, stderr }
@@ -76,7 +119,7 @@ function makeEncryptedBlob(plaintext: string, id: string): string {
   // Replicate the backend's key derivation inline.
   const ikm = Buffer.from(FAKE_HMAC_RESPONSE, 'hex')
   const info = Buffer.from(`vaultkeeper-yubikey:${id}`, 'utf8')
-  const keyMaterial = crypto.hkdfSync('sha256', ikm, Buffer.alloc(0), info, 32)
+  const keyMaterial = crypto.hkdfSync('sha384', ikm, Buffer.alloc(0), info, 32)
   const key = Buffer.from(keyMaterial)
 
   const iv = crypto.randomBytes(12)
@@ -85,7 +128,7 @@ function makeEncryptedBlob(plaintext: string, id: string): string {
   const authTag = cipher.getAuthTag()
 
   return [
-    '1',
+    '2',
     iv.toString('base64'),
     authTag.toString('base64'),
     encrypted.toString('base64'),
@@ -98,6 +141,16 @@ describe('YubikeyBackend', () => {
   beforeEach(() => {
     backend = new YubikeyBackend()
     vi.clearAllMocks()
+    openStage.mockReset().mockResolvedValue({
+      writeFile: writeStage,
+      chmod: chmodStage,
+      sync: syncStage,
+      close: closeStage,
+    })
+    writeStage.mockResolvedValue(undefined)
+    chmodStage.mockResolvedValue(undefined)
+    syncStage.mockResolvedValue(undefined)
+    closeStage.mockResolvedValue(undefined)
   })
 
   // ---------------------------------------------------------------------------
@@ -141,9 +194,6 @@ describe('YubikeyBackend', () => {
       mockChallengeResponse(FAKE_HMAC_RESPONSE)
 
       mockFs.mkdir.mockResolvedValue(undefined)
-      // metadata load: file does not exist yet
-      mockFs.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }))
-      mockFs.writeFile.mockResolvedValue(undefined)
 
       await backend.store('my-secret', 'secret-value')
 
@@ -155,22 +205,24 @@ describe('YubikeyBackend', () => {
         expect.any(String),
       ])
 
-      // writeFile should have been called twice: once for the secret file,
-      // once for the metadata file.
-      expect(mockFs.writeFile).toHaveBeenCalledTimes(2)
+      expect(writeStage).toHaveBeenCalledTimes(1)
+      expect(closeStage).toHaveBeenCalledTimes(1)
+      // The private stage is fsynced before its rename publishes it.
+      expect(syncStage).toHaveBeenCalledTimes(1)
+      const synced = syncStage.mock.invocationCallOrder[0] ?? Infinity
+      expect(synced).toBeLessThan(mockFs.rename.mock.invocationCallOrder[0] ?? -Infinity)
 
       // Verify the encrypted payload written to the secret file is a valid
-      // versioned GCM blob (1:<iv>:<authTag>:<ciphertext>).
-      const secretFileCall = mockFs.writeFile.mock.calls.find(
-        ([p]) => typeof p === 'string' && p.endsWith('.enc'),
-      )
-      expect(secretFileCall).toBeDefined()
-      const writtenContent = secretFileCall?.[1]
+      // versioned GCM blob (2:<iv>:<authTag>:<ciphertext>).
+      const stagePath = openStage.mock.calls[0]?.[0]
+      expect(openStage).toHaveBeenCalledWith(stagePath, 'wx', 0o600)
+      expect(mockFs.rename).toHaveBeenCalledWith(stagePath, expect.stringMatching(/\.enc$/))
+      const writtenContent = writeStage.mock.calls[0]?.[0]
       expect(typeof writtenContent).toBe('string')
       if (typeof writtenContent === 'string') {
         const parts = writtenContent.split(':')
-        expect(parts[0]).toBe('1') // version prefix
-        expect(parts).toHaveLength(4) // 1:iv:authTag:ciphertext
+        expect(parts[0]).toBe('2') // version prefix
+        expect(parts).toHaveLength(4) // 2:iv:authTag:ciphertext
       }
     })
 
@@ -179,13 +231,40 @@ describe('YubikeyBackend', () => {
       mockChallengeResponse(FAKE_HMAC_RESPONSE)
       mockFs.mkdir.mockResolvedValue(undefined)
       mockFs.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }))
-      mockFs.writeFile.mockResolvedValue(undefined)
 
       await backend.store('my-secret', 'secret-value')
 
       // execCommandFull should only have been called for ykman, never for openssl.
       const opensslCall = mockExecCommandFull.mock.calls.find(([cmd]) => cmd === 'openssl')
       expect(opensslCall).toBeUndefined()
+    })
+
+    it('does not remove a stage after an exclusive open failure', async () => {
+      mockDeviceAvailable()
+      mockChallengeResponse(FAKE_HMAC_RESPONSE)
+      const error = Object.assign(new Error('stage open failed'), { code: 'EACCES' })
+      openStage.mockRejectedValueOnce(error)
+
+      await expect(backend.store('z', 'value')).rejects.toMatchObject({ code: 'EACCES' })
+      expect(mockFs.unlink).not.toHaveBeenCalled()
+      expect(mockFs.rename).not.toHaveBeenCalled()
+    })
+
+    it('retries a stage collision and only writes through the acquired handle', async () => {
+      mockDeviceAvailable()
+      mockChallengeResponse(FAKE_HMAC_RESPONSE)
+      openStage.mockRejectedValueOnce(Object.assign(new Error('occupied'), { code: 'EEXIST' }))
+      // An unreadable index hint is left alone, so only the record is staged.
+      mockFs.readFile.mockRejectedValue(Object.assign(new Error('denied'), { code: 'EACCES' }))
+
+      await backend.store('z', 'value')
+      expect(openStage).toHaveBeenCalledTimes(2)
+      expect(writeStage).toHaveBeenCalledTimes(1)
+      expect(mockFs.rename).toHaveBeenCalledWith(
+        openStage.mock.calls[1]?.[0],
+        expect.stringMatching(/7a\.enc$/),
+      )
+      expect(mockFs.unlink).not.toHaveBeenCalled()
     })
 
     it('should throw PluginNotFoundError when ykman is not installed', async () => {
@@ -214,7 +293,6 @@ describe('YubikeyBackend', () => {
       mockChallengeResponse(FAKE_HMAC_RESPONSE)
       mockFs.mkdir.mockResolvedValue(undefined)
       mockFs.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }))
-      mockFs.writeFile.mockResolvedValue(undefined)
 
       await customBackend.store('my-secret', 'secret-value')
 
@@ -222,10 +300,10 @@ describe('YubikeyBackend', () => {
         customDir,
         expect.objectContaining({ recursive: true }),
       )
-      const secretFileCall = mockFs.writeFile.mock.calls.find(
-        ([p]) => typeof p === 'string' && p.endsWith('.enc'),
+      expect(mockFs.rename).toHaveBeenCalledWith(
+        openStage.mock.calls[0]?.[0],
+        path.join(customDir, '6d792d736563726574.enc'),
       )
-      expect(secretFileCall?.[0]).toEqual(expect.stringContaining(customDir))
     })
   })
 
@@ -262,7 +340,7 @@ describe('YubikeyBackend', () => {
       const blob = makeEncryptedBlob('original', id)
 
       // Corrupt the ciphertext bytes by flipping a bit in the raw binary before
-      // re-encoding. The blob format is 1:iv:authTag:ciphertext.
+      // re-encoding. The blob format is 2:iv:authTag:ciphertext.
       const lastColon = blob.lastIndexOf(':')
       const ciphertextB64 = blob.slice(lastColon + 1)
       const ciphertextBytes = Buffer.from(ciphertextB64, 'base64')
@@ -334,6 +412,22 @@ describe('YubikeyBackend', () => {
       mockFs.readFile.mockResolvedValue(legacyContent)
 
       await expect(backend.retrieve('legacy-secret')).rejects.toBeInstanceOf(DecryptionError)
+    })
+
+    it('refuses a version 1 (HKDF-SHA-256) file with re-store guidance', async () => {
+      const retiredBlob = '1:aXY=:dGFn:Y2lwaGVydGV4dA=='
+
+      mockDeviceAvailable()
+      mockChallengeResponse(FAKE_HMAC_RESPONSE)
+      mockFs.access.mockResolvedValue(undefined)
+      mockFs.readFile.mockResolvedValue(retiredBlob)
+
+      const error: unknown = await backend.retrieve('retired-secret').catch((e: unknown) => e)
+      expect(error).toBeInstanceOf(DecryptionError)
+      expect(error).toHaveProperty(
+        'message',
+        expect.stringMatching(/version 1 .*no longer supported.*store it again/),
+      )
     })
 
     it('should give a clear "unsupported version" error for a future format version', async () => {
@@ -437,7 +531,6 @@ describe('YubikeyBackend', () => {
 
       mockFs.unlink.mockResolvedValue(undefined)
       mockFs.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }))
-      mockFs.writeFile.mockResolvedValue(undefined)
 
       await backend.delete('my-secret')
 
@@ -467,33 +560,67 @@ describe('YubikeyBackend', () => {
     })
 
     it('should return false when encrypted file does not exist', async () => {
-      mockFs.access.mockRejectedValue(new Error('ENOENT'))
+      mockFs.access.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }))
 
       const result = await backend.exists('missing')
       expect(result).toBe(false)
     })
+
+    it.each(['EACCES', 'ELOOP', 'EIO'])(
+      'surfaces %s as a typed FilesystemError instead of reporting absence',
+      async (code) => {
+        mockFs.access.mockRejectedValue(Object.assign(new Error(code), { code }))
+
+        await expect(backend.exists('locked')).rejects.toMatchObject({
+          name: 'FilesystemError',
+          code,
+        })
+      },
+    )
   })
 
   describe('list', () => {
-    it('should return all entry keys from metadata file', async () => {
-      const metadata = { entries: { 'my-secret': '/path/a.enc', 'another-secret': '/path/b.enc' } }
-      mockFs.readFile.mockResolvedValue(JSON.stringify(metadata))
+    it('needs readable metadata only for records with lossy legacy names', async () => {
+      mockFs.readFile.mockImplementation((file) => {
+        if (typeof file === 'string' && file.endsWith('metadata.json')) {
+          return Promise.reject(new Error('injected metadata failure'))
+        }
+        return Promise.resolve(Buffer.from('1:::'))
+      })
+      readInventoryDir.mockResolvedValue(regularEntries('616c706861.enc'))
+      await expect(new YubikeyBackend().list()).resolves.toEqual(['alpha'])
+      expect(mockFs.readFile).not.toHaveBeenCalledWith(
+        expect.stringContaining('metadata.json'),
+        'utf8',
+      )
+      readInventoryDir.mockResolvedValue(regularEntries('616c706861.enc', 'efbfbd.enc'))
+      // The ambiguous record is reported without hiding the identifiable one.
+      await expect(new YubikeyBackend().list()).rejects.toMatchObject({
+        name: 'InventoryIncompleteError',
+        ids: ['alpha'],
+        paths: [expect.stringMatching(/efbfbd\.enc$/)],
+      })
+      expect(mockFs.readFile).toHaveBeenCalledWith(expect.stringContaining('metadata.json'), 'utf8')
+    })
+    it('should return all entry keys from encrypted filenames', async () => {
+      mockFs.readFile.mockImplementation(() => Promise.resolve(Buffer.from('1:::')))
+      readInventoryDir.mockResolvedValue(
+        regularEntries('6d792d736563726574.enc', '616e6f746865722d736563726574.enc'),
+      )
 
       const result = await backend.list()
       expect(result).toEqual(['my-secret', 'another-secret'])
     })
 
-    it('should return empty array when metadata file does not exist', async () => {
-      // loadMetadata catches errors and returns { entries: {} }
-      mockFs.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }))
+    it('should return empty array when storage directory does not exist', async () => {
+      readInventoryDir.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }))
 
       const result = await backend.list()
       expect(result).toEqual([])
     })
 
-    it('should return empty array when metadata has no entries', async () => {
-      const metadata = { entries: {} }
-      mockFs.readFile.mockResolvedValue(JSON.stringify(metadata))
+    it('should return empty array when directory has no entries', async () => {
+      readInventoryDir.mockResolvedValue([])
 
       const result = await backend.list()
       expect(result).toEqual([])

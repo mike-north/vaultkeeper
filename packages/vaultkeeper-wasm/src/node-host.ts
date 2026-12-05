@@ -6,18 +6,32 @@
  */
 
 import { execFile } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import type { BigIntStats } from 'node:fs'
+import { constants, realpathSync } from 'node:fs'
 import {
-  access,
+  chmod,
+  link,
+  lstat,
   mkdir,
+  open,
   readdir,
   readFile,
+  readlink,
+  realpath,
   rename,
+  rmdir,
+  stat,
   unlink,
   writeFile,
-  chmod,
 } from 'node:fs/promises'
+import type { FileHandle } from 'node:fs/promises'
 import { homedir, platform as osPlatform } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { promisify } from 'node:util'
+import { lockTrustManifest } from '../host/trust-lock.js'
+import { LockingNotSupportedError, VaultError } from './errors.js'
+import { PublicationLockTimeoutError, withPublicationLock } from './publication-lock.js'
 import type { ExecOptions, HttpFetchRequest, HttpFetchResponse, WasmHostPlatform } from './types.js'
 
 /**
@@ -36,7 +50,7 @@ import type { ExecOptions, HttpFetchRequest, HttpFetchResponse, WasmHostPlatform
  * made with: `writeFile`'s `mkdir` sub-step can fail on a different, more
  * precise directory path than the file path it was nominally about.
  */
-class HostFilesystemError extends Error {
+class HostFilesystemError extends VaultError {
   readonly path: string
   readonly code: string | undefined
 
@@ -52,11 +66,441 @@ function isErrnoException(err: unknown): err is NodeJS.ErrnoException {
   return err instanceof Error && 'code' in err
 }
 
+/** An exclusively owned sibling remains private until a publication primitive selects it. */
+interface PublicationStage {
+  readonly path: string
+  readonly file: Awaited<ReturnType<typeof open>>
+  /** The ACL-free macOS directory holding `path`, removed with the stage. */
+  readonly dir: string | undefined
+}
+
+/**
+ * Open a private sibling that fits within the four-byte `.key` path budget.
+ * `parent` is the destination's own parent spelling, including its trailing
+ * separator, so symlinked or `..` segments resolve exactly as the destination
+ * does.
+ *
+ * On macOS the stage is `c` inside a fresh directory stripped of inherited
+ * ACLs (see {@link makeStagingDirPrivate}), so a key linked or renamed into
+ * place carries no inherited read grant despite its owner-only mode. The
+ * compact two-byte directory plus `/c` still fits the `.key` budget.
+ */
+async function openPublicationStage(parent: string, mode: number): Promise<PublicationStage> {
+  const darwin = osPlatform() === 'darwin'
+  let compact = false
+  for (let attempt = 0; attempt < 16; attempt++) {
+    // Compact names have no leading dot, so they cannot alias `.key`, `.k.r`,
+    // or the `.vkl` lock entry.
+    const name = compact
+      ? randomBytes(darwin ? 1 : 3).toString('base64url')
+      : `.vk-${randomBytes(9).toString('base64url')}`
+    const entry = `${parent}${name}`
+    let dir: string | undefined
+    try {
+      if (darwin) {
+        await mkdir(entry, { mode: 0o700 })
+        dir = entry
+        await makeStagingDirPrivate(entry)
+      }
+      const stage = dir === undefined ? entry : `${dir}/c`
+      return { path: stage, file: await open(stage, 'wx', mode), dir }
+    } catch (err) {
+      if (dir !== undefined) await rmdir(dir).catch(() => undefined)
+      if (!compact && isErrnoException(err) && err.code === 'ENAMETOOLONG') {
+        compact = true
+      } else if (!(isErrnoException(err) && err.code === 'EEXIST' && dir === undefined)) {
+        throw err
+      }
+    }
+  }
+  throw new HostFilesystemError('Publication staging namespace is exhausted', parent, 'EEXIST')
+}
+
+/**
+ * Remove whatever of a stage publication did not consume. A stage renamed into
+ * place is not unlinked again: outside a private directory its name may
+ * already belong to another writer's stage.
+ */
+async function discardPublicationStage(stage: PublicationStage, renamed = false): Promise<void> {
+  if (!renamed) await unlink(stage.path).catch(() => undefined)
+  if (stage.dir !== undefined) await rmdir(stage.dir).catch(() => undefined)
+}
+
+/** Write borrowed bytes completely before closing their private stage. */
+async function writePublicationStage(
+  stage: PublicationStage,
+  content: Uint8Array,
+  mode: number,
+): Promise<void> {
+  try {
+    if (osPlatform() !== 'win32') await applyStagingMode(stage.file, stage.path, mode)
+    await stage.file.writeFile(content)
+  } finally {
+    await stage.file.close()
+  }
+}
+
+/**
+ * `mkdir(dir, { recursive: true, mode: 0o700 })`, then restore owner access on
+ * the directories this call created. A restrictive umask (such as `0o400`)
+ * strips owner bits from the requested mode, leaving a fresh directory its
+ * owner cannot list, so the core's sealed-record scan would refuse the first
+ * store. Restoring `0o700` only adds back owner bits the umask removed (never
+ * group or world access). Directories that already existed keep their
+ * permissions, so an existing unlistable directory still fails closed.
+ * Mirrors the native CLI's `create_dir_all_secure`.
+ */
+async function makeOwnerOnlyDir(dir: string): Promise<void> {
+  const first = await mkdir(dir, { recursive: true, mode: 0o700 })
+  if (first === undefined || osPlatform() === 'win32') return
+  const created = resolve(first)
+  for (let current = dir; ; current = dirname(current)) {
+    await chmod(current, 0o700)
+    if (resolve(current).length <= created.length) return
+  }
+}
+
 /** Wrap a caught `fs` failure into the {@link HostFilesystemError} contract. */
 function toHostFilesystemError(err: unknown, path: string): HostFilesystemError {
+  if (err instanceof HostFilesystemError) return err
+  // A stuck `.vkl` names the lock, not the file that was being published.
+  if (err instanceof PublicationLockTimeoutError) {
+    return new HostFilesystemError(err.message, err.path, err.code)
+  }
   const message = err instanceof Error ? err.message : String(err)
   const code = isErrnoException(err) && typeof err.code === 'string' ? err.code : undefined
   return new HostFilesystemError(message, path, code)
+}
+
+/**
+ * Key and repair-candidate names the core publishes with `publishFileIfAbsent`
+ * and then reads to seal records under, plus the initial token state. Only reads of these wait for a pending
+ * rename fallback; every other read returns at once.
+ */
+const SETTLED_KEY_FILES: ReadonlySet<string> = new Set([
+  '.key',
+  '.k.r',
+  '.keys.wrap',
+  '.keys.wrap.r',
+  // Initial token state is published the same way. A linker's provisional
+  // `keys.enc` that a pending renamer replaces would otherwise be adopted,
+  // and tokens issued under it would fail after reopening.
+  'keys.enc',
+])
+
+/**
+ * Whether a writer may be inside the `.vkl`-guarded rename fallback. Only a
+ * directory can be a lock; anything uninspectable is treated as one.
+ */
+async function renameFallbackMayBeActive(dir: string): Promise<boolean> {
+  // Concatenate rather than join: `join` folds `hop/..` lexically and, when
+  // `hop` is a symlink, would probe a different `.vkl` than the one
+  // `withPublicationLock` takes in the kernel-resolved directory.
+  const lock = dir.endsWith('/') || dir.endsWith(sep) ? `${dir}.vkl` : `${dir}${sep}.vkl`
+  try {
+    return (await lstat(lock)).isDirectory()
+  } catch (err) {
+    return !(isErrnoException(err) && err.code === 'ENOENT')
+  }
+}
+
+/**
+ * Remove inherited macOS ACLs from a new, empty staging directory before
+ * creating the file. Clearing the file's ACL would leave a window for other
+ * users to open it and retain a descriptor that could read later writes.
+ */
+async function makeStagingDirPrivate(directory: string): Promise<void> {
+  // Node has no macOS ACL API. Use the system utility and pass only the path.
+  const operand = isAbsolute(directory) ? directory : `./${directory}`
+  const chmod = promisify(execFile)
+  // The ACL utility opens the directory, so restore any owner bits stripped
+  // by umask while the directory is still empty.
+  if (((await lstat(directory)).mode & 0o777) !== 0o700) {
+    await chmod('/bin/chmod', ['-h', '700', operand])
+  }
+  await chmod('/bin/chmod', ['-h', '-N', operand])
+  const metadata = await lstat(directory)
+  if (!metadata.isDirectory() || (metadata.mode & 0o777) !== 0o700) {
+    throw new HostFilesystemError('Staging directory is not owner-only', directory, undefined)
+  }
+}
+
+/** Establish the requested mode on the open staging inode before any bytes are written. */
+async function applyStagingMode(file: FileHandle, staging: string, mode: number): Promise<void> {
+  try {
+    await file.chmod(mode)
+  } catch (err) {
+    if (!isErrnoException(err) || err.code !== 'ERR_ACCESS_DENIED') {
+      throw err
+    }
+    // Node's permission model can disable descriptor chmod while granting
+    // pathname chmod inside the vault. Only restore bits that umask removed.
+    const opened = await file.stat({ bigint: true })
+    if ((opened.mode & 0o777n) !== BigInt(mode & 0o777)) {
+      // The vault owner controls parent mutations. Check the staging name
+      // still refers to the open inode before a path-based permission change.
+      const named = await lstat(staging, { bigint: true })
+      if (!named.isFile() || named.dev !== opened.dev || named.ino !== opened.ino) {
+        throw new HostFilesystemError(
+          'Staging path no longer names the open file',
+          staging,
+          undefined,
+        )
+      }
+      await chmod(staging, mode)
+    }
+  }
+  if (((await file.stat()).mode & 0o777) !== (mode & 0o777)) {
+    throw new HostFilesystemError('Requested permissions were not applied', staging, undefined)
+  }
+}
+
+/**
+ * fsync failures that mean the flush is unavailable rather than failed:
+ * Node's permission model disables fsync, and some FUSE and network
+ * filesystems reject it. The rename is still atomic there, just not durable
+ * across a crash.
+ */
+const FSYNC_UNAVAILABLE = new Set([
+  'ERR_ACCESS_DENIED',
+  'EINVAL',
+  'ENOSYS',
+  'ENOTSUP',
+  'EOPNOTSUPP',
+])
+
+/**
+ * Make staged bytes durable before a rename can publish them, so a crash
+ * cannot leave the destination naming an empty or short file.
+ */
+async function syncStagedFile(file: FileHandle): Promise<void> {
+  try {
+    await file.sync()
+  } catch (err) {
+    if (!isErrnoException(err) || err.code === undefined || !FSYNC_UNAVAILABLE.has(err.code)) {
+      throw err
+    }
+  }
+}
+
+/**
+ * Whether `path` is still the file this writer linked from `stage`. The inode
+ * decides; a filesystem that reports no inode numbers compares bytes. A
+ * destination that is gone is not this writer's: a peer that adopted the
+ * linked file may already have consumed and removed it (a repair candidate),
+ * and the caller's adopt path handles the missing file.
+ */
+async function stillHoldsStage(path: string, stage: string, content: Uint8Array): Promise<boolean> {
+  let current: BigIntStats
+  try {
+    current = await lstat(path, { bigint: true })
+  } catch (err) {
+    if (isErrnoException(err) && err.code === 'ENOENT') return false
+    throw err
+  }
+  const own = await lstat(stage, { bigint: true })
+  if (own.ino !== 0n) return current.dev === own.dev && current.ino === own.ino
+  let bytes: Buffer
+  try {
+    bytes = await readFile(path)
+  } catch (err) {
+    if (isErrnoException(err) && err.code === 'ENOENT') return false
+    throw err
+  }
+  try {
+    return bytes.equals(content)
+  } finally {
+    bytes.fill(0)
+  }
+}
+
+/**
+ * Apply Linux's `fs.protected_symlinks` rule to a hop followed in user space,
+ * since `rename` never follows the final link and so the kernel cannot. As in
+ * the kernel, a link is trusted when the writer owns it or when it has the
+ * same owner as its directory; this code also trusts links owned by root,
+ * which only root can plant. Any other link is refused when it sits in a
+ * sticky, world-writable directory such as `/tmp`, where another user could
+ * have planted it to redirect the write.
+ */
+async function checkSymlinkHop(link: string, owner: number): Promise<void> {
+  if (owner === 0 || owner === process.geteuid?.()) return
+  const parent = await stat(dirname(link))
+  if ((parent.mode & 0o1000) !== 0 && (parent.mode & 0o002) !== 0 && parent.uid !== owner) {
+    throw new HostFilesystemError(
+      `Refusing to follow symlink ${link} owned by another user in a sticky world-writable directory`,
+      link,
+      'EACCES',
+    )
+  }
+}
+
+/** Linux's `MAXSYMLINKS`: how many links one path resolution may follow. */
+const MAX_SYMLINK_HOPS = 40
+
+/**
+ * Follow a destination symlink chain, as a plain open of the path would, so
+ * the staged file is published beside the real target and the link survives.
+ * Each hop is subject to {@link checkSymlinkHop}. A dangling final link names
+ * the file to create.
+ */
+async function resolveWriteTarget(path: string): Promise<string> {
+  let current = path
+  // Match Linux's limit on symlink traversal: a chain of 40 links resolves, a
+  // 41st fails with ELOOP. The final lookup after the 40th hop still runs.
+  for (let hop = 0; hop <= MAX_SYMLINK_HOPS; hop++) {
+    let metadata: Awaited<ReturnType<typeof lstat>>
+    try {
+      metadata = await lstat(current)
+    } catch (err) {
+      if (isErrnoException(err) && err.code === 'ENOENT') return current
+      throw err
+    }
+    if (!metadata.isSymbolicLink()) return current
+    if (hop === MAX_SYMLINK_HOPS) break
+    await checkSymlinkHop(current, metadata.uid)
+    const target = await readlink(current)
+    // Concatenate rather than join so the kernel resolves `..` relative to
+    // the link's directory exactly as open would.
+    current = isAbsolute(target) ? target : `${dirname(current)}/${target}`
+  }
+  throw new HostFilesystemError('Too many levels of symbolic links', path, 'ELOOP')
+}
+
+/**
+ * Publish complete bytes from a fresh inode with the requested permissions.
+ * Readers holding the previous inode can only see the previous contents.
+ */
+async function writeFileSecureUnix(
+  requested: string,
+  content: Uint8Array,
+  mode: number,
+): Promise<void> {
+  const path = await resolveWriteTarget(requested)
+  // Preserve the existing destination's write-access check without following
+  // symlinks or blocking on a FIFO.
+  const previous = await open(
+    path,
+    constants.O_WRONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  ).catch((err: unknown) => {
+    if (isErrnoException(err) && err.code === 'ENOENT') return undefined
+    throw err
+  })
+  if (previous !== undefined) {
+    try {
+      if (!(await previous.stat()).isFile()) {
+        throw new HostFilesystemError('Expected a regular file', path, undefined)
+      }
+    } finally {
+      await previous.close()
+    }
+  }
+
+  // A short name keeps the stage within the path budget of short key filenames.
+  let name: string
+  do {
+    name = `.vk-${randomBytes(9).toString('base64url')}`
+  } while (name === basename(path))
+  // Keep the kernel's resolution of parent components such as symlink/..
+  const sibling = `${dirname(path)}/${name}`
+  const stagingDir = osPlatform() === 'darwin' ? sibling : undefined
+  const staging = stagingDir === undefined ? sibling : `${stagingDir}/c`
+  if (stagingDir !== undefined) {
+    await mkdir(stagingDir, { mode: 0o700 })
+  }
+  try {
+    if (stagingDir !== undefined) {
+      await makeStagingDirPrivate(stagingDir)
+    }
+    const file = await open(staging, 'wx', mode)
+    try {
+      try {
+        await applyStagingMode(file, staging, mode)
+        await file.writeFile(content)
+        await syncStagedFile(file)
+      } catch (err) {
+        await file.close().catch(() => undefined)
+        throw err
+      }
+      await file.close()
+      await rename(staging, path)
+    } catch (err) {
+      await unlink(staging).catch(() => undefined)
+      throw err
+    }
+  } finally {
+    if (stagingDir !== undefined) {
+      await rmdir(stagingDir).catch(() => undefined)
+    }
+  }
+}
+
+/**
+ * Compare config directories by identity (trailing slash, `.` segments,
+ * symlinks). A missing directory resolves its nearest existing ancestor and
+ * re-appends the missing tail; a tail containing `..` never matches.
+ */
+function sameConfigDir(a: string, b: string): boolean {
+  const left = canonicalConfigDir(a)
+  return left !== undefined && left === canonicalConfigDir(b)
+}
+
+/**
+ * Resolve `dir` through the filesystem as far as it exists. `undefined` when
+ * no ancestor resolves, a lookup fails other than by absence, or the missing
+ * tail contains `..` (collapsing it lexically could disagree with the kernel
+ * once a parent is created as a symlink).
+ */
+function canonicalConfigDir(dir: string): string | undefined {
+  // Not `resolve`: it would collapse `..` lexically before the walk.
+  let current = isAbsolute(dir) ? dir : `${process.cwd()}${sep}${dir}`
+  const tail: string[] = []
+  for (;;) {
+    try {
+      // `.native` returns the on-disk spelling on case-insensitive
+      // filesystems (APFS, NTFS), matching Rust's `fs::canonicalize`; the JS
+      // implementation keeps the caller's case and would misclassify
+      // `~/.config/VaultKeeper` as an isolated directory.
+      return join(realpathSync.native(current), ...tail.reverse())
+    } catch (err) {
+      if (!(isErrnoException(err) && err.code === 'ENOENT')) return undefined
+    }
+    const name = basename(current)
+    const parent = dirname(current)
+    if (name === '..' || parent === current) return undefined
+    if (name !== '.' && name !== '') tail.push(name)
+    current = parent
+  }
+}
+
+/**
+ * The pre-#99 store under the account home, or `undefined` when the home is
+ * unknown: `os.homedir()` returns '' for an empty HOME, and a relative store
+ * would resolve against the cwd (and is rejected by the WASM bridge).
+ */
+function legacyFileStoreDirFor(home: string): string | undefined {
+  return home !== '' && isAbsolute(home) ? join(home, '.vaultkeeper', 'file') : undefined
+}
+
+/**
+ * Decide a link outcome once no rename-fallback writer can still change it.
+ *
+ * A linker takes no lock, but a fallback writer may have checked the
+ * destination absent under `.vkl` before the destination appeared and then
+ * rename over it, possibly releasing the lock again before this check runs.
+ * So neither a successful link nor an `EEXIST` decides the outcome by itself:
+ * a linker must still find its own inode at the destination (otherwise the
+ * caller re-reads the renamer's file), and an adopter must not read a file
+ * that is about to be replaced.
+ *
+ * Both are final once `.vkl` has been seen free after the link attempt. A
+ * renamer that checked before the destination appeared held `.vkl` until it
+ * renamed, and a renamer that checks later finds the destination present.
+ * While `.vkl` is held, wait for it and decide inside.
+ */
+async function afterRenameFallbackSettles<T>(dir: string, decide: () => Promise<T>): Promise<T> {
+  if (!(await renameFallbackMayBeActive(dir))) return decide()
+  return withPublicationLock(dir, decide)
 }
 
 /**
@@ -70,8 +514,11 @@ function toHostFilesystemError(err: unknown, path: string): HostFilesystemError 
  */
 export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
   const configDir = configDirOverride ?? resolveConfigDir()
+  const legacyFileStoreDir = sameConfigDir(configDir, resolvePlatformConfigDir())
+    ? legacyFileStoreDirFor(homedir())
+    : undefined
 
-  return {
+  const host: WasmHostPlatform = {
     async exec(
       cmd: string,
       args: string[],
@@ -113,8 +560,24 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
 
     async readFile(path: string): Promise<Uint8Array> {
       try {
-        const buf = await readFile(path)
-        return new Uint8Array(buf)
+        const first = await readFile(path)
+        // The core opens an existing key for a write with a plain read. A
+        // linker's file can appear after a rename-fallback writer found it
+        // absent under `.vkl`; that writer then renames over it. While `.vkl`
+        // is held, wait for it and read again rather than hand back bytes
+        // (a key something is about to be sealed under) that will be replaced.
+        // Only key files wait: a `.vkl` that cannot be reclaimed must not
+        // stall every other read in the directory.
+        if (!SETTLED_KEY_FILES.has(basename(path))) return new Uint8Array(first)
+        // `first` was read before `.vkl` was checked; a renamer may have
+        // replaced the file and released the lock in between, so only a read
+        // made after `.vkl` is seen free (or inside it) is returned.
+        first.fill(0)
+        const dir = dirname(path)
+        if (!(await renameFallbackMayBeActive(dir))) {
+          return new Uint8Array(await readFile(path))
+        }
+        return new Uint8Array(await withPublicationLock(dir, () => readFile(path)))
       } catch (err) {
         throw toHostFilesystemError(err, path)
       }
@@ -125,25 +588,79 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
       const dir = dirname(path)
       if (dir && dir !== '.') {
         try {
-          await mkdir(dir, { recursive: true })
+          await makeOwnerOnlyDir(dir)
         } catch (err) {
           throw toHostFilesystemError(err, dir)
         }
       }
       try {
-        await writeFile(path, content)
-        // chmod is a no-op on Windows; skip to avoid errors
-        if (osPlatform() !== 'win32') {
-          await chmod(path, mode)
+        if (osPlatform() === 'win32') {
+          await writeFile(path, content)
+        } else {
+          await writeFileSecureUnix(path, content, mode)
         }
       } catch (err) {
         throw toHostFilesystemError(err, path)
       }
     },
 
+    async writeFileIfAbsent(path: string, content: Uint8Array, mode: number): Promise<boolean> {
+      const dir = dirname(path)
+      // Reuse the destination's parent spelling so symlink/.. follows the
+      // filesystem and a short path stays within its original path budget.
+      const parent = path.slice(0, path.lastIndexOf(basename(path)))
+      let stage: PublicationStage
+      try {
+        await makeOwnerOnlyDir(dir)
+      } catch (err) {
+        // Report the directory that could not be created, as `writeFile` does.
+        throw toHostFilesystemError(err, dir)
+      }
+      try {
+        stage = await openPublicationStage(parent, mode)
+      } catch (err) {
+        throw toHostFilesystemError(err, path)
+      }
+      try {
+        await writePublicationStage(stage, content, mode)
+        // A hard link is an atomic create-if-absent on its own, so it needs no lock.
+        try {
+          await link(stage.path, path)
+        } catch (err) {
+          if (isErrnoException(err)) {
+            // The caller reads the existing file next; let a pending rename land first.
+            if (err.code === 'EEXIST') {
+              return await afterRenameFallbackSettles(dir, () => Promise.resolve(false))
+            }
+            // libuv can report a Windows exFAT link failure as EISDIR.
+            if (
+              err.code === 'ENOTSUP' ||
+              err.code === 'EOPNOTSUPP' ||
+              err.code === 'ENOSYS' ||
+              err.code === 'EPERM' ||
+              (process.platform === 'win32' && err.code === 'EISDIR')
+            ) {
+              throw new LockingNotSupportedError(
+                `Cannot atomically publish ${path}: ${err.message}`,
+              )
+            }
+          }
+          throw err
+        }
+        return await afterRenameFallbackSettles(dir, () =>
+          stillHoldsStage(path, stage.path, content),
+        )
+      } catch (err) {
+        if (err instanceof LockingNotSupportedError) throw err
+        throw toHostFilesystemError(err, path)
+      } finally {
+        await discardPublicationStage(stage)
+      }
+    },
+
     async fileExists(path: string): Promise<boolean> {
       try {
-        await access(path)
+        await lstat(path)
         return true
       } catch (err) {
         // Mirror the native host's `file_exists` (crates/vaultkeeper-cli/src/host.rs):
@@ -157,6 +674,15 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
       }
     },
 
+    async canonicalizePath(path: string): Promise<string> {
+      try {
+        return await realpath(path)
+      } catch (err) {
+        if (isErrnoException(err) && err.code === 'ENOENT') return path
+        throw toHostFilesystemError(err, path)
+      }
+    },
+
     async deleteFile(path: string): Promise<void> {
       try {
         await unlink(path)
@@ -165,6 +691,139 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
       }
     },
 
+    async tryCreateLockFile(path: string, content: Uint8Array): Promise<void> {
+      try {
+        await makeOwnerOnlyDir(dirname(path))
+        // Publish atomically where hard links work: write the marker to a
+        // private temp sibling, then link it into place. `link` fails with
+        // EEXIST while the lock is held, and the lock never exists without
+        // its marker. The native CLI and the TypeScript library create the
+        // same `keys.enc.lock` the same way, so all three runtimes exclude
+        // each other.
+        const staged = `${path}.${randomBytes(8).toString('hex')}.tmp`
+        let linked: boolean
+        try {
+          const file = await open(staged, 'wx', 0o600)
+          try {
+            // A restrictive umask strips owner read; the writer must be
+            // able to re-read its own marker.
+            if (osPlatform() !== 'win32') await applyStagingMode(file, staged, 0o600)
+            await file.writeFile(content)
+          } finally {
+            await file.close()
+          }
+          await link(staged, path)
+          linked = true
+        } catch (err) {
+          if (isErrnoException(err) && err.code === 'EEXIST') throw err
+          linked = false
+        } finally {
+          await unlink(staged).catch(() => undefined)
+        }
+        if (linked) return
+        // No hard links here: `wx` is O_CREAT | O_EXCL, so exactly one
+        // creator wins. A lock left empty by a crash before the marker is
+        // written is reclaimed by its age (`fileModifiedMs`).
+        const lock = await open(path, 'wx', 0o600)
+        try {
+          try {
+            if (osPlatform() !== 'win32') await applyStagingMode(lock, path, 0o600)
+            await lock.writeFile(content)
+          } finally {
+            await lock.close()
+          }
+        } catch (err) {
+          await unlink(path).catch(() => undefined)
+          throw err
+        }
+      } catch (err) {
+        throw toHostFilesystemError(err, path)
+      }
+    },
+
+    async fileModifiedMs(path: string): Promise<number | undefined> {
+      try {
+        return (await stat(path)).mtimeMs
+      } catch (err) {
+        if (isErrnoException(err) && err.code === 'ENOENT') return undefined
+        throw toHostFilesystemError(err, path)
+      }
+    },
+
+    async publishFileIfAbsent(path: string, content: Uint8Array): Promise<boolean> {
+      try {
+        if (this.writeFileIfAbsent !== undefined) {
+          return await this.writeFileIfAbsent(path, content, 0o600)
+        }
+      } catch (err) {
+        if (!(err instanceof LockingNotSupportedError)) throw err
+      }
+
+      const dir = dirname(path)
+      try {
+        await makeOwnerOnlyDir(dir)
+        return await withPublicationLock(dir, async () => {
+          if (await this.fileExists(path)) return false
+          const builtInFilesystem =
+            this.writeFile === builtInFilesystemMethods.writeFile &&
+            this.renameFile === builtInFilesystemMethods.renameFile &&
+            this.deleteFile === builtInFilesystemMethods.deleteFile &&
+            this.fileExists === builtInFilesystemMethods.fileExists
+          if (builtInFilesystem) {
+            const stage = await openPublicationStage(
+              path.slice(0, path.lastIndexOf(basename(path))),
+              0o600,
+            )
+            let renamed = false
+            try {
+              // The Rust bridge owns and zeroes `content` after this Promise
+              // settles. The built-in path writes those borrowed bytes before
+              // settlement and creates no additional long-lived key array.
+              await writePublicationStage(stage, content, 0o600)
+              await rename(stage.path, path)
+              renamed = true
+            } finally {
+              await discardPublicationStage(stage, renamed)
+            }
+          } else {
+            const stage = join(dir, randomBytes(3).toString('base64url'))
+            if (await this.fileExists(stage)) {
+              throw new HostFilesystemError(
+                'Publication stage is already occupied',
+                stage,
+                'EEXIST',
+              )
+            }
+            try {
+              // Custom hosts own writeFile inputs and may retain them as the
+              // persisted value, so preserve that contract with a copy.
+              await this.writeFile(stage, Uint8Array.from(content), 0o600)
+              await this.renameFile(stage, path)
+            } catch (err) {
+              await this.deleteFile(stage).catch(() => undefined)
+              throw err
+            }
+          }
+          return true
+        })
+      } catch (err) {
+        throw toHostFilesystemError(err, path)
+      }
+    },
+
+    async lockTrustManifest(lockPath: string): ReturnType<typeof lockTrustManifest> {
+      const dir = dirname(lockPath)
+      try {
+        await mkdir(dir, { recursive: true })
+      } catch (err) {
+        throw toHostFilesystemError(err, dir)
+      }
+      try {
+        return await lockTrustManifest(lockPath)
+      } catch (err) {
+        throw toHostFilesystemError(err, lockPath)
+      }
+    },
     async renameFile(from: string, to: string): Promise<void> {
       try {
         await rename(from, to)
@@ -176,9 +835,46 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
     async listDir(path: string): Promise<string[]> {
       try {
         return await readdir(path)
-      } catch {
-        return []
+      } catch (err) {
+        // Only a missing directory is empty. Anything else (EACCES, ENOTDIR)
+        // may hide sealed records that key repair must not overlook.
+        if (isErrnoException(err) && err.code === 'ENOENT') return []
+        throw toHostFilesystemError(err, path)
       }
+    },
+
+    async listDirForLowercaseLookup(
+      path: string,
+      include: (name: string) => boolean,
+    ): Promise<string[]> {
+      let entries: string[]
+      try {
+        entries = await readdir(path)
+      } catch (err) {
+        // A missing directory has no records. Any other failure is not an empty inventory.
+        if (isErrnoException(err) && err.code === 'ENOENT') return []
+        throw toHostFilesystemError(err, path)
+      }
+      const names = new Set<string>()
+      for (const name of entries) {
+        const canonical = name.replace(/[A-Z]/g, (letter) => letter.toLowerCase())
+        // Unrelated entries must not participate in record lookup or its failure modes.
+        if (!include(canonical)) continue
+        // Probe the spelling the core opens rather than assuming case folding.
+        try {
+          if ((await stat(join(path, canonical))).isFile()) names.add(canonical)
+        } catch (err) {
+          // A dangling or cyclic link, or an uppercase name on a case-sensitive
+          // volume, is unreachable. Keep any other failure for the reader to report.
+          if (
+            !isErrnoException(err) ||
+            (err.code !== 'ENOENT' && err.code !== 'ENOTDIR' && err.code !== 'ELOOP')
+          ) {
+            names.add(canonical)
+          }
+        }
+      }
+      return [...names]
     },
 
     platform(): string {
@@ -212,12 +908,31 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
       return { status: response.status, headers, body }
     },
   }
+  /** Immutable identities distinguish direct overrides on the returned host. */
+  const builtInFilesystemMethods = Object.freeze({ ...host })
+  if (legacyFileStoreDir !== undefined) {
+    // Non-enumerable so `{ ...createNodeHost(), configDir }` does not inherit
+    // the machine-default store's legacy capability into a custom directory.
+    // The WASM bridge reads it by property lookup, which still sees it.
+    Object.defineProperty(host, 'legacyFileStoreDir', {
+      value: (): string => legacyFileStoreDir,
+      enumerable: false,
+      writable: true,
+      configurable: true,
+    })
+  }
+  return host
 }
 
 function resolveConfigDir(): string {
   const envDir = process.env.VAULTKEEPER_CONFIG_DIR
   if (envDir) return envDir
 
+  return resolvePlatformConfigDir()
+}
+
+/** Resolve the machine default without crossing an explicit config override. */
+function resolvePlatformConfigDir(): string {
   const p = osPlatform()
   const home = homedir()
   if (p === 'win32')

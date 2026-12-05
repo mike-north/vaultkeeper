@@ -11,3 +11,5 @@
 // On native targets, the crate is an empty lib — only meaningful when compiled to wasm32.
 #[cfg(target_arch = "wasm32")]
 mod wasm_impl;
+
+mod path_bridge;

@@ -1,15 +1,16 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { VaultKeeper } from '../../src/vault.js'
+import { VaultKeeper, clearUsageCounts } from '../../src/vault.js'
 import type { VaultConfig } from '../../src/types.js'
 import { BackendRegistry } from '../../src/backend/registry.js'
 import type { SecretBackend } from '../../src/backend/types.js'
-import { clearBlocklist } from '../../src/jwe/claims.js'
+import { blockToken, clearBlocklist } from '../../src/jwe/claims.js'
+import { resetTokenExpiryClockForTests } from '../../src/jwe/expiry-clock.js'
 import {
   UsageLimitExceededError,
   AuthorizationDeniedError,
+  TokenExpiredError,
   SigningNotSupportedError,
   InvalidKeyMaterialError,
-  TokenExpiredError,
   VaultError,
 } from '../../src/errors.js'
 import * as jweTokenModule from '../../src/jwe/token.js'
@@ -18,7 +19,7 @@ import * as delegatedExecModule from '../../src/access/delegated-exec.js'
 import { spawn } from 'node:child_process'
 import * as crypto from 'node:crypto'
 import { CompactSign } from 'jose'
-import { createCapabilityToken } from '../../src/identity/session.js'
+import type { CapabilityToken } from '../../src/identity/session.js'
 import type { VaultClaims } from '../../src/types.js'
 
 vi.mock('node:child_process', async (importOriginal) => {
@@ -105,9 +106,12 @@ describe('VaultKeeper', () => {
     // Clear auto-registered builtins so tests can register their own mock backend
     BackendRegistry.clearBackends()
     clearBlocklist()
+    clearUsageCounts()
+    resetTokenExpiryClockForTests()
   })
 
   afterEach(() => {
+    vi.useRealTimers()
     vi.restoreAllMocks()
   })
 
@@ -314,6 +318,18 @@ describe('VaultKeeper', () => {
       expect(typeof jwe).toBe('string')
     })
 
+    it('rejects a nonnumeric trust tier supplied by an untyped caller', async () => {
+      const backend = createMockBackend({ 'my-secret': 'hunter2' })
+      const vault = await VaultKeeper.init({ skipDoctor: true, backend })
+      await expect(
+        vault.setup('my-secret', {
+          skipTrust: true,
+          // @ts-expect-error Exercise an invalid JavaScript caller.
+          trustTier: [1],
+        }),
+      ).rejects.toBeInstanceOf(VaultError)
+    })
+
     it('does not share/mutate config between two instances created with the backend option', async () => {
       // Regression: init() previously reused a single shared
       // DEFAULT_INJECTED_BACKEND_CONFIG object whenever `backend` was set
@@ -457,6 +473,125 @@ describe('VaultKeeper', () => {
       const err = await vault.authorize(jwe).catch((e: unknown) => e)
       expect(err).toBeInstanceOf(UsageLimitExceededError)
     })
+
+    it('issues usable tokens after a backward clock correction without reviving expired tokens', async () => {
+      vi.useFakeTimers()
+      const start = new Date('2026-01-01T00:00:00Z')
+      vi.setSystemTime(start)
+      const vault = await initVault()
+      const old = await vault.setup('my-secret', { skipTrust: true, ttlMinutes: 1 })
+      const { token: oldCapability } = await vault.authorize(old)
+      vi.setSystemTime(new Date('2026-01-01T00:02:00Z'))
+      await expect(vault.authorize(old)).rejects.toThrow(TokenExpiredError)
+      vi.setSystemTime(start)
+      const fresh = await vault.setup('my-secret', { skipTrust: true, ttlMinutes: 1 })
+      const { token: freshCapability } = await vault.authorize(fresh)
+      await expect(vault.authorize(old)).rejects.toThrow(TokenExpiredError)
+      expect(() => vault.getSecret(oldCapability)).toThrow(TokenExpiredError)
+
+      // Advancing elapsed time keeps the corrected wall clock below the former high-water mark.
+      await vi.advanceTimersByTimeAsync(59_999)
+      await expect(vault.authorize(fresh)).resolves.toBeDefined()
+      const accessor = vault.getSecret(freshCapability)
+      await vi.advanceTimersByTimeAsync(1)
+      await expect(vault.authorize(fresh)).rejects.toThrow(TokenExpiredError)
+      const read = vi.fn<(buf: Buffer) => void>()
+      expect(() => {
+        accessor.read(read)
+      }).toThrow(TokenExpiredError)
+      expect(read).not.toHaveBeenCalled()
+    })
+
+    it('preserves exhausted live budgets under pressure and reclaims them after expiry', async () => {
+      vi.useFakeTimers()
+      const start = new Date('2026-01-01T00:00:00Z')
+      vi.setSystemTime(start)
+      const vault = await initVault({ 'my-secret': 'synthetic-value' })
+      const exhaustedJwe = await vault.setup('my-secret', {
+        skipTrust: true,
+        ttlMinutes: 1,
+        useLimit: 1,
+      })
+      await vault.authorize(exhaustedJwe)
+
+      const trackedJwe = await vault.setup('my-secret', {
+        skipTrust: true,
+        ttlMinutes: 1,
+        useLimit: 2,
+      })
+      await vault.authorize(trackedJwe)
+
+      const expiresAt = Math.floor(start.getTime() / 1000) + 60
+      for (let index = 0; index < 10_000; index++) {
+        blockToken(`denial-pressure-${String(index)}`, expiresAt)
+      }
+
+      const shortJwe = await vault.setup('my-secret', {
+        skipTrust: true,
+        ttlMinutes: 0.125,
+        useLimit: 1,
+      })
+      await vault.authorize(shortJwe)
+
+      for (let index = 3; index < 10_000; index++) {
+        const jwe = await vault.setup('my-secret', {
+          skipTrust: true,
+          ttlMinutes: 1,
+          useLimit: 1,
+        })
+        await vault.authorize(jwe)
+      }
+
+      const otherVault = await VaultKeeper.init({
+        skipDoctor: true,
+        backend: createMockBackend({ 'my-secret': 'synthetic-value' }),
+      })
+      const refusedJwe = await otherVault.setup('my-secret', {
+        skipTrust: true,
+        ttlMinutes: 1,
+        useLimit: 1,
+      })
+      await expect(otherVault.authorize(refusedJwe)).rejects.toThrow(AuthorizationDeniedError)
+      await expect(vault.authorize(exhaustedJwe)).rejects.toThrow(UsageLimitExceededError)
+      await expect(vault.authorize(trackedJwe)).resolves.toBeDefined()
+
+      const unlimitedJwe = await vault.setup('my-secret', { skipTrust: true })
+      await expect(vault.authorize(unlimitedJwe)).resolves.toBeDefined()
+
+      // A denial just before the first fractional expiry must not delay the next admission.
+      vi.setSystemTime(start.getTime() + 7_499)
+      await expect(otherVault.authorize(refusedJwe)).rejects.toThrow(AuthorizationDeniedError)
+      vi.setSystemTime(start.getTime() + 7_500)
+      await expect(otherVault.authorize(refusedJwe)).resolves.toBeDefined()
+      await expect(vault.authorize(shortJwe)).rejects.toThrow(TokenExpiredError)
+
+      vi.setSystemTime(new Date('2026-01-01T00:02:00Z'))
+      const reclaimedJwe = await vault.setup('my-secret', {
+        skipTrust: true,
+        ttlMinutes: 1,
+        useLimit: 1,
+      })
+      await expect(vault.authorize(reclaimedJwe)).resolves.toBeDefined()
+
+      vi.setSystemTime(start)
+      await expect(vault.authorize(exhaustedJwe)).rejects.toThrow(TokenExpiredError)
+    }, 60_000)
+
+    it('denies replay after usage and denial stores both face pressure', async () => {
+      const vault = await initVault()
+      const exhausted = await vault.setup('my-secret', { skipTrust: true, useLimit: 1 })
+      await vault.authorize(exhausted)
+      for (let index = 0; index < 10_000; index++) {
+        const jwe = await vault.setup('my-secret', { skipTrust: true, useLimit: 1 })
+        await vault.authorize(jwe).catch((error: unknown) => {
+          if (!(error instanceof AuthorizationDeniedError)) throw error
+        })
+      }
+      const expiry = Math.floor(Date.now() / 1000) + 3600
+      for (let index = 0; index < 10_001; index++)
+        blockToken(`replay-pressure-${String(index)}`, expiry)
+      await expect(vault.authorize(exhausted)).rejects.toThrow(UsageLimitExceededError)
+    }, 60_000)
   })
 
   describe('getSecret', () => {
@@ -479,7 +614,7 @@ describe('VaultKeeper', () => {
     const expiresAt = issuedAt + 60_000
 
     beforeEach(() => {
-      vi.useFakeTimers({ toFake: ['Date'] })
+      vi.useFakeTimers({ toFake: ['Date', 'performance'] })
       vi.setSystemTime(issuedAt)
     })
 
@@ -529,6 +664,48 @@ describe('VaultKeeper', () => {
       expect(() => vault.getSecret(token)).toThrow(TokenExpiredError)
     })
 
+    it('preserves issuer ownership before and after JWE expiry is recorded', async () => {
+      const { vault: issuer, token } = await authorizeLease()
+      const receiver = await initVault()
+      const denial = new AuthorizationDeniedError(
+        'Capability token was issued by another vault instance',
+      )
+
+      vi.setSystemTime(expiresAt)
+      expect(() => receiver.getSecret(token)).toThrow(denial)
+
+      // A foreign vault cannot retire the capability even at its deadline.
+      vi.setSystemTime(expiresAt - 1)
+      expect(() => issuer.getSecret(token)).not.toThrow()
+
+      vi.setSystemTime(expiresAt)
+      expect(() => issuer.getSecret(token)).toThrow(TokenExpiredError)
+
+      // Once the issuer observes expiry, the retired entry remains issuer-bound.
+      vi.setSystemTime(expiresAt - 1)
+      expect(() => receiver.getSecret(token)).toThrow(denial)
+      await expect(receiver.sign(token, { payload: 'test-data' })).rejects.toThrow(denial)
+      expect(() => issuer.getSecret(token)).toThrow(TokenExpiredError)
+    })
+
+    it('honors expiry observed during redemption even if the issuer first uses the capability after rollback', async () => {
+      const issuer = await initVault()
+      const receiver = await initVault()
+      const jwe = await issuer.setup('my-secret', { skipTrust: true, ttlMinutes: 1, useLimit: 1 })
+      const { token } = await issuer.authorize(jwe)
+
+      // The exhausted budget and its capability share a deadline even when only redemption saw it.
+      await expect(issuer.authorize(jwe)).rejects.toThrow(UsageLimitExceededError)
+      vi.setSystemTime(expiresAt)
+      await expect(issuer.authorize(jwe)).rejects.toThrow(TokenExpiredError)
+      vi.setSystemTime(expiresAt - 1)
+
+      expect(() => receiver.getSecret(token)).toThrow(
+        new AuthorizationDeniedError('Capability token was issued by another vault instance'),
+      )
+      expect(() => issuer.getSecret(token)).toThrow(TokenExpiredError)
+    })
+
     it.each([0, 1])('denies a delayed operation at expiry plus %d ms', async (offset) => {
       const { vault, token } = await authorizeLease()
       const accessor = vault.getSecret(token)
@@ -573,13 +750,23 @@ describe('VaultKeeper', () => {
       },
     )
 
-    it('honors fractional-second expiry at redemption and use', async () => {
+    it('honors fractional-second expiry at redemption and use even after clock rollback', async () => {
       const { vault, token } = await authorizeLease(0.125)
-      const jwe = await vault.setup('my-secret', { skipTrust: true, ttlMinutes: 0.125 })
+      const jwe = await vault.setup('my-secret', {
+        skipTrust: true,
+        ttlMinutes: 0.125,
+        useLimit: 1,
+      })
       vi.setSystemTime(issuedAt + 7_499)
       expect(vault.getSecret(token).read((buf) => buf.toString('utf8'))).toBe('hunter2')
+      await expect(vault.authorize(jwe)).resolves.toBeDefined()
+      await expect(vault.authorize(jwe)).rejects.toThrow(UsageLimitExceededError)
 
       vi.setSystemTime(issuedAt + 7_500)
+      expect(() => vault.getSecret(token)).toThrow(TokenExpiredError)
+      await expect(vault.authorize(jwe)).rejects.toThrow(TokenExpiredError)
+
+      vi.setSystemTime(issuedAt + 7_499)
       expect(() => vault.getSecret(token)).toThrow(TokenExpiredError)
       await expect(vault.authorize(jwe)).rejects.toThrow(TokenExpiredError)
     })
@@ -608,10 +795,16 @@ describe('VaultKeeper', () => {
     })
 
     it.each([false, true])(
-      'preserves single-destination fetch policy at dispatch (expired during lookup: %s)',
+      'checks expiry before dispatching and returns a detached response with its metadata (expired during lookup: %s)',
       async (expiresDuringLookup) => {
         const { vault, token } = await authorizeLease()
-        const dispatch = vi.fn<typeof fetch>().mockResolvedValue(new Response('ok'))
+        const dispatch = vi.fn<typeof fetch>().mockResolvedValue(
+          new Response('ok', {
+            status: 201,
+            statusText: 'synthetic reason phrase',
+            headers: { 'X-Reflected': 'synthetic response metadata' },
+          }),
+        )
         vi.stubGlobal('fetch', dispatch)
         Object.defineProperty(globalThis, 'fetch', {
           configurable: true,
@@ -632,7 +825,11 @@ describe('VaultKeeper', () => {
           await expect(pending).rejects.toThrow(TokenExpiredError)
           expect(dispatch).not.toHaveBeenCalled()
         } else {
-          await expect(pending).resolves.toMatchObject({ response: { status: 200 } })
+          const { response } = await pending
+          expect(response.status).toBe(201)
+          expect(response.statusText).toBe('synthetic reason phrase')
+          expect(response.headers.get('x-reflected')).toBe('synthetic response metadata')
+          await expect(response.text()).resolves.toBe('ok')
           expect(dispatch).toHaveBeenCalledExactlyOnceWith(url, { redirect: 'error' })
         }
       },
@@ -707,6 +904,32 @@ describe('VaultKeeper', () => {
   })
 
   describe('rotateKey', () => {
+    it('preserves the remaining use when refreshing a previous-key JWE fails', async () => {
+      const vault = await initVault()
+      const jwe = await vault.setup('my-secret', { skipTrust: true, useLimit: 1 })
+      await vault.rotateKey()
+
+      const refreshFailure = new VaultError('Synthetic refresh failure')
+      vi.spyOn(jweTokenModule, 'createToken').mockRejectedValueOnce(refreshFailure)
+      await expect(vault.authorize(jwe)).rejects.toBe(refreshFailure)
+      await expect(vault.authorize(jwe)).resolves.toMatchObject({
+        vaultResponse: { keyStatus: 'previous' },
+      })
+      await expect(vault.authorize(jwe)).rejects.toThrow(UsageLimitExceededError)
+    })
+
+    it('charges one shared budget across concurrent previous-key authorizations', async () => {
+      const vault = await initVault()
+      const jwe = await vault.setup('my-secret', { skipTrust: true, useLimit: 1 })
+      await vault.rotateKey()
+
+      const results = await Promise.allSettled([vault.authorize(jwe), vault.authorize(jwe)])
+      expect(results.filter(({ status }) => status === 'fulfilled')).toHaveLength(1)
+      const rejected = results.find(({ status }) => status === 'rejected')
+      const reason: unknown = rejected?.reason
+      expect(reason).toBeInstanceOf(UsageLimitExceededError)
+    })
+
     it('should rotate the key and provide rotatedJwt on authorize', async () => {
       const vault = await initVault()
       const jwe = await vault.setup('my-secret', { skipTrust: true })
@@ -827,53 +1050,137 @@ describe('VaultKeeper', () => {
     })
   })
 
+  describe('capability issuer ownership', () => {
+    async function authorizeSecret(vault: VaultKeeper): Promise<CapabilityToken> {
+      const jwe = await vault.setup('my-secret', { skipTrust: true })
+      return (await vault.authorize(jwe)).token
+    }
+
+    const denial = new AuthorizationDeniedError(
+      'Capability token was issued by another vault instance',
+    )
+
+    it('rejects getSecret with a secret capability from another vault', async () => {
+      const issuer = await initVault()
+      const receiver = await initVault()
+      const foreign = await authorizeSecret(issuer)
+
+      expect(() => receiver.getSecret(foreign)).toThrow(denial)
+    })
+
+    const tokenForms = [
+      { label: 'a single token', makeInput: (foreign: CapabilityToken) => foreign },
+      {
+        label: 'a mixed-owner map',
+        makeInput: (foreign: CapabilityToken, local: CapabilityToken) => ({ local, foreign }),
+      },
+    ]
+
+    it.each(tokenForms)(
+      'rejects foreign capabilities in fetch with $label',
+      async ({ makeInput }) => {
+        const issuer = await initVault()
+        const receiver = await initVault()
+        const foreign = await authorizeSecret(issuer)
+        const local = await authorizeSecret(receiver)
+        const fetchSpy = vi
+          .spyOn(delegatedFetchModule, 'delegatedFetch')
+          .mockResolvedValue(new Response())
+
+        await expect(
+          receiver.fetch(makeInput(foreign, local), { url: 'https://example.com' }),
+        ).rejects.toThrow(denial)
+        expect(fetchSpy).not.toHaveBeenCalled()
+      },
+    )
+
+    it.each(tokenForms)(
+      'rejects foreign capabilities in exec with $label',
+      async ({ makeInput }) => {
+        const issuer = await initVault()
+        const receiver = await initVault()
+        const foreign = await authorizeSecret(issuer)
+        const local = await authorizeSecret(receiver)
+        const execSpy = vi.spyOn(delegatedExecModule, 'delegatedExec').mockResolvedValue({
+          stdout: '',
+          stderr: '',
+          exitCode: 0,
+        })
+
+        await expect(receiver.exec(makeInput(foreign, local), { command: 'echo' })).rejects.toThrow(
+          denial,
+        )
+        expect(execSpy).not.toHaveBeenCalled()
+      },
+    )
+  })
+
   // Defense in depth (issue #280/#287): a JWE-based signing-key lease shares
   // the same `VaultClaims` shape as a secret token, so it is not caught by
   // the `isSigningClaims()` check that only recognizes the separate
   // in-memory `keyType` marker (see `vault-sign.test.ts` for that path).
-  // getSecret/fetch/exec must each independently reject a hand-constructed
+  // getSecret/fetch/exec must each reject an issuer-owned
   // lease claims payload via the `kty: 'signing-key'` discriminator.
   describe('JWE-based signing-key lease rejected by secret-access paths', () => {
-    function makeLeaseClaims(overrides: Partial<VaultClaims> = {}): VaultClaims {
+    function makeLeaseClaims(): VaultClaims {
       const now = Math.floor(Date.now() / 1000)
       return {
         jti: 'lease-jti-1',
         exp: now + 3600,
         iat: now,
         sub: 'release-key',
-        exe: 'a'.repeat(64),
+        exe: 'a'.repeat(96),
         use: null,
         tid: 1,
         ref: 'release-key',
         kty: 'signing-key',
         kid: 'kid-abc123',
         kgen: 1,
-        ...overrides,
       }
+    }
+
+    async function authorizeLease(vault: VaultKeeper): Promise<CapabilityToken> {
+      const createToken = jweTokenModule.createToken
+      vi.spyOn(jweTokenModule, 'createToken').mockImplementationOnce((key, _claims, options) =>
+        createToken(key, makeLeaseClaims(), options),
+      )
+      const jwe = await vault.setup('my-secret', { skipTrust: true })
+      return (await vault.authorize(jwe)).token
     }
 
     it('getSecret rejects a signing-key lease', async () => {
       const vault = await initVault()
-      const token = createCapabilityToken(makeLeaseClaims())
+      const token = await authorizeLease(vault)
 
-      expect(() => vault.getSecret(token)).toThrow(AuthorizationDeniedError)
+      expect(() => vault.getSecret(token)).toThrow(
+        new AuthorizationDeniedError(
+          'This capability token authorizes a signing key, not a secret — ' +
+            'it cannot be read with getSecret(). Use sign() instead.',
+        ),
+      )
     })
 
     it('fetch rejects a signing-key lease', async () => {
       const vault = await initVault()
-      const token = createCapabilityToken(makeLeaseClaims())
+      const token = await authorizeLease(vault)
 
-      await expect(vault.fetch(token, { url: 'https://example.com' })).rejects.toBeInstanceOf(
-        AuthorizationDeniedError,
+      await expect(vault.fetch(token, { url: 'https://example.com' })).rejects.toThrow(
+        new AuthorizationDeniedError(
+          'This capability token authorizes a signing-key lease, not a secret — ' +
+            'it cannot be injected into fetch() or exec().',
+        ),
       )
     })
 
     it('exec rejects a signing-key lease', async () => {
       const vault = await initVault()
-      const token = createCapabilityToken(makeLeaseClaims())
+      const token = await authorizeLease(vault)
 
-      await expect(vault.exec(token, { command: 'echo' })).rejects.toBeInstanceOf(
-        AuthorizationDeniedError,
+      await expect(vault.exec(token, { command: 'echo' })).rejects.toThrow(
+        new AuthorizationDeniedError(
+          'This capability token authorizes a signing-key lease, not a secret — ' +
+            'it cannot be injected into fetch() or exec().',
+        ),
       )
     })
   })
@@ -884,10 +1191,10 @@ describe('VaultKeeper', () => {
     // never a silent emulation. The mock 'test' backend has no signing methods.
     it('createSigningKey throws SigningNotSupportedError naming file backend', async () => {
       const vault = await initVault()
-      await expect(vault.createSigningKey('k', 'EdDSA')).rejects.toBeInstanceOf(
+      await expect(vault.createSigningKey('k', 'ML-DSA-87')).rejects.toBeInstanceOf(
         SigningNotSupportedError,
       )
-      await expect(vault.createSigningKey('k', 'EdDSA')).rejects.toMatchObject({
+      await expect(vault.createSigningKey('k', 'ML-DSA-87')).rejects.toMatchObject({
         backendType: 'test',
         builtInSigningBackends: ['file'],
       })
@@ -909,7 +1216,7 @@ describe('VaultKeeper', () => {
     // name must not be reported as a "secret" name.
     it('createSigningKey rejects an empty name with a signing-key message', async () => {
       const vault = await initVault()
-      await expect(vault.createSigningKey('', 'EdDSA')).rejects.toThrow(
+      await expect(vault.createSigningKey('', 'ML-DSA-87')).rejects.toThrow(
         'Signing key name must not be empty',
       )
     })
@@ -946,14 +1253,14 @@ describe('VaultKeeper', () => {
 
   describe('verify (offline, static)', () => {
     // Produce a detached compact JWS with jose (b64:false, crit:["b64"],
-    // alg EdDSA) so verify() is exercised against an independently-produced
+    // alg ML-DSA-87) so verify() is exercised against an independently-produced
     // signature — not vaultkeeper's own signing path.
     async function makeDetachedJws(
       payload: string,
     ): Promise<{ jws: string; publicKeyPem: string }> {
-      const { privateKey, publicKey } = crypto.generateKeyPairSync('ed25519')
+      const { privateKey, publicKey } = crypto.generateKeyPairSync('ml-dsa-87')
       const jws = await new CompactSign(Buffer.from(payload, 'utf8'))
-        .setProtectedHeader({ alg: 'EdDSA', b64: false, crit: ['b64'] })
+        .setProtectedHeader({ alg: 'ML-DSA-87', b64: false, crit: ['b64'] })
         .sign(privateKey)
       return { jws, publicKeyPem: publicKey.export({ type: 'spki', format: 'pem' }).toString() }
     }
@@ -988,7 +1295,7 @@ describe('VaultKeeper', () => {
     })
 
     it('throws InvalidKeyMaterialError when a private key is supplied as the public key', async () => {
-      const { privateKey } = crypto.generateKeyPairSync('ed25519')
+      const { privateKey } = crypto.generateKeyPairSync('ml-dsa-87')
       const privatePem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
       const { jws } = await makeDetachedJws('x')
       await expect(
@@ -1023,7 +1330,7 @@ describe('VaultKeeper', () => {
       // ':' name is rejected outright — a crafted name cannot reshape the
       // signing-key:<name> id it is prefixed into.
       const vault = await initVault()
-      await expect(vault.createSigningKey('foo:bar', 'EdDSA')).rejects.toThrow(
+      await expect(vault.createSigningKey('foo:bar', 'ML-DSA-87')).rejects.toThrow(
         /must not contain ':'/,
       )
     })

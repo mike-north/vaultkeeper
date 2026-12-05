@@ -13,16 +13,34 @@ import { describe, it } from 'node:test'
 import * as assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  unlink,
+  stat,
+  symlink,
+  readlink,
+  lstat,
+  utimes,
+  writeFile,
+} from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
+import { join, sep } from 'node:path'
+import { runInNewContext } from 'node:vm'
+import { types } from 'node:util'
 import { createNodeHost } from '../node-host.js'
 import {
   mapWasmError,
+  DecryptionError,
   FetchError,
+  FilesystemError,
   NotCapableError,
   VaultError,
   AuthorizationDeniedError,
+  LockingNotSupportedError,
 } from '../errors.js'
 import type { HostSecretBackend } from '../types.js'
 
@@ -120,6 +138,7 @@ interface DiagnosticBindings {
   __testJsSecretBackendDelete: (host: unknown, id: string) => Promise<void>
   __testJsSecretBackendExists: (host: unknown, id: string) => Promise<boolean>
   __testJsSecretBackendList: (host: unknown) => Promise<string[]>
+  __testYubikeyList: (host: unknown) => Promise<string[]>
 }
 
 async function loadDiagnosticBindings(): Promise<DiagnosticBindings> {
@@ -128,6 +147,225 @@ async function loadDiagnosticBindings(): Promise<DiagnosticBindings> {
   // error-parity.test.ts.
   return import('../../wasm/vaultkeeper_wasm.js')
 }
+
+/**
+ * Run `fn` with the machine-default config directory derived from `home`
+ * (and no config override), restoring the environment and removing a
+ * non-empty `home` afterwards.
+ */
+async function withHomeEnv(home: string, fn: (home: string) => Promise<void>): Promise<void> {
+  const names = ['HOME', 'USERPROFILE', 'APPDATA', 'VAULTKEEPER_CONFIG_DIR'] as const
+  const previous = names.map((name) => [name, process.env[name]] as const)
+  process.env.HOME = home
+  process.env.USERPROFILE = home
+  if (home === '') delete process.env.APPDATA
+  else process.env.APPDATA = join(home, '.config')
+  delete process.env.VAULTKEEPER_CONFIG_DIR
+  try {
+    await fn(home)
+  } finally {
+    for (const [name, value] of previous) {
+      if (value === undefined) Reflect.deleteProperty(process.env, name)
+      else process.env[name] = value
+    }
+    if (home !== '') await rm(home, { recursive: true, force: true })
+  }
+}
+
+describe('JsHostPlatform legacy file-store capability contract', () => {
+  it('omits the real-home legacy store for an isolated config directory', () => {
+    const host = createNodeHost('/tmp/vk-isolated-config')
+
+    assert.ok(host.legacyFileStoreDir === undefined)
+  })
+
+  it('does not grant legacy access when lexical normalization only looks like the default', () => {
+    const deceptiveOverride = `${join(homedir(), 'outside-link')}${sep}..${sep}.config${sep}vaultkeeper`
+    const host = createNodeHost(deceptiveOverride)
+
+    assert.ok(host.legacyFileStoreDir === undefined)
+  })
+
+  it('rejects a legacy store without filesystem alias resolution', async () => {
+    const bindings = await loadDiagnosticBindings()
+    const host = {
+      ...baseHost(),
+      legacyFileStoreDir: () => '/tmp/vk-legacy-file-store',
+      httpFetch: () => Promise.resolve({ status: 200, headers: {}, body: new Uint8Array() }),
+    }
+
+    await assert.rejects(
+      () =>
+        bindings.__testHttpFetch(host, {
+          method: 'GET',
+          url: 'https://example.test/',
+          headers: {},
+        }),
+      /legacyFileStoreDir requires canonicalizePath/,
+    )
+  })
+
+  it('defines the default host legacy store non-enumerably, still visible to the bridge', async () => {
+    await withHomeEnv(await mkdtemp(join(tmpdir(), 'vk-bridge-home-')), async (home) => {
+      const host = createNodeHost()
+      const stubFetch = () => Promise.resolve({ status: 200, headers: {}, body: new Uint8Array() })
+      Object.assign(host, { httpFetch: stubFetch })
+
+      assert.equal(host.legacyFileStoreDir?.(), join(home, '.vaultkeeper', 'file'))
+      assert.ok(!Object.keys(host).includes('legacyFileStoreDir'))
+      // A spread with a custom directory does not inherit the capability.
+      const spread = { ...host, configDir: () => join(home, 'custom') }
+      assert.ok(!('legacyFileStoreDir' in spread))
+
+      // wasm-bindgen's property lookup still sees the non-enumerable method:
+      // without canonicalizePath the capability pair is rejected.
+      const bindings = await loadDiagnosticBindings()
+      Reflect.deleteProperty(host, 'canonicalizePath')
+      const request = { method: 'GET', url: 'https://example.test/', headers: {} }
+      await assert.rejects(
+        () => bindings.__testHttpFetch(host, request),
+        /legacyFileStoreDir requires canonicalizePath/,
+      )
+      await bindings.__testHttpFetch({ ...host }, request)
+    })
+  })
+
+  // Windows `os.homedir()` falls back to the profile when USERPROFILE is empty.
+  it(
+    'grants no legacy store when the home directory is empty',
+    { skip: process.platform === 'win32' },
+    async () => {
+      await withHomeEnv('', async () => {
+        const host = createNodeHost()
+        assert.ok(host.legacyFileStoreDir === undefined)
+        // Constructing the bridge over the default host must not fail.
+        const bindings = await loadDiagnosticBindings()
+        Object.assign(host, {
+          httpFetch: () => Promise.resolve({ status: 200, headers: {}, body: new Uint8Array() }),
+        })
+        await bindings.__testHttpFetch(host, {
+          method: 'GET',
+          url: 'https://example.test/',
+          headers: {},
+        })
+      })
+    },
+  )
+
+  it(
+    'treats a missing config dir under a symlinked parent of the default as the default',
+    { skip: process.platform === 'win32' },
+    async () => {
+      await withHomeEnv(await mkdtemp(join(tmpdir(), 'vk-bridge-home-')), async (home) => {
+        // `~/.config` -> `~/cfg`; the config directory itself does not exist yet.
+        await mkdir(join(home, 'cfg'))
+        await symlink(join(home, 'cfg'), join(home, '.config'))
+
+        const viaAlias = createNodeHost(join(home, 'cfg', 'vaultkeeper'))
+        assert.equal(viaAlias.legacyFileStoreDir?.(), join(home, '.vaultkeeper', 'file'))
+        const dotted = `${join(home, 'cfg', 'missing')}${sep}..${sep}vaultkeeper`
+        assert.ok(createNodeHost(dotted).legacyFileStoreDir === undefined)
+      })
+    },
+  )
+
+  for (const legacyDir of ['', 'relative/vk-legacy-file-store']) {
+    it(`fails closed when legacyFileStoreDir() returns ${JSON.stringify(legacyDir)}`, async () => {
+      const bindings = await loadDiagnosticBindings()
+      const host = {
+        ...baseHost(),
+        legacyFileStoreDir: () => legacyDir,
+        canonicalizePath: (path: string) => Promise.resolve(path),
+        httpFetch: () => Promise.resolve({ status: 200, headers: {}, body: new Uint8Array() }),
+      }
+
+      await assert.rejects(
+        () =>
+          bindings.__testHttpFetch(host, {
+            method: 'GET',
+            url: 'https://example.test/',
+            headers: {},
+          }),
+        /legacyFileStoreDir\(\) must return a non-empty absolute path/,
+      )
+    })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Strict record listing: Node host semantics and the bridge's feature probe
+// ---------------------------------------------------------------------------
+
+describe('createNodeHost().listDirForLowercaseLookup', () => {
+  it(
+    'keeps regular files and unresolvable candidates, never directories or dangling links',
+    { skip: process.platform === 'win32' },
+    async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'vk-list-'))
+      try {
+        await mkdir(join(dir, '616c706861.enc'))
+        await writeFile(join(dir, '62657461.enc'), 'entry')
+        await symlink('missing', join(dir, '63.enc'))
+        await symlink('a'.repeat(300), join(dir, '64.enc'))
+        await symlink('a'.repeat(300), join(dir, 'metadata.json'))
+        const host = createNodeHost(dir)
+        const listed = await host.listDirForLowercaseLookup?.(dir, (name) => name.endsWith('.enc'))
+        assert.deepEqual(listed?.sort(), ['62657461.enc', '64.enc'])
+      } finally {
+        await rm(dir, { recursive: true, force: true })
+      }
+    },
+  )
+
+  it('distinguishes a missing directory from an unreadable inventory', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'vk-list-'))
+    try {
+      const host = createNodeHost(dir)
+      assert.deepEqual(await host.listDirForLowercaseLookup?.(join(dir, 'missing'), () => true), [])
+      const file = join(dir, 'file')
+      await writeFile(file, 'not a directory')
+      await assert.rejects(
+        host.listDirForLowercaseLookup?.(file, () => true) ?? Promise.resolve(),
+        { code: 'ENOTDIR' },
+      )
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('__testYubikeyList — strict listing feature probe', () => {
+  it('lists records through a host that implements strict listing', async () => {
+    const bindings = await loadDiagnosticBindings()
+    const dir = await mkdtemp(join(tmpdir(), 'vk-list-'))
+    try {
+      await mkdir(join(dir, 'yubikey'))
+      await writeFile(join(dir, 'yubikey', '616c706861.enc'), '2:aXY=:dGFn:Y2lwaGVydGV4dA==')
+      assert.deepEqual(await bindings.__testYubikeyList(createNodeHost(dir)), ['alpha'])
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('fails closed for a host without listDirForLowercaseLookup', async () => {
+    const bindings = await loadDiagnosticBindings()
+    let ordinaryListings = 0
+    const host = {
+      ...baseHost(),
+      // An older host that reports an unreadable directory as empty.
+      listDir: () => {
+        ordinaryListings++
+        return Promise.resolve([])
+      },
+    }
+    const error: unknown = await bindings.__testYubikeyList(host).catch((e: unknown) => e)
+    assert.ok(isBridgeErrorShape(error))
+    const mapped = mapWasmError(error)
+    assert.ok(mapped instanceof FilesystemError)
+    assert.equal(mapped.code, 'ENOTSUP')
+    assert.equal(ordinaryListings, 0)
+  })
+})
 
 // ---------------------------------------------------------------------------
 // AC1: exec gains { stdin?, env?, cwd? } options
@@ -730,4 +968,332 @@ describe('WasmVaultKeeper handle-based entry points reject a malformed handleId 
       })
     })
   }
+})
+
+describe('persistent keys on the WASM host bridge', () => {
+  it('preserves a dangling state symlink without creating a wrapping key', async () => {
+    if (process.platform === 'win32') return
+    await withTempConfigDir(async (dir) => {
+      const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+      const state = join(dir, 'keys.enc')
+      await symlink('missing-target', state)
+      await assert.rejects(createVaultKeeper(createNodeHost(dir), { skipDoctor: true }))
+      assert.equal(await readlink(state), 'missing-target')
+      await assert.rejects(lstat(join(dir, '.keys.wrap')), { code: 'ENOENT' })
+    })
+  })
+
+  it('reopens when a custom publisher copies borrowed content', async () => {
+    await withTempConfigDir(async (dir) => {
+      const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+      const host = createNodeHost(dir)
+      const files = new Map<string, Uint8Array>()
+      const custom = {
+        ...host,
+        publishFileIfAbsent(path: string, content: Uint8Array): Promise<boolean> {
+          if (files.has(path)) return Promise.resolve(false)
+          files.set(path, Uint8Array.from(content))
+          return Promise.resolve(true)
+        },
+        async readFile(path: string): Promise<Uint8Array> {
+          const bytes = files.get(path)
+          return bytes === undefined ? host.readFile(path) : Uint8Array.from(bytes)
+        },
+      }
+      const first = await createVaultKeeper(custom, { skipDoctor: true })
+      first.free()
+      const reopened = await createVaultKeeper(custom, { skipDoctor: true })
+      reopened.free()
+      assert.ok(files.has(join(dir, '.keys.wrap')))
+      assert.ok(files.has(join(dir, 'keys.enc')))
+    })
+  })
+  it('keeps a LockingNotSupportedError from a custom publisher typed', async () => {
+    await withTempConfigDir(async (dir) => {
+      const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+      const host = createNodeHost(dir)
+      const custom = {
+        ...host,
+        publishFileIfAbsent(): Promise<boolean> {
+          return Promise.reject(new LockingNotSupportedError('no create-if-absent here'))
+        },
+      }
+      await assert.rejects(
+        createVaultKeeper(custom, { skipDoctor: true }),
+        (error: unknown) => mapWasmError(error) instanceof LockingNotSupportedError,
+      )
+      await assert.rejects(lstat(join(dir, '.keys.wrap')), { code: 'ENOENT' })
+    })
+  })
+  it('refuses key rotation and revocation on a host without tryCreateLockFile', async () => {
+    await withTempConfigDir(async (dir) => {
+      const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+      const custom: Record<string, unknown> = { ...createNodeHost(dir) }
+      Reflect.deleteProperty(custom, 'tryCreateLockFile')
+      const vault = await createVaultKeeper(custom, { skipDoctor: true })
+      try {
+        const before = await readFile(join(dir, 'keys.enc'))
+        for (const update of [() => vault.rotateKey(), () => vault.revokeKey()]) {
+          await assert.rejects(
+            update(),
+            (error: unknown) => mapWasmError(error) instanceof LockingNotSupportedError,
+          )
+        }
+        assert.deepEqual(await readFile(join(dir, 'keys.enc')), before)
+      } finally {
+        vault.free()
+      }
+    })
+  })
+  it('creates the key-state lock exclusively and owner-only', async () => {
+    await withTempConfigDir(async (dir) => {
+      const host = createNodeHost(dir)
+      assert.ok(typeof host.tryCreateLockFile === 'function')
+      const path = join(dir, 'keys.enc.lock')
+      await host.tryCreateLockFile(path, new TextEncoder().encode('1'))
+      await assert.rejects(host.tryCreateLockFile(path, new TextEncoder().encode('2')), {
+        code: 'EEXIST',
+      })
+      assert.equal(await readFile(path, 'utf8'), '1')
+      if (process.platform !== 'win32') assert.equal((await stat(path)).mode & 0o777, 0o600)
+      // The marker is staged in a temp sibling and linked into place; no temp
+      // file outlives either attempt.
+      assert.deepEqual(
+        (await readdir(dir)).filter((name) => name.startsWith('keys.enc.lock')),
+        ['keys.enc.lock'],
+      )
+    })
+  })
+  it('reports file modification times for stale-lock recovery', async () => {
+    await withTempConfigDir(async (dir) => {
+      const host = createNodeHost(dir)
+      assert.ok(typeof host.fileModifiedMs === 'function')
+      const path = join(dir, 'f')
+      assert.equal(await host.fileModifiedMs(path), undefined)
+      await writeFile(path, '')
+      await utimes(path, 1_700_000_000, 1_700_000_000)
+      assert.equal(await host.fileModifiedMs(path), 1_700_000_000_000)
+    })
+  })
+  it('reclaims an abandoned empty key-state lock by its age', async () => {
+    await withTempConfigDir(async (dir) => {
+      const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+      const vault = await createVaultKeeper(createNodeHost(dir), { skipDoctor: true })
+      try {
+        // A writer killed between creating the lock and writing its marker.
+        const lockPath = join(dir, 'keys.enc.lock')
+        await writeFile(lockPath, '')
+        const old = Date.now() / 1000 - 120
+        await utimes(lockPath, old, old)
+        const before = await readFile(join(dir, 'keys.enc'))
+        await vault.revokeKey()
+        assert.notDeepEqual(await readFile(join(dir, 'keys.enc')), before)
+        await assert.rejects(stat(lockPath), { code: 'ENOENT' })
+      } finally {
+        vault.free()
+      }
+    })
+  })
+  it('publishes owner-readable files under a restrictive umask', async () => {
+    if (process.platform === 'win32') return
+    await withTempConfigDir(async (dir) => {
+      const host = createNodeHost(dir)
+      assert.ok(typeof host.publishFileIfAbsent === 'function')
+      const path = join(dir, 'key')
+      const previous = process.umask(0o400)
+      try {
+        assert.equal(await host.publishFileIfAbsent(path, new Uint8Array([1])), true)
+        assert.equal((await stat(path)).mode & 0o777, 0o600)
+        assert.deepEqual(await host.readFile(path), new Uint8Array([1]))
+      } finally {
+        process.umask(previous)
+      }
+    })
+  })
+  it('accepts a Uint8Array from another realm when reopening state', async () => {
+    await withTempConfigDir(async (dir) => {
+      const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+      const host = createNodeHost(dir)
+      const first = await createVaultKeeper(host, { skipDoctor: true })
+      first.free()
+      const crossRealm = {
+        ...host,
+        async readFile(path: string): Promise<Uint8Array> {
+          const bytes = await host.readFile(path)
+          const result: unknown = runInNewContext('new Uint8Array(values)', {
+            values: Array.from(bytes),
+          })
+          assert.ok(types.isUint8Array(result))
+          return result
+        },
+      }
+      const reopened = await createVaultKeeper(crossRealm, { skipDoctor: true })
+      reopened.free()
+    })
+  })
+  it('rejects a malformed key read without publishing replacement state', async () => {
+    await withTempConfigDir(async (dir) => {
+      const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+      const host = createNodeHost(dir)
+      const statePath = join(dir, 'keys.enc')
+      const malformed = {
+        ...host,
+        readFile: (path: string) =>
+          path === statePath ? Promise.resolve('invalid byte result') : host.readFile(path),
+      }
+
+      await assert.rejects(createVaultKeeper(malformed, { skipDoctor: true }), (err: unknown) => {
+        const mapped = mapWasmError(err)
+        return mapped instanceof FilesystemError && mapped.code === 'EINVAL'
+      })
+      await assert.rejects(stat(join(dir, '.keys.wrap')), { code: 'ENOENT' })
+    })
+  })
+
+  it(
+    'adopts both persisted keys and token state after overlapping first use',
+    { timeout: 5000 },
+    async () => {
+      await withTempConfigDir(async (dir) => {
+        const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+        const host = createNodeHost(dir)
+        const gates = new Map(
+          ['keys.enc', '.keys.wrap', join('file', '.key')].map((file) => {
+            let release: () => void = () => undefined
+            const promise = new Promise<void>((resolve) => {
+              release = resolve
+            })
+            return [join(dir, file), { promise, release, seen: 0 }]
+          }),
+        )
+        const shared = {
+          ...host,
+          async readFile(path: string): Promise<Uint8Array> {
+            try {
+              return await host.readFile(path)
+            } catch (err) {
+              const gate = gates.get(path)
+              if (
+                gate !== undefined &&
+                err instanceof Error &&
+                'code' in err &&
+                err.code === 'ENOENT'
+              ) {
+                gate.seen++
+                if (gate.seen === 2) gate.release()
+                await gate.promise
+              }
+              throw err
+            }
+          },
+        }
+
+        const options = { skipDoctor: true }
+        const first = createVaultKeeper(shared, options)
+        const second = createVaultKeeper(shared, options)
+        const [one, two] = await Promise.all([first, second])
+        try {
+          const records = ['one', 'two']
+          const tokens = await Promise.all(
+            [one, two].map(async (vault, index) => {
+              const record = records[index] ?? 'unexpected'
+              await vault.store(record, record)
+              return vault.setup(record, record, { skipTrust: true })
+            }),
+          )
+          const reopened = await createVaultKeeper(host, options)
+          try {
+            for (const [index, token] of tokens.entries()) {
+              const record = records[index] ?? 'unexpected'
+              assert.equal(await reopened.retrieve(record), record)
+              const auth = reopened.authorize(token)
+              try {
+                assert.equal(auth.readSecret(), record)
+              } finally {
+                auth.free()
+              }
+            }
+
+            const key = join(dir, 'file', '.key')
+            await unlink(key)
+            await assert.rejects(reopened.retrieve('one'), (err: unknown) => {
+              const mapped = mapWasmError(err)
+              return (
+                mapped instanceof DecryptionError && mapped.message.includes('Missing key material')
+              )
+            })
+            await assert.rejects(stat(key), { code: 'ENOENT' })
+          } finally {
+            reopened.free()
+          }
+        } finally {
+          one.free()
+          two.free()
+        }
+      })
+    },
+  )
+})
+
+describe('trust manifest locking', () => {
+  it('releases a host lock that reports no directory and refuses to publish', async () => {
+    await withTempConfigDir(async (dir) => {
+      const bindings = await import('../../wasm/vaultkeeper_wasm.js')
+      const executablePath = join(dir, 'app')
+      await writeFile(executablePath, 'executable')
+      let released = false
+      const host = {
+        ...createNodeHost(dir),
+        lockTrustManifest: () =>
+          Promise.resolve({
+            directory: '',
+            release() {
+              released = this.directory === ''
+            },
+          }),
+      }
+      const vault = await bindings.createVaultKeeper(host, { skipDoctor: true })
+      try {
+        await assert.rejects(
+          () => vault.setup('s', 'v', { executablePath }),
+          (error: unknown) => mapWasmError(error) instanceof VaultError,
+        )
+        assert.equal(released, true)
+        await assert.rejects(readFile(join(dir, 'trust-manifest.json')), { code: 'ENOENT' })
+      } finally {
+        vault.free()
+      }
+    })
+  })
+
+  it('a host without locking rejects new approvals and allows previously trusted hashes', async () => {
+    await withTempConfigDir(async (dir) => {
+      const bindings = await import('../../wasm/vaultkeeper_wasm.js')
+      const host = createNodeHost(dir)
+      const executablePath = join(dir, 'app')
+      await writeFile(executablePath, 'executable')
+      const options = { executablePath }
+
+      const unlockedHost = { ...host }
+      delete unlockedHost.lockTrustManifest
+      const unlocked = await bindings.createVaultKeeper(unlockedHost, { skipDoctor: true })
+      try {
+        await assert.rejects(
+          () => unlocked.setup('s', 'v', options),
+          (error: unknown) => mapWasmError(error) instanceof LockingNotSupportedError,
+        )
+        await assert.rejects(readFile(join(dir, 'trust-manifest.json')), { code: 'ENOENT' })
+
+        const locked = await bindings.createVaultKeeper(host, { skipDoctor: true })
+        try {
+          await locked.setup('s', 'v', options)
+        } finally {
+          locked.free()
+        }
+        await unlocked.setup('s', 'v', options)
+      } finally {
+        unlocked.free()
+      }
+    })
+  })
 })

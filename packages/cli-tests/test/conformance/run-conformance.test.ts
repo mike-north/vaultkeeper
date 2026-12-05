@@ -149,6 +149,8 @@ async function runCase(testCase: ConformanceCase): Promise<RunResult> {
             env: {
               ...process.env,
               VAULTKEEPER_CONFIG_DIR: configDir,
+              HOME: configDir,
+              USERPROFILE: configDir,
             },
           },
           (error, stdout, stderr) => {

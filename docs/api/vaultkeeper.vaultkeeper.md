@@ -86,7 +86,7 @@ Description
 
 </td><td>
 
-Approve an executable for trust-on-first-use by recording its current SHA-256 hash in the trust manifest.
+Approve an executable for trust-on-first-use by recording its current SHA-384 hash in the trust manifest.
 
 After approval, [VaultKeeper.setup()](./vaultkeeper.vaultkeeper.setup.md) and [VaultKeeper.checkExecutableTrust()](./vaultkeeper.vaultkeeper.checkexecutabletrust.md) recognize the executable (matched by its resolved absolute path and content hash) as trusted, so callers can skip an interactive approval prompt.
 
@@ -120,7 +120,7 @@ Decrypt a JWE, validate claims, verify executable identity, and return an opaque
 
 Mint a signing-key capability token for the key named `name`<!-- -->.
 
-The returned token carries only `{ kid, backendRef, keyType: 'signing-key' }` — never any key material — and is accepted only by [VaultKeeper.sign()](./vaultkeeper.vaultkeeper.sign.md)<!-- -->. Passing it to `getSecret`<!-- -->/`fetch`<!-- -->/`exec` is rejected.
+The returned token carries only `{ kid, algorithm, backendRef, keyType: 'signing-key' }` — never any key material — and is accepted only by this vault instance's [VaultKeeper.sign()](./vaultkeeper.vaultkeeper.sign.md) method. Passing it to `getSecret`<!-- -->/`fetch`<!-- -->/`exec` is rejected.
 
 
 </td></tr>
@@ -244,6 +244,8 @@ Execute a delegated HTTP fetch, injecting secrets from the token(s).
 
 The delegation covers only the requested URL. Fetch redirect statuses (301, 302, 303, 307, and 308) reject with [FetchError](./vaultkeeper.fetcherror.md)<!-- -->, including same-origin redirects and requests without placeholders.
 
+The response and its clones expose the server's body stream, `status`<!-- -->, `ok`<!-- -->, `redirected`<!-- -->, response headers, and reason phrase. Redaction of injected secrets from header values and `statusText` is best-effort. These whole-secret forms are replaced with `[REDACTED]`<!-- -->: the raw value, its Latin-1 decoding, URL/percent encodings, base64 and base64url (including Basic credentials), hex, JSON string escapes, and the value with surrounding HTTP whitespace trimmed. A base64 token whose decoded bytes contain the secret, and an IDNA (punycode) hostname label whose Unicode form contains it, are replaced whole. A server that transforms or truncates the secret, or splits it across headers, is not covered. A header whose name contains a secret is dropped. `url` is the request URL template with each placeholder shown as `[REDACTED]`<!-- -->, for diagnostics only. The response has type `default`<!-- -->. The body is streamed as received and is not redacted: it may contain data the server echoes.
+
 
 </td></tr>
 <tr><td>
@@ -306,7 +308,7 @@ The configured secret backend is resolved lazily on first use, not during `init(
 
 Emergency key revocation — invalidates the previous key immediately.
 
-After revocation, any JWE that was encrypted with the revoked key will be permanently unreadable. A new encryption key is generated automatically so that `setup()` can be called immediately after revocation.
+After revocation, any JWE that was encrypted with the revoked key will be permanently unreadable. A new encryption key is generated automatically so that `setup()` can be called immediately after revocation. Like [VaultKeeper.rotateKey()](./vaultkeeper.vaultkeeper.rotatekey.md)<!-- -->, a persisted store is updated from its on-disk state under the key-state lock.
 
 
 </td></tr>
@@ -323,6 +325,8 @@ After revocation, any JWE that was encrypted with the revoked key will be perman
 Rotate the current encryption key.
 
 The previous key remains valid for decryption during the grace period configured in `keyRotation.gracePeriodDays`<!-- -->. JWEs presented during the grace period return a `rotatedJwt` in the `VaultResponse` so callers can persist the updated token.
+
+With a persisted key store, the rotation is applied to the key state on disk under the key-state lock shared with the native CLI and the WASM SDK, and this instance then adopts the result. An instance opened before another process revoked or rotated a key therefore cannot write the revoked key back, and sees a rotation another process already made.
 
 
 </td></tr>
@@ -382,7 +386,7 @@ Read a stored secret from the backend and mint a JWE token that encapsulates it.
 
 Sign a caller-supplied payload with a signing-key capability token.
 
-The signature is produced backend-side via [SigningBackend.signWithKey()](./vaultkeeper.signingbackend.signwithkey.md) — the private key never leaves the backend and never appears in the token, the claims, or this process. The result is a detached-payload Compact JWS (RFC 7515 §7.2.2 + RFC 7797 `b64:false`<!-- -->, `crit:["b64"]`<!-- -->, `alg:EdDSA`<!-- -->) that any standards-compliant JOSE library can verify given the payload and the public key.
+The signature is produced backend-side via [SigningBackend.signWithKey()](./vaultkeeper.signingbackend.signwithkey.md) — the private key never leaves the backend and never appears in the token, the claims, or this process. The result is a detached-payload Compact JWS (RFC 7515 §7.2.2 + RFC 7797 `b64:false`<!-- -->, `crit:["b64"]`<!-- -->, `alg:ML-DSA-87`<!-- -->) that any standards-compliant JOSE library can verify given the payload and the public key.
 
 
 </td></tr>

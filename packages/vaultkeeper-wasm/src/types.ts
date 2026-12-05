@@ -59,6 +59,15 @@ export interface ApprovalContext {
  */
 export interface WasmHostPlatform {
   /**
+   * Atomically publish complete owner-only file contents. Resolve to false
+   * when the destination exists. Persistent initialization uses this method
+   * when supplied and otherwise calls {@link WasmHostPlatform.writeFileIfAbsent}.
+   * The content is borrowed until the returned promise settles and may be
+   * cleared afterward. Copy it before retaining it beyond settlement.
+   */
+  publishFileIfAbsent?(path: string, content: Uint8Array): Promise<boolean>
+
+  /**
    * @param options - Optional stdin/env/cwd (issue #239). Omitting `options`
    *   (or all of its fields) preserves the exact pre-#239 exec behavior.
    */
@@ -68,13 +77,120 @@ export interface WasmHostPlatform {
     options?: ExecOptions,
   ): Promise<{ stdout: Uint8Array; stderr: Uint8Array; exitCode: number }>
   readFile(path: string): Promise<Uint8Array>
+  /**
+   * Persist bytes with the given Unix mode, which may protect raw key material
+   * such as the file backend's `.key`. Apply and verify that mode before
+   * writing any bytes. ACLs must preserve the requested access restrictions
+   * from file creation. On Unix the Node host stages a fresh file beside the
+   * destination and publishes it by atomic rename; a destination symlink is
+   * followed and the file is replaced at the link's target, leaving the link
+   * in place, unless another user's link sits in a sticky, world-writable
+   * directory, which is refused. On macOS the Node host stages inside a directory whose
+   * inherited ACL it has cleared. Hosts on platforms without Unix mode bits
+   * may ignore the mode hint.
+   */
   writeFile(path: string, content: Uint8Array, mode: number): Promise<void>
+  /**
+   * Atomically publish a complete file. Resolves to false if the destination
+   * already exists. The content is borrowed until the returned promise settles.
+   * Reject with `LockingNotSupportedError` when this guarantee is unavailable.
+   */
+  writeFileIfAbsent?(path: string, content: Uint8Array, mode: number): Promise<boolean>
+  /** Whether the directory entry exists, including a dangling symlink. */
   fileExists(path: string): Promise<boolean>
+  /**
+   * Resolve an existing path through filesystem aliases. Return the input for
+   * a missing path and reject other lookup failures. Custom hosts need this
+   * method to use an explicit file storage path or a legacy file store.
+   */
+  canonicalizePath?(path: string): Promise<string>
   deleteFile(path: string): Promise<void>
+  /**
+   * Create `path` exclusively (`O_CREAT | O_EXCL`, e.g. Node's
+   * `open(path, 'wx', 0o600)`) with owner-only permissions and write
+   * `content` to it. Reject with an error whose `code` is `EEXIST` when the
+   * path already exists. Where the filesystem supports it, prefer writing
+   * `content` to a temp sibling and hard-linking that to `path` (`link` also
+   * fails with `EEXIST`), so the lock never exists without its content.
+   *
+   * @remarks
+   * The core uses this as the cross-process lock (`keys.enc.lock`) for every
+   * update to existing key state: token-key rotation and revocation and lease
+   * revocations. It must exclude the native CLI and the TypeScript library,
+   * which create the same file the same way. Without this method those
+   * updates fail with `LockingNotSupportedError`; opening a vault and reading
+   * key state do not need it. {@link createNodeHost} implements it.
+   */
+  tryCreateLockFile?(path: string, content: Uint8Array): Promise<void>
+  /**
+   * Resolve to the modification time of `path` in milliseconds since the
+   * Unix epoch (for example Node's `stat(path).mtimeMs`), or `undefined` when
+   * it does not exist.
+   *
+   * @remarks
+   * The core uses it to reclaim a `keys.enc.lock` whose marker is empty or not
+   * a timestamp — left by a writer killed between creating the file and
+   * writing its marker — once the file is more than 30 seconds old. Without
+   * this method such a lock is never reclaimed automatically.
+   * {@link createNodeHost} implements it.
+   */
+  fileModifiedMs?(path: string): Promise<number | undefined>
+  /**
+   * Acquire exclusive access to the trust manifest at the supplied lock path.
+   * Return the resolved directory containing the acquired lock and a
+   * synchronous release function. Resolve aliases before waiting and use that
+   * directory for lock acquisition and release. The caller uses it for all
+   * manifest I/O in the transaction.
+   *
+   * @remarks
+   * Hosts sharing a config directory must use the same interprocess protocol.
+   * The default Node host coordinates with both CLIs and the TypeScript SDK.
+   * A host without this capability cannot publish new trust approvals.
+   */
+  lockTrustManifest?(lockPath: string): Promise<{ directory: string; release: () => void }>
   renameFile(from: string, to: string): Promise<void>
   listDir(path: string): Promise<string[]>
+  /**
+   * List the names a backend can open as records, for inventories derived
+   * from the directory rather than from an index. Apply `include` to each
+   * entry name folded to ASCII lowercase before touching the entry, and
+   * resolve to the folded names of included entries that resolve to regular
+   * files, following symbolic links. Omit entries confirmed absent at the
+   * folded spelling and entries that are not regular files. Keep an entry
+   * whose resolution fails for another reason, so the reader reports that
+   * failure. Resolve to an empty list only for a missing directory and
+   * reject every other enumeration failure. The callback is valid until the
+   * returned promise settles.
+   *
+   * @remarks
+   * Optional for compatibility with hosts written before this method. When
+   * it is absent, record inventories (YubiKey `list()`) fail closed with a
+   * `FilesystemError` whose code is `ENOTSUP`, because the ordinary
+   * {@link WasmHostPlatform.listDir} cannot be relied on to distinguish an
+   * unreadable directory from an empty one.
+   */
+  listDirForLowercaseLookup?(path: string, include: (name: string) => boolean): Promise<string[]>
   platform(): string
   configDir(): string
+  /**
+   * Pre-#99 file store shared with TypeScript clients, when one exists.
+   * Hosts that provide it must also provide {@link WasmHostPlatform.canonicalizePath}.
+   *
+   * @remarks
+   * Must return a non-empty absolute path; any other value makes host
+   * construction fail closed.
+   *
+   * {@link createNodeHost} grants it only when the config directory is the
+   * machine default and the account home is a non-empty absolute path, and
+   * defines it as a non-enumerable property, so spreading that host and
+   * overriding `configDir()` (for example
+   * `{ ...createNodeHost(), configDir: () => dir }`) does not inherit it.
+   * A custom host that copies the property explicitly, or defines its own,
+   * opts the resulting directory into retiring entries in the account's
+   * legacy store on delete; pass the directory to `createNodeHost(dir)`
+   * instead to keep a custom directory isolated.
+   */
+  legacyFileStoreDir?(): string
   /**
    * Perform an HTTP request through the host's networking stack (issue
    * #239). {@link createNodeHost} implements this over the global `fetch`.

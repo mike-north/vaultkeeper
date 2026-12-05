@@ -29,16 +29,16 @@ describe('ts-version matrix skip/fail predicate (issue #136)', () => {
   })
 
   it('runs a resolved pinned compiler outside CI', () => {
-    expect(shouldSkipMatrixCell('/fixtures/typescript-5-0', false)).toBe(false)
+    expect(shouldSkipMatrixCell('/fixtures/typescript-5-6', false)).toBe(false)
   })
 
   it('runs a resolved pinned compiler inside CI', () => {
-    expect(shouldSkipMatrixCell('/fixtures/typescript-5-0', true)).toBe(false)
+    expect(shouldSkipMatrixCell('/fixtures/typescript-5-6', true)).toBe(false)
   })
 
   it('names the fixtures install command in the remediation message', () => {
-    const message = missingCompilerMessage('TypeScript 5.0.4 (stated floor)')
-    expect(message).toContain('TypeScript 5.0.4 (stated floor)')
+    const message = missingCompilerMessage('TypeScript 5.6.3 (stated floor)')
+    expect(message).toContain('TypeScript 5.6.3 (stated floor)')
     expect(message).toContain(FIXTURES_INSTALL_COMMAND)
   })
 

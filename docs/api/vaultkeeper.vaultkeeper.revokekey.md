@@ -6,7 +6,7 @@
 
 Emergency key revocation — invalidates the previous key immediately.
 
-After revocation, any JWE that was encrypted with the revoked key will be permanently unreadable. A new encryption key is generated automatically so that `setup()` can be called immediately after revocation.
+After revocation, any JWE that was encrypted with the revoked key will be permanently unreadable. A new encryption key is generated automatically so that `setup()` can be called immediately after revocation. Like [VaultKeeper.rotateKey()](./vaultkeeper.vaultkeeper.rotatekey.md)<!-- -->, a persisted store is updated from its on-disk state under the key-state lock.
 
 **Signature:**
 
