@@ -637,7 +637,7 @@ describe('FileBackend', () => {
     })
 
     it('should return an empty array when storage directory does not exist', async () => {
-      mockFs.readdir.mockRejectedValue(new Error('ENOENT'))
+      mockFs.readdir.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }))
 
       const result = await backend.list()
       expect(result).toEqual([])

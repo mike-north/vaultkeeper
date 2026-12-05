@@ -447,6 +447,7 @@ export interface WasmHostPlatform {
     }>;
     fileExists(path: string): Promise<boolean>;
     httpFetch(request: HttpFetchRequest): Promise<HttpFetchResponse>;
+    legacyFileStoreDir?(): string;
     // (undocumented)
     listDir(path: string): Promise<string[]>;
     lockTrustManifest?(lockPath: string): Promise<{

@@ -101,7 +101,7 @@ export interface WasmHostPlatform {
   /**
    * Resolve an existing path through filesystem aliases. Return the input for
    * a missing path and reject other lookup failures. Custom hosts need this
-   * method to use an explicit file storage path.
+   * method to use an explicit file storage path or a legacy file store.
    */
   canonicalizePath?(path: string): Promise<string>
   deleteFile(path: string): Promise<void>
@@ -122,6 +122,25 @@ export interface WasmHostPlatform {
   listDir(path: string): Promise<string[]>
   platform(): string
   configDir(): string
+  /**
+   * Pre-#99 file store shared with TypeScript clients, when one exists.
+   * Hosts that provide it must also provide {@link WasmHostPlatform.canonicalizePath}.
+   *
+   * @remarks
+   * Must return a non-empty absolute path; any other value makes host
+   * construction fail closed.
+   *
+   * {@link createNodeHost} grants it only when the config directory is the
+   * machine default and the account home is a non-empty absolute path, and
+   * defines it as a non-enumerable property, so spreading that host and
+   * overriding `configDir()` (for example
+   * `{ ...createNodeHost(), configDir: () => dir }`) does not inherit it.
+   * A custom host that copies the property explicitly, or defines its own,
+   * opts the resulting directory into retiring entries in the account's
+   * legacy store on delete; pass the directory to `createNodeHost(dir)`
+   * instead to keep a custom directory isolated.
+   */
+  legacyFileStoreDir?(): string
   /**
    * Perform an HTTP request through the host's networking stack (issue
    * #239). {@link createNodeHost} implements this over the global `fetch`.

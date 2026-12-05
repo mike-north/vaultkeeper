@@ -505,7 +505,35 @@ reclaim the marker of a process whose exit it can verify in the same boot and
 PID namespace (Linux) or boot session (macOS). A lock that stays held for the
 10-second wait budget fails with a typed filesystem error (`permission: 'lock'`,
 code `EEXIST`) that names the `.vkl` path and its owner, and says the lock can
-be deleted when no vaultkeeper process is using that directory. Signing enrollment requires
+be deleted when no vaultkeeper process is using that directory.
+File-backed deletion is authoritative across the current store and the pre-#99
+`$HOME/.vaultkeeper/file` lookup source. That source applies only to the
+implicit default storage directory when the config directory is the machine
+default, compared by identity (path resolution and symlinks), not spelling; a
+custom config directory or a configured file `path` never reads, lists or
+deletes it. Rust hosts expose that source through
+`HostPlatform::legacy_file_store_dir`; the WASM bridge's optional
+`WasmHostPlatform.legacyFileStoreDir` supplies it to embedded hosts. Such hosts
+also resolve directory aliases through `HostPlatform::canonicalize_path` /
+`WasmHostPlatform.canonicalizePath`, preventing one physical store from being
+unlinked twice. Deletion removes legacy copies (`.sec` and `.enc`) before the
+current entry, and publishes a current-store `<hex id>.del` marker before
+removing anything when no current entry exists, or before removing the current
+entry when the legacy store cannot be probed or unlinked, so partial failure
+cannot expose a retired value and a later store takes precedence over the
+marker without being removed by the older deletion. A marker holds only a
+versioned payload, never ciphertext, so it is not a sealed record and never
+blocks key creation or repair. Any existing entry at the marker name (even a
+non-file) already suppresses, so publication is skipped rather than failing.
+Legacy-store names are unlinked without signing-ownership classification by the
+Rust core, since that store is never a native signing directory. A current
+entry that is a link (or other non-regular file) is never followed or removed:
+with the legacy source active, deletion first publishes the marker and unlinks
+the legacy copies where it can, then refuses with `ELOOP`, telling the caller to
+remove the link and run delete again. The machine-default comparison resolves a
+missing config directory through its nearest existing ancestor (a `..` in the
+missing tail never matches), and an empty or relative home grants no legacy
+source. Markers are kept, not cleaned up. Signing enrollment requires
 hard-link support on the built-in hosts when it publishes an identity or must
 create or repair its wrapping key. Repair of a malformed key during a write
 selects one complete candidate atomically. A write never repairs a malformed
