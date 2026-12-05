@@ -272,6 +272,25 @@ async function writeFileSecureUnix(
 }
 
 /**
+ * Compare config directories by identity (trailing slash, `.` segments,
+ * symlinks). A missing directory whose spelling contains `..` never matches.
+ */
+function sameConfigDir(a: string, b: string): boolean {
+  const canonical = (dir: string): string | undefined => {
+    try {
+      return realpathSync(dir)
+    } catch {
+      // A missing directory compares by spelling. Lexically collapsing `..`
+      // could disagree with the kernel when a parent is a symlink, so such a
+      // spelling never matches.
+      return /(^|[\\/])\.\.([\\/]|$)/.test(dir) ? undefined : resolvePath(dir)
+    }
+  }
+  const left = canonical(a)
+  return left !== undefined && left === canonical(b)
+}
+
+/**
  * Create a Node.js host platform for the WASM module.
  *
  * Uses the standard vaultkeeper config directory:
@@ -280,19 +299,6 @@ async function writeFileSecureUnix(
  *
  * Override with `VAULTKEEPER_CONFIG_DIR` environment variable.
  */
-/** Compare config directories by identity (trailing slash, `.` segments, symlinks). */
-function sameConfigDir(a: string, b: string): boolean {
-  const canonical = (dir: string): string => {
-    const resolved = resolvePath(dir)
-    try {
-      return realpathSync(resolved)
-    } catch {
-      return resolved
-    }
-  }
-  return canonical(a) === canonical(b)
-}
-
 export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
   const configDir = configDirOverride ?? resolveConfigDir()
   const legacyFileStoreCapability = sameConfigDir(configDir, resolvePlatformConfigDir())

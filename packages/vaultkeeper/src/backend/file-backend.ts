@@ -243,6 +243,27 @@ async function getOrCreateKey(
 }
 
 /**
+ * Compare config directories by identity, not spelling: a trailing slash, a
+ * `.` segment or a symlink to the default directory is the same store. A
+ * directory that doesn't exist yet is compared by its resolved path, unless
+ * its spelling contains `..`.
+ */
+function sameConfigDir(a: string, b: string): boolean {
+  const canonical = (dir: string): string | undefined => {
+    try {
+      return realpathSync(dir)
+    } catch {
+      // A missing directory compares by spelling. Lexically collapsing `..`
+      // could disagree with the kernel when a parent is a symlink, so such a
+      // spelling never matches.
+      return /(^|[\\/])\.\.([\\/]|$)/.test(dir) ? undefined : path.resolve(dir)
+    }
+  }
+  const left = canonical(a)
+  return left !== undefined && left === canonical(b)
+}
+
+/**
  * Encrypted file fallback backend.
  *
  * @remarks
@@ -252,23 +273,6 @@ async function getOrCreateKey(
  *
  * @internal
  */
-/**
- * Compare config directories by identity, not spelling: a trailing slash, a
- * `.` segment or a symlink to the default directory is the same store. A
- * directory that doesn't exist yet is compared by its resolved path.
- */
-function sameConfigDir(a: string, b: string): boolean {
-  const canonical = (dir: string): string => {
-    const resolved = path.resolve(dir)
-    try {
-      return realpathSync(resolved)
-    } catch {
-      return resolved
-    }
-  }
-  return canonical(a) === canonical(b)
-}
-
 export class FileBackend implements ListableBackend, SigningBackend {
   readonly type = 'file'
   readonly displayName = 'Encrypted File Store'

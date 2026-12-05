@@ -192,6 +192,18 @@ describe('BackendConfig.path plumbing (file backend)', () => {
     },
   )
 
+  it('does not treat a missing `..` spelling as the default store, since a symlinked parent can resolve it elsewhere', async () => {
+    const link = path.join(fakeHome, 'outside-link')
+    await fs.symlink(customDir, link)
+    // Lexically this is the default dir; the kernel resolves it beside customDir.
+    const deceptive = `${link}${path.sep}..${path.sep}.config${path.sep}vaultkeeper`
+    await new FileBackend(path.join(fakeHome, '.vaultkeeper', 'file')).store('home-only', 'legacy')
+
+    await expect(
+      new FileBackend(undefined, deceptive).retrieve('home-only'),
+    ).rejects.toBeInstanceOf(SecretNotFoundError)
+  })
+
   it('reads a secret from the legacy $HOME/.vaultkeeper/file location when absent from the new default (issue #99 back-compat)', async () => {
     // Simulate a secret written under the pre-#99 default before this fix
     // existed, using a fresh FileBackend pointed directly at the legacy dir.
