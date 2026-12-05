@@ -411,6 +411,196 @@ describe('corrupt / tampered state fails closed', () => {
   })
 })
 
+// Issue #383: existing state that cannot be used is never treated as absent.
+// Every rejection says how to recover and leaves both files byte-for-byte as
+// they were.
+describe('unusable existing state is preserved (issue #383)', () => {
+  const statePath = (): string => path.join(dir, 'keys.enc')
+  const wrapPath = (): string => path.join(dir, '.keys.wrap')
+
+  /** Each file's bytes, or its type when it is not a regular file (never opened). */
+  async function snapshotFiles(): Promise<(Buffer | string)[]> {
+    return Promise.all(
+      [statePath(), wrapPath()].map(async (file) => {
+        const stat = await fs.lstat(file).catch(() => undefined)
+        if (stat === undefined) return 'absent'
+        if (!stat.isFile()) return stat.isFIFO() ? 'fifo' : 'other'
+        return fs.readFile(file)
+      }),
+    )
+  }
+
+  /**
+   * `initName`: a non-regular `.keys.wrap` is refused by initialization as a
+   * FilesystemError, before the existing keys.enc is even considered.
+   */
+  async function expectRecoverable(reason: RegExp, initName = 'DecryptionError'): Promise<void> {
+    const before = await snapshotFiles()
+    const error: unknown = await loadKeyState(dir).catch((err: unknown) => err)
+    expect(error).toMatchObject({ name: 'DecryptionError', path: statePath() })
+    const message = error instanceof Error ? error.message : ''
+    expect(message).toMatch(reason)
+    expect(message).toContain('from the same backup')
+    await expect(
+      initializeKeyState(dir, { current: makeKey('k-fresh', 0x77) }),
+    ).rejects.toMatchObject({ name: initName })
+    expect(await snapshotFiles()).toEqual(before)
+  }
+
+  async function sealRaw(json: string): Promise<void> {
+    const wrap = await fs.readFile(wrapPath())
+    await fs.writeFile(statePath(), encryptGcm(wrap, json), 'utf8')
+  }
+
+  beforeEach(async () => {
+    await saveKeyState(dir, { current: makeKey('k-1-aaaa', 0x11) })
+  })
+
+  it('rejects a wrapping key that does not authenticate keys.enc', async () => {
+    await fs.writeFile(wrapPath(), crypto.randomBytes(32), { mode: 0o600 })
+    await expectRecoverable(/cannot be authenticated/)
+  })
+
+  it('rejects a missing wrapping key and does not create one', async () => {
+    await fs.unlink(wrapPath())
+    await expectRecoverable(/Missing key material at .*\.keys\.wrap/)
+    await expect(fs.lstat(wrapPath())).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('rejects a truncated wrapping key', async () => {
+    await fs.writeFile(wrapPath(), Buffer.alloc(16, 0xab), { mode: 0o600 })
+    await expectRecoverable(/expected 32 bytes at .*\.keys\.wrap/)
+  })
+
+  it('rejects an authenticated snapshot whose previous key is invalid', async () => {
+    const valid = Buffer.alloc(32, 0x22).toString('base64')
+    await sealRaw(
+      JSON.stringify({
+        version: 1,
+        current: { id: 'k-2', key: valid, createdAt: CREATED_AT.toISOString() },
+        previous: { id: 'k-1', key: 'AAAA', createdAt: CREATED_AT.toISOString() },
+        gracePeriodExpiresAt: Date.now() + 60_000,
+      }),
+    )
+    await expectRecoverable(/Invalid previous token key/)
+  })
+
+  // An expired previous key can no longer verify anything: it is dropped
+  // unparsed, as the Rust core drops it, rather than bricking the store.
+  it('drops an invalid previous key whose grace period has expired', async () => {
+    const valid = Buffer.alloc(32, 0x22).toString('base64')
+    await sealRaw(
+      JSON.stringify({
+        version: 1,
+        current: { id: 'k-2', key: valid, createdAt: CREATED_AT.toISOString() },
+        previous: { id: 'k-1', key: 'AAAA', createdAt: 'not a date' },
+        gracePeriodExpiresAt: Date.now() - 1,
+      }),
+    )
+    const loaded = await loadKeyState(dir)
+    expect(loaded?.current.id).toBe('k-2')
+    expect(loaded?.previous).toBeUndefined()
+    expect(loaded?.gracePeriodExpiresAt).toBeUndefined()
+  })
+
+  it('rejects a previous key without a grace expiry', async () => {
+    const valid = Buffer.alloc(32, 0x22).toString('base64')
+    await sealRaw(
+      JSON.stringify({
+        version: 1,
+        current: { id: 'k-2', key: valid, createdAt: CREATED_AT.toISOString() },
+        previous: { id: 'k-1', key: valid, createdAt: CREATED_AT.toISOString() },
+      }),
+    )
+    await expectRecoverable(/previous and gracePeriodExpiresAt must appear together/)
+  })
+
+  it('rejects a grace expiry without a previous key', async () => {
+    const valid = Buffer.alloc(32, 0x22).toString('base64')
+    await sealRaw(
+      JSON.stringify({
+        version: 1,
+        current: { id: 'k-2', key: valid, createdAt: CREATED_AT.toISOString() },
+        gracePeriodExpiresAt: Date.now() + 60_000,
+      }),
+    )
+    await expectRecoverable(/previous and gracePeriodExpiresAt must appear together/)
+  })
+
+  it.skipIf(process.platform === 'win32')(
+    'rejects a non-regular keys.enc without blocking on it',
+    async () => {
+      const { execFileSync } = await import('node:child_process')
+      await fs.unlink(statePath())
+      execFileSync('mkfifo', [statePath()])
+      await expectRecoverable(/not a regular file/)
+      expect((await fs.lstat(statePath())).isFIFO()).toBe(true)
+    },
+  )
+
+  it.skipIf(process.platform === 'win32')(
+    'rejects a FIFO in place of the wrapping key without blocking on it',
+    async () => {
+      const { execFileSync } = await import('node:child_process')
+      await fs.unlink(wrapPath())
+      execFileSync('mkfifo', [wrapPath()])
+      const error: unknown = await loadKeyState(dir).catch((err: unknown) => err)
+      expect(error).toMatchObject({ name: 'DecryptionError', path: statePath() })
+      expect((await fs.lstat(wrapPath())).isFIFO()).toBe(true)
+    },
+  )
+
+  it('rejects a keys.enc directory as unusable rather than absent', async () => {
+    await fs.unlink(statePath())
+    await fs.mkdir(statePath())
+    await expect(loadKeyState(dir)).rejects.toThrow(/not a regular file.*signing\/ identities/)
+    expect((await fs.lstat(statePath())).isDirectory()).toBe(true)
+  })
+
+  // Character devices behind a followed link: /dev/zero would never end if
+  // read, so this also proves the handle is checked before any read.
+  it.skipIf(process.platform === 'win32').each(['/dev/null', '/dev/zero'])(
+    'rejects a .keys.wrap link to %s without reading it',
+    async (device) => {
+      await fs.unlink(wrapPath())
+      await fs.symlink(device, wrapPath())
+      await expectRecoverable(/not a regular file/, 'FilesystemError')
+      expect(await fs.readlink(wrapPath())).toBe(device)
+    },
+  )
+
+  it('rejects an oversized .keys.wrap as malformed key material', async () => {
+    await fs.writeFile(wrapPath(), Buffer.alloc(64 * 1024, 0xab), { mode: 0o600 })
+    await expectRecoverable(/expected 32 bytes at .*\.keys\.wrap/)
+  })
+})
+
+// Issue #383: with no keys.enc yet, a `.keys.wrap` path occupied by something
+// other than a regular file is not malformed key material to repair: refuse it
+// and leave it in place, as an unusable keys.enc is refused.
+describe.skipIf(process.platform === 'win32')('first run over a non-regular .keys.wrap', () => {
+  const wrapPath = (): string => path.join(dir, '.keys.wrap')
+
+  it('refuses a FIFO without blocking on it or replacing it', async () => {
+    const { execFileSync } = await import('node:child_process')
+    execFileSync('mkfifo', [wrapPath()])
+    await expect(
+      initializeKeyState(dir, { current: makeKey('k-fresh', 0x77) }),
+    ).rejects.toMatchObject({ name: 'FilesystemError', message: /not a regular file/ })
+    expect((await fs.lstat(wrapPath())).isFIFO()).toBe(true)
+    await expect(fs.lstat(path.join(dir, 'keys.enc'))).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('refuses a link to a character device without replacing it', async () => {
+    await fs.symlink('/dev/null', wrapPath())
+    await expect(
+      initializeKeyState(dir, { current: makeKey('k-fresh', 0x77) }),
+    ).rejects.toMatchObject({ name: 'FilesystemError' })
+    expect(await fs.readlink(wrapPath())).toBe('/dev/null')
+    await expect(fs.lstat(path.join(dir, 'keys.enc'))).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+})
+
 // `.keys.wrap` seals keys.enc and the Rust core's `signing/*.enc` identities in
 // the same config directory. Initialization must never replace or recreate it
 // underneath them (parity with the Rust core's open_key_for_write_unless_sealed).

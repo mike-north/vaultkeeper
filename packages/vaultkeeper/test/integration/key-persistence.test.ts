@@ -45,9 +45,11 @@ async function overlapMissingReads(paths: string[]): Promise<void> {
       return [file, { promise, release, seen: 0 }]
     }),
   )
-  vi.spyOn(fs, 'readFile').mockImplementation(async (file, options) => {
+  // Key files are read through one handle (see readFileThroughHandle), so
+  // absence surfaces from `open`.
+  vi.spyOn(fs, 'open').mockImplementation(async (file, flags, mode) => {
     try {
-      return await real.readFile(file, options)
+      return await real.open(file, flags, mode)
     } catch (err) {
       const gate = typeof file === 'string' ? gates.get(file) : undefined
       if (gate !== undefined && err instanceof Error && 'code' in err && err.code === 'ENOENT') {
@@ -183,6 +185,41 @@ describe('same-process rotation (issue #382)', () => {
   })
 })
 
+describe('bootstrap over unusable key state (issue #383)', () => {
+  async function stateFiles(): Promise<Buffer[]> {
+    return Promise.all(['keys.enc', '.keys.wrap'].map((f) => fs.readFile(path.join(configDir, f))))
+  }
+
+  it('refuses a mismatched wrapping key and leaves both files byte-for-byte unchanged', async () => {
+    const vault = await newProcess()
+    await vault.store(SECRET_NAME, SECRET_VALUE)
+    const jwe = await vault.setup(SECRET_NAME, { skipTrust: true })
+    await fs.writeFile(path.join(configDir, '.keys.wrap'), Buffer.alloc(32, 0x5a), { mode: 0o600 })
+    const before = await stateFiles()
+
+    const error: unknown = await newProcess().catch((err: unknown) => err)
+    expect(error).toBeInstanceOf(DecryptionError)
+    expect(error instanceof Error ? error.message : '').toContain('will not replace it')
+    expect(await stateFiles()).toEqual(before)
+
+    // The instance opened before the damage still holds the original keys.
+    expect((await vault.authorize(jwe)).vaultResponse.keyStatus).toBe('current')
+  })
+
+  it.skipIf(process.platform === 'win32')(
+    'refuses a FIFO at keys.enc instead of blocking or replacing it',
+    async () => {
+      await newProcess()
+      const statePath = path.join(configDir, 'keys.enc')
+      await fs.unlink(statePath)
+      await promisify(execFile)('mkfifo', [statePath])
+
+      await expect(newProcess()).rejects.toThrow(/not a regular file/)
+      expect((await fs.lstat(statePath)).isFIFO()).toBe(true)
+    },
+  )
+})
+
 describe('revoked-key error accuracy (criterion 4)', () => {
   it('surfaces KeyRevokedError when authorizing a token whose key was revoked', async () => {
     const minter = await newProcess()
@@ -275,14 +312,14 @@ describe('overlapping first use', () => {
     const state = path.join(configDir, 'keys.enc')
     const real = await vi.importActual<typeof fs>('node:fs/promises')
     let missed = false
-    vi.spyOn(fs, 'readFile').mockImplementation(async (file, options) => {
+    vi.spyOn(fs, 'open').mockImplementation(async (file, flags, mode) => {
       if (file === state && !missed) {
         missed = true
         const error = new Error('simulated missing read')
         Object.assign(error, { code: 'ENOENT' })
         throw error
       }
-      return real.readFile(file, options)
+      return real.open(file, flags, mode)
     })
     await expect(newProcess()).resolves.toBeInstanceOf(VaultKeeper)
     expect(missed).toBe(true)
