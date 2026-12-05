@@ -47,7 +47,8 @@ fn is_uint8_array(value: &JsValue) -> bool {
 /// - `writeFile(path, content, mode)` → `Promise<void>`
 /// - `writeFileIfAbsent?(path, content, mode)` → `Promise<boolean>`
 /// - `fileExists(path)` → `Promise<boolean>`
-/// - `canonicalizePath?(path)` → `Promise<string>` (required for explicit file paths)
+/// - `canonicalizePath?(path)` → `Promise<string>` (required for explicit file
+///   paths and with `legacyFileStoreDir`)
 /// - `deleteFile(path)` → `Promise<void>`
 /// - `publishFileIfAbsent(path, content)` → `Promise<boolean>`
 /// - `lockTrustManifest?(lockPath)` → `Promise<{ directory, release }>`, where
@@ -59,6 +60,7 @@ fn is_uint8_array(value: &JsValue) -> bool {
 ///   record listing; inventories fail closed without it)
 /// - `platform()` → `string` ("darwin"|"linux"|"win32")
 /// - `configDir()` → `string`
+/// - `legacyFileStoreDir?()` → `string` (pre-#99 shared file store)
 /// - `httpFetch(request)` → `Promise<{status, headers, body}>` (issue #239)
 /// - `promptApproval?(context)` → `Promise<boolean>` (issue #239, optional —
 ///   absent means fail closed, never an automatic allow)
@@ -108,6 +110,7 @@ fn is_uint8_array(value: &JsValue) -> bool {
 struct JsHostPlatform {
     host: JsValue,
     config_dir: PathBuf,
+    legacy_file_store_dir: Option<PathBuf>,
     platform: Platform,
 }
 
@@ -139,9 +142,52 @@ impl JsHostPlatform {
             .as_string()
             .ok_or_else(|| JsError::new("configDir() must return a string"))?;
 
+        let legacy_file_store_dir = Reflect::get(&host, &JsValue::from_str("legacyFileStoreDir"))
+            .map_err(|error| {
+            JsError::new(&format!("legacyFileStoreDir lookup failed: {error:?}"))
+        })?;
+        let legacy_file_store_dir = if legacy_file_store_dir.is_undefined() {
+            None
+        } else {
+            let callback = legacy_file_store_dir
+                .dyn_into::<Function>()
+                .map_err(|_| JsError::new("legacyFileStoreDir is not a function"))?;
+            let value = callback.call0(&host).map_err(|error| {
+                JsError::new(&format!("legacyFileStoreDir() failed: {error:?}"))
+            })?;
+            let value = value
+                .as_string()
+                .ok_or_else(|| JsError::new("legacyFileStoreDir() must return a string"))?;
+            // Deletion unlinks inside this directory. A relative or empty
+            // spelling would resolve against the process cwd, so fail closed.
+            if !is_host_absolute_path(&value, platform) {
+                return Err(JsError::new(
+                    "legacyFileStoreDir() must return a non-empty absolute path",
+                ));
+            }
+            Some(PathBuf::from(value))
+        };
+
+        // A host that opts into legacy lookup also opts into alias-safe
+        // deletion. Reject the capability pair at construction instead of
+        // silently treating lexical paths as distinct physical stores.
+        if legacy_file_store_dir.is_some() {
+            let canonicalize_path = Reflect::get(&host, &JsValue::from_str("canonicalizePath"))
+                .map_err(|error| {
+                    JsError::new(&format!("canonicalizePath lookup failed: {error:?}"))
+                })?;
+            if canonicalize_path.is_undefined() {
+                return Err(JsError::new("legacyFileStoreDir requires canonicalizePath"));
+            }
+            if !canonicalize_path.is_function() {
+                return Err(JsError::new("canonicalizePath is not a function"));
+            }
+        }
+
         Ok(Self {
             host,
             config_dir: PathBuf::from(config_dir_str),
+            legacy_file_store_dir,
             platform,
         })
     }
@@ -152,6 +198,22 @@ fn get_method(obj: &JsValue, name: &str) -> Result<Function, JsError> {
         .map_err(|_| JsError::new(&format!("Missing method: {name}")))?;
     val.dyn_into::<Function>()
         .map_err(|_| JsError::new(&format!("{name} is not a function")))
+}
+
+/// Whether a host-supplied path string is absolute under the host's own path
+/// rules. wasm32 `Path::is_absolute` follows Unix rules, so Windows drive
+/// (`C:\` or `C:/`) and UNC (`\\server`) spellings are checked lexically.
+fn is_host_absolute_path(value: &str, platform: Platform) -> bool {
+    if platform != Platform::Windows {
+        return value.starts_with('/');
+    }
+    let bytes = value.as_bytes();
+    let drive_absolute = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    let unc = value.starts_with("\\\\") || value.starts_with("//");
+    drive_absolute || unc
 }
 
 fn js_err(msg: &str) -> VaultError {
@@ -731,6 +793,10 @@ impl HostPlatform for JsHostPlatform {
 
     fn config_dir(&self) -> &Path {
         &self.config_dir
+    }
+
+    fn legacy_file_store_dir(&self) -> Option<&Path> {
+        self.legacy_file_store_dir.as_deref()
     }
 
     /// Bridges to the JS host's required `httpFetch(request)` method over

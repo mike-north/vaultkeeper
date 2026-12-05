@@ -105,9 +105,20 @@ async function startUnreapedChild(): Promise<{ pid: number; startTime: string; s
 
 async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
   const dir = await mkdtemp(join(tmpdir(), 'vk-wasm-test-'))
+  const previousHome = process.env.HOME
+  const previousUserProfile = process.env.USERPROFILE
+  // Keep every home-derived path inside the disposable boundary. Explicit
+  // config directories must not receive the retired-store capability, while
+  // tests of machine-default behavior may still derive paths from the home.
+  process.env.HOME = dir
+  process.env.USERPROFILE = dir
   try {
     await fn(dir)
   } finally {
+    if (previousHome === undefined) delete process.env.HOME
+    else process.env.HOME = previousHome
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE
+    else process.env.USERPROFILE = previousUserProfile
     await rm(dir, { recursive: true, force: true })
   }
 }
@@ -185,6 +196,36 @@ async function readApprovedHashes(configDir: string, namespace: string): Promise
 }
 
 describe('@vaultkeeper/wasm SDK', () => {
+  it('does not grant an isolated config access to the compatibility file store', async () => {
+    await withTempDir((dir) => {
+      const host = createNodeHost(dir)
+      assert.ok(host.legacyFileStoreDir === undefined)
+      return Promise.resolve()
+    })
+  })
+
+  it(
+    'treats a differently-cased default config dir as the default on case-insensitive filesystems',
+    { skip: process.platform === 'win32' },
+    async (t) => {
+      await withTempDir(async (dir) => {
+        await mkdir(join(dir, '.config', 'vaultkeeper'), { recursive: true })
+        const recased = join(dir, '.config', 'VaultKeeper')
+        const caseInsensitive = await stat(recased).then(
+          () => true,
+          () => false,
+        )
+        // Only APFS/NTFS-style filesystems can exhibit the case-preserving bug.
+        if (!caseInsensitive) {
+          t.skip('filesystem is case-sensitive')
+          return
+        }
+        // Native Rust `fs::canonicalize` treats this spelling as the default.
+        assert.ok(createNodeHost(recased).legacyFileStoreDir !== undefined)
+      })
+    },
+  )
+
   it('canonicalizes the environment used to compare macOS process start times', () => {
     assert.deepEqual(
       canonicalProcessIdentityEnvironment({ TZ: 'Asia/Tokyo', LC_ALL: 'de_DE.UTF-8' }),
@@ -289,6 +330,7 @@ describe('@vaultkeeper/wasm SDK', () => {
       })
     },
   )
+
   it('creates a VaultKeeper instance', async () => {
     await withTempDir(async (dir) => {
       const vault = await createTestVault(dir)

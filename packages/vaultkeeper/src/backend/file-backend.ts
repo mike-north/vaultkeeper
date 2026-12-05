@@ -12,16 +12,19 @@
  * Encrypted file format (all parts base64-encoded, colon-separated):
  *   <iv>:<authTag>:<ciphertext>
  *
- * @remarks Back-compat (issue #99)
- * Prior to this fix, the default storage directory was
- * `$HOME/.vaultkeeper/file`, independent of the resolved config directory.
- * When no explicit `path` is configured, reads (`retrieve`/`exists`/`delete`/
- * `list`) transparently fall back to that legacy location if an entry is not
- * found under the new default, so secrets stored there before this change
- * remain reachable. Writes (`store`) always target the new location — the
- * legacy directory is never written to going forward.
+ * @remarks Back-compat (issues #99 and #392)
+ * When no explicit `path` is configured, `retrieve` and `exists` fall back to
+ * the former default, `$HOME/.vaultkeeper/file`, and `list` includes IDs from
+ * both directories. `store` targets the current directory. `delete` clears
+ * both lookup locations, so deleting a newer record cannot expose a retired
+ * record with the same ID. If the legacy location cannot be probed or
+ * unlinked, `delete` still publishes the suppression marker and removes the
+ * current entry before surfacing the legacy error. The fallback applies only
+ * when the config directory is the machine default; a custom config directory
+ * never reads or deletes the legacy store.
  */
 
+import { realpathSync } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import * as os from 'node:os'
@@ -47,7 +50,7 @@ import {
   replaceFile,
 } from '../util/at-rest.js'
 import { makeOwnerOnlyDir, publishFile } from '../util/publish-file.js'
-import { getDefaultConfigDir } from '../config.js'
+import { getDefaultConfigDir, getPlatformDefaultConfigDir } from '../config.js'
 import type { ListableBackend, SigningBackend } from './types.js'
 import type { SigningAlgorithm, SigningPublicKey } from '../types.js'
 import type { WrapKeyPublication } from '../util/at-rest.js'
@@ -62,6 +65,14 @@ const SECRET_SUFFIX = '.enc'
  * established `.enc` entry; only the suffix reserves a distinct namespace.
  */
 const SECRET_ONLY_SUFFIX = '.sec'
+/**
+ * Persistent marker that suppresses the retired fallback location for one ID.
+ * It holds a versioned payload, never ciphertext, so it is not a record sealed
+ * under the store's key.
+ */
+const DELETED_ENTRY_SUFFIX = '.del'
+/** Versioned payload of a legacy-suppression marker. */
+const DELETED_ENTRY_MARKER = 'vaultkeeper:file-deleted:v1\n'
 /**
  * Rust-core HKDF derivations for native file-backend signing identities: the
  * current ML-DSA seal key, and the v1 key that sealed classical (Ed25519)
@@ -102,7 +113,7 @@ function displayKeyName(id: string): string {
 }
 
 /**
- * Pre-#99 default storage directory, kept as a read-only fallback.
+ * Pre-#99 default storage directory, kept for lookup and deletion of legacy secrets.
  *
  * @remarks
  * Computed lazily (not as a module-level constant) so it reflects
@@ -110,8 +121,12 @@ function displayKeyName(id: string): string {
  * matching the existing lazy-resolution pattern the rest of this module
  * relies on for testability.
  */
-function legacyStorageDir(): string {
-  return path.join(os.homedir(), '.vaultkeeper', 'file')
+function legacyStorageDir(): string | undefined {
+  // `os.homedir()` returns '' when HOME is set but empty. A relative legacy
+  // directory would resolve against the cwd, so no account store is known.
+  const home = os.homedir()
+  if (home === '' || !path.isAbsolute(home)) return undefined
+  return path.join(home, '.vaultkeeper', 'file')
 }
 
 /**
@@ -145,6 +160,74 @@ function getEntryPaths(storageDir: string, id: string): readonly string[] {
   ]
 }
 
+/** Return the legacy-suppression marker for `id`; it covers every filename. */
+function getDeletionPath(storageDir: string, id: string): string {
+  return getEntryPath(storageDir, id, DELETED_ENTRY_SUFFIX)
+}
+
+/**
+ * Decide whether two configured directories currently name the same store.
+ *
+ * Deletion must not unlink twice through aliases: the second unlink could
+ * remove a replacement created after the first. Missing paths are treated as
+ * distinct so the entry-level operation remains responsible for its errors.
+ */
+async function sameStorageDirectory(first: string, second: string): Promise<boolean> {
+  if (first === second) {
+    return true
+  }
+
+  try {
+    const [firstRealPath, secondRealPath] = await Promise.all([
+      fs.realpath(first),
+      fs.realpath(second),
+    ])
+    return firstRealPath === secondRealPath
+  } catch {
+    // Let unlink handle missing directories and report errors for the entry path.
+    return false
+  }
+}
+
+/**
+ * Compare config directories by identity, not spelling: a trailing slash, a
+ * `.` segment or a symlink to the default directory is the same store. A
+ * directory that doesn't exist yet resolves its nearest existing ancestor
+ * and re-appends the missing tail, unless that tail contains `..`.
+ */
+function sameConfigDir(a: string, b: string): boolean {
+  const left = canonicalConfigDir(a)
+  return left !== undefined && left === canonicalConfigDir(b)
+}
+
+/**
+ * Resolve `dir` through the filesystem as far as it exists. `undefined` when
+ * no ancestor resolves, a lookup fails other than by absence, or the missing
+ * tail contains `..` (collapsing it lexically could disagree with the kernel
+ * once a parent is created as a symlink).
+ */
+function canonicalConfigDir(dir: string): string | undefined {
+  // Not `path.resolve`: it would collapse `..` lexically before the walk.
+  let current = path.isAbsolute(dir) ? dir : `${process.cwd()}${path.sep}${dir}`
+  const tail: string[] = []
+  for (;;) {
+    try {
+      // `.native` returns the on-disk spelling on case-insensitive
+      // filesystems (APFS, NTFS), matching Rust's `fs::canonicalize`; the JS
+      // implementation keeps the caller's case and would misclassify
+      // `~/.config/VaultKeeper` as an isolated directory.
+      return path.join(realpathSync.native(current), ...tail.reverse())
+    } catch (err) {
+      if (!isMissing(err)) return undefined
+    }
+    const name = path.basename(current)
+    const parent = path.dirname(current)
+    if (name === '..' || parent === current) return undefined
+    if (name !== '.' && name !== '') tail.push(name)
+    current = parent
+  }
+}
+
 /** Decode a filename stem only when it is canonical hex for valid UTF-8. */
 function decodeEntryId(encodedId: string): string | undefined {
   if (!/^(?:[0-9a-fA-F]{2})*$/u.test(encodedId)) {
@@ -175,8 +258,19 @@ function notRegularFileError(entryPath: string, resource: string): FilesystemErr
   )
 }
 
-function isNotRegularFileError(err: unknown): boolean {
+function isNotRegularFileError(err: unknown): err is FilesystemError {
   return err instanceof FilesystemError && err.code === 'ELOOP'
+}
+
+/** Tell the caller how to finish a delete refused at a linked current entry. */
+function linkedEntryDeleteError(err: FilesystemError): FilesystemError {
+  return new FilesystemError(
+    `Refusing to delete the file store entry at ${err.path}: it is not a regular file in the store directory. ` +
+      'Remove the link, then run delete again.',
+    err.path,
+    err.permission,
+    err,
+  )
 }
 
 /**
@@ -218,6 +312,29 @@ async function unlinkIfPresent(entryPath: string): Promise<boolean> {
   } catch (err) {
     if (isMissing(err)) return false
     throw toFilesystemError(err, 'secret file', entryPath, 'delete')
+  }
+}
+
+/** Suppress the legacy fallback for `id` for every reader. */
+async function publishDeletionMarker(storageDir: string, id: string): Promise<void> {
+  // Readers test only that the marker name is occupied, so any existing entry
+  // (even a directory a rename could not replace) already suppresses.
+  if (await deletionMarkerExists(storageDir, id)) return
+  await ensureStorageDir(storageDir)
+  // An exclusively created private stage is renamed into place, so the
+  // marker never holds anything but its versioned payload.
+  await replaceFile(getDeletionPath(storageDir, id), DELETED_ENTRY_MARKER, 'deletion marker')
+}
+
+/** Probe deletion authority from metadata without opening any payload. */
+async function deletionMarkerExists(storageDir: string, id: string): Promise<boolean> {
+  const deletionPath = getDeletionPath(storageDir, id)
+  try {
+    await fs.lstat(deletionPath)
+    return true
+  } catch (err) {
+    if (isMissing(err)) return false
+    throw toFilesystemError(err, 'deletion marker', deletionPath, 'read')
   }
 }
 
@@ -303,9 +420,9 @@ export class FileBackend implements ListableBackend, SigningBackend {
   /** Directory holding encrypted signing-key private material. */
   readonly #signingDir: string
   /**
-   * Pre-#99 default storage directory, consulted as a read-only fallback
-   * when `storageDir` was not explicitly configured. `undefined` when an
-   * explicit `storageDir` was given — an explicit path never falls back.
+   * Legacy lookup and deletion directory for the machine-default backend.
+   * `undefined` when an explicit `storageDir` or a custom config directory
+   * was given: those never read or delete the legacy store.
    */
   readonly #legacyStorageDir: string | undefined
 
@@ -320,9 +437,14 @@ export class FileBackend implements ListableBackend, SigningBackend {
    *   protection.
    */
   constructor(storageDir?: string, configDir?: string) {
-    this.#storageDir = resolveStorageDir(storageDir, configDir)
     this.#configDir = configDir ?? getDefaultConfigDir()
-    this.#legacyStorageDir = storageDir === undefined ? legacyStorageDir() : undefined
+    this.#storageDir = resolveStorageDir(storageDir, this.#configDir)
+    // Legacy fallback is migration behavior for the machine-default store,
+    // not permission to cross a caller-selected config isolation boundary.
+    this.#legacyStorageDir =
+      storageDir === undefined && sameConfigDir(this.#configDir, getPlatformDefaultConfigDir())
+        ? legacyStorageDir()
+        : undefined
     this.#signingDir = path.join(this.#storageDir, SIGNING_DIR_NAME)
   }
 
@@ -418,29 +540,131 @@ export class FileBackend implements ListableBackend, SigningBackend {
     if (fromPrimary !== undefined) {
       return fromPrimary
     }
-
-    if (this.#legacyStorageDir !== undefined) {
-      const fromLegacy = await this.#tryRetrieveFrom(this.#legacyStorageDir, id)
-      if (fromLegacy !== undefined) {
-        return fromLegacy
-      }
+    if (this.#legacyStorageDir === undefined) {
+      throw new SecretNotFoundError(`Secret not found in file store: ${id}`)
     }
+    if (await deletionMarkerExists(this.#storageDir, id)) {
+      // A store may publish after the first current read but before this
+      // marker probe. Current storage always outranks fallback suppression.
+      const concurrentPrimary = await this.#tryRetrieveFrom(this.#storageDir, id)
+      if (concurrentPrimary !== undefined) return concurrentPrimary
+      throw new SecretNotFoundError(`Secret not found in file store: ${id}`)
+    }
+
+    const fromLegacy = await this.#tryRetrieveFrom(this.#legacyStorageDir, id)
+    if (fromLegacy !== undefined) {
+      // The marker is monotonic: stores publish a preferred entry without
+      // erasing it. Rechecking therefore detects every deletion that became
+      // authoritative while this fallback read was in flight.
+      if (await deletionMarkerExists(this.#storageDir, id)) {
+        const concurrentPrimary = await this.#tryRetrieveFrom(this.#storageDir, id)
+        if (concurrentPrimary !== undefined) return concurrentPrimary
+        throw new SecretNotFoundError(`Secret not found in file store: ${id}`)
+      }
+      return fromLegacy
+    }
+    // Legacy removal and current publication can cross after both initial
+    // probes. A final current read preserves continuous availability across
+    // that handoff without ever releasing the retired fallback value.
+    const concurrentPrimary = await this.#tryRetrieveFrom(this.#storageDir, id)
+    if (concurrentPrimary !== undefined) return concurrentPrimary
 
     throw new SecretNotFoundError(`Secret not found in file store: ${id}`)
   }
 
   async delete(id: string): Promise<void> {
-    if (await this.#tryDeleteFrom(this.#storageDir, id)) {
-      return
+    const storageDir = this.#storageDir
+    const legacyDir = this.#legacyStorageDir
+    if (legacyDir === undefined || (await sameStorageDirectory(storageDir, legacyDir))) {
+      if (await this.#tryDeleteFrom(storageDir, id)) return
+      throw new SecretNotFoundError(`Secret not found in file store: ${id}`)
     }
 
-    if (this.#legacyStorageDir !== undefined) {
-      if (await this.#tryDeleteFrom(this.#legacyStorageDir, id)) {
-        return
+    // Snapshot both locations before mutating either. A store that creates a
+    // previously absent current entry after this point is newer and must
+    // survive this delete. A current entry that cannot be inspected stops the
+    // delete before either location is touched.
+    let currentExists: boolean
+    try {
+      currentExists = await this.#secretEntryPresent(storageDir, id)
+    } catch (err) {
+      if (!isNotRegularFileError(err)) throw err
+      // A linked (or special) current entry is never followed or removed.
+      // Once the user removes it, nothing may expose the retired legacy value
+      // in its place: suppress and, where possible, retire the legacy copy
+      // first. The legacy unlink is best effort; the marker already
+      // suppresses it and the link refusal is what the caller must act on.
+      await publishDeletionMarker(storageDir, id)
+      try {
+        await this.#tryDeleteFrom(legacyDir, id)
+      } catch {
+        // Reported by the retry the refusal asks for.
       }
+      throw linkedEntryDeleteError(err)
+    }
+    let legacyExists: boolean
+    try {
+      legacyExists = await this.#secretEntryPresent(legacyDir, id)
+    } catch (err) {
+      // A broken legacy store (EACCES, ENOTDIR, ...) must not make the
+      // requested id unrevocable. The marker suppresses any legacy copy for
+      // every reader, so the current entry is removed and the probe failure is
+      // then surfaced: the id is no longer retrievable, but a copy may remain
+      // on disk and the caller must learn that cleanup was incomplete. If the
+      // marker cannot be published, the current entry is left untouched so
+      // the delete stays retryable without exposing the retired value.
+      await publishDeletionMarker(storageDir, id)
+      if (currentExists) await this.#tryDeleteFrom(storageDir, id)
+      throw err
     }
 
-    throw new SecretNotFoundError(`Secret not found in file store: ${id}`)
+    if (!currentExists && !legacyExists) {
+      throw new SecretNotFoundError(`Secret not found in file store: ${id}`)
+    }
+
+    // Without a current entry, the persistent marker suppresses only the
+    // legacy location. Any current entry published before or after it
+    // remains authoritative and must survive.
+    const markerPublished = !currentExists
+    if (markerPublished) await publishDeletionMarker(storageDir, id)
+
+    // Retire fallback first so the current credential remains visible until
+    // its own unlink and fallback can never resurface between the two.
+    try {
+      await this.#tryDeleteFrom(legacyDir, id)
+    } catch (err) {
+      // A legacy unlink failure must not leave the requested id retrievable.
+      // Suppress the legacy copy durably, remove the current entry this
+      // delete owns, then report the failure.
+      if (!markerPublished) {
+        await publishDeletionMarker(storageDir, id)
+        await this.#tryDeleteFrom(storageDir, id)
+      }
+      throw err
+    }
+
+    if (currentExists) await this.#tryDeleteFrom(storageDir, id)
+  }
+
+  /**
+   * Whether `storageDir` holds a secret entry for `id` that retrieval would
+   * return. Unlike {@link FileBackend.exists}, every failure (including a
+   * link or an unclassifiable entry) propagates.
+   */
+  async #secretEntryPresent(storageDir: string, id: string): Promise<boolean> {
+    if (await regularEntryExists(getEntryPath(storageDir, id, SECRET_ONLY_SUFFIX), 'secret file')) {
+      return true
+    }
+    const establishedPath = getEntryPath(storageDir, id, SECRET_SUFFIX)
+    const established = await readRegularEntry(establishedPath, 'secret file')
+    if (established === undefined) return false
+    return (
+      (await this.#classifyEstablished(
+        storageDir,
+        established.toString('utf8'),
+        establishedPath,
+      )) !== 'reserved'
+    )
   }
 
   /** Delete every secret filename for `id` while preserving signing data. */
@@ -485,13 +709,17 @@ export class FileBackend implements ListableBackend, SigningBackend {
   }
 
   async exists(id: string): Promise<boolean> {
-    if (await this.#entryExists(this.#storageDir, id)) {
-      return true
+    if (await this.#entryExists(this.#storageDir, id)) return true
+    if (this.#legacyStorageDir === undefined) return false
+    if (await deletionMarkerExists(this.#storageDir, id)) {
+      // Preserve current-entry precedence when a store overlaps the marker
+      // probe after the first check reported absence.
+      return this.#entryExists(this.#storageDir, id)
     }
-    if (this.#legacyStorageDir !== undefined) {
-      return this.#entryExists(this.#legacyStorageDir, id)
-    }
-    return false
+    if (await this.#entryExists(this.#legacyStorageDir, id)) return true
+    // Recheck current after a negative legacy probe: a store may have
+    // completed while deletion retired the fallback location.
+    return this.#entryExists(this.#storageDir, id)
   }
 
   async #entryExists(storageDir: string, id: string): Promise<boolean> {
@@ -527,26 +755,45 @@ export class FileBackend implements ListableBackend, SigningBackend {
   }
 
   async list(): Promise<string[]> {
-    const ids = new Set<string>()
-    for (const storageDir of [this.#storageDir, this.#legacyStorageDir].filter(
-      (dir): dir is string => dir !== undefined,
-    )) {
-      for (const id of await this.#listEntries(storageDir)) {
-        ids.add(id)
+    // With fallback active, the current directory carries the suppression
+    // markers, so only its absence may read as empty. Any other failure must
+    // surface rather than merge legacy IDs without the markers that retire them.
+    const current = await this.#listEntries(this.#storageDir, this.#legacyStorageDir !== undefined)
+    const ids = new Set(current.present)
+    if (this.#legacyStorageDir !== undefined) {
+      const legacy = await this.#listEntries(this.#legacyStorageDir, false)
+      for (const id of legacy.present) {
+        if (!current.deleted.has(id)) ids.add(id)
       }
     }
     return Array.from(ids)
   }
 
-  async #listEntries(storageDir: string): Promise<string[]> {
+  /** Return secret and suppression-marker IDs in `storageDir`. */
+  async #listEntries(
+    storageDir: string,
+    strict: boolean,
+  ): Promise<{ present: Set<string>; deleted: Set<string> }> {
     let entries: string[]
     try {
       entries = await fs.readdir(storageDir)
-    } catch {
-      return []
+    } catch (err) {
+      if (strict && !isMissing(err)) {
+        throw toFilesystemError(err, 'secret store directory', storageDir, 'read')
+      }
+      // An unreadable legacy directory only hides retired IDs; it never
+      // resurfaces one the current directory suppresses.
+      return { present: new Set(), deleted: new Set() }
     }
     const ids = new Set<string>()
+    const deleted = new Set<string>()
     for (const entry of entries) {
+      if (entry.endsWith(DELETED_ENTRY_SUFFIX)) {
+        // A marker's name alone suppresses its ID; its payload is never read.
+        const id = decodeEntryId(entry.slice(0, -DELETED_ENTRY_SUFFIX.length))
+        if (id !== undefined) deleted.add(id)
+        continue
+      }
       const suffix = [SECRET_ONLY_SUFFIX, SECRET_SUFFIX].find((candidate) =>
         entry.endsWith(candidate),
       )
@@ -580,7 +827,7 @@ export class FileBackend implements ListableBackend, SigningBackend {
         ids.add(id)
       }
     }
-    return Array.from(ids)
+    return { present: ids, deleted }
   }
 
   /**

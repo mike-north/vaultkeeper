@@ -38,7 +38,7 @@ Description
 
 </td><td>
 
-_(Optional)_ Resolve an existing path through filesystem aliases. Return the input for a missing path and reject other lookup failures. Custom hosts need this method to use an explicit file storage path.
+_(Optional)_ Resolve an existing path through filesystem aliases. Return the input for a missing path and reject other lookup failures. Custom hosts need this method to use an explicit file storage path or a legacy file store.
 
 
 </td></tr>
@@ -88,6 +88,17 @@ Whether the directory entry exists, including a dangling symlink.
 </td><td>
 
 Perform an HTTP request through the host's networking stack (issue \#239). [createNodeHost()](./wasm.createnodehost.md) implements this over the global `fetch`<!-- -->.
+
+
+</td></tr>
+<tr><td>
+
+[legacyFileStoreDir()?](./wasm.wasmhostplatform.legacyfilestoredir.md)
+
+
+</td><td>
+
+_(Optional)_ Pre-\#99 file store shared with TypeScript clients, when one exists. Hosts that provide it must also provide [WasmHostPlatform.canonicalizePath()](./wasm.wasmhostplatform.canonicalizepath.md)<!-- -->.
 
 
 </td></tr>

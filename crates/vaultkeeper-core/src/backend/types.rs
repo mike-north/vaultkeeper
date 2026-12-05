@@ -317,6 +317,19 @@ pub trait HostPlatform: Send + Sync {
 
     /// Get config directory.
     fn config_dir(&self) -> &Path;
+
+    /// Return the pre-#99 file-store directory when this host shares storage
+    /// with clients that still consult `$HOME/.vaultkeeper/file`.
+    ///
+    /// Hosts return `None` when no legacy lookup location exists. A host that
+    /// returns `Some` must also override [`HostPlatform::canonicalize_path`]
+    /// with genuine filesystem alias resolution. File-backed deletion uses
+    /// both capabilities to retire every location that can expose a credential
+    /// with the requested id without unlinking one store twice. A file
+    /// backend with a configured storage path never consults this location.
+    fn legacy_file_store_dir(&self) -> Option<&Path> {
+        None
+    }
 }
 
 /// Abstraction interface for all secret storage backends.

@@ -11,12 +11,25 @@ use crate::publication_lock::PublicationLock;
 /// Native host platform implementation for the CLI.
 pub struct NativeHostPlatform {
     config_dir: PathBuf,
+    /// Pre-#99 store still consulted by the TypeScript SDK.
+    legacy_file_store_dir: Option<PathBuf>,
 }
 
 impl NativeHostPlatform {
     /// Create a new native host platform.
     pub fn new(config_dir: PathBuf) -> Self {
-        Self { config_dir }
+        let legacy_file_store_dir = if same_dir(&config_dir, &Self::platform_default_config_dir()) {
+            // A relative home would resolve the store against the cwd.
+            resolve_home_dir()
+                .filter(|home| home.is_absolute())
+                .map(|home| home.join(".vaultkeeper").join("file"))
+        } else {
+            None
+        };
+        Self {
+            config_dir,
+            legacy_file_store_dir,
+        }
     }
 
     /// Get the platform-appropriate default config directory.
@@ -27,6 +40,13 @@ impl NativeHostPlatform {
             return PathBuf::from(dir);
         }
 
+        Self::platform_default_config_dir()
+    }
+
+    /// Return the machine-default config directory without honoring an
+    /// override. Legacy migration is confined to this location so an
+    /// isolated invocation can never mutate the account's retired store.
+    fn platform_default_config_dir() -> PathBuf {
         if cfg!(target_os = "windows") {
             if let Ok(appdata) = std::env::var("APPDATA") {
                 return PathBuf::from(appdata).join("vaultkeeper");
@@ -40,10 +60,137 @@ impl NativeHostPlatform {
     }
 }
 
+/// Compare directories by identity: a trailing slash, `.` segments or a
+/// symlink to the same directory match. A directory that doesn't exist yet
+/// resolves its nearest existing ancestor and re-appends the missing tail, so
+/// a symlinked parent (for example `~/.config` -> `~/cfg`) is followed even
+/// before the config directory is created. A missing tail containing `..`
+/// never matches: collapsing it lexically could disagree with the kernel once
+/// a parent is created as a symlink (mirroring the TypeScript `sameConfigDir`).
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match canonical_dir(a) {
+        Some(left) => canonical_dir(b).is_some_and(|right| left == right),
+        None => false,
+    }
+}
+
+/// Resolve `dir` through the filesystem as far as it exists. `None` when no
+/// ancestor resolves, a lookup fails other than by absence, or the missing
+/// tail contains `..`.
+fn canonical_dir(dir: &Path) -> Option<PathBuf> {
+    // Not `std::path::absolute`: on Windows it collapses `..` lexically.
+    let absolute = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(dir)
+    };
+    let components: Vec<_> = absolute.components().collect();
+    for split in (1..=components.len()).rev() {
+        let prefix: PathBuf = components[..split].iter().collect();
+        match std::fs::canonicalize(&prefix) {
+            Ok(resolved) => {
+                let mut resolved = resolved;
+                for component in &components[split..] {
+                    match component {
+                        std::path::Component::Normal(name) => resolved.push(name),
+                        std::path::Component::CurDir => {}
+                        _ => return None,
+                    }
+                }
+                return Some(resolved);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 fn dirs_fallback() -> PathBuf {
-    std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/tmp"))
+    resolve_home_dir().unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+/// Resolve the same account home boundary used by Node's `os.homedir()`.
+/// Returning `None` is safer than consulting a shared temporary directory for
+/// legacy deletion when the operating system cannot identify an account home.
+fn resolve_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(profile) = non_empty_env_path("USERPROFILE") {
+            return Some(profile);
+        }
+        let drive = std::env::var_os("HOMEDRIVE")?;
+        let path = std::env::var_os("HOMEPATH")?;
+        if drive.is_empty() || path.is_empty() {
+            return None;
+        }
+        let mut home = drive;
+        home.push(path);
+        return Some(PathBuf::from(home));
+    }
+
+    #[cfg(unix)]
+    {
+        if let Some(home) = non_empty_env_path("HOME") {
+            return Some(home);
+        }
+        unix_account_home_dir()
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    non_empty_env_path("HOME")
+}
+
+/// Read a non-empty filesystem path from the process environment.
+fn non_empty_env_path(name: &str) -> Option<PathBuf> {
+    let value = std::env::var_os(name)?;
+    if value.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(value))
+}
+
+/// Resolve the effective Unix account's home through the password database.
+#[cfg(unix)]
+fn unix_account_home_dir() -> Option<PathBuf> {
+    use std::ffi::CStr;
+    use std::mem::MaybeUninit;
+    use std::os::unix::ffi::OsStrExt;
+    use std::ptr;
+
+    // A negative sysconf result means the platform has no fixed suggestion;
+    // 16 KiB is the customary getpwuid_r fallback and is ample for passwd rows.
+    let suggested = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
+    let capacity = if suggested > 0 {
+        usize::try_from(suggested).ok()?
+    } else {
+        16 * 1024
+    };
+    let mut buffer = vec![0_u8; capacity];
+    let mut passwd = MaybeUninit::<libc::passwd>::uninit();
+    let mut result = ptr::null_mut();
+    // SAFETY: every pointer refers to live, writable storage for this call;
+    // getpwuid_r initializes `passwd` only when it returns success and a
+    // non-null result, which is checked before either field is read.
+    let status = unsafe {
+        libc::getpwuid_r(
+            libc::geteuid(),
+            passwd.as_mut_ptr(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut result,
+        )
+    };
+    if status != 0 || result.is_null() {
+        return None;
+    }
+    // SAFETY: `result` points at the initialized `passwd` above and pw_dir is
+    // a NUL-terminated string backed by `buffer` for the remainder of scope.
+    let directory = unsafe { CStr::from_ptr((*result).pw_dir) };
+    if directory.to_bytes().is_empty() {
+        return None;
+    }
+    Some(std::ffi::OsStr::from_bytes(directory.to_bytes()).into())
 }
 
 /// Classify errors from linking an owned sibling. Linux filesystems can
@@ -1039,6 +1186,10 @@ impl HostPlatform for NativeHostPlatform {
     fn config_dir(&self) -> &Path {
         &self.config_dir
     }
+
+    fn legacy_file_store_dir(&self) -> Option<&Path> {
+        self.legacy_file_store_dir.as_deref()
+    }
 }
 
 /// Write `content` to an already-`create_new`-opened lock `file` at `path`,
@@ -1095,6 +1246,101 @@ fn write_lock_file_contents(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn same_dir_matches_alternate_spellings_of_one_directory() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("vaultkeeper");
+        std::fs::create_dir(&real).unwrap();
+        let mut trailing = real.clone().into_os_string();
+        trailing.push("/");
+        assert!(same_dir(&real, Path::new(&trailing)));
+        assert!(same_dir(&real, &dir.path().join(".").join("vaultkeeper")));
+        #[cfg(unix)]
+        {
+            let alias = dir.path().join("alias");
+            std::os::unix::fs::symlink(&real, &alias).unwrap();
+            assert!(same_dir(&real, &alias));
+        }
+        assert!(!same_dir(&real, dir.path()));
+        // A directory that doesn't exist yet still compares by its path.
+        let missing = dir.path().join("missing");
+        assert!(same_dir(&missing, &dir.path().join(".").join("missing")));
+        // ...unless its spelling contains `..`, which is never collapsed
+        // lexically (Windows `absolute` would), in either argument position.
+        let dotted = dir.path().join("other").join("..").join("missing");
+        assert!(!same_dir(&missing, &dotted));
+        assert!(!same_dir(&dotted, &missing));
+        assert!(!same_dir(&dotted, &dotted));
+        // An existing `..` spelling is resolved by the kernel and still matches.
+        let existing_dotted = real.join("..").join("vaultkeeper");
+        assert!(same_dir(&real, &existing_dotted));
+    }
+
+    /// A config directory that doesn't exist yet is still matched through a
+    /// symlinked parent: `~/.config` -> `~/cfg` makes `~/cfg/vaultkeeper` the
+    /// machine default, while a `..` in the missing tail never matches.
+    #[cfg(unix)]
+    #[test]
+    fn same_dir_follows_symlinked_parent_of_missing_config_dir() {
+        let home = tempfile::TempDir::new().unwrap();
+        let cfg = home.path().join("cfg");
+        std::fs::create_dir(&cfg).unwrap();
+        std::os::unix::fs::symlink(&cfg, home.path().join(".config")).unwrap();
+        let default = home.path().join(".config").join("vaultkeeper");
+
+        assert!(same_dir(&cfg.join("vaultkeeper"), &default));
+        assert!(same_dir(&default, &cfg.join("vaultkeeper")));
+        assert!(!same_dir(
+            &cfg.join("missing").join("..").join("vaultkeeper"),
+            &default
+        ));
+        assert!(!same_dir(
+            &home.path().join("other").join("vaultkeeper"),
+            &default
+        ));
+    }
+
+    /// The machine-default config dir is the only location that keeps the
+    /// legacy fallback, so a host built for it must offer the legacy store.
+    #[test]
+    fn platform_default_config_dir_has_legacy_home_store() {
+        let host = NativeHostPlatform::new(NativeHostPlatform::platform_default_config_dir());
+
+        assert_eq!(
+            host.legacy_file_store_dir(),
+            resolve_home_dir()
+                .map(|home| home.join(".vaultkeeper").join("file"))
+                .as_deref()
+        );
+        if resolve_home_dir().is_some() {
+            assert!(host.legacy_file_store_dir().is_some());
+        }
+    }
+
+    /// A caller-selected config directory is an isolation boundary and must
+    /// never enroll the account's retired home store for deletion.
+    #[test]
+    fn isolated_config_dir_has_no_legacy_home_store() {
+        let config_dir = tempfile::tempdir().unwrap();
+        let host = NativeHostPlatform::new(config_dir.path().to_path_buf());
+
+        assert!(host.legacy_file_store_dir().is_none());
+    }
+
+    /// The Unix account fallback must identify a real home, never the shared
+    /// temporary directory formerly used when HOME was absent.
+    #[cfg(unix)]
+    #[test]
+    fn unix_account_home_is_not_the_shared_tmp_fallback() {
+        // A uid without a passwd entry (common in minimal containers) yields
+        // `None`, which is itself the safe outcome; only `/tmp` is forbidden.
+        let legacy_dir = unix_account_home_dir().map(|home| home.join(".vaultkeeper").join("file"));
+        assert_ne!(
+            legacy_dir,
+            Some(PathBuf::from("/tmp").join(".vaultkeeper").join("file"))
+        );
+    }
 
     /// Overlapping first-use commits must keep the target selected by their
     /// locks even if the original config alias changes while one is queued.
