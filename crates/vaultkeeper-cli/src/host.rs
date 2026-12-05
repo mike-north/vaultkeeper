@@ -2790,87 +2790,109 @@ mod tests {
         );
     }
 
-    /// AC10 (issue #322): a real `session revoke` and a real `rotateKey`
-    /// issued from two genuinely concurrent tasks — scheduled on separate OS
-    /// threads by a multi-worker tokio runtime, with no barrier forcing one
-    /// to complete before the other starts — against the same real
-    /// `NativeHostPlatform` config directory. This is a real overlapping
-    /// race, not two sequential calls dressed up as concurrent: both tasks'
-    /// `mutate_revocation_state`/`save_key_state` read-modify-write windows
-    /// are free to interleave on real disk I/O. Neither writer's mutation is
-    /// lost.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn ac10_genuinely_concurrent_revoke_and_rotate_lose_neither_mutation() {
-        use std::sync::Arc;
+    async fn open_vault(host: &NativeHostPlatform) -> vaultkeeper_core::VaultKeeper {
+        vaultkeeper_core::VaultKeeper::init(
+            host,
+            Some(vaultkeeper_core::vault::VaultKeeperOptions {
+                skip_doctor: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Issue #382: a vault opened before an operator revoked the token key
+    /// and recorded lease revocations cannot, by rotating later, bring the
+    /// revoked key back or roll back the newer lease metadata; nor can a
+    /// snapshot it took earlier be saved over the store.
+    #[tokio::test]
+    async fn stale_vault_cannot_restore_revoked_keys_or_lease_metadata() {
         use vaultkeeper_core::keys::{
-            KeyMaterial, KeyStateSnapshot, load_key_state, load_revocation_for_validation,
-            mutate_revocation_state, save_key_state,
+            load_key_state, load_revocation_for_validation, save_key_state,
         };
 
         let dir = tempfile::tempdir().unwrap();
-        let host = Arc::new(NativeHostPlatform::new(dir.path().to_path_buf()));
+        let host = NativeHostPlatform::new(dir.path().to_path_buf());
+        let mut stale = open_vault(&host).await;
+        let mut operator = open_vault(&host).await;
+        let snapshot = stale.key_manager_mut().snapshot().unwrap();
 
-        let seed = KeyMaterial {
-            id: "k-seed".to_string(),
-            key: vec![0x01; 32],
-            created_at: 1_705_314_600,
-        };
-        save_key_state(
-            host.as_ref(),
-            &KeyStateSnapshot {
-                current: seed,
-                previous: None,
-                grace_period_expires_at_ms: None,
-            },
-        )
-        .await
-        .unwrap();
-
-        let revoke_host = Arc::clone(&host);
-        let revoke_task = tokio::spawn(async move {
-            mutate_revocation_state(revoke_host.as_ref(), |state| {
-                state.revoke_jti("concurrent-revoke-jti", 9_999_999_999);
-            })
+        operator.revoke_key(&host).await.unwrap();
+        let replacement = operator.key_manager().get_current_key().unwrap().id.clone();
+        operator.revoke_lease_key(&host, "signer").await.unwrap();
+        operator
+            .revoke_lease_jti(&host, "revoked-lease", 9_999_999_999)
             .await
             .unwrap();
-        });
+        let revocation = load_revocation_for_validation(&host, 0).await.unwrap();
 
+        stale.rotate_key(&host).await.unwrap();
+        let persisted = load_key_state(&host).await.unwrap().unwrap();
+        assert_ne!(persisted.current.id, snapshot.current.id);
+        assert_eq!(persisted.previous.unwrap().id, replacement);
+        assert!(
+            stale
+                .key_manager_mut()
+                .find_key_by_id(&snapshot.current.id)
+                .is_none(),
+            "the stale vault must adopt the on-disk state, not keep the revoked key"
+        );
+
+        let err = save_key_state(&host, &snapshot).await.unwrap_err();
+        assert!(
+            matches!(&err, VaultError::Filesystem { code: Some(code), .. } if code == "EEXIST"),
+            "{err:?}"
+        );
+        let after = load_revocation_for_validation(&host, revocation.rev_state_gen)
+            .await
+            .unwrap();
+        assert!(after.rev_state_gen > revocation.rev_state_gen);
+        assert!(after.is_jti_revoked("revoked-lease"));
+        assert_eq!(after.min_generation_for("signer"), 1);
+    }
+
+    /// AC10 (issues #322, #382): a real `session revoke` and a real
+    /// `rotateKey` from two separately opened vaults, issued from two
+    /// genuinely concurrent tasks on a multi-worker runtime against the same
+    /// real `NativeHostPlatform` config directory. Both read-modify-write
+    /// under the shared key-state lock, so neither writer's mutation is lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ac10_genuinely_concurrent_revoke_and_rotate_lose_neither_mutation() {
+        use std::sync::Arc;
+        use vaultkeeper_core::keys::{load_key_state, load_revocation_for_validation};
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = NativeHostPlatform::new(dir.path().to_path_buf());
+        let mut rotation = open_vault(&host).await;
+        let mut revocation = open_vault(&host).await;
+        let original = rotation.key_manager().get_current_key().unwrap().id.clone();
+
+        let host = Arc::new(host);
         let rotate_host = Arc::clone(&host);
-        let rotate_task = tokio::spawn(async move {
-            save_key_state(
-                rotate_host.as_ref(),
-                &KeyStateSnapshot {
-                    current: KeyMaterial {
-                        id: "k-rotated".to_string(),
-                        key: vec![0x02; 32],
-                        created_at: 1_705_314_700,
-                    },
-                    previous: Some(KeyMaterial {
-                        id: "k-seed".to_string(),
-                        key: vec![0x01; 32],
-                        created_at: 1_705_314_600,
-                    }),
-                    // Fixed far-future timestamp — the grace period's exact
-                    // value is irrelevant to this test, only that a
-                    // `previous` key round-trips untouched by the
-                    // concurrent revoke.
-                    grace_period_expires_at_ms: Some(4_000_000_000_000),
-                },
-            )
-            .await
-            .unwrap();
+        let revoke_host = Arc::clone(&host);
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let rotate_barrier = Arc::clone(&barrier);
+        let rotate = tokio::spawn(async move {
+            rotate_barrier.wait().await;
+            rotation.rotate_key(rotate_host.as_ref()).await.unwrap();
         });
-
-        let (revoke_result, rotate_result) = tokio::join!(revoke_task, rotate_task);
-        revoke_result.unwrap();
-        rotate_result.unwrap();
+        let revoke = tokio::spawn(async move {
+            barrier.wait().await;
+            revocation
+                .revoke_lease_jti(revoke_host.as_ref(), "concurrent-revoke-jti", 9_999_999_999)
+                .await
+                .unwrap();
+        });
+        rotate.await.unwrap();
+        revoke.await.unwrap();
 
         let key_state = load_key_state(host.as_ref()).await.unwrap().unwrap();
         assert_eq!(
-            key_state.current.id, "k-rotated",
+            key_state.previous.unwrap().id,
+            original,
             "rotateKey's mutation must not be lost to a concurrent session revoke"
         );
-
         let revocation = load_revocation_for_validation(host.as_ref(), 0)
             .await
             .unwrap();

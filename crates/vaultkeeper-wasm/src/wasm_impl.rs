@@ -66,36 +66,19 @@ fn is_uint8_array(value: &JsValue) -> bool {
 /// `writeFileIfAbsent` independently provides no-replace publication for
 /// shared wrapping keys so concurrent initializers can reuse one key.
 ///
-/// # Revocation-state locking contract (issue #322)
+/// # Key-state locking contract (issues #322, #382)
 ///
-/// This bridge deliberately does **not** implement
-/// `HostPlatform::try_create_lock_file` — there is no `createLockFile`/
-/// `tryCreateLockFile` entry in the JS host contract above, and this `impl`
-/// block has no override for it, so every call falls through to the trait's
-/// fail-closed default (`crates/vaultkeeper-core/src/backend/types.rs`):
-/// `Err(VaultError::LockingNotSupported { .. })` (wire code
-/// `locking-not-supported`), never a silent `Ok(())`. This is the same
-/// variant the TS `LockingNotSupportedError` bridge (`packages/vaultkeeper-wasm/src/errors.ts`)
-/// reconstructs from the code table.
-///
-/// Concretely, this means `keys::storage`'s revocation-state read-modify-write
-/// (`mutate_revocation_state`/`save_key_state`) runs under the WASM SDK with
-/// the pre-#322 sequential-ordering-only guarantee: two writes that are
-/// *sequenced* one after the other (in either order) each carry the other's
-/// portion forward untouched, but two writers whose read-modify-write windows
-/// genuinely overlap (e.g. two separate Node processes both using
-/// `@vaultkeeper/wasm` against the same config directory) can still race
-/// last-writer-wins — see `mutate_revocation_state`'s doc comment for the
-/// full concurrency-scope statement this bridge is bound by.
-///
-/// This is a deliberate scope cut, not an oversight: Node's `fs` module could
-/// implement genuine `O_EXCL` semantics via `fs.open(path, 'wx')` (mirroring
-/// `NativeHostPlatform`'s real lock in `crates/vaultkeeper-cli/src/host.rs`
-/// closely enough that adding it later is a small, additive change to
-/// `node-host.ts` plus this bridge — no `HostPlatform` trait change needed,
-/// since the primitive already exists), but wiring that through the Node host
-/// bridge and its test double contract is separate follow-on work, not part
-/// of landing the primitive itself.
+/// `HostPlatform::try_create_lock_file` forwards to the optional JS
+/// `tryCreateLockFile(path, content)`, which must create the file
+/// exclusively (`O_EXCL`, e.g. Node's `open(path, 'wx')`) and reject with
+/// `code: 'EEXIST'` when it already exists. Every read-modify-write of an
+/// existing `keys.enc` — token-key rotation and revocation, lease revocations
+/// — takes that lock, so the same lock file (`keys.enc.lock`) excludes
+/// native CLI, TypeScript library, and WASM writers alike. A host without
+/// `tryCreateLockFile` (or one that rejects with a `LockingNotSupportedError`)
+/// gets `LockingNotSupported` (`locking-not-supported`) from those writes
+/// instead of an unlocked write; opening a vault and reading key state do not
+/// need it. `createNodeHost()` implements it.
 ///
 /// # No-reentrancy contract
 ///
@@ -606,6 +589,39 @@ impl HostPlatform for JsHostPlatform {
             .map_err(|e| fs_rejection_to_vault_error(&e, path, "write"))?;
 
         Ok(())
+    }
+
+    async fn try_create_lock_file(&self, path: &Path, content: &[u8]) -> Result<(), VaultError> {
+        let create = Reflect::get(&self.host, &JsValue::from_str("tryCreateLockFile"))
+            .map_err(|err| fs_rejection_to_vault_error(&err, path, "lock"))?;
+        if create.is_undefined() || create.is_null() {
+            return Err(VaultError::LockingNotSupported {
+                message: format!(
+                    "The WASM host does not implement tryCreateLockFile (requested {})",
+                    path.display()
+                ),
+            });
+        }
+        let create = create
+            .dyn_into::<Function>()
+            .map_err(|_| js_err("tryCreateLockFile is not a function"))?;
+        let js_path = JsValue::from_str(&path.to_string_lossy());
+        let bytes = Uint8Array::from(content);
+        let result = match create.call2(&self.host, &js_path, bytes.as_ref()) {
+            Ok(promise) => JsFuture::from(Promise::from(promise)).await,
+            Err(err) => Err(err),
+        };
+        result.map(|_| ()).map_err(|e| {
+            let name = Reflect::get(&e, &JsValue::from_str("name"))
+                .ok()
+                .and_then(|value| value.as_string());
+            if name.as_deref() == Some("LockingNotSupportedError") {
+                let (_, message, _) = read_fs_rejection(&e);
+                VaultError::LockingNotSupported { message }
+            } else {
+                fs_rejection_to_vault_error(&e, path, "lock")
+            }
+        })
     }
 
     async fn publish_file_if_absent(

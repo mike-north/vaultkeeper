@@ -786,8 +786,9 @@ export class MaterializeModeUnsupportedError extends VaultError {
  *
  * Publishing a new trust approval requires `WasmHostPlatform.lockTrustManifest`.
  * Ordinary wrapping-key storage can fall back to sequential initialization
- * when `WasmHostPlatform.writeFileIfAbsent` is unavailable. Revocation-state
- * updates on WASM retain their sequential-ordering guarantee.
+ * when `WasmHostPlatform.writeFileIfAbsent` is unavailable. Rotating or
+ * revoking the token key requires `WasmHostPlatform.tryCreateLockFile`, the
+ * exclusive lock shared with the native CLI and the TypeScript library.
  */
 export class LockingNotSupportedError extends VaultError {
   constructor(message: string) {

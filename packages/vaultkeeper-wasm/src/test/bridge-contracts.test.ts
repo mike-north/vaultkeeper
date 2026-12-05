@@ -802,6 +802,39 @@ describe('persistent keys on the WASM host bridge', () => {
       await assert.rejects(lstat(join(dir, '.keys.wrap')), { code: 'ENOENT' })
     })
   })
+  it('refuses key rotation and revocation on a host without tryCreateLockFile', async () => {
+    await withTempConfigDir(async (dir) => {
+      const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+      const custom: Record<string, unknown> = { ...createNodeHost(dir) }
+      Reflect.deleteProperty(custom, 'tryCreateLockFile')
+      const vault = await createVaultKeeper(custom, { skipDoctor: true })
+      try {
+        const before = await readFile(join(dir, 'keys.enc'))
+        for (const update of [() => vault.rotateKey(), () => vault.revokeKey()]) {
+          await assert.rejects(
+            update(),
+            (error: unknown) => mapWasmError(error) instanceof LockingNotSupportedError,
+          )
+        }
+        assert.deepEqual(await readFile(join(dir, 'keys.enc')), before)
+      } finally {
+        vault.free()
+      }
+    })
+  })
+  it('creates the key-state lock exclusively and owner-only', async () => {
+    await withTempConfigDir(async (dir) => {
+      const host = createNodeHost(dir)
+      assert.ok(typeof host.tryCreateLockFile === 'function')
+      const path = join(dir, 'keys.enc.lock')
+      await host.tryCreateLockFile(path, new TextEncoder().encode('1'))
+      await assert.rejects(host.tryCreateLockFile(path, new TextEncoder().encode('2')), {
+        code: 'EEXIST',
+      })
+      assert.equal(await readFile(path, 'utf8'), '1')
+      if (process.platform !== 'win32') assert.equal((await stat(path)).mode & 0o777, 0o600)
+    })
+  })
   it('publishes owner-readable files under a restrictive umask', async () => {
     if (process.platform === 'win32') return
     await withTempConfigDir(async (dir) => {

@@ -636,6 +636,30 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
       }
     },
 
+    async tryCreateLockFile(path: string, content: Uint8Array): Promise<void> {
+      try {
+        await makeOwnerOnlyDir(dirname(path))
+        // `wx` is O_CREAT | O_EXCL: exactly one creator wins. The native CLI
+        // and the TypeScript library create the same `keys.enc.lock` the
+        // same way, so all three runtimes exclude each other.
+        const lock = await open(path, 'wx', 0o600)
+        try {
+          try {
+            await lock.writeFile(content)
+          } finally {
+            await lock.close()
+          }
+        } catch (err) {
+          // A lock file without its marker would never be recognised as
+          // stale, so remove the failed acquisition.
+          await unlink(path).catch(() => undefined)
+          throw err
+        }
+      } catch (err) {
+        throw toHostFilesystemError(err, path)
+      }
+    },
+
     async publishFileIfAbsent(path: string, content: Uint8Array): Promise<boolean> {
       try {
         if (this.writeFileIfAbsent !== undefined) {

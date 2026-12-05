@@ -417,43 +417,58 @@ impl VaultKeeper {
         &mut self.key_manager
     }
 
-    /// Rotate the current encryption key, then persist the new state so a
-    /// later process picks up the rotation (see `keys::storage`).
+    /// Rotate the current encryption key and persist the result so a later
+    /// process picks up the rotation (see `keys::storage`).
+    ///
+    /// With persisted keys, the rotation is applied to the key state on disk
+    /// under the shared key-state lock, not to this instance's in-memory
+    /// copy, and this instance then adopts the result (issue #382). A vault
+    /// opened before another process revoked or rotated a key therefore
+    /// cannot write the revoked key back, and a rotation another process
+    /// already made is seen: this call then fails with
+    /// [`VaultError::RotationInProgress`] while that rotation's grace period
+    /// is active. Requires a host that implements
+    /// [`HostPlatform::try_create_lock_file`]; otherwise it fails with
+    /// [`VaultError::LockingNotSupported`].
     pub async fn rotate_key(&mut self, host: &dyn HostPlatform) -> Result<(), VaultError> {
         let grace_period_ms =
             u64::from(self.config.key_rotation.grace_period_days) * 24 * 60 * 60 * 1000;
-        self.key_manager.rotate_key(grace_period_ms)?;
-        self.persist_key_state(host).await
+        self.update_key_manager(host, |manager| manager.rotate_key(grace_period_ms))
+            .await
     }
 
-    /// Emergency key revocation, then persist the new state so a later
-    /// process picks up the revocation (see `keys::storage`).
+    /// Emergency key revocation, persisted so a later process picks up the
+    /// revocation (see `keys::storage`). Like [`VaultKeeper::rotate_key`], it
+    /// revokes the key currently on disk, under the shared key-state lock,
+    /// and this instance adopts the result.
     pub async fn revoke_key(&mut self, host: &dyn HostPlatform) -> Result<(), VaultError> {
-        self.key_manager.revoke_key()?;
-        self.persist_key_state(host).await
+        self.update_key_manager(host, KeyManager::revoke_key).await
     }
 
-    /// Persist the current key state to the config dir when persistence is
-    /// enabled. A no-op for injected-config instances (in-memory keys).
-    async fn persist_key_state(&mut self, host: &dyn HostPlatform) -> Result<(), VaultError> {
+    /// Apply `mutate` to the authoritative key state: the persisted store
+    /// when persistence is enabled, otherwise this instance's in-memory keys.
+    async fn update_key_manager(
+        &mut self,
+        host: &dyn HostPlatform,
+        mutate: impl FnOnce(&mut KeyManager) -> Result<(), VaultError>,
+    ) -> Result<(), VaultError> {
         if !self.persist_keys {
-            return Ok(());
+            return mutate(&mut self.key_manager);
         }
-        let snapshot = self.key_manager.snapshot()?;
-        crate::keys::save_key_state(host, &snapshot).await
+        self.key_manager = crate::keys::storage::mutate_key_state(host, mutate).await?;
+        Ok(())
     }
 
     // --- Lease revocation store (issue #298) -------------------------------
 
     /// `session revoke --jti <JTI>` — revoke a single outstanding lease.
-    /// Read-modify-write, wrapped in the advisory cross-process lock
-    /// [`crate::keys::mutate_revocation_state`] acquires (issue #322): on a
-    /// host that implements locking (native), a `rotateKey`/`revokeKey` call
-    /// whose read-modify-write window genuinely overlaps this one loses
-    /// neither writer's own portion of `keys.enc`; on a host that doesn't
-    /// (see that function's doc comment for exactly which hosts and why),
-    /// this still holds only when the two calls are *sequenced* one after
-    /// the other. Also sweeps every `jti` entry already past its own `exp`
+    /// Read-modify-write, wrapped in the cross-process key-state lock
+    /// [`crate::keys::mutate_revocation_state`] acquires (issue #322): a
+    /// `rotateKey`/`revokeKey` call whose read-modify-write window genuinely
+    /// overlaps this one loses neither writer's own portion of `keys.enc`. A
+    /// host without [`HostPlatform::try_create_lock_file`] fails with
+    /// [`VaultError::LockingNotSupported`] rather than writing unlocked. Also
+    /// sweeps every `jti` entry already past its own `exp`
     /// before persisting (AC4) — bounded growth by construction. `exp` is
     /// the revoked token's own expiry, so the entry can never outlive the
     /// token it revokes.
@@ -1503,6 +1518,25 @@ mod mint_signing_lease_tests {
                 Ok(true)
             } else {
                 Ok(false)
+            }
+        }
+        /// Exclusive creation, like the native host's `O_EXCL` lock.
+        async fn try_create_lock_file(
+            &self,
+            path: &Path,
+            content: &[u8],
+        ) -> Result<(), VaultError> {
+            match self.files.lock().unwrap().entry(path.to_path_buf()) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(content.to_vec());
+                    Ok(())
+                }
+                std::collections::hash_map::Entry::Occupied(_) => Err(VaultError::Filesystem {
+                    message: format!("Lock already held: {}", path.display()),
+                    path: path.display().to_string(),
+                    permission: "lock".to_string(),
+                    code: Some("EEXIST".to_string()),
+                }),
             }
         }
         async fn file_exists(&self, path: &Path) -> Result<bool, VaultError> {

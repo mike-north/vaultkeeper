@@ -993,6 +993,25 @@ mod vault_keeper {
                 Box::new(self.trust_lock.clone().lock_owned().await),
             ))
         }
+        /// Exclusive creation, like the native host's `O_EXCL` lock.
+        async fn try_create_lock_file(
+            &self,
+            path: &Path,
+            content: &[u8],
+        ) -> Result<(), VaultError> {
+            match self.files.lock().unwrap().entry(path.to_path_buf()) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(content.to_vec());
+                    Ok(())
+                }
+                std::collections::hash_map::Entry::Occupied(_) => Err(VaultError::Filesystem {
+                    message: format!("Lock already held: {}", path.display()),
+                    path: path.display().to_string(),
+                    permission: "lock".to_string(),
+                    code: Some("EEXIST".to_string()),
+                }),
+            }
+        }
         async fn file_exists(&self, path: &Path) -> Result<bool, VaultError> {
             Ok(self.files.lock().unwrap().contains_key(path))
         }
