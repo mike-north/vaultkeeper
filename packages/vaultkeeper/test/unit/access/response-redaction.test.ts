@@ -1,5 +1,5 @@
 import { Buffer } from 'node:buffer'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createMetadataRedactor } from '../../../src/access/response-redaction.js'
 
 /** Ordinary metadata that must survive any secret whose prefix it shares. */
@@ -11,23 +11,28 @@ const ORDINARY = [
   'https://example.com',
   'abcdefghij',
   'Mozilla/5.0',
+  'application/x-www-form-urlencoded',
 ]
 
 describe('createMetadataRedactor', () => {
-  it.each(['k/abcdefghij1234', 'P@ss', 'ab#cdefghijkl', 'q?OKAY-secret', 'user@host/x?y#z'])(
-    'never redacts part of the secret %j or ordinary text',
-    (secret) => {
-      const redactor = createMetadataRedactor([secret])
-      for (const text of ORDINARY) {
-        expect(redactor.redact(text)).toBe(text)
-      }
-      expect(redactor.redact('Connection: keep-alive')).toBe('Connection: keep-alive')
-      expect(redactor.matchesName('keep-alive')).toBe(false)
-      expect(redactor.matchesName('access-control-allow-origin')).toBe(false)
-      expect(redactor.redact(`a ${secret} b`)).toBe('a [REDACTED] b')
-      expect(redactor.redact(`a ${encodeURIComponent(secret)} b`)).toBe('a [REDACTED] b')
-    },
-  )
+  it.each([
+    'k/abcdefghij1234',
+    'P@ss',
+    'ab#cdefghijkl',
+    'q?OKAY-secret',
+    'user@host/x?y#z',
+    'a/credential+123',
+  ])('never redacts part of the secret %j or ordinary text', (secret) => {
+    const redactor = createMetadataRedactor([secret])
+    for (const text of ORDINARY) {
+      expect(redactor.redact(text)).toBe(text)
+    }
+    expect(redactor.redact('Connection: keep-alive')).toBe('Connection: keep-alive')
+    expect(redactor.matchesName('keep-alive')).toBe(false)
+    expect(redactor.matchesName('access-control-allow-origin')).toBe(false)
+    expect(redactor.redact(`a ${secret} b`)).toBe('a [REDACTED] b')
+    expect(redactor.redact(`a ${encodeURIComponent(secret)} b`)).toBe('a [REDACTED] b')
+  })
 
   it('matches base64 case-sensitively and percent escapes in either hex case', () => {
     const secret = 'Synthetic+Value/1'
@@ -71,6 +76,30 @@ describe('createMetadataRedactor', () => {
     }
   })
 
+  it('redacts a Basic token that embeds a short secret at any alignment', () => {
+    const redactor = createMetadataRedactor(['abc'])
+    expect(redactor.redact('Basic dXNlcjphYmM=')).toBe('Basic [REDACTED]')
+    for (const user of ['', 'u', 'us', 'usr', 'user']) {
+      const basic = Buffer.from(`${user}:abc`).toString('base64')
+      expect(redactor.redact(`Basic ${basic}`)).toBe('Basic [REDACTED]')
+    }
+    const other = `Basic ${Buffer.from('user:xyz').toString('base64')}`
+    expect(redactor.redact(other)).toBe(other)
+  })
+
+  it('redacts an IDNA hostname label that contains the secret', () => {
+    const secret = 'synthetic-café-credential'
+    const redactor = createMetadataRedactor([secret])
+    const { hostname } = new URL(`https://api-${secret}.example/result`)
+    expect(hostname).toMatch(/^xn--/)
+    expect(redactor.redact(`https://${hostname}/result`)).toBe('https://[REDACTED].example/result')
+    expect(redactor.redact(`https://${hostname.toUpperCase()}/r`)).toBe(
+      'https://[REDACTED].EXAMPLE/r',
+    )
+    const unrelated = new URL('https://api-café.example/').hostname
+    expect(redactor.redact(unrelated)).toBe(unrelated)
+  })
+
   it('matches a secret with surrounding HTTP whitespace after Fetch trims it', () => {
     const redactor = createMetadataRedactor(['  synthetic-padded\t'])
     expect(redactor.redact('synthetic-padded')).toBe('[REDACTED]')
@@ -102,5 +131,40 @@ describe('createMetadataRedactor', () => {
     }
     // About 20 headers of 8 KB against 200 secrets; generous for shared CI runners.
     expect(performance.now() - started).toBeLessThan(2000)
+  })
+
+  describe('temporary secret buffers', () => {
+    afterEach(() => {
+      vi.restoreAllMocks()
+    })
+
+    it('are zeroed after the forms are built and after token decoding', () => {
+      const secret = 'Synthetic-Zeroing-Value/é'
+      const created: Buffer[] = []
+      const from = Buffer.from.bind(Buffer)
+      const concat = Buffer.concat.bind(Buffer)
+      vi.spyOn(Buffer, 'from').mockImplementation((...args: Parameters<typeof from>) => {
+        const buffer = from(...args)
+        created.push(buffer)
+        return buffer
+      })
+      vi.spyOn(Buffer, 'concat').mockImplementation((...args: Parameters<typeof concat>) => {
+        const buffer = concat(...args)
+        created.push(buffer)
+        return buffer
+      })
+
+      const redactor = createMetadataRedactor([` ${secret} `])
+      expect(created.length).toBeGreaterThan(0)
+      const basic = `Basic ${from(`user:${secret}`).toString('base64')}`
+      const before = created.length
+      expect(redactor.redact(basic)).toBe('Basic [REDACTED]')
+      // The decoded token is a new buffer holding the secret bytes.
+      expect(created.length).toBeGreaterThan(before)
+
+      // `from` and `concat` above are the unspied originals, so every captured
+      // buffer was allocated by the redactor.
+      expect(created.filter((buffer) => buffer.some((byte) => byte !== 0))).toEqual([])
+    })
   })
 })

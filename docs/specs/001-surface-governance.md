@@ -357,7 +357,8 @@ whether membership is intentional.
   known whole-secret encodings of an injected secret (raw, Latin-1, URL/percent-encoded,
   base64/base64url including Basic credentials, hex, JSON-escaped, and the value with surrounding HTTP
   whitespace trimmed) in a header value or `statusText` are replaced with `[REDACTED]` on a best-effort
-  basis, and a header whose name contains a secret is dropped. A server that transforms or truncates
+  basis, as is the whole of any base64 token whose decoded bytes contain the secret and any IDNA
+  (punycode) hostname label whose Unicode form contains it, and a header whose name contains a secret is dropped. A server that transforms or truncates
   the secret, or splits it across headers, is not covered. `url` is the request URL template with each
   placeholder shown as `[REDACTED]`, for diagnostics only. The body is streamed as received and is not
   redacted. The delegated-launch verb **aligns to `run`** (CLI ubiquitous

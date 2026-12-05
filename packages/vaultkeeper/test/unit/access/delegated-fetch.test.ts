@@ -206,6 +206,30 @@ describe('delegatedFetch', () => {
       await expect(result.text()).resolves.toBe('body')
     })
 
+    it('redacts a short secret in Basic credentials and an IDNA label in headers', async () => {
+      const shortSecret = 'abc'
+      const idnaSecret = 'synthetic-café-credential'
+      const { hostname } = new URL(`https://api-${idnaSecret}.example/`)
+      mockFetch.mockResolvedValueOnce(
+        new Response('body', {
+          headers: [
+            ['X-Basic', `Basic ${Buffer.from(`user:${shortSecret}`).toString('base64')}`],
+            ['X-Location', `https://${hostname}/result`],
+          ],
+        }),
+      )
+
+      const result = await delegatedFetch(
+        { short: shortSecret, idna: idnaSecret },
+        { url: 'https://api-{{secret:idna}}.example/result?k={{secret:short}}' },
+      )
+
+      expect(result.headers.get('x-basic')).toBe('Basic [REDACTED]')
+      expect(result.headers.get('x-location')).toBe('https://[REDACTED].example/result')
+      expect(result.url).not.toContain('xn--')
+      await expect(result.text()).resolves.toBe('body')
+    })
+
     it('rebuilds the URL from the template so no secret suffix survives', async () => {
       const secret = "a{b?c'd-SECRETTAIL"
       const transport = new Response('body')

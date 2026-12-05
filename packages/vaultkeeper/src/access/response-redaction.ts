@@ -13,11 +13,17 @@
  *   encoding with `+` for spaces, or a fully percent-encoded value), matched by
  *   decoding `%XX` escapes in the text; only the escape hex is case-insensitive;
  * - base64 and base64url, including a value embedded in Basic credentials;
+ *   every base64-alphabet token is also decoded, and a token whose bytes
+ *   contain the secret is redacted whole, so short secrets inside Basic
+ *   credentials are covered at any alignment;
+ * - an IDNA (punycode) hostname label whose Unicode form contains the secret,
+ *   redacted as the whole label;
  * - lowercase and uppercase hex of the UTF-8 bytes;
  * - JSON string escapes.
  *
  * Every form encodes the whole secret. Truncated pieces are never matched, so
  * a partial match cannot corrupt unrelated text or reveal part of a secret.
+ * Temporary buffers holding secret bytes are zeroed after the forms are built.
  * A server that transforms or truncates the secret, or splits it across
  * headers, is not covered.
  *
@@ -38,6 +44,12 @@ const HTTP_WHITESPACE = /^[\t ]+|[\t ]+$/g
 /** The two hex digits of a `%XX` escape. */
 const HEX_PAIR = /^[0-9A-Fa-f]{2}$/
 
+/** Runs of base64/base64url alphabet characters, with optional padding. */
+const BASE64_TOKEN = /[A-Za-z0-9+/_-]{2,}={0,2}/g
+
+/** IDNA (punycode) hostname labels. */
+const IDNA_LABEL = /xn--[A-Za-z0-9-]+/gi
+
 /** UTF-16 code units that JSON encoders may escape as `\uXXXX`. */
 const NON_PRINTABLE_ASCII = /[^\x20-\x7e]/g
 
@@ -52,7 +64,13 @@ function base64Forms(bytes: Buffer): string[] {
   for (const alphabet of alphabets) {
     forms.push(bytes.toString(alphabet))
     for (const offset of [0, 1, 2]) {
-      const encoded = Buffer.concat([Buffer.alloc(offset), bytes]).toString(alphabet)
+      const padded = Buffer.concat([Buffer.alloc(offset), bytes])
+      let encoded: string
+      try {
+        encoded = padded.toString(alphabet)
+      } finally {
+        padded.fill(0)
+      }
       const start = Math.ceil((offset * 8) / 6)
       const end = Math.floor(((offset + bytes.length) * 8) / 6)
       const core = encoded.slice(start, end)
@@ -93,22 +111,101 @@ function hostnameForms(secret: string): string[] {
 /** Whole-secret forms that appear verbatim in metadata text. */
 function exactForms(secret: string): string[] {
   const bytes = Buffer.from(secret, 'utf8')
-  const hex = bytes.toString('hex')
-  const forms = [
-    secret,
-    // Fetch decodes header bytes as Latin-1, so UTF-8 text arrives byte-for-byte.
-    bytes.toString('latin1'),
-    ...base64Forms(bytes),
-    hex,
-    hex.toUpperCase(),
-    ...jsonForms(secret),
-    ...hostnameForms(secret),
-  ]
-  const trimmed = secret.replace(HTTP_WHITESPACE, '')
-  if (trimmed !== secret && trimmed.length > 0) {
-    forms.push(trimmed, Buffer.from(trimmed, 'utf8').toString('latin1'))
+  try {
+    const hex = bytes.toString('hex')
+    const forms = [
+      secret,
+      // Fetch decodes header bytes as Latin-1, so UTF-8 text arrives byte-for-byte.
+      bytes.toString('latin1'),
+      ...base64Forms(bytes),
+      hex,
+      hex.toUpperCase(),
+      ...jsonForms(secret),
+      ...hostnameForms(secret),
+    ]
+    const trimmed = secret.replace(HTTP_WHITESPACE, '')
+    if (trimmed !== secret && trimmed.length > 0) {
+      forms.push(trimmed, latin1Of(trimmed))
+    }
+    return forms
+  } finally {
+    bytes.fill(0)
   }
-  return forms
+}
+
+/** The UTF-8 bytes of `text` as one Latin-1 character per byte. */
+function latin1Of(text: string): string {
+  const bytes = Buffer.from(text, 'utf8')
+  try {
+    return bytes.toString('latin1')
+  } finally {
+    bytes.fill(0)
+  }
+}
+
+/**
+ * Byte forms (one Latin-1 character per byte) searched for inside decoded
+ * base64 tokens: the secret and its HTTP-whitespace-trimmed value.
+ */
+function byteForms(secret: string): string[] {
+  const trimmed = secret.replace(HTTP_WHITESPACE, '')
+  return trimmed.length > 0 && trimmed !== secret
+    ? [latin1Of(secret), latin1Of(trimmed)]
+    : [latin1Of(secret)]
+}
+
+/**
+ * Unicode forms searched for inside decoded IDNA labels. Hostname processing
+ * lowercases and NFC-normalizes the text before punycode encoding.
+ */
+function labelForms(secret: string): string[] {
+  const lower = secret.toLowerCase()
+  return [secret, lower, lower.normalize('NFC')]
+}
+
+/**
+ * Append the range of every base64 token whose decoded bytes contain a byte
+ * form. Each token is decoded at all four start alignments, because the
+ * token may begin with characters that are not part of the encoding (for
+ * example a URL path before an encoded segment).
+ */
+function scanBase64Tokens(text: string, forms: readonly string[], found: [number, number][]): void {
+  const shortest = forms.at(-1)?.length
+  if (shortest === undefined) {
+    return
+  }
+  for (const match of text.matchAll(BASE64_TOKEN)) {
+    const token = match[0]
+    if (Math.floor((token.length * 3) / 4) < shortest) {
+      continue
+    }
+    const hit = [0, 1, 2, 3].some((shift) => {
+      const bytes = Buffer.from(token.slice(shift), 'base64')
+      try {
+        const decoded = bytes.toString('latin1')
+        return forms.some((form) => decoded.includes(form))
+      } finally {
+        bytes.fill(0)
+      }
+    })
+    if (hit) {
+      found.push([match.index, match.index + token.length])
+    }
+  }
+}
+
+/** Append the range of every IDNA label whose Unicode form contains a label form. */
+function scanIdnaLabels(text: string, forms: readonly string[], found: [number, number][]): void {
+  if (forms.length === 0) {
+    return
+  }
+  for (const match of text.matchAll(IDNA_LABEL)) {
+    const label = match[0]
+    const decoded = domainToUnicode(label.toLowerCase())
+    if (decoded.length > 0 && forms.some((form) => decoded.includes(form))) {
+      found.push([match.index, match.index + label.length])
+    }
+  }
 }
 
 /**
@@ -116,7 +213,7 @@ function exactForms(secret: string): string[] {
  * (see {@link decodedView}), each given as one Latin-1 character per byte.
  */
 function decodedForms(secret: string): string[] {
-  const latin1 = Buffer.from(secret, 'utf8').toString('latin1')
+  const latin1 = latin1Of(secret)
   // application/x-www-form-urlencoded writes spaces as `+`.
   return latin1.includes(' ') ? [latin1, latin1.replaceAll(' ', '+')] : [latin1]
 }
@@ -237,6 +334,8 @@ export function createMetadataRedactor(secrets: readonly string[]): IMetadataRed
   const decoded = normalizeForms(usable.flatMap(decodedForms))
   const foldedExact = normalizeForms(exact.map((form) => form.toLowerCase()))
   const foldedDecoded = normalizeForms(decoded.map((form) => form.toLowerCase()))
+  const bytes = normalizeForms(usable.flatMap(byteForms))
+  const labels = normalizeForms(usable.flatMap(labelForms))
 
   const find = (text: string, fold: boolean): [number, number][] => {
     const found: [number, number][] = []
@@ -245,6 +344,8 @@ export function createMetadataRedactor(secrets: readonly string[]): IMetadataRed
     if (view !== undefined) {
       scan(fold ? view.text.toLowerCase() : view.text, fold ? foldedDecoded : decoded, found, view)
     }
+    scanBase64Tokens(text, bytes, found)
+    scanIdnaLabels(text, labels, found)
     return found
   }
 

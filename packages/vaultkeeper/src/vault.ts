@@ -786,7 +786,9 @@ export class VaultKeeper {
    * These whole-secret forms are replaced with `[REDACTED]`: the raw value, its
    * Latin-1 decoding, URL/percent encodings, base64 and base64url (including
    * Basic credentials), hex, JSON string escapes, and the value with
-   * surrounding HTTP whitespace trimmed. A server that transforms or
+   * surrounding HTTP whitespace trimmed. A base64 token whose decoded bytes
+   * contain the secret, and an IDNA (punycode) hostname label whose Unicode
+   * form contains it, are replaced whole. A server that transforms or
    * truncates the secret, or splits it across headers, is not covered. A
    * header whose name contains a secret is dropped. `url` is the request URL
    * template with each placeholder shown as `[REDACTED]`, for diagnostics
