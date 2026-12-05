@@ -69,16 +69,27 @@ async function openStage(destination: string): Promise<{ stage: string; file: fs
  * and Node's permission model, which disables `fsync` outright
  * (`ERR_ACCESS_DENIED`), still publish atomically, just not durably.
  * Mirrors the native CLI.
+ *
+ * On Windows, libuv implements `fsync` with `FlushFileBuffers` and its error
+ * table (`uv_translate_sys_error` in `src/win/error.c`) maps
+ * `ERROR_INVALID_FUNCTION`, which volumes without flush support return, to
+ * `EISDIR`, and `ERROR_NOT_SUPPORTED` to `ENOTSUP`. The stage is a regular
+ * file this writer just created, so `EISDIR` there can only mean the former.
  */
+export function fsyncUnsupported(error: unknown, onWindows = platform() === 'win32'): boolean {
+  return (
+    ['EINVAL', 'ENOSYS', 'ENOTSUP', 'EOPNOTSUPP', 'ERR_ACCESS_DENIED'].some((code) =>
+      hasErrorCode(error, code),
+    ) ||
+    (onWindows && hasErrorCode(error, 'EISDIR'))
+  )
+}
+
 async function syncStage(file: fs.FileHandle): Promise<void> {
   try {
     await file.sync()
   } catch (error) {
-    if (
-      !['EINVAL', 'ENOSYS', 'ENOTSUP', 'EOPNOTSUPP', 'ERR_ACCESS_DENIED'].some((code) =>
-        hasErrorCode(error, code),
-      )
-    ) {
+    if (!fsyncUnsupported(error)) {
       throw error
     }
   }

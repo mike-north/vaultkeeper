@@ -596,11 +596,24 @@ fn fsync_unsupported(error: &std::io::Error) -> bool {
     })
 }
 
+/// On Windows, `sync_all` is `FlushFileBuffers`. Volumes whose driver does not
+/// implement flushing (some network redirectors and virtual filesystems)
+/// reject it with `ERROR_INVALID_FUNCTION` (1) or `ERROR_NOT_SUPPORTED` (50).
+/// As on unix, the rename stays atomic; it just is not durable there.
+#[cfg(windows)]
+fn fsync_unsupported(error: &std::io::Error) -> bool {
+    const ERROR_INVALID_FUNCTION: i32 = 1;
+    const ERROR_NOT_SUPPORTED: i32 = 50;
+    error
+        .raw_os_error()
+        .is_some_and(|code| [ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED].contains(&code))
+}
+
 /// Make staged bytes durable before a link or rename can publish them, so a
 /// crash cannot leave the destination naming an empty or short file.
 fn sync_stage(file: &std::fs::File) -> std::io::Result<()> {
     match file.sync_all() {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         Err(err) if fsync_unsupported(&err) => Ok(()),
         result => result,
     }
@@ -1832,6 +1845,20 @@ mod tests {
             assert!(fsync_unsupported(&std::io::Error::from_raw_os_error(code)));
         }
         for code in [libc::EIO, libc::ENOSPC, libc::EDQUOT, libc::EBADF] {
+            assert!(!fsync_unsupported(&std::io::Error::from_raw_os_error(code)));
+        }
+        assert!(!fsync_unsupported(&std::io::Error::other("no errno")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn flush_rejections_from_unsupporting_volumes_are_tolerated() {
+        // ERROR_INVALID_FUNCTION and ERROR_NOT_SUPPORTED.
+        for code in [1, 50] {
+            assert!(fsync_unsupported(&std::io::Error::from_raw_os_error(code)));
+        }
+        // ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_DISK_FULL.
+        for code in [5, 6, 112] {
             assert!(!fsync_unsupported(&std::io::Error::from_raw_os_error(code)));
         }
         assert!(!fsync_unsupported(&std::io::Error::other("no errno")));

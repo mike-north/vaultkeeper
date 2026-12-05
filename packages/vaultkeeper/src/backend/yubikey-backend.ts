@@ -144,15 +144,20 @@ function compactRecordId(name: string): string | undefined {
   return exactIdentity(id) !== undefined && compactEntryName(id) === name ? id : undefined
 }
 
+/** The one exact filename for an ID that needs an identity field, chosen by length. */
+function exactEntryName(id: string, identity: Buffer): string {
+  const compact = compactEntryName(id)
+  const hashed = hashedEntryName(identity)
+  return compact.length < hashed.length ? compact : hashed
+}
+
 /** Choose one exact path by filename length so alternate paths to a directory agree. */
 function getEntryPath(storageDir: string, id: string): string {
   const identity = exactIdentity(id)
   if (identity === undefined) {
     return getLegacyEntryPath(storageDir, id)
   }
-  const compact = compactEntryName(id)
-  const hashed = hashedEntryName(identity)
-  return path.join(storageDir, compact.length < hashed.length ? compact : hashed)
+  return path.join(storageDir, exactEntryName(id, identity))
 }
 
 /** Decode the byte-preserving ID field without letting permissive Base64 rewrite its value. */
@@ -161,6 +166,22 @@ function decodeIdentity(encoded: string): Buffer | undefined {
   return identity.length > 0 && identity.length % 2 === 0 && identity.toString('base64') === encoded
     ? identity
     : undefined
+}
+
+/**
+ * A record-named file shorter than a version marker (`2:` or `3:`), for
+ * example one truncated to nothing, cannot show whose record it is, so
+ * inventory reports it instead of dropping it.
+ */
+function isShortRecord(entry: Buffer): boolean {
+  return entry.length < 2
+}
+
+/** Report a record-named file that is too short to identify. */
+function requireMarker(entry: Buffer, entryPath: string): void {
+  if (isShortRecord(entry)) {
+    throw new DecryptionError('YubiKey record is too short to identify.', entryPath)
+  }
 }
 
 /** Whether `entry` begins with `<version>:`, which survives truncation. */
@@ -201,8 +222,14 @@ function isLegacyEnvelope(entry: Buffer): boolean {
   return tagEnd !== -1 && entry.indexOf(separator, tagEnd + 1) === -1
 }
 
-/** A hash cannot recover an ID by itself. Confirm the stored spelling before listing it. */
+/**
+ * A hash cannot recover an ID by itself. Confirm the stored spelling before
+ * listing it, and list it only at its canonical name: a short ID's record
+ * lives at its compact name, so a copy at its hashed name could be listed
+ * but never retrieved or deleted by its ID.
+ */
 function hashedInventoryRecordId(entry: Buffer, entryPath: string): string | undefined {
+  requireMarker(entry, entryPath)
   if (!hasExactEnvelope(entry)) {
     return undefined
   }
@@ -214,7 +241,8 @@ function hashedInventoryRecordId(entry: Buffer, entryPath: string): string | und
     const identity = decodeIdentity(entry.subarray(ciphertextEnd + 1).toString('latin1'))
     if (identity !== undefined && hashedEntryName(identity) === path.basename(entryPath)) {
       const id = identity.toString('utf16le')
-      if (exactIdentity(id) !== undefined) {
+      const exact = exactIdentity(id)
+      if (exact !== undefined && exactEntryName(id, exact) === path.basename(entryPath)) {
         return id
       }
     }
@@ -279,6 +307,19 @@ function legacySpelling(
     return canonical
   }
   return aliases.get(canonical) ?? undefined
+}
+
+/**
+ * An older client rewrote the legacy record after this ID was upgraded, so
+ * neither generation is known to hold the current value. Deleting the ID
+ * removes both.
+ */
+function ambiguousGenerations(entryPath: string): DecryptionError {
+  return new DecryptionError(
+    'Ambiguous YubiKey record generations: both a legacy record and an exact record exist for ' +
+      'this ID, so neither is known to hold the current value. Delete the ID and store it again.',
+    entryPath,
+  )
 }
 
 function ambiguousLegacyRecord(entryPath: string): DecryptionError {
@@ -659,6 +700,10 @@ export class YubikeyBackend implements ListableBackend, PresenceCapableBackend {
       throw toFilesystemError(err, 'YubiKey inventory directory', storageDir, 'write')
     }
     const legacyPath = await this.#legacyEntryPath(id)
+    const entryPath = getEntryPath(storageDir, id)
+    if (legacyPath !== undefined && (await this.#accessibleEntryPath(entryPath)) !== undefined) {
+      throw ambiguousGenerations(legacyPath)
+    }
 
     const hmacResponse = await this.challengeResponse(id)
     const encrypted = encryptGcm(deriveKey(hmacResponse, id), secret, exactIdentity(id))
@@ -666,7 +711,6 @@ export class YubikeyBackend implements ListableBackend, PresenceCapableBackend {
     // Publish a complete owner-only file by renaming a private, fsynced stage
     // over the record path, so a failed store never leaves a partial record
     // and a replacement never writes through the record's directory entry.
-    const entryPath = getEntryPath(storageDir, id)
     await replaceFile(entryPath, encrypted, 'YubiKey inventory entry')
     if (legacyPath !== undefined) {
       // Retire the superseded value only after its replacement has been published.
@@ -681,6 +725,15 @@ export class YubikeyBackend implements ListableBackend, PresenceCapableBackend {
     const entryPath = await this.#existingEntryPath(id)
     if (entryPath === undefined) {
       throw new SecretNotFoundError(`Secret not found in YubiKey store: ${id}`)
+    }
+    if (entryPath !== getLegacyEntryPath(this.#storageDir, id)) {
+      // An older client may have rewritten the legacy generation since this
+      // ID was upgraded. A legacy file of another or unknown spelling is not
+      // this ID's, so the exact record still answers.
+      const legacy = await this.#findLegacyEntry(id)
+      if (legacy?.spelling === id) {
+        throw ambiguousGenerations(legacy.path)
+      }
     }
 
     const encoded = await fs.readFile(entryPath, 'utf8')
@@ -771,6 +824,27 @@ export class YubikeyBackend implements ListableBackend, PresenceCapableBackend {
    * An ambiguous spelling is refused, except to `delete` (`allowAmbiguous`).
    */
   async #legacyEntryPath(id: string, allowAmbiguous = false): Promise<string | undefined> {
+    const legacy = await this.#findLegacyEntry(id)
+    if (legacy === undefined) {
+      return undefined
+    }
+    if (legacy.spelling === undefined) {
+      if (allowAmbiguous) {
+        return legacy.path
+      }
+      throw ambiguousLegacyRecord(legacy.path)
+    }
+    return legacy.spelling === id ? legacy.path : undefined
+  }
+
+  /**
+   * Find the legacy record that an ID containing U+FFFD shares with its other
+   * spellings, and the spelling its index assigns it (`undefined` when no
+   * unique index entry establishes one).
+   */
+  async #findLegacyEntry(
+    id: string,
+  ): Promise<{ path: string; spelling: string | undefined } | undefined> {
     const canonical = Buffer.from(id, 'utf8').toString('utf8')
     if (!canonical.includes('\ufffd')) {
       return undefined
@@ -780,18 +854,13 @@ export class YubikeyBackend implements ListableBackend, PresenceCapableBackend {
     if (!(await this.#hasEntryName(legacyPath))) {
       return undefined
     }
-    if (!(await this.#readInventoryRecord(legacyPath, isLegacyEnvelope))) {
+    // A file too short to carry a marker is still a record to refuse or delete.
+    const isRecord = (entry: Buffer): boolean => isShortRecord(entry) || isLegacyEnvelope(entry)
+    if (!(await this.#readInventoryRecord(legacyPath, isRecord))) {
       return undefined
     }
     const aliases = await legacyInventoryAliases(this.#storageDir, new Set([canonical]))
-    const spelling = legacySpelling(canonical, aliases)
-    if (spelling === undefined) {
-      if (allowAmbiguous) {
-        return legacyPath
-      }
-      throw ambiguousLegacyRecord(legacyPath)
-    }
-    return spelling === id ? legacyPath : undefined
+    return { path: legacyPath, spelling: legacySpelling(canonical, aliases) }
   }
 
   /** Inspect only reachable regular files and keep format errors distinct from I/O errors. */
@@ -874,9 +943,13 @@ export class YubikeyBackend implements ListableBackend, PresenceCapableBackend {
       }
       const hex = name.slice(0, -4)
       const id = Buffer.from(hex, 'hex').toString('utf8')
+      const entryPath = path.join(this.#storageDir, name)
       if (
         Buffer.from(id, 'utf8').toString('hex') === hex &&
-        (await inspect(path.join(this.#storageDir, name), isLegacyEnvelope)) === true
+        (await inspect(entryPath, (entry) => {
+          requireMarker(entry, entryPath)
+          return isLegacyEnvelope(entry)
+        })) === true
       ) {
         legacyIds.add(id)
       }
@@ -905,8 +978,22 @@ export class YubikeyBackend implements ListableBackend, PresenceCapableBackend {
         }
         continue
       }
+      if (!COMPACT_RECORD_NAME_RE.test(name)) {
+        continue
+      }
+      const owned = await inspect(entryPath, (entry) => {
+        requireMarker(entry, entryPath)
+        return hasExactEnvelope(entry)
+      })
+      if (owned !== true) {
+        continue
+      }
+      // A compact-shaped name that is not the canonical exact spelling of an
+      // ID needing an identity field cannot be retrieved or deleted by ID.
       const compactId = compactRecordId(name)
-      if (compactId !== undefined && (await inspect(entryPath, hasExactEnvelope)) === true) {
+      if (compactId === undefined) {
+        unidentified.push(entryPath)
+      } else {
         ids.add(compactId)
       }
     }

@@ -205,6 +205,19 @@ fn ambiguous_legacy_record(path: &Path) -> VaultError {
     }
 }
 
+/// An older client rewrote the legacy record after this ID was upgraded, so
+/// neither generation is known to hold the current value. Deleting the ID
+/// removes both.
+fn ambiguous_generations(path: &Path) -> VaultError {
+    VaultError::Decryption {
+        message: "Ambiguous YubiKey record generations: both a legacy record and an exact record \
+                  exist for this ID, so neither is known to hold the current value. Delete the \
+                  ID and store it again."
+            .to_string(),
+        path: path.display().to_string(),
+    }
+}
+
 /// Expected byte length of a YubiKey HMAC-SHA1 response (20 bytes = 40 hex
 /// chars). Must match the TS backend's `HMAC_RESPONSE_HEX_LENGTH` exactly.
 const HMAC_RESPONSE_HEX_LENGTH: usize = 40;
@@ -254,10 +267,8 @@ impl YubikeyBackend {
     }
 
     fn entry_path(&self, id: &str) -> PathBuf {
-        match exact_identity(id) {
-            Some(identity) => self
-                .storage_dir()
-                .join(compact_entry_name(id).unwrap_or_else(|| hashed_entry_name(&identity))),
+        match exact_entry_name(id) {
+            Some(name) => self.storage_dir().join(name),
             None => self.legacy_entry_path(id),
         }
     }
@@ -310,7 +321,7 @@ impl YubikeyBackend {
         let Some(data) = self
             .read_entry(&path)
             .await?
-            .filter(|entry| is_legacy_envelope(entry))
+            .filter(|entry| is_short_record(entry) || is_legacy_envelope(entry))
         else {
             return Ok(None);
         };
@@ -393,6 +404,21 @@ impl YubikeyBackend {
         }
     }
 
+    /// Whether the exact record is present. An unaddressable, unlisted path is absent.
+    async fn exact_entry_exists(&self, id: &str, path: &Path) -> Result<bool, VaultError> {
+        match self.host.file_exists(path).await {
+            Ok(exists) => Ok(exists),
+            Err(error)
+                if self
+                    .unaddressable_exact_path_is_absent(id, path, &error)
+                    .await? =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Missing metadata carries no spelling evidence for a lossy legacy filename.
     async fn read_legacy_index(&self) -> LegacyIndex {
         self.host
@@ -431,8 +457,9 @@ impl YubikeyBackend {
                 }
             }
         }
+        // Publish it like a record, so a reader never sees a partial index.
         if let Ok(json) = serde_json::to_vec_pretty(&index) {
-            let _ = self.host.write_file(&index_path, &json, 0o600).await;
+            let _ = self.publish_entry(&index_path, &json).await;
         }
     }
 
@@ -652,6 +679,12 @@ fn exact_identity(id: &str) -> Option<Vec<u8>> {
             .flat_map(u16::to_le_bytes)
             .collect::<Vec<_>>()
     })
+}
+
+/// The one exact filename an ID that needs an identity field is stored under.
+fn exact_entry_name(id: &str) -> Option<String> {
+    exact_identity(id)
+        .map(|identity| compact_entry_name(id).unwrap_or_else(|| hashed_entry_name(&identity)))
 }
 
 /// Hash long exact spellings so their filename size stays bounded.
@@ -929,12 +962,17 @@ impl SecretBackend for YubikeyBackend {
         self.require_device().await?;
 
         let legacy_path = self.read_legacy_entry(id).await?.map(|(path, _)| path);
+        let entry_path = self.entry_path(id);
+        if let Some(path) = &legacy_path
+            && self.exact_entry_exists(id, &entry_path).await?
+        {
+            return Err(ambiguous_generations(path));
+        }
         let hmac_response = self.challenge_response(id).await?;
         let key = derive_key(&hmac_response, id)?;
         let identity = exact_identity(id);
         let encrypted = Zeroizing::new(encrypt_gcm_versioned(&key, secret, identity.as_deref())?);
 
-        let entry_path = self.entry_path(id);
         self.publish_entry(&entry_path, encrypted.as_bytes())
             .await?;
         if let Some(path) = legacy_path {
@@ -949,7 +987,16 @@ impl SecretBackend for YubikeyBackend {
         self.require_device().await?;
 
         let (entry_path, data, identity) = match self.read_exact_entry(id).await? {
-            Some((path, data)) => (path, data, exact_identity(id)),
+            Some((path, data)) => {
+                // An older client may have rewritten the legacy generation
+                // since this ID was upgraded.
+                if let Some((legacy_path, _, LegacySpelling::Requested)) =
+                    self.find_legacy_entry(id).await?
+                {
+                    return Err(ambiguous_generations(&legacy_path));
+                }
+                (path, data, exact_identity(id))
+            }
             None => {
                 let (path, data) = self.read_legacy_entry(id).await?.ok_or_else(|| {
                     VaultError::SecretNotFound {
@@ -1063,6 +1110,11 @@ impl ListableBackend for YubikeyBackend {
                     continue;
                 }
             };
+            // A file too short to carry a marker cannot be attributed safely.
+            if is_short_record(&entry) {
+                unidentified.push(path.display().to_string());
+                continue;
+            }
             if !is_legacy_envelope(&entry) {
                 continue;
             }
@@ -1162,6 +1214,13 @@ fn is_record_hex(hex: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// A record-named file shorter than a version marker (`2:` or `3:`), for
+/// example one truncated to nothing, cannot show whose record it is, so
+/// inventory reports it instead of dropping it.
+fn is_short_record(entry: &[u8]) -> bool {
+    entry.len() < 2
+}
+
 /// The version or legacy magic identifies ownership without a device touch or
 /// successful decryption. Other backends can use the same filename scheme.
 fn is_legacy_envelope(entry: &[u8]) -> bool {
@@ -1198,6 +1257,9 @@ enum ExactRecord {
 /// Recover the ID of a recognized exact record. A surviving `3:` marker
 /// identifies a YubiKey record even when truncation removed its ID field.
 fn exact_record_id(entry: &[u8], filename: &str) -> ExactRecord {
+    if is_short_record(entry) {
+        return ExactRecord::Unidentified;
+    }
     if !entry.starts_with(format!("{IDENTITY_FORMAT_VERSION}:").as_bytes()) {
         return ExactRecord::Foreign;
     }
@@ -1221,9 +1283,11 @@ fn exact_record_id(entry: &[u8], filename: &str) -> ExactRecord {
     }
     let units: Vec<_> = units.iter().copied().map(u16::from_le_bytes).collect();
     // A hash-confirmed spelling with an unpaired surrogate is outside Rust's
-    // ID domain; report it instead of dropping it.
+    // ID domain; report it instead of dropping it. So is a short ID stored
+    // under its hashed name: its record path is the compact name, so it
+    // could be listed but never retrieved or deleted by its ID.
     match String::from_utf16(&units) {
-        Ok(id) if id.contains('\u{fffd}') => ExactRecord::Identified(id),
+        Ok(id) if exact_entry_name(&id).as_deref() == Some(filename) => ExactRecord::Identified(id),
         _ => ExactRecord::Unidentified,
     }
 }
@@ -1310,6 +1374,9 @@ mod tests {
         /// Synchronizes legacy index reads to expose lost read-modify-write updates.
         metadata_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
         directory_snapshot: Mutex<Option<DirectorySnapshot>>,
+        /// Every `write_file` destination and every `rename_file` destination, in order.
+        writes: Mutex<Vec<PathBuf>>,
+        renames: Mutex<Vec<PathBuf>>,
     }
 
     const FAKE_HMAC_RESPONSE: &str = "deadbeefcafe01234567deadbeefcafe01234567";
@@ -1329,6 +1396,8 @@ mod tests {
                 directories: Mutex::new(HashMap::new()),
                 metadata_barrier: Mutex::new(None),
                 directory_snapshot: Mutex::new(None),
+                writes: Mutex::new(Vec::new()),
+                renames: Mutex::new(Vec::new()),
             })
         }
 
@@ -1346,6 +1415,8 @@ mod tests {
                 directories: Mutex::new(HashMap::new()),
                 metadata_barrier: Mutex::new(None),
                 directory_snapshot: Mutex::new(None),
+                writes: Mutex::new(Vec::new()),
+                renames: Mutex::new(Vec::new()),
             })
         }
 
@@ -1363,6 +1434,8 @@ mod tests {
                 directories: Mutex::new(HashMap::new()),
                 metadata_barrier: Mutex::new(None),
                 directory_snapshot: Mutex::new(None),
+                writes: Mutex::new(Vec::new()),
+                renames: Mutex::new(Vec::new()),
             })
         }
 
@@ -1471,10 +1544,22 @@ mod tests {
             content: &[u8],
             _mode: u32,
         ) -> Result<(), VaultError> {
+            self.writes.lock().unwrap().push(path.to_path_buf());
             self.files
                 .lock()
                 .unwrap()
                 .insert(path.to_path_buf(), content.to_vec());
+            Ok(())
+        }
+        async fn rename_file(&self, from: &Path, to: &Path) -> Result<(), VaultError> {
+            let mut files = self.files.lock().unwrap();
+            let data = files
+                .remove(from)
+                .ok_or_else(|| VaultError::SecretNotFound {
+                    message: format!("Not found: {}", from.display()),
+                })?;
+            files.insert(to.to_path_buf(), data);
+            self.renames.lock().unwrap().push(to.to_path_buf());
             Ok(())
         }
         async fn file_exists(&self, path: &Path) -> Result<bool, VaultError> {
@@ -1963,6 +2048,133 @@ mod tests {
         assert_eq!(reopened.list().await.unwrap(), ["alpha"]);
     }
 
+    /// A short ID's record lives at its compact name. A hash-confirmed copy at
+    /// its hashed name could be listed but never retrieved or deleted by ID,
+    /// so inventory reports it instead.
+    #[tokio::test]
+    async fn inventory_reports_a_short_id_stored_under_its_hashed_name() {
+        let host = TestHost::new();
+        let backend = YubikeyBackend::new(host.clone(), false);
+        backend.store("alpha", "value").await.unwrap();
+        let id = "\u{fffd}";
+        let identity = exact_identity(id).unwrap();
+        let key = derive_key(FAKE_HMAC_RESPONSE, id).unwrap();
+        let phantom = backend.storage_dir().join(hashed_entry_name(&identity));
+        let record = encrypt_gcm_versioned(&key, "value", Some(&identity)).unwrap();
+        host.write_file(&phantom, record.as_bytes(), 0o600)
+            .await
+            .unwrap();
+
+        let (ids, paths) = incomplete_inventory(backend.list().await);
+        assert_eq!(ids, ["alpha"]);
+        assert_eq!(paths, [display(&phantom)]);
+        assert!(!backend.exists(id).await.unwrap());
+    }
+
+    /// A record-named file shorter than a version marker is reported, not
+    /// dropped, and stays deletable by its ID.
+    #[tokio::test]
+    async fn inventory_reports_record_files_too_short_to_identify() {
+        let host = TestHost::new();
+        let backend = YubikeyBackend::new(host.clone(), false);
+        backend.store("alpha", "value").await.unwrap();
+        let long_id = format!("{}\u{fffd}", "a".repeat(47));
+        let short = [
+            (backend.entry_path("beta"), &b""[..]),
+            (backend.entry_path("\u{fffd}"), &b"3"[..]),
+            (backend.entry_path(&long_id), &b""[..]),
+        ];
+        for (path, bytes) in &short {
+            host.write_file(path, bytes, 0o600).await.unwrap();
+        }
+
+        let (ids, mut paths) = incomplete_inventory(backend.list().await);
+        let mut expected: Vec<_> = short.iter().map(|(path, _)| display(path)).collect();
+        paths.sort();
+        expected.sort();
+        assert_eq!(ids, ["alpha"]);
+        assert_eq!(paths, expected);
+        for id in ["beta", "\u{fffd}", long_id.as_str()] {
+            backend.delete(id).await.unwrap();
+        }
+        assert_eq!(backend.list().await.unwrap(), ["alpha"]);
+    }
+
+    /// Compact-shaped files whose name is not a canonical exact spelling,
+    /// either because the ID needs no identity field or because the bytes
+    /// are not WTF-8, are reported once they carry a `3:` marker.
+    #[tokio::test]
+    async fn inventory_reports_noncanonical_compact_records() {
+        let host = TestHost::new();
+        let backend = YubikeyBackend::new(host.clone(), false);
+        backend.store("alpha", "value").await.unwrap();
+        let odd = [
+            backend.storage_dir().join("616263.vk3"),
+            backend.storage_dir().join("ffffff.vk3"),
+        ];
+        for path in &odd {
+            host.write_file(path, b"3:AAAA:AAAA:AAAA:YQBiAGMA", 0o600)
+                .await
+                .unwrap();
+        }
+        // Without a `3:` marker the file is not a YubiKey record.
+        host.write_file(&backend.storage_dir().join("626364.vk3"), b"other", 0o600)
+            .await
+            .unwrap();
+
+        let (ids, paths) = incomplete_inventory(backend.list().await);
+        assert_eq!(ids, ["alpha"]);
+        assert_eq!(
+            paths,
+            odd.iter().map(|path| display(path)).collect::<Vec<_>>()
+        );
+    }
+
+    /// An older client can rewrite the legacy record after a newer one
+    /// upgraded the ID. Neither generation is then known to be current, so
+    /// reads and stores refuse, and delete removes both.
+    #[tokio::test]
+    async fn legacy_and_exact_generations_together_are_refused_until_deleted() {
+        let host = TestHost::new();
+        let backend = YubikeyBackend::new(host.clone(), false);
+        let id = "\u{fffd}";
+        backend.store(id, "upgraded value").await.unwrap();
+        let legacy_path = backend.legacy_entry_path(id);
+        let key = derive_key(FAKE_HMAC_RESPONSE, id).unwrap();
+        let legacy = encrypt_gcm_versioned(&key, "older client value", None).unwrap();
+        host.files.lock().unwrap().extend([
+            (legacy_path.clone(), legacy.as_bytes().to_vec()),
+            (
+                backend.storage_dir().join(METADATA_FILE),
+                br#"{"entries":{"\ufffd":"efbfbd.enc"}}"#.to_vec(),
+            ),
+        ]);
+
+        for result in [
+            backend.retrieve(id).await.map(drop),
+            backend.store(id, "new value").await,
+        ] {
+            assert!(matches!(
+                result,
+                Err(VaultError::Decryption { ref message, .. }) if message.contains("generations")
+            ));
+        }
+        assert_eq!(
+            host.read_file(&legacy_path).await.unwrap(),
+            legacy.as_bytes()
+        );
+        assert_eq!(backend.list().await.unwrap(), [id]);
+        backend.delete(id).await.unwrap();
+        assert!(!host.file_exists(&legacy_path).await.unwrap());
+        assert!(!host.file_exists(&backend.entry_path(id)).await.unwrap());
+        assert!(matches!(
+            backend.retrieve(id).await,
+            Err(VaultError::SecretNotFound { .. })
+        ));
+        backend.store(id, "new value").await.unwrap();
+        assert_eq!(backend.retrieve(id).await.unwrap(), "new value");
+    }
+
     /// A TypeScript ID with an unpaired surrogate is outside Rust's ID domain.
     /// Inventory reports such records instead of silently dropping them.
     #[tokio::test]
@@ -2251,8 +2463,12 @@ mod tests {
             entries["\u{fffd}"],
             display(&backend.entry_path("\u{fffd}")).as_str()
         );
+        // The index is published by rename like a record, never written in place.
+        assert!(host.renames.lock().unwrap().contains(&metadata_path));
+        assert!(!host.writes.lock().unwrap().contains(&metadata_path));
         backend.delete("alpha").await.unwrap();
         assert!(index(&host)["entries"].get("alpha").is_none());
+        assert!(!host.writes.lock().unwrap().contains(&metadata_path));
 
         // An index Rust cannot parse is never replaced by a partial one, and
         // an unreadable index never fails a store.

@@ -290,7 +290,7 @@ describe('YubiKey inventory', () => {
   })
 
   it.skipIf(process.platform === 'win32')(
-    'resolves only possible compact record names during inventory',
+    'resolves only compact-shaped record names during inventory',
     async () => {
       const dir = await mkdtemp(join(tmpdir(), 'vk-yubikey-inventory-'))
       try {
@@ -298,21 +298,128 @@ describe('YubiKey inventory', () => {
         await backend.store('alpha', 'value')
         const overlong = 'a'.repeat(300)
         await symlink(overlong, join(dir, '61.vk3'))
-        await symlink(overlong, join(dir, 'ffefbfbd.vk3'))
         expect(await backend.list()).toEqual(['alpha'])
 
-        const candidate = join(dir, 'eda080.vk3')
-        await symlink(overlong, candidate)
+        // Like Rust, a compact-shaped name is resolved even when it is not
+        // valid WTF-8, so an unreadable one is reported.
+        const candidates = [join(dir, 'eda080.vk3'), join(dir, 'ffefbfbd.vk3')]
+        for (const candidate of candidates) {
+          await symlink(overlong, candidate)
+        }
         await expect(backend.list()).rejects.toMatchObject({
           name: 'InventoryIncompleteError',
           ids: ['alpha'],
-          paths: [candidate],
+          paths: candidates,
         })
       } finally {
         await rm(dir, { recursive: true, force: true })
       }
     },
   )
+
+  it('reports a short ID stored under its hashed name instead of listing it', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'vk-yubikey-inventory-'))
+    try {
+      const backend = new YubikeyBackend(dir)
+      await backend.store('alpha', 'value')
+      await backend.store('\ufffd', 'value')
+      // The identity field still hashes to the name, but the ID's record path
+      // is its compact name, so the ID could never retrieve or delete it.
+      const digest = createHash('sha384').update(Buffer.from('\ufffd', 'utf16le')).digest('hex')
+      const phantom = join(dir, `id-${digest}.enc`)
+      await rename(join(dir, 'efbfbd.vk3'), phantom)
+
+      await expect(backend.list()).rejects.toMatchObject({
+        name: 'InventoryIncompleteError',
+        ids: ['alpha'],
+        paths: [phantom],
+      })
+      expect(await backend.exists('\ufffd')).toBe(false)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('reports record files too short to identify and deletes them by ID', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'vk-yubikey-inventory-'))
+    try {
+      const backend = new YubikeyBackend(dir)
+      await backend.store('alpha', 'value')
+      const longId = `${'a'.repeat(47)}\ufffd`
+      const digest = createHash('sha384').update(Buffer.from(longId, 'utf16le')).digest('hex')
+      const short: [string, string, string][] = [
+        ['beta', join(dir, '62657461.enc'), ''],
+        ['\ufffd', join(dir, 'efbfbd.vk3'), '3'],
+        [longId, join(dir, `id-${digest}.enc`), ''],
+      ]
+      for (const [, file, content] of short) {
+        await writeFile(file, content)
+      }
+
+      await expect(backend.list()).rejects.toMatchObject({
+        name: 'InventoryIncompleteError',
+        ids: ['alpha'],
+        paths: short.map(([, file]) => file).sort(),
+      })
+      for (const [id] of short) {
+        await backend.delete(id)
+      }
+      expect(await backend.list()).toEqual(['alpha'])
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('reports compact-shaped records whose name is not a canonical exact spelling', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'vk-yubikey-inventory-'))
+    try {
+      const backend = new YubikeyBackend(dir)
+      await backend.store('alpha', 'value')
+      // One names an ID that needs no identity field; the other is not WTF-8.
+      const odd = [join(dir, '616263.vk3'), join(dir, 'ffffff.vk3')]
+      for (const file of odd) {
+        await writeFile(file, '3:AAAA:AAAA:AAAA:YQBiAGMA')
+      }
+      // Without a `3:` marker the file is not a YubiKey record.
+      await writeFile(join(dir, '626364.vk3'), 'other')
+
+      await expect(backend.list()).rejects.toMatchObject({
+        name: 'InventoryIncompleteError',
+        ids: ['alpha'],
+        paths: odd,
+      })
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses reads and stores while legacy and exact generations both exist', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'vk-yubikey-inventory-'))
+    try {
+      const id = '\ufffd'
+      const backend = new YubikeyBackend(dir)
+      await backend.store(id, 'upgraded value')
+      // An older client rewrites the legacy record the index assigns to this ID.
+      await writeLegacyAlias(dir, id)
+      const legacy = join(dir, 'efbfbd.enc')
+      const legacyBytes = await readFile(legacy)
+
+      await expect(backend.retrieve(id)).rejects.toThrow(/generations/)
+      await expect(backend.retrieve(id)).rejects.toBeInstanceOf(DecryptionError)
+      await expect(backend.store(id, 'new value')).rejects.toThrow(/generations/)
+      expect(await readFile(legacy)).toEqual(legacyBytes)
+      expect(await backend.list()).toEqual([id])
+
+      await backend.delete(id)
+      await expect(lstat(legacy)).rejects.toMatchObject({ code: 'ENOENT' })
+      await expect(lstat(join(dir, 'efbfbd.vk3'))).rejects.toMatchObject({ code: 'ENOENT' })
+      await expect(backend.retrieve(id)).rejects.toBeInstanceOf(SecretNotFoundError)
+      await backend.store(id, 'new value')
+      expect(await backend.retrieve(id)).toBe('new value')
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
 
   it('preserves a legacy ID with an unpaired surrogate from metadata', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'vk-yubikey-inventory-'))
