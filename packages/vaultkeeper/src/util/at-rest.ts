@@ -27,6 +27,10 @@ const GCM_IV_BYTES = 12
 const GCM_KEY_BYTES = 32
 const GCM_TAG_LENGTH_BITS = 128
 
+/** Follows links, but a FIFO cannot block `open`. */
+const NONBLOCKING_READ_FLAGS =
+  process.platform === 'win32' ? 'r' : fsConstants.O_RDONLY | fsConstants.O_NONBLOCK
+
 /**
  * Encrypt `plaintext` with AES-256-GCM under `key`, returning the
  * `iv:authTag:ciphertext` envelope described in the module docs.
@@ -197,7 +201,9 @@ async function readKeyIfPresent(
     key = await readRegularFile(keyPath, 'wrapping key file')
   } else {
     try {
-      key = await fs.readFile(keyPath)
+      // Non-blocking, so a FIFO in place of the key reads as malformed key
+      // material instead of blocking on `open` (issue #383).
+      key = await fs.readFile(keyPath, { flag: NONBLOCKING_READ_FLAGS })
     } catch (err) {
       if (hasErrorCode(err, 'ENOENT')) return undefined
       throw toFilesystemError(err, 'wrapping key file', keyPath, 'read')

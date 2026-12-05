@@ -190,6 +190,18 @@ describe('KeyManager.rotateKey — grace period timing', () => {
 // rotateKey — concurrent rotation guard
 // ---------------------------------------------------------------------------
 
+describe('KeyManager.rotateKey — persisted grace expiry', () => {
+  // The Rust core reads gracePeriodExpiresAt as a u64 (issue #383).
+  it('stores an integral expiry, rounded up from a fractional grace period', async () => {
+    const mgr = await makeInitializedManager()
+    const before = Date.now()
+    mgr.rotateKey(1000.4)
+    const expiresAt = mgr.snapshot().gracePeriodExpiresAt
+    expect(Number.isInteger(expiresAt)).toBe(true)
+    expect(expiresAt).toBeGreaterThanOrEqual(before + 1001)
+  })
+})
+
 describe('KeyManager.rotateKey — concurrent rotation guard', () => {
   beforeEach(() => {
     vi.useFakeTimers()

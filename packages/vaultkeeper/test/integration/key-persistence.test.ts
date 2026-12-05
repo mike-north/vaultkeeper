@@ -183,6 +183,41 @@ describe('same-process rotation (issue #382)', () => {
   })
 })
 
+describe('bootstrap over unusable key state (issue #383)', () => {
+  async function stateFiles(): Promise<Buffer[]> {
+    return Promise.all(['keys.enc', '.keys.wrap'].map((f) => fs.readFile(path.join(configDir, f))))
+  }
+
+  it('refuses a mismatched wrapping key and leaves both files byte-for-byte unchanged', async () => {
+    const vault = await newProcess()
+    await vault.store(SECRET_NAME, SECRET_VALUE)
+    const jwe = await vault.setup(SECRET_NAME, { skipTrust: true })
+    await fs.writeFile(path.join(configDir, '.keys.wrap'), Buffer.alloc(32, 0x5a), { mode: 0o600 })
+    const before = await stateFiles()
+
+    const error: unknown = await newProcess().catch((err: unknown) => err)
+    expect(error).toBeInstanceOf(DecryptionError)
+    expect(error instanceof Error ? error.message : '').toContain('will not replace it')
+    expect(await stateFiles()).toEqual(before)
+
+    // The instance opened before the damage still holds the original keys.
+    expect((await vault.authorize(jwe)).vaultResponse.keyStatus).toBe('current')
+  })
+
+  it.skipIf(process.platform === 'win32')(
+    'refuses a FIFO at keys.enc instead of blocking or replacing it',
+    async () => {
+      await newProcess()
+      const statePath = path.join(configDir, 'keys.enc')
+      await fs.unlink(statePath)
+      await promisify(execFile)('mkfifo', [statePath])
+
+      await expect(newProcess()).rejects.toThrow(/not a regular file/)
+      expect((await fs.lstat(statePath)).isFIFO()).toBe(true)
+    },
+  )
+})
+
 describe('revoked-key error accuracy (criterion 4)', () => {
   it('surfaces KeyRevokedError when authorizing a token whose key was revoked', async () => {
     const minter = await newProcess()

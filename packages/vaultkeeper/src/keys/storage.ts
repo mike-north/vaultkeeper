@@ -20,6 +20,7 @@
  */
 
 import * as fs from 'node:fs/promises'
+import { constants as fsConstants } from 'node:fs'
 import * as path from 'node:path'
 import {
   authenticatesUnderKeyFile,
@@ -128,6 +129,37 @@ function unusableKeyState(reason: string, statePath: string): DecryptionError {
 }
 
 /**
+ * Read flags for `keys.enc`. `O_NONBLOCK` makes a FIFO that replaced the file
+ * fail the envelope check instead of blocking bootstrap on `open`; links are
+ * still followed, as the Rust core follows them.
+ */
+const STATE_READ_FLAGS =
+  process.platform === 'win32' ? 'r' : fsConstants.O_RDONLY | fsConstants.O_NONBLOCK
+
+/**
+ * Read `keys.enc`, refusing anything but a regular file (issue #383): a
+ * directory, FIFO or device there is not a key store, but it is not an
+ * absent one either, so it must neither be read as one nor replaced.
+ */
+async function readStateFile(statePath: string): Promise<string> {
+  let isRegular = true
+  try {
+    isRegular = (await fs.stat(statePath)).isFile()
+  } catch {
+    // Absent or unreadable: the read below reports it.
+  }
+  if (!isRegular) {
+    throw new DecryptionError(
+      `${statePath} is not a regular file, so vaultkeeper will not read or replace it. ` +
+        'Restore keys.enc and .keys.wrap from the same backup, or remove it to start a fresh ' +
+        'key state; every token issued so far then stops working',
+      statePath,
+    )
+  }
+  return fs.readFile(statePath, { encoding: 'utf8', flag: STATE_READ_FLAGS })
+}
+
+/**
  * Load persisted key state from `configDir`, or `undefined` when no valid state
  * exists yet (first run).
  * @internal
@@ -151,8 +183,9 @@ async function readKeyState(configDir: string): Promise<LoadedKeyState | undefin
 
   let envelope: string
   try {
-    envelope = await fs.readFile(statePath, 'utf8')
+    envelope = await readStateFile(statePath)
   } catch (err) {
+    if (err instanceof DecryptionError) throw err
     if (hasErrorCode(err, 'ENOENT')) {
       try {
         // A dangling symlink occupies the destination even though reading it
@@ -164,8 +197,9 @@ async function readKeyState(configDir: string): Promise<LoadedKeyState | undefin
       }
       // A concurrent publisher may have filled the path after the first read.
       try {
-        envelope = await fs.readFile(statePath, 'utf8')
+        envelope = await readStateFile(statePath)
       } catch (retryError) {
+        if (retryError instanceof DecryptionError) throw retryError
         throw toFilesystemError(retryError, 'key state file', statePath, 'read')
       }
     } else {
@@ -183,8 +217,9 @@ async function readKeyState(configDir: string): Promise<LoadedKeyState | undefin
     envelope,
     async () => {
       try {
-        return await fs.readFile(statePath, 'utf8')
+        return await readStateFile(statePath)
       } catch (err) {
+        if (err instanceof DecryptionError) throw err
         throw toFilesystemError(err, 'key state file', statePath, 'read')
       }
     },
@@ -192,7 +227,17 @@ async function readKeyState(configDir: string): Promise<LoadedKeyState | undefin
   )
 
   const sealed = envelope
-  const wrapKey = await readWrapKey(path.join(configDir, KEY_WRAP_FILE))
+  // A missing or malformed `.keys.wrap` beside an existing `keys.enc` is the
+  // same unusable state as a mismatched one (issue #383): say how to recover.
+  let wrapKey: Buffer
+  try {
+    wrapKey = await readWrapKey(path.join(configDir, KEY_WRAP_FILE))
+  } catch (err) {
+    if (err instanceof DecryptionError) {
+      throw unusableKeyState(`${err.message} at ${err.path}`, statePath)
+    }
+    throw err
+  }
   try {
     envelope = decryptGcm(wrapKey, envelope, statePath)
   } catch (err) {
@@ -219,17 +264,21 @@ async function readKeyState(configDir: string): Promise<LoadedKeyState | undefin
 
   const snapshot: KeyStateSnapshot = { current }
 
-  if (
-    parsed.previous !== undefined &&
-    parsed.gracePeriodExpiresAt !== undefined &&
-    Date.now() < parsed.gracePeriodExpiresAt
-  ) {
+  if (parsed.previous !== undefined && parsed.gracePeriodExpiresAt !== undefined) {
+    // An authenticated but invalid previous key is invalid state, not an
+    // absent one: dropping it would let the next update erase it (issue #383).
     const previous = deserializeKey(parsed.previous)
+    if (previous === undefined) {
+      current.key.fill(0)
+      throw unusableKeyState('Invalid previous token key', statePath)
+    }
     // Only surface the previous key while its grace period is still active; an
     // expired grace period is equivalent to no previous key at all.
-    if (previous !== undefined) {
+    if (Date.now() < parsed.gracePeriodExpiresAt) {
       snapshot.previous = previous
       snapshot.gracePeriodExpiresAt = parsed.gracePeriodExpiresAt
+    } else {
+      previous.key.fill(0)
     }
   }
 

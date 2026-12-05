@@ -171,7 +171,9 @@ export class KeyManager {
 
     const newKey = this.generateKey()
     this.#state = { current: newKey, previous: state.current }
-    this.#gracePeriodExpiresAt = Date.now() + gracePeriodMs
+    // Integral milliseconds, rounded up: the Rust core reads this as a `u64`,
+    // and rounding up never shortens the configured grace period.
+    this.#gracePeriodExpiresAt = Math.ceil(Date.now() + gracePeriodMs)
     this.#armGracePeriodTimer(gracePeriodMs)
   }
 
