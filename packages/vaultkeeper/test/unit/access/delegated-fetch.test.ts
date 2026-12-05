@@ -322,6 +322,17 @@ describe('delegatedFetch', () => {
       )
     })
 
+    it('redacts nested and whitespace-only secrets in a transport error', async () => {
+      const secrets = { a: 'abcKEY', b: 'abcKEY-123\ntail', c: '  ' }
+      mockFetch.mockRejectedValueOnce(new Error('rejected abcKEY-123\ntail and abcKEY here'))
+
+      const failure = delegatedFetch(secrets, { url: 'https://example.com' })
+
+      await expect(failure).rejects.toThrow(
+        'Fetch failed for https://example.com: rejected [REDACTED] and [REDACTED] here',
+      )
+    })
+
     it('drops headers whose names contain a named secret', async () => {
       mockFetch.mockResolvedValueOnce(
         new Response(null, {

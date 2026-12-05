@@ -133,6 +133,48 @@ describe('createMetadataRedactor', () => {
     expect(performance.now() - started).toBeLessThan(2000)
   })
 
+  it('matches form-encoded spaces without any percent escape', () => {
+    const redactor = createMetadataRedactor(['my pass'])
+    expect(redactor.redact('q=my+pass')).toBe('q=[REDACTED]')
+    expect(redactor.redact('q=my+other')).toBe('q=my+other')
+  })
+
+  it('matches percent-encoded base64, hex, and JSON forms', () => {
+    const secret = 'synthetic>?secret~'
+    const redactor = createMetadataRedactor([secret])
+    const basic = Buffer.from(`u:${secret}`).toString('base64')
+    expect(basic).toMatch(/[+/]/)
+    const cookie = `session=${encodeURIComponent(basic)}; Path=/`
+    expect(cookie).toMatch(/%2[BF]/)
+    expect(redactor.redact(cookie)).toBe('session=[REDACTED]; Path=/')
+    const plain = Buffer.from(secret).toString('base64')
+    expect(redactor.redact(`t=${encodeURIComponent(plain)}`)).toBe('t=[REDACTED]')
+    const hex = Buffer.from(secret).toString('hex')
+    const escapedHex = [...Buffer.from(hex)].map((byte) => `%${byte.toString(16)}`).join('')
+    expect(redactor.redact(`h=${escapedHex}`)).toBe('h=[REDACTED]')
+    const json = createMetadataRedactor(['quote"secret'])
+    expect(json.redact(`j=${encodeURIComponent('{"t":"quote\\"secret"}')}`)).toBe(
+      `j=${encodeURIComponent('{"t":"')}[REDACTED]${encodeURIComponent('"}')}`,
+    )
+  })
+
+  it('covers every overlapping occurrence of a periodic secret', () => {
+    const redactor = createMetadataRedactor(['abab'])
+    expect(redactor.redact('xababababy')).toBe('x[REDACTED]y')
+    expect(redactor.redact('xabababy')).toBe('x[REDACTED]y')
+    expect(createMetadataRedactor(['aa']).redact('baaaaab')).toBe('b[REDACTED]b')
+  })
+
+  it('scans periodic text against a periodic secret in bounded time', () => {
+    const secret = 'z'.repeat(32 * 1024)
+    const redactor = createMetadataRedactor([secret])
+    const header = `<${'z'.repeat(512 * 1024)}>`
+    const started = performance.now()
+    expect(redactor.redact(header)).toBe('<[REDACTED]>')
+    // A re-search at every offset compares about 16 billion characters here.
+    expect(performance.now() - started).toBeLessThan(2000)
+  })
+
   describe('temporary secret buffers', () => {
     afterEach(() => {
       vi.restoreAllMocks()

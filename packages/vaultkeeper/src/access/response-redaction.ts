@@ -11,7 +11,9 @@
  *   (Fetch trims header values);
  * - any percent-encoding of the value (for example `encodeURIComponent`, form
  *   encoding with `+` for spaces, or a fully percent-encoded value), matched by
- *   decoding `%XX` escapes in the text; only the escape hex is case-insensitive;
+ *   decoding `%XX` escapes in the text; only the escape hex is case-insensitive.
+ *   The other forms below are also matched after percent-decoding, so a
+ *   URL-encoded base64, hex, or JSON form is covered;
  * - base64 and base64url, including a value embedded in Basic credentials;
  *   every base64-alphabet token is also decoded, and a token whose bytes
  *   contain the secret is redacted whole, so short secrets inside Basic
@@ -23,6 +25,9 @@
  *
  * Every form encodes the whole secret. Truncated pieces are never matched, so
  * a partial match cannot corrupt unrelated text or reveal part of a secret.
+ * Header values and the reason phrase are matched case-sensitively, so a
+ * server that changes the letter case of a reflected secret (or of its
+ * base64 form) is not covered; only header names are case-folded.
  * Temporary buffers holding secret bytes are zeroed after the forms are built.
  * A server that transforms or truncates the secret, or splits it across
  * headers, is not covered.
@@ -169,7 +174,12 @@ function labelForms(secret: string): string[] {
  * token may begin with characters that are not part of the encoding (for
  * example a URL path before an encoded segment).
  */
-function scanBase64Tokens(text: string, forms: readonly string[], found: [number, number][]): void {
+function scanBase64Tokens(
+  text: string,
+  forms: readonly string[],
+  found: [number, number][],
+  view?: IDecodedView,
+): void {
   const shortest = forms.at(-1)?.length
   if (shortest === undefined) {
     return
@@ -189,7 +199,7 @@ function scanBase64Tokens(text: string, forms: readonly string[], found: [number
       }
     })
     if (hit) {
-      found.push([match.index, match.index + token.length])
+      found.push(sourceRange(match.index, match.index + token.length, view))
     }
   }
 }
@@ -232,10 +242,11 @@ interface IDecodedView {
  * Decode every `%XX` escape (hex in either case) to its byte. Other characters
  * up to U+00FF stand for themselves, as in Latin-1-decoded header text; wider
  * characters contribute their UTF-8 bytes. Returns `undefined` when the text
- * has no escape, because the view would then add nothing to the exact scan.
+ * has neither an escape nor a form-encoded `+`, because the view would then
+ * add nothing to the exact scan.
  */
 function decodedView(text: string): IDecodedView | undefined {
-  if (!text.includes('%')) {
+  if (!text.includes('%') && !text.includes('+')) {
     return undefined
   }
   const chars: string[] = []
@@ -268,24 +279,67 @@ function decodedView(text: string): IDecodedView | undefined {
   return { text: chars.join(''), starts, ends }
 }
 
-/** Append `[start, end)` source offsets for every occurrence of each form in `text`. */
+/** A search form and its smallest period, used to skip impossible match starts. */
+interface IForm {
+  readonly text: string
+  /**
+   * The smallest `p` such that `text[i] === text[i + p]` for every valid `i`.
+   * A second occurrence can start no sooner than `p` after the previous one.
+   */
+  readonly period: number
+}
+
+/** The smallest period of `text`, from the Knuth-Morris-Pratt failure function. */
+function smallestPeriod(text: string): number {
+  const failure: number[] = [0]
+  let k = 0
+  for (let index = 1; index < text.length; index++) {
+    while (k > 0 && text.charCodeAt(index) !== text.charCodeAt(k)) {
+      k = failure[k - 1] ?? 0
+    }
+    if (text.charCodeAt(index) === text.charCodeAt(k)) {
+      k++
+    }
+    failure.push(k)
+  }
+  return text.length - (failure.at(-1) ?? 0)
+}
+
+/** Map a `[start, end)` range in `view.text` back to source-text offsets. */
+function sourceRange(start: number, end: number, view?: IDecodedView): [number, number] {
+  return view === undefined
+    ? [start, end]
+    : [view.starts.at(start) ?? start, view.ends.at(end - 1) ?? end]
+}
+
+/**
+ * Append `[start, end)` source offsets covering every occurrence of each form
+ * in `text`, including overlapping occurrences. Runs of overlapping
+ * occurrences are found in linear time: occurrences overlapping a match can
+ * only start at multiples of the form's smallest period, so the text is
+ * extended along that period instead of re-searched at every offset.
+ */
 function scan(
   text: string,
-  forms: readonly string[],
+  forms: readonly IForm[],
   found: [number, number][],
   view?: IDecodedView,
 ): void {
-  for (const form of forms) {
+  for (const { text: form, period } of forms) {
     if (form.length > text.length) {
       continue
     }
     let at = text.indexOf(form)
     while (at !== -1) {
-      const end = at + form.length
-      found.push(
-        view === undefined ? [at, end] : [view.starts.at(at) ?? at, view.ends.at(end - 1) ?? end],
-      )
-      at = text.indexOf(form, at + 1)
+      // Extend the run in which the text repeats with the form's period.
+      let runEnd = at + form.length
+      while (runEnd < text.length && text.charCodeAt(runEnd) === text.charCodeAt(runEnd - period)) {
+        runEnd++
+      }
+      // The last occurrence that fits wholly in the run.
+      const last = at + Math.floor((runEnd - at - form.length) / period) * period
+      found.push(sourceRange(at, last + form.length, view))
+      at = text.indexOf(form, last + period)
     }
   }
 }
@@ -312,6 +366,11 @@ function normalizeForms(forms: readonly string[]): string[] {
     .sort((a, b) => b.length - a.length)
 }
 
+/** Attach each form's smallest period for {@link scan}. */
+function withPeriods(forms: readonly string[]): IForm[] {
+  return forms.map((text) => ({ text, period: smallestPeriod(text) }))
+}
+
 /** Redacts secret forms from metadata text. */
 export interface IMetadataRedactor {
   /** Replace every occurrence of a secret form with {@link REDACTED}. */
@@ -330,21 +389,27 @@ export interface IMetadataRedactor {
  */
 export function createMetadataRedactor(secrets: readonly string[]): IMetadataRedactor {
   const usable = secrets.filter((secret) => secret.trim().length > 0)
-  const exact = normalizeForms(usable.flatMap(exactForms))
-  const decoded = normalizeForms(usable.flatMap(decodedForms))
-  const foldedExact = normalizeForms(exact.map((form) => form.toLowerCase()))
-  const foldedDecoded = normalizeForms(decoded.map((form) => form.toLowerCase()))
+  const exactText = normalizeForms(usable.flatMap(exactForms))
+  // The decoded view holds one Latin-1 character per byte, so every exact
+  // form is also searched there as its UTF-8 bytes (a percent-encoded base64,
+  // hex, or JSON form decodes to the plain form).
+  const decodedText = normalizeForms([...usable.flatMap(decodedForms), ...exactText.map(latin1Of)])
+  const exact = withPeriods(exactText)
+  const decoded = withPeriods(decodedText)
+  const foldedExact = withPeriods(normalizeForms(exactText.map((form) => form.toLowerCase())))
+  const foldedDecoded = withPeriods(normalizeForms(decodedText.map((form) => form.toLowerCase())))
   const bytes = normalizeForms(usable.flatMap(byteForms))
   const labels = normalizeForms(usable.flatMap(labelForms))
 
   const find = (text: string, fold: boolean): [number, number][] => {
     const found: [number, number][] = []
     scan(fold ? text.toLowerCase() : text, fold ? foldedExact : exact, found)
+    scanBase64Tokens(text, bytes, found)
     const view = decodedView(text)
     if (view !== undefined) {
       scan(fold ? view.text.toLowerCase() : view.text, fold ? foldedDecoded : decoded, found, view)
+      scanBase64Tokens(view.text, bytes, found, view)
     }
-    scanBase64Tokens(text, bytes, found)
     scanIdnaLabels(text, labels, found)
     return found
   }

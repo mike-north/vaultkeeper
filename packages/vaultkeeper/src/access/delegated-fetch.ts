@@ -23,26 +23,21 @@ import { REDACTED } from './redact.js'
  * Remove any secret material from an underlying error's text before it is
  * surfaced in a thrown message. Network/DNS/TLS errors routinely embed the
  * requested (placeholder-resolved) URL in their own message — e.g.
- * `getaddrinfo ENOTFOUND host-containing-secret` — so the resolved URL and
- * every raw secret value must be stripped. Uses literal `split`/`join`
- * (not regex) so secret contents are never interpreted as a pattern.
+ * `getaddrinfo ENOTFOUND host-containing-secret` — so the resolved URL is
+ * first replaced with its template, then every secret form is redacted by
+ * the metadata redactor. The redactor merges overlapping matches, so a secret
+ * that is a substring of another cannot leave part of the longer one visible,
+ * and it ignores whitespace-only secrets. Uses literal `split`/`join` (not
+ * regex) so the URL is never interpreted as a pattern.
  */
 function redactSecretMaterial(
   detail: string,
   resolvedUrl: string,
   urlTemplate: string,
-  secretValues: readonly string[],
+  redactor: IMetadataRedactor,
 ): string {
-  let out = detail
-  if (resolvedUrl !== urlTemplate) {
-    out = out.split(resolvedUrl).join(urlTemplate)
-  }
-  for (const value of secretValues) {
-    if (value.length > 0) {
-      out = out.split(value).join('[REDACTED]')
-    }
-  }
-  return out
+  const out = resolvedUrl === urlTemplate ? detail : detail.split(resolvedUrl).join(urlTemplate)
+  return redactor.redact(out)
 }
 
 /** Safe metadata that the Response constructor cannot carry, kept for instance cloning. */
@@ -279,7 +274,7 @@ export async function delegatedFetch(
     // so no secret is echoed into the thrown message or the `url` field. The
     // original error is deliberately not attached as `cause`: its message
     // cannot be redacted in place and would reintroduce the leak.
-    const detail = redactor.redact(redactSecretMaterial(rawDetail, url, urlTemplate, secretValues))
+    const detail = redactSecretMaterial(rawDetail, url, urlTemplate, redactor)
     return new FetchError(`Fetch failed for ${urlTemplate}: ${detail}`, urlTemplate)
   }
 
