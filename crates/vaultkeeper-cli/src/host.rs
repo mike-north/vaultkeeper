@@ -77,6 +77,8 @@ const PUBLICATION_STAGE_NAMES: u64 = 62 * 62;
 /// The alphabet excludes `k`/`K`, preventing a stage from aliasing the `.vkl`
 /// lock on case-insensitive volumes. Exclusive creation selects an unused
 /// stage when another process chooses the same candidate.
+// macOS stages inside a private directory instead (see `publish_local_file`).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn publication_stage_name(ticket: u64) -> String {
     const ALPHABET: &[u8; 62] = b"0123456789ABCDEFGHIJLMNOPQRSTUVWXYZabcdefghijlmnopqrstuvwxyz_-";
 
@@ -85,6 +87,19 @@ fn publication_stage_name(ticket: u64) -> String {
     name.push_str(".v");
     name.push(char::from(ALPHABET[(value / 62) as usize]));
     name.push(char::from(ALPHABET[(value % 62) as usize]));
+    name
+}
+
+/// A two-byte private directory name for a macOS publication stage. With the
+/// `/c` stage inside it, the stage path is no longer than a sibling `.key`.
+/// The alphabet has no `.`, so the name is never `.` or `..`.
+#[cfg(target_os = "macos")]
+fn macos_publication_stage_dir_name(ticket: u64) -> String {
+    const ALPHABET: &[u8; 62] = b"0123456789ABCDEFGHIJLMNOPQRSTUVWXYZabcdefghijlmnopqrstuvwxyz_-";
+
+    let mut name = String::with_capacity(2);
+    name.push('.');
+    name.push(char::from(ALPHABET[(ticket % 62) as usize]));
     name
 }
 
@@ -221,7 +236,7 @@ fn publish_local_file(
     }
     let _ = mode;
     let mut attempts = 0;
-    let (stage, mut file) = loop {
+    let (stage, mut file, stage_dir) = loop {
         if attempts == PUBLICATION_STAGE_NAMES {
             return Err(error(std::io::Error::new(
                 ErrorKind::AlreadyExists,
@@ -236,11 +251,40 @@ fn publish_local_file(
         let ticket = u64::from(std::process::id())
             .wrapping_mul(0x9e37_79b9)
             .wrapping_add(counter);
-        let stage = parent.join(publication_stage_name(ticket));
+        // On macOS a file created directly in the vault would inherit the
+        // directory's ACL grants despite its owner-only mode, and keep them
+        // once linked or renamed into place. Stage it as `c` inside a fresh
+        // directory stripped of inherited ACLs instead, as
+        // `write_file_secure_unix` does. `.X/c` uses the same four-byte
+        // budget as `.key`.
+        #[cfg(target_os = "macos")]
+        let (stage, stage_dir) = {
+            use std::os::unix::fs::DirBuilderExt;
+
+            let dir = parent.join(macos_publication_stage_dir_name(ticket));
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(error(err)),
+            }
+            if let Err(err) = make_staging_dir_private(&dir) {
+                let _ = std::fs::remove_dir(&dir);
+                return Err(error(err));
+            }
+            (dir.join("c"), Some(dir))
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (stage, stage_dir): (PathBuf, Option<PathBuf>) =
+            (parent.join(publication_stage_name(ticket)), None);
         match options.open(&stage) {
-            Ok(file) => break (stage, file),
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(error(err)),
+            Ok(file) => break (stage, file, stage_dir),
+            Err(err) if stage_dir.is_none() && err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                if let Some(dir) = stage_dir {
+                    let _ = std::fs::remove_dir(dir);
+                }
+                return Err(error(err));
+            }
         }
     };
 
@@ -288,6 +332,9 @@ fn publish_local_file(
     });
     if !stage_consumed {
         let _ = std::fs::remove_file(stage);
+    }
+    if let Some(dir) = stage_dir {
+        let _ = std::fs::remove_dir(dir);
     }
     published
 }
@@ -1883,6 +1930,47 @@ mod tests {
             0o755
         );
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// Keys created without replacement (the file-store master key and the
+    /// wrapping key) must be as free of inherited grants as replaced ones.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn exclusive_publication_excludes_inherited_read_acl() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        grant_inherited_read(dir.path());
+        let parent_acl = acl_listing(dir.path());
+        let host = NativeHostPlatform::new(dir.path().to_path_buf());
+        let linked = dir.path().join(".key");
+        assert!(
+            host.publish_file_if_absent(&linked, &[1; 32])
+                .await
+                .unwrap()
+        );
+        let exclusive = dir.path().join(".keys.wrap");
+        assert!(
+            host.write_file_if_absent(&exclusive, &[1; 32], 0o600)
+                .await
+                .unwrap()
+        );
+        for published in [&linked, &exclusive] {
+            assert_eq!(fs::read(published).unwrap(), [1; 32]);
+            assert_eq!(
+                fs::metadata(published).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            let acl = acl_listing(published);
+            assert_eq!(acl.lines().count(), 1, "unexpected ACL: {acl}");
+        }
+        assert!(
+            acl_listing(dir.path())
+                .lines()
+                .skip(1)
+                .eq(parent_acl.lines().skip(1))
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     /// An interrupted write must leave any partial staging inode private and
