@@ -16,6 +16,7 @@
  */
 
 import * as fs from 'node:fs/promises'
+import { constants as fsConstants } from 'node:fs'
 import * as crypto from 'node:crypto'
 import * as path from 'node:path'
 import { toFilesystemError, DecryptionError, FilesystemError } from '../errors.js'
@@ -55,6 +56,58 @@ export function encryptGcm(key: Buffer, plaintext: string): string {
  * @internal
  */
 export function decryptGcm(key: Buffer, encoded: string, path = ''): string {
+  const plaintext = decryptGcmBuffer(key, encoded, path)
+  try {
+    return plaintext.toString('utf8')
+  } finally {
+    plaintext.fill(0)
+  }
+}
+
+/**
+ * Authenticate an at-rest envelope without exposing its plaintext.
+ *
+ * Ownership probes need the authentication decision, not the protected value.
+ * Keeping that decision byte-oriented avoids creating an immutable JavaScript
+ * string and guarantees every plaintext buffer is cleared before returning.
+ *
+ * @internal
+ */
+export function authenticateGcm(key: Buffer, encoded: string, path = ''): boolean {
+  let plaintext: Buffer | undefined
+  try {
+    plaintext = decryptGcmBuffer(key, encoded, path)
+    return true
+  } catch {
+    return false
+  } finally {
+    plaintext?.fill(0)
+  }
+}
+
+/** Canonical padded standard base64, as the Rust core's strict decoder accepts. */
+const STRICT_BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u
+
+/**
+ * Whether `encoded` is structurally an `iv:authTag:ciphertext` envelope:
+ * three strict base64 parts with a 12-byte IV and a 16-byte tag. Mirrors the
+ * Rust core's envelope parser, so both runtimes skip key lookups for the same
+ * malformed entries.
+ *
+ * @internal
+ */
+export function isGcmEnvelope(encoded: string): boolean {
+  const parts = encoded.split(':')
+  if (parts.length !== 3 || !parts.every((part) => STRICT_BASE64.test(part))) return false
+  const [iv = '', authTag = ''] = parts
+  return (
+    Buffer.byteLength(iv, 'base64') === GCM_IV_BYTES &&
+    Buffer.byteLength(authTag, 'base64') === GCM_TAG_LENGTH_BITS / 8
+  )
+}
+
+/** Decrypt to zeroizable bytes; callers own and must clear the returned buffer. */
+function decryptGcmBuffer(key: Buffer, encoded: string, path: string): Buffer {
   const parts = encoded.split(':')
   if (parts.length !== 3) {
     throw new DecryptionError('Invalid encrypted envelope: expected iv:authTag:ciphertext', path)
@@ -67,6 +120,7 @@ export function decryptGcm(key: Buffer, encoded: string, path = ''): string {
   const authTag = Buffer.from(authTagB64, 'base64')
   const ciphertext = Buffer.from(ciphertextB64, 'base64')
 
+  const plaintextChunks: Buffer[] = []
   try {
     // Inside the try from createDecipheriv onward: the iv and authTag lengths
     // come from the on-disk envelope, so a truncated/corrupt entry can make
@@ -76,8 +130,10 @@ export function decryptGcm(key: Buffer, encoded: string, path = ''): string {
       authTagLength: GCM_TAG_LENGTH_BITS / 8,
     })
     decipher.setAuthTag(authTag)
-    const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()])
-    return decrypted.toString('utf8')
+    // Track unauthenticated plaintext before final() can reject the envelope.
+    plaintextChunks.push(decipher.update(ciphertext))
+    plaintextChunks.push(decipher.final())
+    return Buffer.concat(plaintextChunks)
   } catch (err) {
     // Wrap every native crypto failure so the documented
     // @throws {DecryptionError} contract holds on every path.
@@ -85,6 +141,10 @@ export function decryptGcm(key: Buffer, encoded: string, path = ''): string {
       `Failed to decrypt envelope: ${err instanceof Error ? err.message : String(err)}`,
       path,
     )
+  } finally {
+    for (const chunk of plaintextChunks) {
+      chunk.fill(0)
+    }
   }
 }
 
@@ -196,6 +256,112 @@ export async function writeFileIfAbsent(
 }
 
 /**
+ * Replace `dest` with a complete private file by renaming a sibling over it.
+ *
+ * @remarks
+ * The rename replaces whatever directory entry `dest` names, including a
+ * symbolic or hard link, instead of writing through it to another file.
+ * @internal
+ */
+export async function replaceFile(
+  dest: string,
+  content: string | Buffer,
+  resource: string,
+): Promise<void> {
+  await withPrivateStage(dest, content, resource, async (temp) => {
+    await fs.rename(temp, dest)
+    return 'renamed'
+  })
+}
+
+/**
+ * Open flags that never follow a link at the final path component, and never
+ * block on a FIFO planted at the path. Windows has neither flag; there
+ * {@link readRegularFile} instead requires the opened handle to be the same
+ * file its `lstat` inspected.
+ */
+const NO_FOLLOW_READ_FLAGS =
+  process.platform === 'win32'
+    ? fsConstants.O_RDONLY
+    : fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK
+
+function notRegularFile(filePath: string, resource: string): FilesystemError {
+  return new FilesystemError(
+    `Refusing to use ${resource} at ${filePath}: it is not a regular file`,
+    filePath,
+    'read',
+    Object.assign(new Error('Not a regular file'), { code: 'ELOOP' }),
+  )
+}
+
+/**
+ * Read a regular file through one handle, without following a link.
+ *
+ * @remarks
+ * The file is opened with `O_NOFOLLOW` (on Windows, which lacks it, the
+ * opened handle must have the identity `lstat` saw before opening) and the
+ * opened handle itself is checked to be a regular file before it is read, so
+ * a link or special file swapped in at `filePath` is refused (as a
+ * {@link FilesystemError} with code `ELOOP`) rather than followed to another
+ * file, such as a wrapping key.
+ *
+ * @returns The file contents, or `undefined` when the file does not exist.
+ * @internal
+ */
+export async function readRegularFile(
+  filePath: string,
+  resource: string,
+): Promise<Buffer | undefined> {
+  let handle: Awaited<ReturnType<typeof fs.open>>
+  // Windows cannot open without following a link, so the regular file that
+  // `lstat` inspected is pinned by identity and the opened handle must match.
+  let inspected: { readonly dev: bigint; readonly ino: bigint } | undefined
+  try {
+    if (process.platform === 'win32') {
+      const linkStat = await fs.lstat(filePath, { bigint: true })
+      if (!linkStat.isFile()) throw notRegularFile(filePath, resource)
+      inspected = { dev: linkStat.dev, ino: linkStat.ino }
+    }
+    handle = await fs.open(filePath, NO_FOLLOW_READ_FLAGS)
+  } catch (err) {
+    if (err instanceof FilesystemError) throw err
+    if (err instanceof Error && 'code' in err && err.code === 'ENOENT') return undefined
+    throw toFilesystemError(err, resource, filePath, 'read')
+  }
+  try {
+    const opened = await handle.stat({ bigint: true })
+    if (!opened.isFile()) throw notRegularFile(filePath, resource)
+    // A link swapped in after `lstat` opens its target, which has another
+    // identity. Without a file identity the swap cannot be ruled out: refuse.
+    if (
+      inspected !== undefined &&
+      (inspected.ino === 0n || opened.ino !== inspected.ino || opened.dev !== inspected.dev)
+    ) {
+      throw notRegularFile(filePath, resource)
+    }
+    return await handle.readFile()
+  } catch (err) {
+    if (err instanceof FilesystemError) throw err
+    throw toFilesystemError(err, resource, filePath, 'read')
+  } finally {
+    await handle.close().catch(() => undefined)
+  }
+}
+
+/** Reads a key file, returning `undefined` when it does not exist. */
+type KeyFileReader = (filePath: string, resource: string) => Promise<Buffer | undefined>
+
+/** Read a key file the way {@link KeyManager} always has: following links. */
+async function readFollowingLinks(filePath: string, resource: string): Promise<Buffer | undefined> {
+  try {
+    return await fs.readFile(filePath)
+  } catch (err) {
+    if (err instanceof Error && 'code' in err && err.code === 'ENOENT') return undefined
+    throw toFilesystemError(err, resource, filePath, 'read')
+  }
+}
+
+/**
  * Read the 32-byte wrapping key at `keyPath`, generating and persisting a fresh
  * random one (mode `0o600`) when the file does not yet exist **or** holds a
  * value that is not exactly 32 bytes.
@@ -216,26 +382,26 @@ export async function writeFileIfAbsent(
  * no-replace publication. Signing must use the atomic mode.
  * @param candidatePath - The selected repair candidate's stable sibling path.
  * The default suffix matches Rust for shared `.keys.wrap` repairs.
+ * @param options - `noFollow` reads the key and repair candidate without
+ * following a link (see {@link readRegularFile}). The file store sets it,
+ * because a writer of its directory could otherwise plant a link that copies
+ * another key into its own. The config directory's `.keys.wrap` is still read
+ * through links, as Rust reads it.
  * @internal
  */
 export async function getOrCreateWrapKey(
   keyPath: string,
   publication: WrapKeyPublication = 'sequential-fallback',
   candidatePath = `${keyPath}.r`,
+  options: { readonly noFollow?: boolean } = {},
 ): Promise<Buffer> {
-  let existing: Buffer | undefined
-  try {
-    existing = await fs.readFile(keyPath)
-  } catch (err) {
-    if (!(err instanceof Error && 'code' in err && err.code === 'ENOENT')) {
-      throw toFilesystemError(err, 'wrapping key file', keyPath, 'read')
-    }
-  }
+  const read = options.noFollow === true ? readRegularFile : readFollowingLinks
+  const existing = await read(keyPath, 'wrapping key file')
 
   if (existing?.byteLength === GCM_KEY_BYTES) return existing
   if (existing !== undefined) {
     existing.fill(0)
-    return repairWrapKey(keyPath, candidatePath, publication)
+    return repairWrapKey(keyPath, candidatePath, publication, read)
   }
 
   const key = crypto.randomBytes(GCM_KEY_BYTES)
@@ -247,15 +413,18 @@ export async function getOrCreateWrapKey(
     if (!published) key.fill(0)
   }
 
-  return readValidWrapKey(keyPath)
+  return readValidWrapKey(keyPath, read)
 }
 
-async function readValidWrapKey(keyPath: string): Promise<Buffer> {
-  let key: Buffer
-  try {
-    key = await fs.readFile(keyPath)
-  } catch (err) {
-    throw toFilesystemError(err, 'wrapping key file', keyPath, 'read')
+async function readValidWrapKey(keyPath: string, read: KeyFileReader): Promise<Buffer> {
+  const key = await read(keyPath, 'wrapping key file')
+  if (key === undefined) {
+    throw toFilesystemError(
+      Object.assign(new Error('No such file'), { code: 'ENOENT' }),
+      'wrapping key file',
+      keyPath,
+      'read',
+    )
   }
   if (key.byteLength === GCM_KEY_BYTES) return key
   key.fill(0)
@@ -267,6 +436,7 @@ async function repairWrapKey(
   keyPath: string,
   candidatePath: string,
   publication: WrapKeyPublication,
+  read: KeyFileReader,
 ): Promise<Buffer> {
   let candidate: Buffer = crypto.randomBytes(GCM_KEY_BYTES)
   let returnCandidate = false
@@ -274,11 +444,11 @@ async function repairWrapKey(
     if (!(await writeFileIfAbsent(candidatePath, candidate, 'wrapping key repair', publication))) {
       candidate.fill(0)
       try {
-        candidate = await readValidWrapKey(candidatePath)
+        candidate = await readValidWrapKey(candidatePath, read)
       } catch (err) {
         // The selected candidate can disappear after a peer installs it.
         if (err instanceof FilesystemError && err.code === 'ENOENT') {
-          return await readValidWrapKey(keyPath)
+          return await readValidWrapKey(keyPath, read)
         }
         throw err
       }
@@ -286,7 +456,7 @@ async function repairWrapKey(
 
     let active: Buffer
     try {
-      active = await readValidWrapKey(keyPath)
+      active = await readValidWrapKey(keyPath, read)
     } catch (err) {
       if (!(err instanceof DecryptionError)) throw err
       await installWrapKeyRepair(keyPath, candidate)

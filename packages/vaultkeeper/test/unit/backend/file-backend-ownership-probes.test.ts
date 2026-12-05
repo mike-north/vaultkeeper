@@ -1,0 +1,613 @@
+/**
+ * Regression coverage for file-entry ownership probes.
+ *
+ * Ownership checks need only AES-GCM authentication. They must not call the
+ * string-returning secret decryption API, because doing so materializes an
+ * immutable JavaScript string containing protected plaintext that cannot be
+ * zeroed after the classification decision.
+ */
+
+import { describe, it, expect, vi } from 'vitest'
+import * as crypto from 'node:crypto'
+import * as fs from 'node:fs/promises'
+import * as os from 'node:os'
+import * as path from 'node:path'
+
+const decryptGcmSpy = vi.hoisted(() => vi.fn())
+/** Every wrapping-key buffer handed to the backend, to check it is zeroed. */
+const issuedKeys = vi.hoisted(() => new Array<Buffer>())
+/** Paths whose no-follow read fails with EACCES, modeling an unreadable file as root. */
+const deniedReads = vi.hoisted(() => new Set<string>())
+
+vi.mock('../../../src/util/at-rest.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../src/util/at-rest.js')>()
+  const { toFilesystemError } = await import('../../../src/errors.js')
+  decryptGcmSpy.mockImplementation(actual.decryptGcm)
+  return {
+    ...actual,
+    decryptGcm: decryptGcmSpy,
+    readRegularFile: (...args: Parameters<typeof actual.readRegularFile>) => {
+      if (deniedReads.has(args[0])) {
+        const denied = Object.assign(new Error('Permission denied'), { code: 'EACCES' })
+        return Promise.reject(toFilesystemError(denied, args[1], args[0], 'read'))
+      }
+      return actual.readRegularFile(...args)
+    },
+    getOrCreateWrapKey: async (...args: Parameters<typeof actual.getOrCreateWrapKey>) => {
+      const key = await actual.getOrCreateWrapKey(...args)
+      issuedKeys.push(key)
+      return key
+    },
+  }
+})
+
+import { FileBackend } from '../../../src/backend/file-backend.js'
+import { encryptGcm } from '../../../src/util/at-rest.js'
+import { DecryptionError, FilesystemError, SecretNotFoundError } from '../../../src/errors.js'
+
+describe('FileBackend ownership probes', () => {
+  it('does not use string-returning decryption for exists, list, or delete classification', async () => {
+    const storageDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-file-probe-'))
+    const backend = new FileBackend(storageDir)
+
+    try {
+      await backend.store('shared', 'secret-ownership-sentinel')
+
+      decryptGcmSpy.mockClear()
+      await expect(backend.exists('shared')).resolves.toBe(true)
+      expect(decryptGcmSpy).not.toHaveBeenCalled()
+
+      decryptGcmSpy.mockClear()
+      await expect(backend.list()).resolves.toEqual(['shared'])
+      expect(decryptGcmSpy).not.toHaveBeenCalled()
+
+      decryptGcmSpy.mockClear()
+      await expect(backend.delete('shared')).resolves.toBeUndefined()
+      expect(decryptGcmSpy).not.toHaveBeenCalled()
+    } finally {
+      await fs.rm(storageDir, { recursive: true, force: true })
+    }
+  })
+
+  const derivations = [
+    ['current ML-DSA', 'sha384', 'vaultkeeper-core/backend/file/signing-key/v2'],
+    ['legacy Ed25519 (v1)', 'sha256', 'vaultkeeper-core/backend/file/signing-key/v1'],
+  ] as const
+
+  it.each(derivations)(
+    'does not use string-returning decryption to classify %s native signing ciphertext',
+    async (_label, digest, info) => {
+      const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-native-probe-'))
+      const storageDir = path.join(configDir, 'signing')
+      await fs.mkdir(storageDir, { recursive: true })
+      const wrapKey = crypto.randomBytes(32)
+      const sealKey = Buffer.from(
+        crypto.hkdfSync(digest, wrapKey, Buffer.alloc(0), Buffer.from(info, 'utf8'), 32),
+      )
+      const entry = path.join(storageDir, `${hexId('shared')}.enc`)
+      await fs.writeFile(path.join(configDir, '.keys.wrap'), wrapKey, { mode: 0o600 })
+      await fs.writeFile(entry, encryptGcm(sealKey, 'private-key-sentinel'), { mode: 0o600 })
+      const backend = new FileBackend(storageDir, configDir)
+
+      try {
+        decryptGcmSpy.mockClear()
+        await expect(backend.exists('shared')).resolves.toBe(false)
+        expect(decryptGcmSpy).not.toHaveBeenCalled()
+      } finally {
+        wrapKey.fill(0)
+        sealKey.fill(0)
+        await fs.rm(configDir, { recursive: true, force: true })
+      }
+    },
+  )
+
+  // Mirrors Rust `detached_signing_envelope_stays_outside_secret_namespace`
+  // (and its v1 variant): a native signing envelope left in a configured
+  // store that is not the signing directory is never listed, overwritten, or
+  // deleted as a secret, whichever HKDF derivation sealed it.
+  it.each(derivations)(
+    'store, list, and delete leave a detached %s signing envelope intact',
+    async (_label, digest, info) => {
+      const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-native-detached-'))
+      const storageDir = path.join(configDir, 'isolated')
+      await fs.mkdir(storageDir, { recursive: true })
+      const wrapKey = crypto.randomBytes(32)
+      const sealKey = Buffer.from(
+        crypto.hkdfSync(digest, wrapKey, Buffer.alloc(0), Buffer.from(info, 'utf8'), 32),
+      )
+      const entry = path.join(storageDir, `${hexId('shared')}.enc`)
+      const secretOnly = path.join(storageDir, `${hexId('shared')}.sec`)
+      const envelope = encryptGcm(sealKey, 'private-key-sentinel')
+      await fs.writeFile(path.join(configDir, '.keys.wrap'), wrapKey, { mode: 0o600 })
+      await fs.writeFile(entry, envelope, { mode: 0o600 })
+      const backend = new FileBackend(storageDir, configDir)
+
+      try {
+        decryptGcmSpy.mockClear()
+        await expect(backend.list()).resolves.toEqual([])
+        await expect(backend.delete('shared')).rejects.toBeInstanceOf(SecretNotFoundError)
+        expect(decryptGcmSpy).not.toHaveBeenCalled()
+
+        await backend.store('shared', 'secret')
+        await expect(fs.readFile(entry, 'utf8')).resolves.toBe(envelope)
+        await expect(fs.access(secretOnly)).resolves.toBeUndefined()
+        await expect(backend.retrieve('shared')).resolves.toBe('secret')
+        await expect(backend.list()).resolves.toEqual(['shared'])
+
+        await backend.delete('shared')
+        await expect(fs.access(secretOnly)).rejects.toMatchObject({ code: 'ENOENT' })
+        await expect(fs.readFile(entry, 'utf8')).resolves.toBe(envelope)
+        await expect(backend.list()).resolves.toEqual([])
+      } finally {
+        wrapKey.fill(0)
+        sealKey.fill(0)
+        await fs.rm(configDir, { recursive: true, force: true })
+      }
+    },
+  )
+})
+
+describe('FileBackend ownership mirrors the Rust layout rules', () => {
+  it('writes .sec in a store that resolves to <configDir>/signing', async () => {
+    const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-shared-layout-'))
+    const signingDir = path.join(configDir, 'signing')
+    const alias = path.join(configDir, 'alias')
+    await fs.mkdir(signingDir, { recursive: true })
+    await fs.symlink(signingDir, alias)
+    // A damaged or wrap-less established entry may still be a signing identity.
+    const unknown = path.join(signingDir, `${hexId('damaged')}.enc`)
+    const unknownEnvelope = encryptGcm(crypto.randomBytes(32), 'unknown-owner')
+    await fs.writeFile(unknown, unknownEnvelope, { mode: 0o600 })
+    const backend = new FileBackend(alias, configDir)
+
+    try {
+      // A new id never takes the established name that native signing
+      // enrollment may publish concurrently.
+      await backend.store('fresh', 'value')
+      await expect(fs.access(path.join(signingDir, `${hexId('fresh')}.sec`))).resolves.toBe(
+        undefined,
+      )
+      await expect(fs.access(path.join(signingDir, `${hexId('fresh')}.enc`))).rejects.toMatchObject(
+        { code: 'ENOENT' },
+      )
+      await expect(backend.retrieve('fresh')).resolves.toBe('value')
+
+      await backend.store('damaged', 'replacement')
+      await expect(fs.readFile(unknown, 'utf8')).resolves.toBe(unknownEnvelope)
+      await expect(backend.retrieve('damaged')).resolves.toBe('replacement')
+      await backend.delete('damaged')
+      await expect(fs.readFile(unknown, 'utf8')).resolves.toBe(unknownEnvelope)
+      await expect(
+        fs.access(path.join(signingDir, `${hexId('damaged')}.sec`)),
+      ).rejects.toMatchObject({ code: 'ENOENT' })
+    } finally {
+      await fs.rm(configDir, { recursive: true, force: true })
+    }
+  })
+
+  it('deletes a .sec secret beside a reserved .enc in the shared layout without reading .keys.wrap', async () => {
+    const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-shared-delete-'))
+    const signingDir = path.join(configDir, 'signing')
+    await fs.mkdir(signingDir, { recursive: true })
+    const reserved = path.join(signingDir, `${hexId('ident')}.enc`)
+    const reservedEnvelope = encryptGcm(crypto.randomBytes(32), 'signing-owned')
+    await fs.writeFile(reserved, reservedEnvelope, { mode: 0o600 })
+    const backend = new FileBackend(signingDir, configDir)
+
+    try {
+      await backend.store('ident', 'secret')
+      // A directory cannot be read as a key, even by a privileged process.
+      await fs.mkdir(path.join(configDir, '.keys.wrap'))
+
+      await expect(backend.delete('ident')).resolves.toBeUndefined()
+      await expect(fs.access(path.join(signingDir, `${hexId('ident')}.sec`))).rejects.toMatchObject(
+        { code: 'ENOENT' },
+      )
+      await expect(fs.readFile(reserved, 'utf8')).resolves.toBe(reservedEnvelope)
+    } finally {
+      await fs.rm(configDir, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps an unauthenticated .enc and writes .sec while a .keys.wrap.r repair is pending', async () => {
+    const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-repair-layout-'))
+    const storageDir = path.join(configDir, 'isolated')
+    await fs.mkdir(storageDir, { recursive: true })
+    await fs.writeFile(path.join(configDir, '.keys.wrap.r'), crypto.randomBytes(32), {
+      mode: 0o600,
+    })
+    const entry = path.join(storageDir, `${hexId('shared')}.enc`)
+    const envelope = encryptGcm(crypto.randomBytes(32), 'maybe-candidate-owned')
+    await fs.writeFile(entry, envelope, { mode: 0o600 })
+    const backend = new FileBackend(storageDir, configDir)
+
+    try {
+      await backend.store('shared', 'secret')
+      await expect(fs.readFile(entry, 'utf8')).resolves.toBe(envelope)
+      await expect(
+        fs.access(path.join(storageDir, `${hexId('shared')}.sec`)),
+      ).resolves.toBeUndefined()
+      await expect(backend.retrieve('shared')).resolves.toBe('secret')
+    } finally {
+      await fs.rm(configDir, { recursive: true, force: true })
+    }
+  })
+
+  it('deletes a corrupt .enc that has no .sec replacement', async () => {
+    const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-corrupt-delete-'))
+    const storageDir = path.join(configDir, 'isolated')
+    const backend = new FileBackend(storageDir, configDir)
+    const entry = path.join(storageDir, `${hexId('legacy')}.enc`)
+
+    try {
+      await backend.store('legacy', 'initial')
+      await fs.writeFile(entry, encryptGcm(crypto.randomBytes(32), 'corruption'), {
+        mode: 0o600,
+      })
+      await expect(backend.retrieve('legacy')).rejects.toBeInstanceOf(DecryptionError)
+
+      await expect(backend.delete('legacy')).resolves.toBeUndefined()
+      await expect(fs.access(entry)).rejects.toMatchObject({ code: 'ENOENT' })
+      await expect(backend.exists('legacy')).resolves.toBe(false)
+    } finally {
+      await fs.rm(configDir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('FileBackend classification outside shared or repair-pending layouts', () => {
+  async function configuredStore(): Promise<{
+    configDir: string
+    storageDir: string
+    backend: FileBackend
+  }> {
+    const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-classify-'))
+    const storageDir = path.join(configDir, 'isolated')
+    return { configDir, storageDir, backend: new FileBackend(storageDir, configDir) }
+  }
+
+  it('enumerates, checks, and deletes entries without reading .key', async () => {
+    const { configDir, storageDir, backend } = await configuredStore()
+    const keyPath = path.join(storageDir, '.key')
+    try {
+      await backend.store('alpha', 'value')
+      deniedReads.add(keyPath)
+      await expect(backend.exists('alpha')).resolves.toBe(true)
+      await expect(backend.list()).resolves.toEqual(['alpha'])
+      await expect(backend.delete('alpha')).resolves.toBeUndefined()
+      await expect(backend.exists('alpha')).resolves.toBe(false)
+    } finally {
+      deniedReads.delete(keyPath)
+      await fs.rm(configDir, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps authenticated secrets usable when the signing wrapping key is unreadable', async () => {
+    const { configDir, storageDir, backend } = await configuredStore()
+    try {
+      await backend.store('alpha', 'value')
+      const foreign = path.join(storageDir, `${hexId('foreign')}.enc`)
+      await fs.writeFile(foreign, encryptGcm(crypto.randomBytes(32), 'x'), { mode: 0o600 })
+      // A directory cannot be read as a key, even by a privileged process.
+      await fs.mkdir(path.join(configDir, '.keys.wrap'))
+
+      await expect(backend.retrieve('alpha')).resolves.toBe('value')
+      await expect(backend.exists('alpha')).resolves.toBe(true)
+      await expect(backend.list()).resolves.toEqual(['alpha'])
+      await backend.store('alpha', 'updated')
+      await expect(backend.retrieve('alpha')).resolves.toBe('updated')
+      await backend.delete('alpha')
+      // Ownership the store's key cannot prove still fails closed.
+      await expect(backend.retrieve('foreign')).rejects.toBeInstanceOf(FilesystemError)
+      await expect(fs.access(foreign)).resolves.toBeUndefined()
+    } finally {
+      await fs.rm(configDir, { recursive: true, force: true })
+    }
+  })
+
+  it('diagnoses and removes a malformed entry without consulting wrapping keys', async () => {
+    const { configDir, storageDir, backend } = await configuredStore()
+    const entry = path.join(storageDir, `${hexId('legacy')}.enc`)
+    try {
+      await backend.store('legacy', 'initial')
+      await fs.writeFile(entry, 'x:y:z', { mode: 0o600 })
+      await fs.mkdir(path.join(configDir, '.keys.wrap'))
+
+      await expect(backend.retrieve('legacy')).rejects.toBeInstanceOf(DecryptionError)
+      await backend.delete('legacy')
+      await expect(backend.exists('legacy')).resolves.toBe(false)
+    } finally {
+      await fs.rm(configDir, { recursive: true, force: true })
+    }
+  })
+
+  it('lists an id with a leading U+FEFF as itself', async () => {
+    const { configDir, backend } = await configuredStore()
+    try {
+      await backend.store('\uFEFFshared', 'bom')
+      await backend.store('shared', 'plain')
+      const listed = await backend.list()
+      expect(listed.sort()).toEqual(['shared', '\uFEFFshared'].sort())
+      for (const id of listed) {
+        await expect(backend.retrieve(id)).resolves.toBe(id === 'shared' ? 'plain' : 'bom')
+      }
+    } finally {
+      await fs.rm(configDir, { recursive: true, force: true })
+    }
+  })
+
+  it('protects default-config signing state when only a storage path is given', async () => {
+    const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-default-config-'))
+    const signingDir = path.join(configDir, 'signing')
+    await fs.mkdir(signingDir, { recursive: true })
+    const identity = path.join(signingDir, `${hexId('ident')}.enc`)
+    const identityEnvelope = encryptGcm(crypto.randomBytes(32), 'private-key-sentinel')
+    await fs.writeFile(identity, identityEnvelope, { mode: 0o600 })
+    vi.stubEnv('VAULTKEEPER_CONFIG_DIR', configDir)
+    try {
+      const { BackendRegistry } = await import('../../../src/backend/registry.js')
+      await import('../../../src/backend/register-builtins.js')
+      const backend = BackendRegistry.create('file', {
+        type: 'file',
+        enabled: true,
+        path: signingDir,
+      })
+      await backend.store('ident', 'secret')
+      await expect(fs.readFile(identity, 'utf8')).resolves.toBe(identityEnvelope)
+      await backend.delete('ident')
+      await expect(fs.readFile(identity, 'utf8')).resolves.toBe(identityEnvelope)
+    } finally {
+      vi.unstubAllEnvs()
+      await fs.rm(configDir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('FileBackend ownership predicate is shared by every operation', () => {
+  // Mirrors Rust `configured_store_delete_preserves_replacement_while_older_copy_is_reserved`.
+  it('deletes the older .enc and then .sec once a pending repair candidate is gone', async () => {
+    const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-repair-delete-'))
+    const storageDir = path.join(configDir, 'isolated')
+    const backend = new FileBackend(storageDir, configDir)
+    const established = path.join(storageDir, `${hexId('shared')}.enc`)
+    const isolated = path.join(storageDir, `${hexId('shared')}.sec`)
+    const candidate = path.join(configDir, '.keys.wrap.r')
+
+    try {
+      await backend.store('shared', 'original')
+      await fs.writeFile(established, encryptGcm(crypto.randomBytes(32), 'stale'), {
+        mode: 0o600,
+      })
+      await fs.writeFile(candidate, crypto.randomBytes(32), { mode: 0o600 })
+
+      await backend.store('shared', 'replacement')
+      await expect(fs.access(isolated)).resolves.toBeUndefined()
+
+      await expect(backend.delete('shared')).rejects.toBeInstanceOf(DecryptionError)
+      await expect(backend.retrieve('shared')).resolves.toBe('replacement')
+      await expect(fs.access(isolated)).resolves.toBeUndefined()
+
+      await fs.unlink(candidate)
+      await expect(backend.delete('shared')).resolves.toBeUndefined()
+      await expect(backend.exists('shared')).resolves.toBe(false)
+      await expect(fs.access(established)).rejects.toMatchObject({ code: 'ENOENT' })
+      await expect(fs.access(isolated)).rejects.toMatchObject({ code: 'ENOENT' })
+    } finally {
+      await fs.rm(configDir, { recursive: true, force: true })
+    }
+  })
+
+  it('treats an unauthenticated .enc in the live signing directory as not-a-secret without creating key state', async () => {
+    const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-shared-read-'))
+    const signingDir = path.join(configDir, 'signing')
+    await fs.mkdir(signingDir, { recursive: true })
+    await fs.writeFile(
+      path.join(signingDir, `${hexId('unknown')}.enc`),
+      encryptGcm(crypto.randomBytes(32), 'unknown-owner'),
+      { mode: 0o600 },
+    )
+    const backend = new FileBackend(signingDir, configDir)
+
+    try {
+      await expect(backend.retrieve('unknown')).rejects.toBeInstanceOf(SecretNotFoundError)
+      await expect(backend.exists('unknown')).resolves.toBe(false)
+      await expect(backend.list()).resolves.toEqual([])
+      // A read must not create `<configDir>/signing/.key`.
+      await expect(fs.access(path.join(signingDir, '.key'))).rejects.toMatchObject({
+        code: 'ENOENT',
+      })
+    } finally {
+      await fs.rm(configDir, { recursive: true, force: true })
+    }
+  })
+
+  it('treats an unauthenticated .enc as not-a-secret while a repair candidate may own it', async () => {
+    const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-repair-read-'))
+    const storageDir = path.join(configDir, 'isolated')
+    await fs.mkdir(storageDir, { recursive: true })
+    await fs.writeFile(path.join(configDir, '.keys.wrap.r'), crypto.randomBytes(32), {
+      mode: 0o600,
+    })
+    await fs.writeFile(
+      path.join(storageDir, `${hexId('unknown')}.enc`),
+      encryptGcm(crypto.randomBytes(32), 'maybe-candidate-owned'),
+      { mode: 0o600 },
+    )
+    const backend = new FileBackend(storageDir, configDir)
+
+    try {
+      await expect(backend.retrieve('unknown')).rejects.toBeInstanceOf(SecretNotFoundError)
+      await expect(backend.exists('unknown')).resolves.toBe(false)
+      await expect(backend.list()).resolves.toEqual([])
+      await expect(fs.access(path.join(storageDir, '.key'))).rejects.toMatchObject({
+        code: 'ENOENT',
+      })
+    } finally {
+      await fs.rm(configDir, { recursive: true, force: true })
+    }
+  })
+
+  it('zeroes the wrapping key after retrieving a .sec entry', async () => {
+    const storageDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-sec-zero-'))
+    const backend = new FileBackend(storageDir)
+    try {
+      await backend.store('isolated', 'value')
+      await fs.rename(
+        path.join(storageDir, `${hexId('isolated')}.enc`),
+        path.join(storageDir, `${hexId('isolated')}.sec`),
+      )
+      issuedKeys.length = 0
+      await expect(backend.retrieve('isolated')).resolves.toBe('value')
+      expect(issuedKeys.length).toBeGreaterThan(0)
+      for (const key of issuedKeys) {
+        expect(key.every((byte) => byte === 0)).toBe(true)
+      }
+    } finally {
+      await fs.rm(storageDir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe.skipIf(process.platform === 'win32')('FileBackend refuses linked entries', () => {
+  /** A configured store beside a config dir holding a native signing identity. */
+  async function plantSigningState(): Promise<{
+    configDir: string
+    storageDir: string
+    identity: string
+    identityBytes: Buffer
+    wrap: string
+    wrapBytes: Buffer
+  }> {
+    const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-linked-'))
+    const storageDir = path.join(configDir, 'custom')
+    await fs.mkdir(path.join(configDir, 'signing'), { recursive: true })
+    await fs.mkdir(storageDir, { recursive: true })
+    const wrap = path.join(configDir, '.keys.wrap')
+    const wrapBytes = crypto.randomBytes(32)
+    await fs.writeFile(wrap, wrapBytes, { mode: 0o600 })
+    const sealKey = Buffer.from(
+      crypto.hkdfSync(
+        'sha384',
+        wrapBytes,
+        Buffer.alloc(0),
+        Buffer.from('vaultkeeper-core/backend/file/signing-key/v2', 'utf8'),
+        32,
+      ),
+    )
+    const identity = path.join(configDir, 'signing', `${hexId('ident')}.enc`)
+    await fs.writeFile(identity, encryptGcm(sealKey, 'private-key-sentinel'), { mode: 0o600 })
+    sealKey.fill(0)
+    return {
+      configDir,
+      storageDir,
+      identity,
+      identityBytes: await fs.readFile(identity),
+      wrap,
+      wrapBytes,
+    }
+  }
+
+  it.each([
+    ['.sec linked to a signing identity', 'victim', '.sec', 'identity'],
+    ['.enc linked to the signing wrapping key', 'other', '.enc', 'wrap'],
+  ] as const)('refuses a %s', async (_label, id, suffix, target) => {
+    const state = await plantSigningState()
+    const link = path.join(state.storageDir, `${hexId(id)}${suffix}`)
+    await fs.symlink(target === 'identity' ? state.identity : state.wrap, link)
+    const backend = new FileBackend(state.storageDir, state.configDir)
+
+    try {
+      await expect(backend.store(id, 'attacker-chosen')).rejects.toMatchObject({
+        name: FilesystemError.name,
+        code: 'ELOOP',
+      })
+      await expect(backend.retrieve(id)).rejects.toBeInstanceOf(FilesystemError)
+      await expect(backend.exists(id)).rejects.toBeInstanceOf(FilesystemError)
+      await expect(backend.list()).resolves.toEqual([])
+      expect((await fs.lstat(link)).isSymbolicLink()).toBe(true)
+      await expect(fs.readFile(state.identity)).resolves.toEqual(state.identityBytes)
+      await expect(fs.readFile(state.wrap)).resolves.toEqual(state.wrapBytes)
+    } finally {
+      await fs.rm(state.configDir, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses a .k.r repair candidate linked to the signing wrapping key', async () => {
+    const state = await plantSigningState()
+    const keyPath = path.join(state.storageDir, '.key')
+    // A wrong-length key sends the next write through key repair, which would
+    // adopt whatever the shared repair candidate holds.
+    await fs.writeFile(keyPath, Buffer.alloc(7), { mode: 0o600 })
+    const candidate = path.join(state.storageDir, '.k.r')
+    await fs.symlink(state.wrap, candidate)
+    const backend = new FileBackend(state.storageDir, state.configDir)
+
+    try {
+      await expect(backend.store('victim', 'value')).rejects.toMatchObject({
+        name: FilesystemError.name,
+        code: 'ELOOP',
+      })
+      expect(await fs.readFile(keyPath)).not.toEqual(state.wrapBytes)
+      expect((await fs.lstat(candidate)).isSymbolicLink()).toBe(true)
+      await expect(fs.readFile(state.wrap)).resolves.toEqual(state.wrapBytes)
+    } finally {
+      await fs.rm(state.configDir, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses a .key linked to the signing wrapping key', async () => {
+    const state = await plantSigningState()
+    await fs.symlink(state.wrap, path.join(state.storageDir, '.key'))
+    const backend = new FileBackend(state.storageDir, state.configDir)
+
+    try {
+      await expect(backend.store('victim', 'value')).rejects.toMatchObject({
+        name: FilesystemError.name,
+        code: 'ELOOP',
+      })
+      await expect(fs.readFile(state.wrap)).resolves.toEqual(state.wrapBytes)
+    } finally {
+      await fs.rm(state.configDir, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses a FIFO entry without blocking on it', async () => {
+    const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-fifo-'))
+    const storageDir = path.join(configDir, 'custom')
+    await fs.mkdir(storageDir, { recursive: true })
+    const { execFileSync } = await import('node:child_process')
+    execFileSync('mkfifo', [path.join(storageDir, `${hexId('pipe')}.enc`)])
+    const backend = new FileBackend(storageDir, configDir)
+
+    try {
+      await expect(backend.retrieve('pipe')).rejects.toMatchObject({
+        name: FilesystemError.name,
+        code: 'ELOOP',
+      })
+    } finally {
+      await fs.rm(configDir, { recursive: true, force: true })
+    }
+  })
+
+  it('replaces a hard-linked entry instead of writing through it', async () => {
+    const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-hardlinked-'))
+    const storageDir = path.join(configDir, 'custom')
+    await fs.mkdir(storageDir, { recursive: true })
+    const outside = path.join(configDir, 'victim-target')
+    await fs.writeFile(outside, 'not a secret envelope')
+    await fs.link(outside, path.join(storageDir, `${hexId('victim')}.enc`))
+    const backend = new FileBackend(storageDir, configDir)
+
+    try {
+      await backend.store('victim', 'value')
+      await expect(fs.readFile(outside, 'utf8')).resolves.toBe('not a secret envelope')
+      await expect(backend.retrieve('victim')).resolves.toBe('value')
+    } finally {
+      await fs.rm(configDir, { recursive: true, force: true })
+    }
+  })
+})
+
+function hexId(id: string): string {
+  return Buffer.from(id, 'utf8').toString('hex')
+}

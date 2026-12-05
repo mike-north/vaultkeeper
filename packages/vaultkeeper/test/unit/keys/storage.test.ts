@@ -195,6 +195,25 @@ describe('saveKeyState / loadKeyState round-trip', () => {
     )
   })
 
+  // The file store refuses a linked key (issue #422), but KeyManager's
+  // `.keys.wrap` keeps following links, as Rust does.
+  it.skipIf(process.platform === 'win32')(
+    'still loads key state through a symlinked .keys.wrap',
+    async () => {
+      const snapshot = { current: makeKey('k-link', 0x33) }
+      await saveKeyState(dir, snapshot)
+      const wrapPath = path.join(dir, '.keys.wrap')
+      const target = path.join(dir, 'elsewhere.wrap')
+      await fs.rename(wrapPath, target)
+      await fs.symlink(target, wrapPath)
+
+      expect(await loadKeyState(dir)).toEqual(snapshot)
+      await saveKeyState(dir, { current: makeKey('k-next', 0x44) })
+      expect((await fs.lstat(wrapPath)).isSymbolicLink()).toBe(true)
+      expect((await loadKeyState(dir))?.current.id).toBe('k-next')
+    },
+  )
+
   it('returns undefined when no state file exists yet', async () => {
     expect(await loadKeyState(dir)).toBeUndefined()
   })
