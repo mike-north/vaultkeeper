@@ -276,6 +276,30 @@ SHA-384 hex digest (96 characters); Dev-tier leases retain the `dev` sentinel.
   Existence checks recognize directory entries including dangling symlinks, so an unreadable occupied
   state path does not create key material. WASM publishers borrow the content until their promise settles;
   hosts that retain it must copy it before settlement.
+- **L9 — Persistent key-state updates (issue #382).** Token-key rotation and emergency revocation
+  (Rust `VaultKeeper::rotate_key`/`revoke_key`, TypeScript and WASM `rotateKey`/`revokeKey`) and
+  lease revocations update an existing `keys.enc` by read-modify-write of the authenticated on-disk
+  state while holding the cross-process lock `keys.enc.lock`, never from the caller's in-memory copy;
+  the instance then adopts the published state. A vault opened before another process revoked or
+  rotated a key therefore cannot write the revoked key back, and observes another process's rotation
+  (`RotationInProgress`). Updates carry the Rust core's lease-revocation metadata forward unchanged,
+  including 64-bit values the TypeScript library cannot represent as numbers, and advance
+  `revStateGen` so a validator that saw the update rejects a restored earlier copy. The Rust
+  `save_key_state` and the TypeScript `saveKeyState` only create an absent store; an existing store
+  fails with a filesystem error (`code: EEXIST`). A corrupt store fails closed with a decryption error
+  and is left untouched.
+  The lock is created exclusively (`O_CREAT | O_EXCL`) and holds an epoch-millisecond marker. Waiters
+  retry with jittered back-off within a 10-second elapsed-time budget in every runtime (wasm32 measures
+  it with the JS clock and backs off on the JS event loop's `setTimeout`). A lock whose marker is more
+  than 30 seconds old, left by a writer that crashed, panicked, or was cancelled with host I/O still
+  pending, is taken over by the next waiter, so no manual cleanup is needed. Release deletes the lock
+  only while it still holds the releaser's marker. A failed release after a saved update is reported as
+  a filesystem error (`permission: "lock"`) that says the update was saved. Rust hosts implement
+  `HostPlatform::try_create_lock_file`; WASM hosts implement the optional
+  `WasmHostPlatform.tryCreateLockFile(path, content)` and reject with `code: 'EEXIST'` on contention.
+  Hosts without it can open and read key state, but rotation, revocation, and lease revocation fail
+  with `LockingNotSupported` (`LockingNotSupportedError`). The native CLI host and `createNodeHost()`
+  implement it.
 
 ### 2.2 The surface by concept (IS)
 

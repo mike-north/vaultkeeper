@@ -162,6 +162,17 @@ _(Optional)_ Atomically publish complete owner-only file contents. Resolve to fa
 </td></tr>
 <tr><td>
 
+[tryCreateLockFile(path, content)?](./wasm.wasmhostplatform.trycreatelockfile.md)
+
+
+</td><td>
+
+_(Optional)_ Create `path` exclusively (`O_CREAT | O_EXCL`<!-- -->, e.g. Node's `open(path, 'wx', 0o600)`<!-- -->) with owner-only permissions and write `content` to it. Reject with an error whose `code` is `EEXIST` when the path already exists.
+
+
+</td></tr>
+<tr><td>
+
 [writeFile(path, content, mode)](./wasm.wasmhostplatform.writefile.md)
 
 

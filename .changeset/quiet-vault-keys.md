@@ -1,0 +1,12 @@
+---
+'vaultkeeper': patch
+'@vaultkeeper/wasm': minor
+---
+
+Stop an already-open vault from restoring a revoked token key (#382). Rotating or revoking the token key now applies the change to the key state on disk, under the cross-process `keys.enc.lock` lock shared by the native CLI, the TypeScript library and the WASM SDK, instead of writing back the instance's in-memory copy. A vault opened before another process revoked or rotated the key can no longer bring the revoked key back or overwrite newer lease revocations, and it now sees another process's rotation and fails with `RotationInProgressError` while that rotation's grace period is active. The TypeScript library now keeps the native CLI's lease-revocation data (`session revoke`) when it rotates or revokes, including 64-bit values exactly; before, a TypeScript rotation dropped it. Each rotation or revocation also advances the revocation generation (`revStateGen`), so a lease check that saw the update rejects a restored older copy of `keys.enc`.
+
+The lock now behaves the same in every runtime: writers wait up to 10 seconds with jittered back-off (the WASM SDK now really pauses between attempts instead of retrying at once), and a lock more than 30 seconds old, left by a process that crashed or by a write that was cancelled, is taken over automatically. A writer only removes the lock if it still holds it. The timeout message no longer suggests deleting the lock by hand. If removing the lock fails after a successful update, the call now reports an error that says the update was saved, instead of ignoring the failure.
+
+**Breaking for custom hosts:** a custom Rust `HostPlatform` that does not implement `try_create_lock_file`, or a custom WASM host object without the new optional `tryCreateLockFile(path, content)` method, can still open a vault and read key state, but `rotateKey`/`revokeKey` (`rotate_key`/`revoke_key`) and lease revocations now fail with `LockingNotSupported` (`LockingNotSupportedError`) instead of writing without a lock. `tryCreateLockFile` must create the file exclusively (for example Node's `open(path, 'wx', 0o600)`) and reject with `code: 'EEXIST'` when it already exists. The native CLI host and `createNodeHost()` implement it.
+
+**Behaviour change:** the Rust `keys::save_key_state` only creates key state. When `keys.enc` already exists it now fails with a `Filesystem` error (`code: EEXIST`) instead of replacing the store from the snapshot; update an existing store with `VaultKeeper::rotate_key` or `revoke_key`.
