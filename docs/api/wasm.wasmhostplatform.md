@@ -33,6 +33,17 @@ Description
 </th></tr></thead>
 <tbody><tr><td>
 
+[canonicalizePath(path)?](./wasm.wasmhostplatform.canonicalizepath.md)
+
+
+</td><td>
+
+_(Optional)_ Resolve an existing path through filesystem aliases. Return the input for a missing path and reject other lookup failures. Custom hosts need this method to use an explicit file storage path.
+
+
+</td></tr>
+<tr><td>
+
 [configDir()](./wasm.wasmhostplatform.configdir.md)
 
 
@@ -64,6 +75,8 @@ Description
 
 
 </td><td>
+
+Whether the directory entry exists, including a dangling symlink.
 
 
 </td></tr>
@@ -120,6 +133,17 @@ _(Optional)_ Optional interactive human-approval capability (issue \#239). Absen
 </td></tr>
 <tr><td>
 
+[publishFileIfAbsent(path, content)?](./wasm.wasmhostplatform.publishfileifabsent.md)
+
+
+</td><td>
+
+_(Optional)_ Atomically publish complete owner-only file contents. Resolve to false when the destination exists. Persistent initialization uses this method when supplied and otherwise calls [WasmHostPlatform.writeFileIfAbsent()](./wasm.wasmhostplatform.writefileifabsent.md)<!-- -->. The content is borrowed until the returned promise settles and may be cleared afterward. Copy it before retaining it beyond settlement.
+
+
+</td></tr>
+<tr><td>
+
 [readFile(path)](./wasm.wasmhostplatform.readfile.md)
 
 
@@ -154,7 +178,7 @@ Persist bytes with the given Unix mode, which may protect raw key material such 
 
 </td><td>
 
-_(Optional)_ Atomically publish a complete file. Resolves to false if the destination already exists. The caller retains ownership of the input bytes. Reject with `LockingNotSupportedError` when atomic publication is unavailable, so ordinary key-state storage can use its sequential fallback.
+_(Optional)_ Atomically publish a complete file. Resolves to false if the destination already exists. The content is borrowed until the returned promise settles. Reject with `LockingNotSupportedError` when this guarantee is unavailable.
 
 
 </td></tr>

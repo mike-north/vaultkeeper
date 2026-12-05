@@ -266,8 +266,43 @@ SHA-384 hex digest (96 characters); Dev-tier leases retain the `dev` sentinel.
   A CI **test matrix** covers exactly these entries, and a **non-blocking** CI lane tracks the TS **nightly**
   build as an early-warning signal (its failure never gates a PR). The consumer-facing guarantee: the public
   types compile cleanly under every matrix entry. Adding or dropping a supported major is a spec change.
+- **L8 — Persistent key initialization.** Wrapping keys, file-store master keys, and initial token state
+  are published as complete owner-only files without replacement. Concurrent initializers adopt the
+  published state. Reads of existing sealed records report missing key material without creating it.
+  Rust `HostPlatform::publish_file_if_absent` and WASM `WasmHostPlatform.publishFileIfAbsent`
+  provide the publication guarantee. The mode-aware `write_file_if_absent` and `writeFileIfAbsent`
+  methods can also supply it. Custom hosts must implement one of these methods to initialize new
+  persistent state. Initialization fails when neither method can provide this guarantee.
+  Existence checks recognize directory entries including dangling symlinks, so an unreadable occupied
+  state path does not create key material. WASM publishers borrow the content until their promise settles;
+  hosts that retain it must copy it before settlement.
 
 ### 2.2 The surface by concept (IS)
+
+The Rust `FileBackend::from_config` constructor selects the first enabled
+file backend's configured path for encrypted secret storage, falling back to
+the host's default file directory when no path is configured. It validates the
+complete `VaultConfig` and returns a typed failure before construction when a
+direct library caller supplies invalid configuration, including an empty or
+whitespace-only file path that could otherwise select the working directory.
+Where signing filenames may overlap, new entries use a secret-only suffix and existing
+entries in the live signing directory must authenticate under the secret
+store's key. The Rust and TypeScript file backends both recognize that
+secret-only suffix, so a configured store remains readable, listable, and
+deletable across runtimes. The TypeScript backend authenticates established-name
+native signing envelopes under the Rust signing domain before excluding them
+from secret operations. Signing enrollment selects its own filename when an
+established-name entry authenticates as a secret, preserving equal secret and
+signing-key ids regardless of which resource was created first. Secret
+operations continue to find both kinds of secret entry
+after a signing alias changes and protect envelopes at a former signing path
+that authenticate with the vault's current signing seal key, including when
+the former signing path is the implicit default. An inaccessible
+signing path does not block access to a healthy secret store. Filesystem hosts
+resolve aliases via
+`HostPlatform::canonicalize_path` or `WasmHostPlatform.canonicalizePath` at the
+Node bridge. Explicit overrides require this capability. Virtual hosts with
+alias-free paths can implement it by returning the input path.
 
 On Unix, the native CLI and Node/WASM host create every new persistent key file with mode `0600`,
 re-apply that mode to the open staging file (restoring any bits the umask removed) and verify the
@@ -432,13 +467,54 @@ the existing duplicate-key error. Rust hosts provide this operation through
 error, so enrollment requires a host that implements atomic publication. The
 Node WASM host also provides this primitive through
 `WasmHostPlatform.writeFileIfAbsent` for shared wrapping-key initialization.
-Built-in hosts use same-directory hard links for no-replace publication.
-Ordinary file storage and key-state persistence retain sequential wrapping-key
-initialization when the host cannot publish atomically. Callers using that
-fallback must serialize access to shared storage externally. Signing enrollment
-requires atomic publication when a wrapping key must be created or repaired.
-On hosts with atomic publication, repair of a malformed wrapping key selects
-one complete candidate atomically. A later writer can finish an interrupted repair
+Built-in hosts use same-directory hard links for no-replace publication. A hard
+link is already an atomic create-if-absent, so link publication takes no lock.
+On a filesystem without hard links, they publish ordinary storage and key state
+by renaming a private sibling after checking the destination while holding the
+`.vkl` publication lock; only this rename fallback takes the lock. The native
+CLI's rename refuses to replace an existing destination where the platform
+offers it (`renameat2(RENAME_NOREPLACE)` on Linux, `renamex_np(RENAME_EXCL)` on
+macOS). Because a renamer in another runtime, or on a platform without that
+primitive, can still rename over a file linked after its check (and may
+release `.vkl` again before the linker looks), neither a successful link nor
+an "already exists" result decides the outcome by itself. After the link
+attempt, the writer checks `.vkl`; if it is free, it decides at once, and if
+it is held, it waits for the lock and decides inside it. A linker reports
+success only if the destination is still its own file (same device and inode;
+compared by bytes where the filesystem or platform exposes no inode identity),
+and otherwise (including when a peer has already consumed and removed it)
+adopts the file in place; a writer that found the
+destination present returns only after any such pending rename has landed, so
+it never reads a file that is about to be replaced. In the TS library and the
+WASM Node host, a writer that reads an existing key before sealing a record
+under it likewise reads that key again after `.vkl` is seen free, or inside
+it while held, and never keeps a read made before that check (the WASM host
+does this for every read of the key and repair-candidate files `.key`, `.k.r`,
+`.keys.wrap` and `.keys.wrap.r`, including reads for retrieval; other reads
+never wait); the Rust core's read-first path does not yet wait (a known
+limit, tracked as #469).
+Seeing `.vkl` free after the link attempt makes this final: a renamer that checked before the
+destination appeared held `.vkl` until it renamed, and a renamer that checks
+later finds the destination present. A writer that times out waiting for a
+stuck `.vkl` reports the lock error even though its link may already be in
+place; after the abandoned lock is deleted, a retry adopts whichever file is
+there. The lock is published as a complete directory containing its
+writer's unique marker, read without following symlinks or blocking on special
+files and capped at 256 bytes. After an interruption, a local writer can
+reclaim the marker of a process whose exit it can verify in the same boot and
+PID namespace (Linux) or boot session (macOS). A lock that stays held for the
+10-second wait budget fails with a typed filesystem error (`permission: 'lock'`,
+code `EEXIST`) that names the `.vkl` path and its owner, and says the lock can
+be deleted when no vaultkeeper process is using that directory. Signing enrollment requires
+hard-link support on the built-in hosts when it publishes an identity or must
+create or repair its wrapping key. Repair of a malformed key during a write
+selects one complete candidate atomically. A write never repairs a malformed
+key, nor creates one in place of a missing key, while a record sealed under it
+exists (`file/*.enc` and `file/signing-keys/*.enc` for the file store's `.key`;
+`keys.enc` and `signing/*.enc` for `.keys.wrap`), or while a record location
+cannot be inspected; it fails with a typed decryption error instead, in every
+runtime. Opening existing sealed state
+never triggers repair. A later writer can finish an interrupted repair
 using that candidate after rechecking the active key. Each repairer installs a
 private staging file with the selected bytes, so reusing the shared candidate
 path cannot cause a delayed writer to install a different key.

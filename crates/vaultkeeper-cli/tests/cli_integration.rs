@@ -42,6 +42,78 @@ fn cli_test_env_no_config() -> (Command, TempDir) {
     (cmd, dir)
 }
 
+/// A configured file store must receive writes and support subsequent deletes.
+#[test]
+fn configured_file_path_is_used_for_store_and_delete() {
+    let (mut store, dir) = cli_test_env();
+    let storage = dir.path().join("isolated");
+    let config = serde_json::json!({
+        "version": 1,
+        "backends": [{ "type": "file", "enabled": true, "path": storage }],
+        "keyRotation": { "gracePeriodDays": 7 },
+        "defaults": { "ttlMinutes": 60, "trustTier": 3 }
+    });
+    fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+    store
+        .args(["store", "--name", "isolated"])
+        .write_stdin("value")
+        .assert()
+        .success();
+    assert!(storage.join("69736f6c61746564.enc").exists());
+    assert!(!dir.path().join("file").exists());
+    let mut delete = Command::cargo_bin("vaultkeeper").unwrap();
+    delete
+        .env("VAULTKEEPER_CONFIG_DIR", dir.path())
+        .args(["delete", "--name", "isolated"])
+        .assert()
+        .success();
+    assert!(!storage.join("69736f6c61746564.enc").exists());
+}
+
+/// An inaccessible config must not redirect writes to the default store.
+#[cfg(unix)]
+#[test]
+fn inaccessible_config_does_not_use_default_store() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let (mut store, dir) = cli_test_env();
+    let blocked = dir.path().join("blocked");
+    fs::create_dir(&blocked).unwrap();
+    fs::write(blocked.join("config.json"), b"{}").unwrap();
+    fs::remove_file(dir.path().join("config.json")).unwrap();
+    symlink(blocked.join("config.json"), dir.path().join("config.json")).unwrap();
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o0)).unwrap();
+    // Privileged users bypass permission bits and cannot exercise this case.
+    if fs::metadata(blocked.join("config.json")).is_err() {
+        store
+            .args(["store", "--name", "test"])
+            .write_stdin("value")
+            .assert()
+            .failure();
+        assert!(!dir.path().join("file").exists());
+    }
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// A blank path must not redirect secrets into the process working directory.
+#[test]
+fn blank_file_path_is_rejected() {
+    let (mut store, dir) = cli_test_env();
+    let config = serde_json::json!({
+        "version": 1,
+        "backends": [{ "type": "file", "enabled": true, "path": "   " }],
+        "keyRotation": { "gracePeriodDays": 7 },
+        "defaults": { "ttlMinutes": 60, "trustTier": 3 }
+    });
+    fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+    store
+        .current_dir(dir.path())
+        .args(["store", "--name", "test"])
+        .write_stdin("value")
+        .assert()
+        .failure();
+    assert!(!dir.path().join("   ").exists());
+}
+
 // ─── Help and usage ──────────────────────────────────────────────
 
 mod help {
@@ -346,8 +418,7 @@ mod config {
             backend_type, "file",
             "zero-config default must be 'file' (#98)"
         );
-        // The path field must not appear in the generated config — the file backend
-        // manages its own storage location and ignores any path in config.
+        // The generated default leaves the optional storage override unset.
         let backend_obj = parsed["backends"][0]
             .as_object()
             .expect("backend entry should be a JSON object");
@@ -610,6 +681,77 @@ mod argument_validation {
 
 mod rotate_key {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_state_symlink_does_not_create_a_wrapping_key() {
+        let (mut cmd, dir) = cli_test_env();
+        let state = dir.path().join("keys.enc");
+        std::os::unix::fs::symlink("missing-target", &state).unwrap();
+        cmd.arg("rotate-key").assert().failure();
+        assert_eq!(
+            fs::read_link(state).unwrap(),
+            std::path::Path::new("missing-target")
+        );
+        assert!(!dir.path().join(".keys.wrap").exists());
+    }
+
+    #[test]
+    fn corrupt_non_utf8_state_does_not_create_a_wrapping_key() {
+        let (mut cmd, dir) = cli_test_env();
+        let state = dir.path().join("keys.enc");
+        fs::write(&state, [0xff]).unwrap();
+        cmd.arg("rotate-key").assert().failure();
+        assert_eq!(fs::read(state).unwrap(), [0xff]);
+        assert!(!dir.path().join(".keys.wrap").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restrictive_umask_keeps_published_keys_readable() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_, dir) = cli_test_env();
+        let binary = env!("CARGO_BIN_EXE_vaultkeeper");
+        for args in ["store --name first", "store --name second", "rotate-key"] {
+            let mut cmd = std::process::Command::new("sh");
+            let status = cmd
+                .arg("-c")
+                .arg(format!("umask 400; exec \"$1\" {args}"))
+                .arg("sh")
+                .arg(binary)
+                .env("VAULTKEEPER_CONFIG_DIR", dir.path())
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            use std::io::Write;
+            let mut child = status;
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(b"test secret\n")
+                .unwrap();
+            assert!(child.wait().unwrap().success());
+        }
+        for path in ["file/.key", ".keys.wrap", "keys.enc"] {
+            assert_eq!(
+                fs::metadata(dir.path().join(path))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        assert_eq!(
+            fs::metadata(dir.path().join("file"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
 
     #[test]
     fn rotate_key_succeeds_with_valid_config() {
@@ -1357,22 +1499,18 @@ mod session_mint {
             _mode: u32,
         ) -> Result<bool, VaultError> {
             use std::io::Write;
-
-            let error = |e| VaultError::Filesystem {
-                message: format!("publish {}: {e}", path.display()),
-                path: path.display().to_string(),
-                permission: "write".to_string(),
-                code: None,
+            let publish = || -> std::io::Result<bool> {
+                let parent = path.parent().unwrap();
+                std::fs::create_dir_all(parent)?;
+                let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+                temp.write_all(content)?;
+                match temp.persist_noclobber(path) {
+                    Ok(_) => Ok(true),
+                    Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                    Err(err) => Err(err.error),
+                }
             };
-            let parent = path.parent().expect("test file has a parent");
-            std::fs::create_dir_all(parent).map_err(error)?;
-            let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(error)?;
-            staged.write_all(content).map_err(error)?;
-            match staged.persist_noclobber(path) {
-                Ok(_) => Ok(true),
-                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-                Err(e) => Err(error(e.error)),
-            }
+            publish().map_err(|err| VaultError::Other(err.to_string()))
         }
         async fn file_exists(&self, path: &Path) -> Result<bool, VaultError> {
             Ok(path.exists())

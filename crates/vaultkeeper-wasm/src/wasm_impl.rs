@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use js_sys::{Function, Promise, Reflect, Uint8Array};
+use js_sys::{Function, Object, Promise, Reflect, Symbol, Uint8Array};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use zeroize::Zeroizing;
@@ -19,6 +19,23 @@ use vaultkeeper_core::jwe::validate_claims;
 use vaultkeeper_core::vault::{SetupOptions, VaultKeeperOptions};
 use vaultkeeper_core::{ClaimsKind, ExecutableTrustRequiredReason, VaultClaims, VaultError};
 
+// The intrinsic typed-array brand getter works across realms and cannot be
+// fooled by an object's own Symbol.toStringTag or a different view type.
+fn is_uint8_array(value: &JsValue) -> bool {
+    let array = Uint8Array::new_with_length(0);
+    let prototype = Object::get_prototype_of(&array);
+    let typed_array_prototype = Object::get_prototype_of(&prototype);
+    let descriptor =
+        Object::get_own_property_descriptor(&typed_array_prototype, &Symbol::to_string_tag());
+    Reflect::get(&descriptor, &JsValue::from_str("get"))
+        .ok()
+        .and_then(|v| v.dyn_into::<Function>().ok())
+        .and_then(|f| f.call0(value).ok())
+        .and_then(|v| v.as_string())
+        .as_deref()
+        == Some("Uint8Array")
+}
+
 // ─── JsHostPlatform ──────────────────────────────────────────────
 
 /// A `HostPlatform` implementation backed by JavaScript callbacks.
@@ -30,7 +47,9 @@ use vaultkeeper_core::{ClaimsKind, ExecutableTrustRequiredReason, VaultClaims, V
 /// - `writeFile(path, content, mode)` → `Promise<void>`
 /// - `writeFileIfAbsent?(path, content, mode)` → `Promise<boolean>`
 /// - `fileExists(path)` → `Promise<boolean>`
+/// - `canonicalizePath?(path)` → `Promise<string>` (required for explicit file paths)
 /// - `deleteFile(path)` → `Promise<void>`
+/// - `publishFileIfAbsent(path, content)` → `Promise<boolean>`
 /// - `lockTrustManifest?(lockPath)` → `Promise<{ directory, release }>`, where
 ///   `directory` is the resolved directory holding the lock (used for all
 ///   manifest I/O) and `release` is a synchronous `() => void` (issue #389)
@@ -159,6 +178,21 @@ fn read_fs_rejection(rejected: &JsValue) -> (Option<String>, String, Option<Stri
         .ok()
         .and_then(|v| v.as_string());
     (code, message, path)
+}
+
+/// Map a rejected `writeFileIfAbsent` / `publishFileIfAbsent` promise. Both
+/// honor the JS host's typed capability signal (matched by `name`, so it works
+/// across realms); every other rejection is a filesystem failure.
+fn publication_rejection_to_vault_error(e: &JsValue, path: &Path) -> VaultError {
+    let name = Reflect::get(e, &JsValue::from_str("name"))
+        .ok()
+        .and_then(|value| value.as_string());
+    if name.as_deref() == Some("LockingNotSupportedError") {
+        let (_, message, _) = read_fs_rejection(e);
+        VaultError::LockingNotSupported { message }
+    } else {
+        fs_rejection_to_vault_error(e, path, "write")
+    }
 }
 
 /// Convert a rejected `readFile`/`writeFile`/`deleteFile`/`fileExists`
@@ -410,7 +444,16 @@ impl HostPlatform for JsHostPlatform {
             .await
             .map_err(|e| fs_rejection_to_vault_error(&e, path, "read"))?;
 
-        Ok(Uint8Array::new(&result).to_vec())
+        if is_uint8_array(&result) {
+            Ok(Uint8Array::new(&result).to_vec())
+        } else {
+            Err(VaultError::Filesystem {
+                message: "readFile() result is not a Uint8Array".to_string(),
+                path: path.display().to_string(),
+                permission: "read".to_string(),
+                code: Some("EINVAL".to_string()),
+            })
+        }
     }
 
     async fn write_file(&self, path: &Path, content: &[u8], mode: u32) -> Result<(), VaultError> {
@@ -492,18 +535,7 @@ impl HostPlatform for JsHostPlatform {
             Err(err) => Err(err),
         };
         js_content.fill(0, 0, js_content.length());
-        let result = result.map_err(|e| {
-            // Honor the JS host's typed capability signal across realms.
-            let name = Reflect::get(&e, &JsValue::from_str("name"))
-                .ok()
-                .and_then(|value| value.as_string());
-            if name.as_deref() == Some("LockingNotSupportedError") {
-                let (_, message, _) = read_fs_rejection(&e);
-                VaultError::LockingNotSupported { message }
-            } else {
-                fs_rejection_to_vault_error(&e, path, "write")
-            }
-        })?;
+        let result = result.map_err(|e| publication_rejection_to_vault_error(&e, path))?;
         result
             .as_bool()
             .ok_or_else(|| js_err("writeFileIfAbsent must resolve to a boolean"))
@@ -528,7 +560,36 @@ impl HostPlatform for JsHostPlatform {
             .await
             .map_err(|e| fs_rejection_to_vault_error(&e, path, "read"))?;
 
-        Ok(result.as_bool().unwrap_or(false))
+        result
+            .as_bool()
+            .ok_or_else(|| js_err("fileExists() result is not a boolean"))
+    }
+
+    async fn canonicalize_path(&self, path: &Path) -> Result<Option<PathBuf>, VaultError> {
+        let callback = Reflect::get(&self.host, &JsValue::from_str("canonicalizePath"))
+            .map_err(|e| fs_rejection_to_vault_error(&e, path, "read"))?;
+        if callback.is_undefined() {
+            return Ok(None);
+        }
+        let callback = callback
+            .dyn_into::<Function>()
+            .map_err(|_| js_err("canonicalizePath is not a function"))?;
+        let promise = callback
+            .call1(&self.host, &JsValue::from_str(&path.to_string_lossy()))
+            .map_err(|e| fs_rejection_to_vault_error(&e, path, "read"))?;
+        let result = JsFuture::from(Promise::from(promise))
+            .await
+            .map_err(|e| fs_rejection_to_vault_error(&e, path, "read"))?;
+        let resolved = result
+            .as_string()
+            .ok_or_else(|| js_err("canonicalizePath must resolve to a string"))?;
+        if self.platform == Platform::Windows {
+            // Hosts return backslash-separated paths; see `windows_canonical`.
+            return Ok(Some(PathBuf::from(crate::path_bridge::windows_canonical(
+                &resolved,
+            ))));
+        }
+        Ok(Some(PathBuf::from(resolved)))
     }
 
     async fn delete_file(&self, path: &Path) -> Result<(), VaultError> {
@@ -545,6 +606,33 @@ impl HostPlatform for JsHostPlatform {
             .map_err(|e| fs_rejection_to_vault_error(&e, path, "write"))?;
 
         Ok(())
+    }
+
+    async fn publish_file_if_absent(
+        &self,
+        path: &Path,
+        content: &[u8],
+    ) -> Result<bool, VaultError> {
+        let publish = Reflect::get(&self.host, &JsValue::from_str("publishFileIfAbsent"))
+            .map_err(|err| fs_rejection_to_vault_error(&err, path, "write"))?;
+        if publish.is_undefined() {
+            return self.write_file_if_absent(path, content, 0o600).await;
+        }
+        let publish = publish
+            .dyn_into::<Function>()
+            .map_err(|_| js_err("publishFileIfAbsent is not a function"))?;
+        let js_path = JsValue::from_str(&path.to_string_lossy());
+        let bytes = Uint8Array::from(content);
+        let called = publish.call2(&self.host, &js_path, bytes.as_ref());
+        let result = match called {
+            Ok(promise) => JsFuture::from(Promise::from(promise)).await,
+            Err(err) => Err(err),
+        };
+        bytes.fill(0, 0, bytes.length());
+        result
+            .map_err(|e| publication_rejection_to_vault_error(&e, path))?
+            .as_bool()
+            .ok_or_else(|| js_err("publishFileIfAbsent() result is not a boolean"))
     }
 
     async fn rename_file(&self, from: &Path, to: &Path) -> Result<(), VaultError> {
@@ -1563,10 +1651,10 @@ impl WasmVaultKeeper {
 
     /// Store a secret via the file backend.
     ///
-    /// FileBackend is stateless (holds only a host reference), so creating it
-    /// per-call avoids lifetime complexity without performance cost.
+    /// The resolved configuration selects the file store for every operation.
     pub async fn store(&self, id: &str, secret: &str) -> Result<(), JsValue> {
-        let backend = FileBackend::new(self.host.clone());
+        let backend = FileBackend::from_config(self.host.clone(), self.vault.config())
+            .map_err(|e| vault_error_to_js(&e))?;
         backend
             .store(id, secret)
             .await
@@ -1575,7 +1663,8 @@ impl WasmVaultKeeper {
 
     /// Retrieve a secret via the file backend.
     pub async fn retrieve(&self, id: &str) -> Result<String, JsValue> {
-        let backend = FileBackend::new(self.host.clone());
+        let backend = FileBackend::from_config(self.host.clone(), self.vault.config())
+            .map_err(|e| vault_error_to_js(&e))?;
         backend
             .retrieve(id)
             .await
@@ -1584,7 +1673,8 @@ impl WasmVaultKeeper {
 
     /// Delete a secret via the file backend.
     pub async fn delete(&self, id: &str) -> Result<(), JsValue> {
-        let backend = FileBackend::new(self.host.clone());
+        let backend = FileBackend::from_config(self.host.clone(), self.vault.config())
+            .map_err(|e| vault_error_to_js(&e))?;
         backend.delete(id).await.map_err(|e| vault_error_to_js(&e))
     }
 }

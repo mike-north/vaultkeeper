@@ -19,8 +19,9 @@ import {
   SigningKeyAlreadyExistsError,
   FilesystemError,
   InvalidKeyMaterialError,
+  DecryptionError,
 } from '../../../src/errors.js'
-import { encryptGcm, getOrCreateWrapKey } from '../../../src/util/at-rest.js'
+import { encryptGcm, readWrapKey } from '../../../src/util/at-rest.js'
 
 // Simulate a partial write on the signing identity's file, including an implementation
 // that writes the final path directly. Writes outside the signing directory remain real.
@@ -214,6 +215,55 @@ describe('FileBackend signing contract', () => {
     expect(await reopened.getPublicKey(otherId)).toEqual(await other.getPublicKey(otherId))
   })
 
+  // Parity with the Rust core's open_key_for_write_unless_sealed: the master key
+  // seals both secrets and signing identities, so neither kind of write may
+  // replace or recreate it while either kind of record exists.
+  it.each([
+    { key: 'malformed', record: 'secret' },
+    { key: 'malformed', record: 'signing' },
+    { key: 'missing', record: 'secret' },
+    { key: 'missing', record: 'signing' },
+  ])(
+    'enrollment refuses a $key master key while a $record record exists',
+    async ({ key, record }) => {
+      const keyPath = path.join(storageDir, '.key')
+      if (record === 'secret') {
+        await backend.store('existing', 'value')
+      } else {
+        await backend.generateSigningKey('signing-key:existing', 'ML-DSA-87')
+      }
+      const original = await fs.readFile(keyPath)
+      if (key === 'malformed') {
+        await fs.appendFile(keyPath, '\n')
+      } else {
+        await fs.unlink(keyPath)
+      }
+
+      const error: unknown = await backend
+        .generateSigningKey(ID, 'ML-DSA-87')
+        .catch((err: unknown) => err)
+      expect(error).toBeInstanceOf(DecryptionError)
+      expect(error).toMatchObject({ path: keyPath })
+      expect(error instanceof Error ? error.message : '').toContain('sealed records depend on it')
+      if (key === 'malformed') {
+        expect(await fs.readFile(keyPath)).toEqual(Buffer.concat([original, Buffer.from('\n')]))
+      } else {
+        await expect(fs.stat(keyPath)).rejects.toMatchObject({ code: 'ENOENT' })
+      }
+      await expect(fs.stat(signingKeyFile(storageDir, ID))).rejects.toMatchObject({
+        code: 'ENOENT',
+      })
+
+      // Restoring the original key recovers every existing record.
+      await fs.writeFile(keyPath, original, { mode: 0o600 })
+      if (record === 'secret') {
+        expect(await backend.retrieve('existing')).toBe('value')
+      } else {
+        expect((await backend.getPublicKey('signing-key:existing')).algorithm).toBe('ML-DSA-87')
+      }
+    },
+  )
+
   it('a non-ENOENT probe failure surfaces a typed FilesystemError, never a silent overwrite', async () => {
     // Make the signing-key directory path a regular FILE so that probing for a
     // key underneath it fails with ENOTDIR (a non-ENOENT error) rather than
@@ -246,13 +296,25 @@ describe('FileBackend signing contract', () => {
     ).rejects.toBeInstanceOf(SigningKeyNotFoundError)
   })
 
+  it('does not recreate a missing wrapping key while reading an enrolled signing key', async () => {
+    await backend.generateSigningKey(ID, 'ML-DSA-87')
+    const keyPath = path.join(storageDir, '.key')
+    await fs.unlink(keyPath)
+
+    await expect(backend.getPublicKey(ID)).rejects.toBeInstanceOf(DecryptionError)
+    await expect(backend.signWithKey(ID, Buffer.from('payload'))).rejects.toBeInstanceOf(
+      DecryptionError,
+    )
+    await expect(fs.stat(keyPath)).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
   // Corrupt/tampered on-disk key material (decrypts cleanly but is not a valid
   // private key) must surface as a typed VaultError, never a raw Node crypto
   // exception. We simulate it by writing validly-encrypted non-PEM content under
   // the same wrap key the backend uses.
   async function corruptStoredKey(): Promise<void> {
     await backend.generateSigningKey(ID, 'ML-DSA-87')
-    const wrapKey = await getOrCreateWrapKey(path.join(storageDir, '.key'))
+    const wrapKey = await readWrapKey(path.join(storageDir, '.key'))
     await fs.writeFile(signingKeyFile(storageDir, ID), encryptGcm(wrapKey, 'not a private key'), {
       mode: 0o600,
     })

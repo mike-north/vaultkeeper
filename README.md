@@ -352,7 +352,7 @@ const jwe = await vault.setup('MY_API_KEY')
 
 The WASM SDK exposes lower-level APIs than the TypeScript library's delegated patterns. Methods like `store()` and `retrieve()` handle raw secret values directly — use the delegated access patterns (fetch/exec) from the TypeScript library when you need to avoid exposing secrets in application memory.
 
-**The WASM SDK always uses the file backend.** Unlike the native and Node.js CLIs and the TypeScript library, it does not read the `backends` config and does not use the platform-default credential store (Keychain, DPAPI, `secret-tool`) — secrets are always stored in the AES-256-GCM encrypted file backend regardless of platform.
+**The WASM SDK always uses the file backend.** It reads the first enabled `file` entry in `backends` to select that entry's configured storage path, or uses the ordinary `<configDir>/file` directory when no file path is configured. It does not route secret operations to the platform-default credential store (Keychain, DPAPI, `secret-tool`) or to other configured backend types — secrets are always stored in the AES-256-GCM encrypted file backend regardless of platform.
 
 **`setup()` does not read from the backend.** `vault.setup(secretName, secretValue, options?)` mints a JWE directly from the `secretValue` argument you pass in — it never calls `store()`/`retrieve()` or looks at anything already persisted under `secretName`. This diverges from the TypeScript library's `vault.setup(secretName, options?)`, which has no `secretValue` parameter at all and always reads the current value from the configured backend. `store()` and `setup()` are independent operations here — calling `store()` first has no effect on what `setup()` encapsulates.
 

@@ -152,11 +152,32 @@ pub trait HostPlatform: Send + Sync {
         })
     }
 
-    /// Check if a file exists.
+    /// Check whether a directory entry exists, including a dangling symlink.
     async fn file_exists(&self, path: &Path) -> Result<bool, VaultError>;
+
+    /// Resolve a path to its canonical filesystem location if it exists.
+    ///
+    /// Return the input for a missing path and `None` when this host does not
+    /// support alias resolution. Virtual hosts without aliases can return
+    /// their input directly. Explicit file stores require this capability.
+    async fn canonicalize_path(&self, _path: &Path) -> Result<Option<PathBuf>, VaultError> {
+        Ok(None)
+    }
 
     /// Delete a file. Returns `Ok(())` if the file was deleted.
     async fn delete_file(&self, path: &Path) -> Result<(), VaultError>;
+
+    /// Publish complete bytes with owner-only permissions at an absent path.
+    /// Return `false` when the destination already exists. Implementations
+    /// must make the complete bytes visible atomically without replacement.
+    /// Hosts that cannot provide this guarantee fail closed on initialization.
+    async fn publish_file_if_absent(
+        &self,
+        path: &Path,
+        content: &[u8],
+    ) -> Result<bool, VaultError> {
+        self.write_file_if_absent(path, content, 0o600).await
+    }
 
     /// Replace `to` with `from`, e.g. for write-to-temp-then-rename
     /// persistence (see `keys::storage`). Real hosts (native, wasm) must
