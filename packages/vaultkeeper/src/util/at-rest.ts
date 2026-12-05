@@ -276,8 +276,9 @@ export async function replaceFile(
 
 /**
  * Open flags that never follow a link at the final path component, and never
- * block on a FIFO planted at the path. Windows has neither flag; there the
- * caller-visible check is the `lstat` in {@link readRegularFile}.
+ * block on a FIFO planted at the path. Windows has neither flag; there
+ * {@link readRegularFile} instead requires the opened handle to be the same
+ * file its `lstat` inspected.
  */
 const NO_FOLLOW_READ_FLAGS =
   process.platform === 'win32'
@@ -297,10 +298,12 @@ function notRegularFile(filePath: string, resource: string): FilesystemError {
  * Read a regular file through one handle, without following a link.
  *
  * @remarks
- * The file is opened with `O_NOFOLLOW` and the opened handle itself is
- * checked to be a regular file before it is read, so a link or special file
- * swapped in at `filePath` is refused (as a {@link FilesystemError} with code
- * `ELOOP`) rather than followed to another file, such as a wrapping key.
+ * The file is opened with `O_NOFOLLOW` (on Windows, which lacks it, the
+ * opened handle must have the identity `lstat` saw before opening) and the
+ * opened handle itself is checked to be a regular file before it is read, so
+ * a link or special file swapped in at `filePath` is refused (as a
+ * {@link FilesystemError} with code `ELOOP`) rather than followed to another
+ * file, such as a wrapping key.
  *
  * @returns The file contents, or `undefined` when the file does not exist.
  * @internal
@@ -310,9 +313,14 @@ export async function readRegularFile(
   resource: string,
 ): Promise<Buffer | undefined> {
   let handle: Awaited<ReturnType<typeof fs.open>>
+  // Windows cannot open without following a link, so the regular file that
+  // `lstat` inspected is pinned by identity and the opened handle must match.
+  let inspected: { readonly dev: bigint; readonly ino: bigint } | undefined
   try {
-    if (process.platform === 'win32' && !(await fs.lstat(filePath)).isFile()) {
-      throw notRegularFile(filePath, resource)
+    if (process.platform === 'win32') {
+      const linkStat = await fs.lstat(filePath, { bigint: true })
+      if (!linkStat.isFile()) throw notRegularFile(filePath, resource)
+      inspected = { dev: linkStat.dev, ino: linkStat.ino }
     }
     handle = await fs.open(filePath, NO_FOLLOW_READ_FLAGS)
   } catch (err) {
@@ -321,7 +329,16 @@ export async function readRegularFile(
     throw toFilesystemError(err, resource, filePath, 'read')
   }
   try {
-    if (!(await handle.stat()).isFile()) throw notRegularFile(filePath, resource)
+    const opened = await handle.stat({ bigint: true })
+    if (!opened.isFile()) throw notRegularFile(filePath, resource)
+    // A link swapped in after `lstat` opens its target, which has another
+    // identity. Without a file identity the swap cannot be ruled out: refuse.
+    if (
+      inspected !== undefined &&
+      (inspected.ino === 0n || opened.ino !== inspected.ino || opened.dev !== inspected.dev)
+    ) {
+      throw notRegularFile(filePath, resource)
+    }
     return await handle.readFile()
   } catch (err) {
     if (err instanceof FilesystemError) throw err
