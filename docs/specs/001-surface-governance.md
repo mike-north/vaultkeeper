@@ -294,6 +294,39 @@ resolve aliases via
 Node bridge. Explicit overrides require this capability. Virtual hosts with
 alias-free paths can implement it by returning the input path.
 
+On Unix, the native CLI and Node/WASM host create every new persistent key file with mode `0600`,
+re-apply that mode to the open staging file (restoring any bits the umask removed) and verify the
+mode bits before writing key bytes. This guarantee covers mode bits only; ACLs are handled per
+operation below. Two host operations publish keys:
+
+- `write_file` / `writeFile` (the file backend's `file/.key`, and also config, profiles, the trust
+  manifest, YubiKey metadata and secret entries) writes a fresh staging file beside the destination,
+  flushes it (tolerating filesystems that reject `fsync` with `EINVAL`, `ENOSYS` or `ENOTSUP`), and
+  publishes it by atomic rename. A failed write preserves any previous file.
+  Descriptors opened on a previous inode continue to see only the previous bytes. An existing
+  destination must be a writable regular file, and its parent directory must permit replacement; the
+  replacement is owned by the writing user, so a file previously owned by another user changes owner.
+  A destination symlink is followed (a chain of links, or a dangling final link) and the real target is
+  replaced, leaving the link in place. Because this resolution happens in user space, it applies
+  Linux's `fs.protected_symlinks` rule itself: a link in a sticky world-writable directory that is
+  owned by neither the writing user, nor root, nor the directory's owner is refused with a filesystem
+  error naming the link. As on Linux, a chain of up to 40 links resolves and a longer one fails
+  with `ELOOP`. Replacement by
+  rename breaks hard links to the destination and fails (`EBUSY`) when the destination is a
+  single-file bind mount. On macOS, both hosts stage inside a private directory and clear
+  its inherited ACLs with `/bin/chmod -N` before creating the file; if that fails they return a
+  filesystem error before writing any bytes. This runs for every `write_file`, not only key writes.
+- `write_file_if_absent` / `writeFileIfAbsent` (the wrapping key `.keys.wrap` and signing keys)
+  publishes without replacing an existing file. Its staging file gets the same verified `0600` mode,
+  but its ACLs are not cleared: on macOS the new file can inherit an ACL entry from the storage
+  directory.
+
+Under Node's permission model, the Node/WASM host uses its vault filesystem grant to set the mode when
+descriptor-based `chmod` is blocked, skips the staging `fsync` that the permission model disables, and
+on macOS requires the child-process grant for every `writeFile`.
+This contract assumes the vault owner controls mutation of the storage directory. Reads preserve the
+permissions of legacy keys.
+
 The 88 `@public` symbols group into coherent concepts. The owner reviews whether each grouping is complete and
 whether membership is intentional.
 
