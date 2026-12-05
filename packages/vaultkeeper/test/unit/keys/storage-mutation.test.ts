@@ -7,6 +7,7 @@
  * revoked key back, and must carry the Rust core's lease-revocation metadata
  * forward byte-for-byte.
  */
+import { writeFileSync } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -20,7 +21,7 @@ import {
   mutateKeyManager,
   saveKeyState,
 } from '../../../src/keys/storage.js'
-import { withKeyStateLock } from '../../../src/keys/state-lock.js'
+import { isStaleLock, withKeyStateLock } from '../../../src/keys/state-lock.js'
 import { decryptGcm, encryptGcm } from '../../../src/util/at-rest.js'
 import type { KeyMaterial } from '../../../src/keys/types.js'
 import type { VaultClaims } from '../../../src/types.js'
@@ -197,7 +198,7 @@ describe('mutateKeyManager', () => {
     await expect(fs.stat(lockPath)).rejects.toMatchObject({ code: 'ENOENT' })
   })
 
-  it('never takes over a lock whose marker it does not recognise', async () => {
+  it('does not take over a fresh lock whose marker it does not recognise', async () => {
     const lockPath = path.join(dir, 'keys.enc.lock')
     await fs.writeFile(lockPath, 'not-a-timestamp')
     let ran = false
@@ -215,6 +216,90 @@ describe('mutateKeyManager', () => {
     const message = error instanceof Error ? error.message : ''
     expect(message).toContain('do not delete it by hand')
     expect(await fs.readFile(lockPath, 'utf8')).toBe('not-a-timestamp')
+  })
+
+  it.each([
+    ['empty', ''],
+    ['non-numeric', 'not-a-timestamp'],
+  ])('takes over an abandoned lock with an %s marker once the file is stale', async (_, marker) => {
+    // A writer killed between creating the lock and writing its marker.
+    const manager = await openManager()
+    const lockPath = path.join(dir, 'keys.enc.lock')
+    await fs.writeFile(lockPath, marker)
+    const old = new Date(Date.now() - 120_000)
+    await fs.utimes(lockPath, old, old)
+    await mutateKeyManager(dir, manager, (fresh) => {
+      fresh.revokeKey()
+    })
+    await expect(fs.stat(lockPath)).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('takes over a lock whose marker is far in the future (clock stepped back)', async () => {
+    const manager = await openManager()
+    const lockPath = path.join(dir, 'keys.enc.lock')
+    await fs.writeFile(lockPath, String(Date.now() + 3_600_000))
+    await mutateKeyManager(dir, manager, (fresh) => {
+      fresh.revokeKey()
+    })
+    await expect(fs.stat(lockPath)).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('judges staleness on both sides of the threshold', () => {
+    const now = 10_000_000
+    expect(isStaleLock(String(now - 1_000), undefined, now)).toBe(false)
+    expect(isStaleLock(String(now + 1_000), undefined, now)).toBe(false)
+    expect(isStaleLock(String(now - 30_001), undefined, now)).toBe(true)
+    expect(isStaleLock(String(now + 30_001), undefined, now)).toBe(true)
+    expect(isStaleLock('', undefined, now)).toBe(false)
+    expect(isStaleLock('', now - 1_000, now)).toBe(false)
+    expect(isStaleLock('', now - 30_001, now)).toBe(true)
+    expect(isStaleLock('', now + 3_600_000, now)).toBe(true)
+  })
+
+  it('publishes the lock with its marker and leaves no temp file behind', async () => {
+    const lockPath = path.join(dir, 'keys.enc.lock')
+    await withKeyStateLock(dir, async () => {
+      expect(await fs.readFile(lockPath, 'utf8')).toMatch(/^\d+$/)
+      if (process.platform !== 'win32') expect((await fs.stat(lockPath)).mode & 0o777).toBe(0o600)
+      expect((await fs.readdir(dir)).filter((name) => name.startsWith('keys.enc.lock'))).toEqual([
+        'keys.enc.lock',
+      ])
+    })
+    expect(await fs.readdir(dir)).toEqual([])
+  })
+
+  it('writes nothing when its lock was taken over mid-update', async () => {
+    const manager = await openManager()
+    const lockPath = path.join(dir, 'keys.enc.lock')
+    const before = await fs.readFile(path.join(dir, 'keys.enc'))
+    const error: unknown = await mutateKeyManager(dir, manager, (fresh) => {
+      fresh.revokeKey()
+      // Another writer reclaimed this lock as stale and now holds it.
+      writeFileSync(lockPath, '99999999999999')
+    }).catch((err: unknown) => err)
+    expect(error).toBeInstanceOf(FilesystemError)
+    expect(error).toMatchObject({ permission: 'lock' })
+    expect(error instanceof Error ? error.message : '').toContain('taken over')
+    expect(await fs.readFile(path.join(dir, 'keys.enc'))).toEqual(before)
+    expect(await fs.readFile(lockPath, 'utf8')).toBe('99999999999999')
+  })
+
+  it('writes nothing when keys.enc changed after it was read under the lock', async () => {
+    const manager = await openManager()
+    const statePath = path.join(dir, 'keys.enc')
+    await mutateKeyManager(dir, manager, (fresh) => {
+      fresh.revokeKey()
+    })
+    const other = await fs.readFile(statePath)
+    const error: unknown = await mutateKeyManager(dir, manager, (fresh) => {
+      fresh.revokeKey()
+      // A second writer admitted by the takeover race published first.
+      writeFileSync(statePath, `${other.toString('utf8')} `)
+    }).catch((err: unknown) => err)
+    expect(error).toBeInstanceOf(FilesystemError)
+    expect(error).toMatchObject({ permission: 'lock' })
+    expect(error instanceof Error ? error.message : '').toContain('changed')
+    expect((await fs.readFile(statePath, 'utf8')).trimEnd()).toBe(other.toString('utf8'))
   })
 
   it('leaves a lock that another writer took over in place on release', async () => {

@@ -136,10 +136,14 @@ export async function loadKeyState(configDir: string): Promise<KeyStateSnapshot 
   return (await readKeyState(configDir))?.snapshot
 }
 
-/** The decoded store: its usable key material and the exact plaintext JSON. */
+/**
+ * The decoded store: its usable key material, the exact plaintext JSON, and
+ * the sealed envelope it was read from.
+ */
 interface LoadedKeyState {
   snapshot: KeyStateSnapshot
   json: string
+  sealed: string
 }
 
 async function readKeyState(configDir: string): Promise<LoadedKeyState | undefined> {
@@ -187,6 +191,7 @@ async function readKeyState(configDir: string): Promise<LoadedKeyState | undefin
     () => undefined,
   )
 
+  const sealed = envelope
   const wrapKey = await readWrapKey(path.join(configDir, KEY_WRAP_FILE))
   try {
     envelope = decryptGcm(wrapKey, envelope, statePath)
@@ -228,7 +233,7 @@ async function readKeyState(configDir: string): Promise<LoadedKeyState | undefin
     }
   }
 
-  return { snapshot, json }
+  return { snapshot, json, sealed }
 }
 
 /**
@@ -422,7 +427,7 @@ export async function mutateKeyManager(
   liveManager: KeyManager,
   mutate: (manager: KeyManager) => void,
 ): Promise<void> {
-  await withKeyStateLock(configDir, async () => {
+  await withKeyStateLock(configDir, async (confirmHeld) => {
     const statePath = path.join(configDir, KEY_STATE_FILE)
     const loaded = await readKeyState(configDir)
     if (loaded === undefined) {
@@ -439,7 +444,15 @@ export async function mutateKeyManager(
     try {
       mutate(manager)
       updated = manager.snapshot()
-      await writeExistingKeyState(configDir, updated, bumpRevStateGen(retainMetadata(loaded.json)))
+      await writeExistingKeyState(
+        configDir,
+        updated,
+        bumpRevStateGen(retainMetadata(loaded.json)),
+        async () => {
+          await confirmHeld()
+          await confirmUnchanged(statePath, loaded.sealed)
+        },
+      )
       liveManager.hydrate(updated)
       published = true
     } finally {
@@ -457,11 +470,37 @@ export async function mutateKeyManager(
   })
 }
 
-/** Replace an existing `keys.enc`, sealed under its established wrapping key. */
+/**
+ * Fencing: refuse to publish when `keys.enc` no longer holds `sealed`, the
+ * envelope this writer read under the lock — another writer that was
+ * (wrongly) admitted to the lock published first.
+ */
+async function confirmUnchanged(statePath: string, sealed: string): Promise<void> {
+  let current: string | undefined
+  try {
+    current = await fs.readFile(statePath, 'utf8')
+  } catch {
+    current = undefined
+  }
+  if (current !== sealed) {
+    throw new FilesystemError(
+      `${statePath} changed while this update held the key-state lock, so nothing was ` +
+        'written. Retry the operation',
+      statePath,
+      'lock',
+    )
+  }
+}
+
+/**
+ * Replace an existing `keys.enc`, sealed under its established wrapping key.
+ * `confirm` runs immediately before publication and rejects to abandon it.
+ */
 async function writeExistingKeyState(
   configDir: string,
   snapshot: KeyStateSnapshot,
   metadata: string[],
+  confirm: () => Promise<void>,
 ): Promise<void> {
   const raw: RawKeyState = {
     version: 1,
@@ -482,5 +521,6 @@ async function writeExistingKeyState(
   } finally {
     wrapKey.fill(0)
   }
+  await confirm()
   await publishFile(statePath, envelope, 'key state file', 'replace')
 }
