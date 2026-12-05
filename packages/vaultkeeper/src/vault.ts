@@ -781,20 +781,23 @@ export class VaultKeeper {
    * same-origin redirects and requests without placeholders.
    *
    * The response and its clones expose the server's body stream, `status`,
-   * `ok`, `redirected`, response headers, and reason phrase. Every
-   * occurrence of an injected secret in a header value, `statusText`, or
-   * `url` is replaced with `[REDACTED]`, matching the raw value and its
-   * Latin-1, URL-encoded, and base64 forms. A header whose name contains a
-   * secret is dropped. `url` is the request URL with secrets redacted, for
-   * diagnostics only. The response has type `default`.
-   * The body is streamed as received and is not redacted: it may contain
-   * data the server echoes.
+   * `ok`, `redirected`, response headers, and reason phrase. Redaction of
+   * injected secrets from header values and `statusText` is best-effort.
+   * These whole-secret forms are replaced with `[REDACTED]`: the raw value, its
+   * Latin-1 decoding, URL/percent encodings, base64 and base64url (including
+   * Basic credentials), hex, JSON string escapes, and the value with
+   * surrounding HTTP whitespace trimmed. A server that transforms or
+   * truncates the secret, or splits it across headers, is not covered. A
+   * header whose name contains a secret is dropped. `url` is the request URL
+   * template with each placeholder shown as `[REDACTED]`, for diagnostics
+   * only. The response has type `default`. The body is streamed as received
+   * and is not redacted: it may contain data the server echoes.
    *
    * @param token - A single `CapabilityToken` or a `SecretTokenMap` mapping
    *   names to tokens obtained from `authorize()`.
    * @param request - The fetch request template with placeholders.
-   * @returns A detached `Response` with redacted metadata and the vault
-   *   metadata (`vaultResponse`).
+   * @returns A detached `Response` with best-effort redacted metadata and
+   *   the vault metadata (`vaultResponse`).
    * @throws {AuthorizationDeniedError} If any token is invalid or was not
    *   created by this vault instance.
    * @throws {TokenExpiredError} If any token reaches its JWE deadline before

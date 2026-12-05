@@ -184,7 +184,7 @@ signatures.
 
 ## Delegated fetch redirects
 
-`VaultKeeper.fetch()` rejects HTTP redirects with `FetchError`, including same-origin redirects and requests without placeholders. The error’s `url` field contains the original request template. Returned responses keep their headers and `statusText`, with secrets in header values, `statusText`, and `url` replaced by `[REDACTED]`; the server can still echo secrets in the body.
+`VaultKeeper.fetch()` rejects HTTP redirects with `FetchError`, including same-origin redirects and requests without placeholders. The error’s `url` field contains the original request template. Returned responses keep their headers and `statusText`. Known whole-secret encodings of a substituted secret in header values and `statusText` are replaced with `[REDACTED]` on a best-effort basis (a server that transforms, truncates, or splits the secret is not covered), and `url` shows each placeholder as `[REDACTED]`. The body is not redacted: the server can echo secrets there.
 
 ## Multiple secrets in one request
 
