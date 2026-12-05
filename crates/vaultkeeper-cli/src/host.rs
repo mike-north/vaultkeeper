@@ -19,7 +19,10 @@ impl NativeHostPlatform {
     /// Create a new native host platform.
     pub fn new(config_dir: PathBuf) -> Self {
         let legacy_file_store_dir = if same_dir(&config_dir, &Self::platform_default_config_dir()) {
-            resolve_home_dir().map(|home| home.join(".vaultkeeper").join("file"))
+            // A relative home would resolve the store against the cwd.
+            resolve_home_dir()
+                .filter(|home| home.is_absolute())
+                .map(|home| home.join(".vaultkeeper").join("file"))
         } else {
             None
         };
@@ -58,28 +61,49 @@ impl NativeHostPlatform {
 }
 
 /// Compare directories by identity: a trailing slash, `.` segments or a
-/// symlink to the same directory match. A directory that doesn't exist yet is
-/// compared by its absolute path, unless its spelling contains `..`: on
-/// Windows `std::path::absolute` collapses `..` lexically, which can disagree
-/// with the kernel when a parent is a symlink, so such a spelling never
-/// matches (mirroring the TypeScript `sameConfigDir`).
+/// symlink to the same directory match. A directory that doesn't exist yet
+/// resolves its nearest existing ancestor and re-appends the missing tail, so
+/// a symlinked parent (for example `~/.config` -> `~/cfg`) is followed even
+/// before the config directory is created. A missing tail containing `..`
+/// never matches: collapsing it lexically could disagree with the kernel once
+/// a parent is created as a symlink (mirroring the TypeScript `sameConfigDir`).
 fn same_dir(a: &Path, b: &Path) -> bool {
-    let canonical = |dir: &Path| -> Option<PathBuf> {
-        if let Ok(resolved) = std::fs::canonicalize(dir) {
-            return Some(resolved);
-        }
-        if dir
-            .components()
-            .any(|component| matches!(component, std::path::Component::ParentDir))
-        {
-            return None;
-        }
-        Some(std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf()))
-    };
-    match canonical(a) {
-        Some(left) => canonical(b).is_some_and(|right| left == right),
+    match canonical_dir(a) {
+        Some(left) => canonical_dir(b).is_some_and(|right| left == right),
         None => false,
     }
+}
+
+/// Resolve `dir` through the filesystem as far as it exists. `None` when no
+/// ancestor resolves, a lookup fails other than by absence, or the missing
+/// tail contains `..`.
+fn canonical_dir(dir: &Path) -> Option<PathBuf> {
+    // Not `std::path::absolute`: on Windows it collapses `..` lexically.
+    let absolute = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(dir)
+    };
+    let components: Vec<_> = absolute.components().collect();
+    for split in (1..=components.len()).rev() {
+        let prefix: PathBuf = components[..split].iter().collect();
+        match std::fs::canonicalize(&prefix) {
+            Ok(resolved) => {
+                let mut resolved = resolved;
+                for component in &components[split..] {
+                    match component {
+                        std::path::Component::Normal(name) => resolved.push(name),
+                        std::path::Component::CurDir => {}
+                        _ => return None,
+                    }
+                }
+                return Some(resolved);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 fn dirs_fallback() -> PathBuf {
@@ -1157,6 +1181,30 @@ mod tests {
         // An existing `..` spelling is resolved by the kernel and still matches.
         let existing_dotted = real.join("..").join("vaultkeeper");
         assert!(same_dir(&real, &existing_dotted));
+    }
+
+    /// A config directory that doesn't exist yet is still matched through a
+    /// symlinked parent: `~/.config` -> `~/cfg` makes `~/cfg/vaultkeeper` the
+    /// machine default, while a `..` in the missing tail never matches.
+    #[cfg(unix)]
+    #[test]
+    fn same_dir_follows_symlinked_parent_of_missing_config_dir() {
+        let home = tempfile::TempDir::new().unwrap();
+        let cfg = home.path().join("cfg");
+        std::fs::create_dir(&cfg).unwrap();
+        std::os::unix::fs::symlink(&cfg, home.path().join(".config")).unwrap();
+        let default = home.path().join(".config").join("vaultkeeper");
+
+        assert!(same_dir(&cfg.join("vaultkeeper"), &default));
+        assert!(same_dir(&default, &cfg.join("vaultkeeper")));
+        assert!(!same_dir(
+            &cfg.join("missing").join("..").join("vaultkeeper"),
+            &default
+        ));
+        assert!(!same_dir(
+            &home.path().join("other").join("vaultkeeper"),
+            &default
+        ));
     }
 
     /// The machine-default config dir is the only location that keeps the

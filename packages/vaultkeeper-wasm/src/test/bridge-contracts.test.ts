@@ -14,6 +14,7 @@ import * as assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import {
+  mkdir,
   mkdtemp,
   readFile,
   rm,
@@ -144,6 +145,30 @@ async function loadDiagnosticBindings(): Promise<DiagnosticBindings> {
   return import('../../wasm/vaultkeeper_wasm.js')
 }
 
+/**
+ * Run `fn` with the machine-default config directory derived from `home`
+ * (and no config override), restoring the environment and removing a
+ * non-empty `home` afterwards.
+ */
+async function withHomeEnv(home: string, fn: (home: string) => Promise<void>): Promise<void> {
+  const names = ['HOME', 'USERPROFILE', 'APPDATA', 'VAULTKEEPER_CONFIG_DIR'] as const
+  const previous = names.map((name) => [name, process.env[name]] as const)
+  process.env.HOME = home
+  process.env.USERPROFILE = home
+  if (home === '') delete process.env.APPDATA
+  else process.env.APPDATA = join(home, '.config')
+  delete process.env.VAULTKEEPER_CONFIG_DIR
+  try {
+    await fn(home)
+  } finally {
+    for (const [name, value] of previous) {
+      if (value === undefined) Reflect.deleteProperty(process.env, name)
+      else process.env[name] = value
+    }
+    if (home !== '') await rm(home, { recursive: true, force: true })
+  }
+}
+
 describe('JsHostPlatform legacy file-store capability contract', () => {
   it('omits the real-home legacy store for an isolated config directory', () => {
     const host = createNodeHost('/tmp/vk-isolated-config')
@@ -176,6 +201,70 @@ describe('JsHostPlatform legacy file-store capability contract', () => {
       /legacyFileStoreDir requires canonicalizePath/,
     )
   })
+
+  it('defines the default host legacy store non-enumerably, still visible to the bridge', async () => {
+    await withHomeEnv(await mkdtemp(join(tmpdir(), 'vk-bridge-home-')), async (home) => {
+      const host = createNodeHost()
+      const stubFetch = () => Promise.resolve({ status: 200, headers: {}, body: new Uint8Array() })
+      Object.assign(host, { httpFetch: stubFetch })
+
+      assert.equal(host.legacyFileStoreDir?.(), join(home, '.vaultkeeper', 'file'))
+      assert.ok(!Object.keys(host).includes('legacyFileStoreDir'))
+      // A spread with a custom directory does not inherit the capability.
+      const spread = { ...host, configDir: () => join(home, 'custom') }
+      assert.ok(!('legacyFileStoreDir' in spread))
+
+      // wasm-bindgen's property lookup still sees the non-enumerable method:
+      // without canonicalizePath the capability pair is rejected.
+      const bindings = await loadDiagnosticBindings()
+      Reflect.deleteProperty(host, 'canonicalizePath')
+      const request = { method: 'GET', url: 'https://example.test/', headers: {} }
+      await assert.rejects(
+        () => bindings.__testHttpFetch(host, request),
+        /legacyFileStoreDir requires canonicalizePath/,
+      )
+      await bindings.__testHttpFetch({ ...host }, request)
+    })
+  })
+
+  // Windows `os.homedir()` falls back to the profile when USERPROFILE is empty.
+  it(
+    'grants no legacy store when the home directory is empty',
+    { skip: process.platform === 'win32' },
+    async () => {
+      await withHomeEnv('', async () => {
+        const host = createNodeHost()
+        assert.ok(host.legacyFileStoreDir === undefined)
+        // Constructing the bridge over the default host must not fail.
+        const bindings = await loadDiagnosticBindings()
+        Object.assign(host, {
+          httpFetch: () => Promise.resolve({ status: 200, headers: {}, body: new Uint8Array() }),
+        })
+        await bindings.__testHttpFetch(host, {
+          method: 'GET',
+          url: 'https://example.test/',
+          headers: {},
+        })
+      })
+    },
+  )
+
+  it(
+    'treats a missing config dir under a symlinked parent of the default as the default',
+    { skip: process.platform === 'win32' },
+    async () => {
+      await withHomeEnv(await mkdtemp(join(tmpdir(), 'vk-bridge-home-')), async (home) => {
+        // `~/.config` -> `~/cfg`; the config directory itself does not exist yet.
+        await mkdir(join(home, 'cfg'))
+        await symlink(join(home, 'cfg'), join(home, '.config'))
+
+        const viaAlias = createNodeHost(join(home, 'cfg', 'vaultkeeper'))
+        assert.equal(viaAlias.legacyFileStoreDir?.(), join(home, '.vaultkeeper', 'file'))
+        const dotted = `${join(home, 'cfg', 'missing')}${sep}..${sep}vaultkeeper`
+        assert.ok(createNodeHost(dotted).legacyFileStoreDir === undefined)
+      })
+    },
+  )
 
   for (const legacyDir of ['', 'relative/vk-legacy-file-store']) {
     it(`fails closed when legacyFileStoreDir() returns ${JSON.stringify(legacyDir)}`, async () => {

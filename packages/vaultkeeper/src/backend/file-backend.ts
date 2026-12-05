@@ -121,8 +121,12 @@ function displayKeyName(id: string): string {
  * matching the existing lazy-resolution pattern the rest of this module
  * relies on for testability.
  */
-function legacyStorageDir(): string {
-  return path.join(os.homedir(), '.vaultkeeper', 'file')
+function legacyStorageDir(): string | undefined {
+  // `os.homedir()` returns '' when HOME is set but empty. A relative legacy
+  // directory would resolve against the cwd, so no account store is known.
+  const home = os.homedir()
+  if (home === '' || !path.isAbsolute(home)) return undefined
+  return path.join(home, '.vaultkeeper', 'file')
 }
 
 /**
@@ -188,26 +192,40 @@ async function sameStorageDirectory(first: string, second: string): Promise<bool
 /**
  * Compare config directories by identity, not spelling: a trailing slash, a
  * `.` segment or a symlink to the default directory is the same store. A
- * directory that doesn't exist yet is compared by its resolved path, unless
- * its spelling contains `..`.
+ * directory that doesn't exist yet resolves its nearest existing ancestor
+ * and re-appends the missing tail, unless that tail contains `..`.
  */
 function sameConfigDir(a: string, b: string): boolean {
-  const canonical = (dir: string): string | undefined => {
+  const left = canonicalConfigDir(a)
+  return left !== undefined && left === canonicalConfigDir(b)
+}
+
+/**
+ * Resolve `dir` through the filesystem as far as it exists. `undefined` when
+ * no ancestor resolves, a lookup fails other than by absence, or the missing
+ * tail contains `..` (collapsing it lexically could disagree with the kernel
+ * once a parent is created as a symlink).
+ */
+function canonicalConfigDir(dir: string): string | undefined {
+  // Not `path.resolve`: it would collapse `..` lexically before the walk.
+  let current = path.isAbsolute(dir) ? dir : `${process.cwd()}${path.sep}${dir}`
+  const tail: string[] = []
+  for (;;) {
     try {
       // `.native` returns the on-disk spelling on case-insensitive
       // filesystems (APFS, NTFS), matching Rust's `fs::canonicalize`; the JS
       // implementation keeps the caller's case and would misclassify
       // `~/.config/VaultKeeper` as an isolated directory.
-      return realpathSync.native(dir)
-    } catch {
-      // A missing directory compares by spelling. Lexically collapsing `..`
-      // could disagree with the kernel when a parent is a symlink, so such a
-      // spelling never matches.
-      return /(^|[\\/])\.\.([\\/]|$)/.test(dir) ? undefined : path.resolve(dir)
+      return path.join(realpathSync.native(current), ...tail.reverse())
+    } catch (err) {
+      if (!isMissing(err)) return undefined
     }
+    const name = path.basename(current)
+    const parent = path.dirname(current)
+    if (name === '..' || parent === current) return undefined
+    if (name !== '.' && name !== '') tail.push(name)
+    current = parent
   }
-  const left = canonical(a)
-  return left !== undefined && left === canonical(b)
 }
 
 /** Decode a filename stem only when it is canonical hex for valid UTF-8. */
@@ -240,8 +258,19 @@ function notRegularFileError(entryPath: string, resource: string): FilesystemErr
   )
 }
 
-function isNotRegularFileError(err: unknown): boolean {
+function isNotRegularFileError(err: unknown): err is FilesystemError {
   return err instanceof FilesystemError && err.code === 'ELOOP'
+}
+
+/** Tell the caller how to finish a delete refused at a linked current entry. */
+function linkedEntryDeleteError(err: FilesystemError): FilesystemError {
+  return new FilesystemError(
+    `Refusing to delete the file store entry at ${err.path}: it is not a regular file in the store directory. ` +
+      'Remove the link, then run delete again.',
+    err.path,
+    err.permission,
+    err,
+  )
 }
 
 /**
@@ -288,6 +317,9 @@ async function unlinkIfPresent(entryPath: string): Promise<boolean> {
 
 /** Suppress the legacy fallback for `id` for every reader. */
 async function publishDeletionMarker(storageDir: string, id: string): Promise<void> {
+  // Readers test only that the marker name is occupied, so any existing entry
+  // (even a directory a rename could not replace) already suppresses.
+  if (await deletionMarkerExists(storageDir, id)) return
   await ensureStorageDir(storageDir)
   // An exclusively created private stage is renamed into place, so the
   // marker never holds anything but its versioned payload.
@@ -550,9 +582,26 @@ export class FileBackend implements ListableBackend, SigningBackend {
 
     // Snapshot both locations before mutating either. A store that creates a
     // previously absent current entry after this point is newer and must
-    // survive this delete. A current entry that cannot be inspected (or is a
-    // link) stops the delete before either location is touched.
-    const currentExists = await this.#secretEntryPresent(storageDir, id)
+    // survive this delete. A current entry that cannot be inspected stops the
+    // delete before either location is touched.
+    let currentExists: boolean
+    try {
+      currentExists = await this.#secretEntryPresent(storageDir, id)
+    } catch (err) {
+      if (!isNotRegularFileError(err)) throw err
+      // A linked (or special) current entry is never followed or removed.
+      // Once the user removes it, nothing may expose the retired legacy value
+      // in its place: suppress and, where possible, retire the legacy copy
+      // first. The legacy unlink is best effort; the marker already
+      // suppresses it and the link refusal is what the caller must act on.
+      await publishDeletionMarker(storageDir, id)
+      try {
+        await this.#tryDeleteFrom(legacyDir, id)
+      } catch {
+        // Reported by the retry the refusal asks for.
+      }
+      throw linkedEntryDeleteError(err)
+    }
     let legacyExists: boolean
     try {
       legacyExists = await this.#secretEntryPresent(legacyDir, id)

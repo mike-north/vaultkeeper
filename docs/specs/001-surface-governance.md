@@ -513,8 +513,17 @@ entry when the legacy store cannot be probed or unlinked, so partial failure
 cannot expose a retired value and a later store takes precedence over the
 marker without being removed by the older deletion. A marker holds only a
 versioned payload, never ciphertext, so it is not a sealed record and never
-blocks key creation or repair. A current entry that is a link is refused before
-either location is touched. Markers are kept, not cleaned up. Signing enrollment requires
+blocks key creation or repair. Any existing entry at the marker name (even a
+non-file) already suppresses, so publication is skipped rather than failing.
+Legacy-store names are unlinked without signing-ownership classification by the
+Rust core, since that store is never a native signing directory. A current
+entry that is a link (or other non-regular file) is never followed or removed:
+with the legacy source active, deletion first publishes the marker and unlinks
+the legacy copies where it can, then refuses with `ELOOP`, telling the caller to
+remove the link and run delete again. The machine-default comparison resolves a
+missing config directory through its nearest existing ancestor (a `..` in the
+missing tail never matches), and an empty or relative home grants no legacy
+source. Markers are kept, not cleaned up. Signing enrollment requires
 hard-link support on the built-in hosts when it publishes an identity or must
 create or repair its wrapping key. Repair of a malformed key during a write
 selects one complete candidate atomically. A write never repairs a malformed

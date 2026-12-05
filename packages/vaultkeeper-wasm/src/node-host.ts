@@ -437,25 +437,49 @@ async function writeFileSecureUnix(
 
 /**
  * Compare config directories by identity (trailing slash, `.` segments,
- * symlinks). A missing directory whose spelling contains `..` never matches.
+ * symlinks). A missing directory resolves its nearest existing ancestor and
+ * re-appends the missing tail; a tail containing `..` never matches.
  */
 function sameConfigDir(a: string, b: string): boolean {
-  const canonical = (dir: string): string | undefined => {
+  const left = canonicalConfigDir(a)
+  return left !== undefined && left === canonicalConfigDir(b)
+}
+
+/**
+ * Resolve `dir` through the filesystem as far as it exists. `undefined` when
+ * no ancestor resolves, a lookup fails other than by absence, or the missing
+ * tail contains `..` (collapsing it lexically could disagree with the kernel
+ * once a parent is created as a symlink).
+ */
+function canonicalConfigDir(dir: string): string | undefined {
+  // Not `resolve`: it would collapse `..` lexically before the walk.
+  let current = isAbsolute(dir) ? dir : `${process.cwd()}${sep}${dir}`
+  const tail: string[] = []
+  for (;;) {
     try {
       // `.native` returns the on-disk spelling on case-insensitive
       // filesystems (APFS, NTFS), matching Rust's `fs::canonicalize`; the JS
       // implementation keeps the caller's case and would misclassify
       // `~/.config/VaultKeeper` as an isolated directory.
-      return realpathSync.native(dir)
-    } catch {
-      // A missing directory compares by spelling. Lexically collapsing `..`
-      // could disagree with the kernel when a parent is a symlink, so such a
-      // spelling never matches.
-      return /(^|[\\/])\.\.([\\/]|$)/.test(dir) ? undefined : resolve(dir)
+      return join(realpathSync.native(current), ...tail.reverse())
+    } catch (err) {
+      if (!(isErrnoException(err) && err.code === 'ENOENT')) return undefined
     }
+    const name = basename(current)
+    const parent = dirname(current)
+    if (name === '..' || parent === current) return undefined
+    if (name !== '.' && name !== '') tail.push(name)
+    current = parent
   }
-  const left = canonical(a)
-  return left !== undefined && left === canonical(b)
+}
+
+/**
+ * The pre-#99 store under the account home, or `undefined` when the home is
+ * unknown: `os.homedir()` returns '' for an empty HOME, and a relative store
+ * would resolve against the cwd (and is rejected by the WASM bridge).
+ */
+function legacyFileStoreDirFor(home: string): string | undefined {
+  return home !== '' && isAbsolute(home) ? join(home, '.vaultkeeper', 'file') : undefined
 }
 
 /**
@@ -490,15 +514,11 @@ async function afterRenameFallbackSettles<T>(dir: string, decide: () => Promise<
  */
 export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
   const configDir = configDirOverride ?? resolveConfigDir()
-  const legacyFileStoreCapability = sameConfigDir(configDir, resolvePlatformConfigDir())
-    ? {
-        /** Return the retired store visible only to the machine-default SDK. */
-        legacyFileStoreDir: (): string => join(homedir(), '.vaultkeeper', 'file'),
-      }
-    : {}
+  const legacyFileStoreDir = sameConfigDir(configDir, resolvePlatformConfigDir())
+    ? legacyFileStoreDirFor(homedir())
+    : undefined
 
   const host: WasmHostPlatform = {
-    ...legacyFileStoreCapability,
     async exec(
       cmd: string,
       args: string[],
@@ -797,6 +817,17 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
   }
   /** Immutable identities distinguish direct overrides on the returned host. */
   const builtInFilesystemMethods = Object.freeze({ ...host })
+  if (legacyFileStoreDir !== undefined) {
+    // Non-enumerable so `{ ...createNodeHost(), configDir }` does not inherit
+    // the machine-default store's legacy capability into a custom directory.
+    // The WASM bridge reads it by property lookup, which still sees it.
+    Object.defineProperty(host, 'legacyFileStoreDir', {
+      value: (): string => legacyFileStoreDir,
+      enumerable: false,
+      writable: true,
+      configurable: true,
+    })
+  }
   return host
 }
 
