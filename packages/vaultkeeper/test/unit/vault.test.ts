@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { VaultKeeper, clearUsageCounts } from '../../src/vault.js'
 import type { VaultConfig } from '../../src/types.js'
+import type { CapabilityToken } from '../../src/identity/session.js'
 import { BackendRegistry } from '../../src/backend/registry.js'
 import type { SecretBackend } from '../../src/backend/types.js'
 import { blockToken, clearBlocklist } from '../../src/jwe/claims.js'
@@ -1008,6 +1009,41 @@ describe('VaultKeeper', () => {
       const [calledSecret] = fetchSpy.mock.calls[0] ?? []
       expect(calledSecret).toBe('hunter2')
       expect(vaultResponse.keyStatus).toBe('current')
+    })
+    it('rejects degenerate token maps before delegating', async () => {
+      const vault = await initVault()
+      const jwe = await vault.setup('my-secret', { skipTrust: true })
+      const { token } = await vault.authorize(jwe)
+      const fetchSpy = vi
+        .spyOn(delegatedFetchModule, 'delegatedFetch')
+        .mockResolvedValue(new Response())
+      const symbolOnly: Record<string, never> = {}
+      Object.defineProperty(symbolOnly, Symbol('hidden'), { value: token, enumerable: true })
+      const nonEnumerable: Record<string, never> = {}
+      Object.defineProperty(nonEnumerable, 'hidden', { value: token, enumerable: false })
+
+      for (const map of [symbolOnly, nonEnumerable]) {
+        await expect(vault.fetch(map, { url: 'https://example.com/api' })).rejects.toBeInstanceOf(
+          AuthorizationDeniedError,
+        )
+      }
+      expect(fetchSpy).not.toHaveBeenCalled()
+    })
+
+    it('keeps a "__proto__" name as a real secret entry', async () => {
+      const vault = await initVault()
+      const jwe = await vault.setup('my-secret', { skipTrust: true })
+      const { token } = await vault.authorize(jwe)
+      const fetchSpy = vi
+        .spyOn(delegatedFetchModule, 'delegatedFetch')
+        .mockResolvedValue(new Response())
+      const map: Record<string, CapabilityToken> = {}
+      Object.defineProperty(map, '__proto__', { value: token, enumerable: true })
+
+      await vault.fetch(map, { url: 'https://example.com/api' })
+
+      const [calledSecrets] = fetchSpy.mock.calls[0] ?? []
+      expect(calledSecrets).toEqual(Object.fromEntries([['__proto__', 'hunter2']]))
     })
   })
 

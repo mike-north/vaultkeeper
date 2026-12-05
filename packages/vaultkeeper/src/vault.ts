@@ -1355,24 +1355,32 @@ export class VaultKeeper {
       capabilities.push(token)
       return { secrets: this.#requireSecretValue(token), beforeDispatch }
     }
-    const entries = Object.entries(token)
+    let entries: [string, unknown][]
+    try {
+      entries = Object.entries(token)
+    } catch {
+      // Untyped callers can pass null or undefined, which Object.entries rejects.
+      throw new AuthorizationDeniedError('Expected a CapabilityToken or a map of CapabilityTokens')
+    }
     if (entries.length === 0) {
       throw new AuthorizationDeniedError(
         'At least one capability token is required for delegated access',
       )
     }
 
-    const result: Record<string, string> = {}
+    const resolved: [string, string][] = []
     for (const [name, t] of entries) {
       if (!(t instanceof CapabilityToken)) {
         throw new AuthorizationDeniedError(
           `Invalid capability token for secret "${name}" — expected a CapabilityToken from authorize()`,
         )
       }
-      result[name] = this.#requireSecretValue(t)
+      resolved.push([name, this.#requireSecretValue(t)])
       capabilities.push(t)
     }
-    return { secrets: result, beforeDispatch }
+    // Object.fromEntries defines own properties, so a "__proto__" name is kept
+    // as a real entry instead of being swallowed by the prototype setter.
+    return { secrets: Object.fromEntries(resolved), beforeDispatch }
   }
 
   /**
