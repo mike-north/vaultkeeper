@@ -52,7 +52,7 @@ range. "Secrets" = does a secret value transit this command, and by what channel
 |---|---|---|---|---|---|---|
 | `exec` *(deprecated — hidden alias for `run --token`)* | `COMMAND…` (trailing) | `--token <jwe>` | inherited by child | child's | value → child env (`VAULTKEEPER_SECRET`) | child's code |
 | `run` | `COMMAND…` (trailing) | `--profile <n>` \| `--profile-file <p>` \| `--token <jwe>` (exactly one, native CLI; TS CLI: `--token` only), `--as <VAR>` (`--token` only, default `VAULTKEEPER_SECRET`), `--set <VAR=SECRET>` (native CLI only), `--dry-run` (native CLI only), `--require-presence-at-issuance` (per §3.3.1 r.5; `--profile` source only, native CLI only) | inherited by child (never read by `run` itself) | child's (`--dry-run` prints the plan to stdout instead of launching) | value → child env; `--token` redeems an already-minted JWE, `--profile`/`--set` mint/resolve | child's code (128+N on signal-kill) |
-| `store` | — | `--name <n>`, `--require-presence-per-use` | **secret value** | status line | value ← stdin | 0 / 1 |
+| `store` | — | `--name <n>`, `--raw`, `--require-presence-per-use` | **secret value** | status line | value ← stdin | 0 / 1 |
 | `delete` | — | `--name <n>`, `--require-presence-per-use` | — | status line | — | 0 / 1 |
 | `doctor` | — | — | — | check report | — | 0 ready / 1 not |
 | `approve` | — | `--path <p>` | — | confirmation | — | 0 / 1 |
@@ -69,12 +69,31 @@ range. "Secrets" = does a secret value transit this command, and by what channel
 | `session mint` | `PROFILE` | `--entry <e>` | — | **JWE lease → stdout** | lease (capability, not secret) | 0 / 1 |
 | `session revoke` | — | `--jti <j>` \| `--key <k>` (xor) | — | confirmation | — | 0 / 1 |
 
+`store` accepts UTF-8 text and rejects malformed input. By default it removes
+one final LF or CRLF. Both modes reject an empty or whitespace-only value
+before writing, consistent with secret token validation. For accepted input,
+the default mode preserves all remaining characters and `--raw` preserves the
+entire input, including a final line ending.
+
 Native `run` does not yet verify the receiving executable, so it exits 1 for
 raw or lease entries requiring elevated trust, including `--set` entries
 inheriting an elevated default. Dry runs describe the plan without resolving.
 
 For `run` and `exec`, `--help` and `-h` before the `--` separator show Vaultkeeper help.
 After the separator, both flags pass unchanged to the child.
+
+**Finite-use JWE admission (issue #381).** Native `run --token` and its `exec` alias share one
+persistent budget per token ID and config directory. Each admission spends one use before
+the CLI can read its secret, including when the child subsequently fails to launch. Concurrent native
+invocations reserve uses atomically, and exhaustion is a typed operational failure. The launcher checks
+the persisted key state and token expiry after acquiring the per-token usage lock. Native `rotate-key`
+and `revoke-key` are ordered against the key-state check and durable usage commit. If the token's
+encryption key was revoked before that check, the launcher refuses the token without spending a use.
+A key still in rotation grace remains eligible for tokens that name it in their protected header.
+Unlimited tokens and `--dry-run` do not use the ledger. Keep the ledger with the keys in a trusted
+config tree.
+The TypeScript CLI uses the SDK's process-local accounting. Each TypeScript invocation starts with
+the full token budget, including when it shares key material with the native CLI.
 
 **In review / designed, not landed** (env-epic-spec.md §4, lease lane #298–#300) — rows tracked here so the
 grammar review covers them before they land:
@@ -136,11 +155,19 @@ output-formatter across the surface; its implementation lands as its own work it
 enters only via **stdin** (`secret store`) and leaves only via **stdout** (`lease issue` prints a lease, `run`
 injects into a child's environment). No command accepts a **raw secret** as a positional or flag value; `--set
 VAR=SECRET` on `run` is the one deliberate exception and is documented as such, marked UNREVIEWED in
-`--dry-run`. (Backend implementations honor the same rule downstream, e.g. keychain `secret store` via
-`security -i` stdin.) Lease tokens are a distinct case: they *do* travel as values — a `--token <JWE>` flag,
+`--dry-run`. (Backend implementations honor the same rule downstream, e.g. Keychain writes send
+credential data over stdin.) Lease tokens are a distinct case: they *do* travel as values — a `--token <JWE>` flag,
 a printed lease on stdout. This is unavoidable and permitted, because a lease is a scoped, expiring
 **capability**, not a raw secret; but it still warrants care — a lease authorizes use, so it must be handled
 deliberately and never logged casually.
+
+The macOS Keychain backend updates an existing credential in its owning keychain. A rejected
+update leaves the prior value in place. If the owning keychain or item becomes unavailable after
+lookup, the replacement fails without creating another item. Before creating, the backend must
+confirm the item is absent from every keychain in the search list. An unavailable keychain makes
+that check fail. Creating a new item uses one `security -i` input line, subject to the tool's byte
+limit, and rejects IDs containing a line break or NUL. The native TypeScript update path supports
+legacy IDs with line breaks and IDs that exceed the interactive creation limit.
 
 **G7 — Exit-code taxonomy.** `0` success; `1` a typed operational failure (the `VaultError` surface, §2.1);
 `2` reserved for clap usage errors; `run` **propagates the child's exit code**, and a signal-terminated
@@ -208,7 +235,7 @@ at least as strong as an entry's `minTrust` before retrieving an elevated-trust
 raw secret or lease. `ResolveOptions::executable_identity` carries the identity
 and achieved tier; the caller must authenticate the evidence and ensure it
 applies to the receiving executable. Elevated identities carry a lowercase
-SHA-256 hex digest; Dev-tier leases retain the `dev` sentinel.
+SHA-384 hex digest (96 characters); Dev-tier leases retain the `dev` sentinel.
 
 ### 2.1 Organizing principles (SHOULD BE, normative)
 
@@ -239,8 +266,118 @@ SHA-256 hex digest; Dev-tier leases retain the `dev` sentinel.
   A CI **test matrix** covers exactly these entries, and a **non-blocking** CI lane tracks the TS **nightly**
   build as an early-warning signal (its failure never gates a PR). The consumer-facing guarantee: the public
   types compile cleanly under every matrix entry. Adding or dropping a supported major is a spec change.
+- **L8 — Persistent key initialization.** Wrapping keys, file-store master keys, and initial token state
+  are published as complete owner-only files without replacement. Concurrent initializers adopt the
+  published state. Reads of existing sealed records report missing key material without creating it.
+  Rust `HostPlatform::publish_file_if_absent` and WASM `WasmHostPlatform.publishFileIfAbsent`
+  provide the publication guarantee. The mode-aware `write_file_if_absent` and `writeFileIfAbsent`
+  methods can also supply it. Custom hosts must implement one of these methods to initialize new
+  persistent state. Initialization fails when neither method can provide this guarantee.
+  Existence checks recognize directory entries including dangling symlinks, so an unreadable occupied
+  state path does not create key material. WASM publishers borrow the content until their promise settles;
+  hosts that retain it must copy it before settlement.
+- **L9 — Persistent key-state updates (issue #382).** Token-key rotation and emergency revocation
+  (Rust `VaultKeeper::rotate_key`/`revoke_key`, TypeScript and WASM `rotateKey`/`revokeKey`) and
+  lease revocations update an existing `keys.enc` by read-modify-write of the authenticated on-disk
+  state while holding the cross-process lock `keys.enc.lock`, never from the caller's in-memory copy;
+  the instance then adopts the published state. A vault opened before another process revoked or
+  rotated a key therefore cannot write the revoked key back, and observes another process's rotation
+  (`RotationInProgress`). Updates carry the Rust core's lease-revocation metadata forward unchanged,
+  including 64-bit values the TypeScript library cannot represent as numbers, and advance
+  `revStateGen` so a validator that saw the update rejects a restored earlier copy. The Rust
+  `save_key_state` and the TypeScript `saveKeyState` only create an absent store; an existing store
+  fails with a filesystem error (`code: EEXIST`). A corrupt store fails closed with a decryption error
+  and is left untouched.
+  The lock holds an epoch-millisecond marker. It is published by writing the marker to a temporary
+  sibling and hard-linking it into place where the filesystem supports links (so it never exists
+  without its marker), and otherwise created exclusively (`O_CREAT | O_EXCL`, mode `0600`, in an
+  owner-only directory). Waiters retry with jittered back-off within a 10-second elapsed-time budget
+  in every runtime (wasm32 measures it with the JS clock and backs off on the JS event loop's
+  `setTimeout`). A lock is abandoned, and the next waiter takes it over with no manual cleanup, when
+  its marker is more than 30 seconds from now in either direction (the future bound caps a backward
+  clock step), or when its marker is empty or not a decimal timestamp (a writer killed between
+  creating the file and writing its marker, or power loss) and the file's modification time is more
+  than 30 seconds from now. The taker re-reads the marker and modification time and deletes only if
+  both are unchanged. Immediately before publishing `keys.enc`, the holder re-reads the lock and
+  `keys.enc` and writes nothing if the lock no longer holds its marker or `keys.enc` no longer holds
+  the envelope it read (a filesystem error, `permission: "lock"`); the temp file of a failed
+  publication is removed. Release deletes the lock only while it still holds the releaser's marker. A
+  failed release after a saved update is reported as a filesystem error (`permission: "lock"`) that
+  says the update was saved, and the instance has already adopted the saved keys. Rust hosts implement
+  `HostPlatform::try_create_lock_file` and, to reclaim empty markers, `HostPlatform::file_modified_ms`
+  (default `Ok(None)`: never reclaimed by age); WASM hosts implement the optional
+  `WasmHostPlatform.tryCreateLockFile(path, content)`, rejecting with `code: 'EEXIST'` on contention,
+  and `WasmHostPlatform.fileModifiedMs(path)`. Hosts without `tryCreateLockFile` can open and read key
+  state, but rotation, revocation, and lease revocation fail with `LockingNotSupported`
+  (`LockingNotSupportedError`). The native CLI host and `createNodeHost()` implement both.
+  Limits: an instance that is already open keeps honouring a key another process revoked until it
+  mutates key state itself or is reopened. TypeScript and WASM key changes do not take the native
+  CLI's `.token-admission.lock`, so they are not ordered against native token admissions. Residual
+  races, each in the gap between two consecutive host calls: two waiters taking over the same stale
+  lock can both hold it if one recreates the lock between the other's confirmation read and delete
+  (the pre-publication check then stops the later writer unless both pass it before either renames);
+  a holder stalled past 30 seconds between its pre-publication check and its rename, or between
+  release's read and delete, can overwrite or remove a new holder's work.
 
 ### 2.2 The surface by concept (IS)
+
+The Rust `FileBackend::from_config` constructor selects the first enabled
+file backend's configured path for encrypted secret storage, falling back to
+the host's default file directory when no path is configured. It validates the
+complete `VaultConfig` and returns a typed failure before construction when a
+direct library caller supplies invalid configuration, including an empty or
+whitespace-only file path that could otherwise select the working directory.
+Where signing filenames may overlap, new entries use a secret-only suffix and existing
+entries in the live signing directory must authenticate under the secret
+store's key. The Rust and TypeScript file backends both recognize that
+secret-only suffix, so a configured store remains readable, listable, and
+deletable across runtimes. The TypeScript backend authenticates established-name
+native signing envelopes under the Rust signing domain before excluding them
+from secret operations. Signing enrollment selects its own filename when an
+established-name entry authenticates as a secret, preserving equal secret and
+signing-key ids regardless of which resource was created first. Secret
+operations continue to find both kinds of secret entry
+after a signing alias changes and protect envelopes at a former signing path
+that authenticate with the vault's current signing seal key, including when
+the former signing path is the implicit default. An inaccessible
+signing path does not block access to a healthy secret store. Filesystem hosts
+resolve aliases via
+`HostPlatform::canonicalize_path` or `WasmHostPlatform.canonicalizePath` at the
+Node bridge. Explicit overrides require this capability. Virtual hosts with
+alias-free paths can implement it by returning the input path.
+
+On Unix, the native CLI and Node/WASM host create every new persistent key file with mode `0600`,
+re-apply that mode to the open staging file (restoring any bits the umask removed) and verify the
+mode bits before writing key bytes. This guarantee covers mode bits only; ACLs are handled per
+operation below. Two host operations publish keys:
+
+- `write_file` / `writeFile` (the file backend's `file/.key`, and also config, profiles, the trust
+  manifest, YubiKey metadata and secret entries) writes a fresh staging file beside the destination,
+  flushes it (tolerating filesystems that reject `fsync` with `EINVAL`, `ENOSYS` or `ENOTSUP`), and
+  publishes it by atomic rename. A failed write preserves any previous file.
+  Descriptors opened on a previous inode continue to see only the previous bytes. An existing
+  destination must be a writable regular file, and its parent directory must permit replacement; the
+  replacement is owned by the writing user, so a file previously owned by another user changes owner.
+  A destination symlink is followed (a chain of links, or a dangling final link) and the real target is
+  replaced, leaving the link in place. Because this resolution happens in user space, it applies
+  Linux's `fs.protected_symlinks` rule itself: a link in a sticky world-writable directory that is
+  owned by neither the writing user, nor root, nor the directory's owner is refused with a filesystem
+  error naming the link. As on Linux, a chain of up to 40 links resolves and a longer one fails
+  with `ELOOP`. Replacement by
+  rename breaks hard links to the destination and fails (`EBUSY`) when the destination is a
+  single-file bind mount. On macOS, both hosts stage inside a private directory and clear
+  its inherited ACLs with `/bin/chmod -N` before creating the file; if that fails they return a
+  filesystem error before writing any bytes. This runs for every `write_file`, not only key writes.
+- `write_file_if_absent` / `writeFileIfAbsent` (the wrapping key `.keys.wrap` and signing keys)
+  publishes without replacing an existing file. Its staging file gets the same verified `0600` mode,
+  but its ACLs are not cleared: on macOS the new file can inherit an ACL entry from the storage
+  directory.
+
+Under Node's permission model, the Node/WASM host uses its vault filesystem grant to set the mode when
+descriptor-based `chmod` is blocked, skips the staging `fsync` that the permission model disables, and
+on macOS requires the child-process grant for every `writeFile`.
+This contract assumes the vault owner controls mutation of the storage directory. Reads preserve the
+permissions of legacy keys.
 
 The 88 `@public` symbols group into coherent concepts. The owner reviews whether each grouping is complete and
 whether membership is intentional.
@@ -249,18 +386,6 @@ whether membership is intentional.
   `VaultResponse` **⚠ name under workshop** — this operation-metadata wrapper's name collides with the
   adjacent tools' "vault" noun and predates the glossary; the rename is adjudicated at the tiering pass (§2.3)
   (candidate shapes: per-operation result/receipt types). Do not invent the final name here.
-  Persisted key state initializes only when the snapshot is absent. A failed read,
-  authentication, or format check stops initialization and leaves the snapshot
-  and wrapping key intact. The TypeScript SDK, native CLI, and built-in WASM Node
-  host share the same key-state writer lock and atomically publish the first
-  snapshot and wrapping key at unused paths. The native CLI and built-in Node
-  host require hard-link support in the configuration directory for first
-  publication. Custom hosts can implement
-  `HostPlatform::try_link_file` (Rust) or `WasmHostPlatform.linkFile` (WASM)
-  for atomic first publication. A host without the publication hook relies on
-  sequential writes or serialization among cooperating writers. Custom WASM
-  hosts can implement `WasmHostPlatform.tryCreateLockFile` to participate in
-  cross-process locking.
 - **Setup / identity / trust:** `setup` (**normative clarification:** `setup()` is **per-process
   initialization by the embedding application** — load config, verify caller identity, wire the backend — run
   each time a host process starts; it is **not** one-time user onboarding, which is the CLI's `config init`.
@@ -268,9 +393,52 @@ whether membership is intentional.
   exactly one of `executablePath`/`skipTrust` — a craft high point, keep as the pattern), `SetupOptionsBase`,
   `approveExecutable`, `checkExecutableTrust`, `setDevelopmentMode`, `ExecutableTrustStatus`,
   `ExecutableTrustRequiredError`, `IdentityMismatchError`.
+  Trust-manifest mutations serialize the read, approval check, and atomic publication
+  across the native CLI, TypeScript SDK and CLI, and Node WASM SDK (issue #389).
+  On POSIX, config directory aliases, including `..` after a symlink, use the
+  same manifest and lock as the directory reached by the filesystem. Each
+  transaction uses the directory resolved before waiting for the lock for
+  both the lock and the full manifest update, even if the alias is retargeted.
+  A second first-use commit succeeds idempotently for the same hash and fails
+  with an identity mismatch for a different hash in the same namespace.
+  Explicit approval appends the hash while retaining previously approved hashes.
+  Rust hosts implement `HostPlatform::lock_trust_manifest`, returning the
+  resolved directory and a guard that releases the lock on drop. They also
+  implement atomic file rename. Rust callers can explicitly approve one hash with
+  `identity::manifest::approve_manifest_hash` or supply a batch of approvals to
+  `identity::manifest::save_manifest`. Batch saves merge into the current
+  manifest under the lock. Existing namespaces retain their stored tier and
+  hash order, new namespaces take the supplied tier, and omitted entries or
+  hashes have no effect. Custom WASM hosts implement the optional
+  `WasmHostPlatform.lockTrustManifest` method and return the resolved directory
+  and a synchronous release function. They must coordinate with all writers
+  sharing their config directory. Hosts without locking return a
+  locking-not-supported error when publishing a new approval. The wrapping-key
+  publication primitive below is independent of this lock. Its sequential
+  fallback does not permit an unlocked trust-manifest update.
 - **Secrets & access tokens:** `store`, `delete`, `secretExists`, `authorize`, `getSecret`, `CapabilityToken`,
   `SecretAccessor`, `SecretTokenMap`, `AccessorConsumedError`, `SecretNotFoundError`.
-- **Delegated access patterns:** `fetch`; the delegated-launch verb **aligns to `run`** (CLI ubiquitous
+  The TypeScript `authorize` shares volatile accounting for 10,000 finite-use tokens across vaults using the
+  same loaded module. It keeps tracked budgets through expiry and rejects a first finite-use authorization
+  with `AuthorizationDeniedError` when every slot is live. Unlimited-use authorizations require no slot.
+  JWE redemption, reclamation, and capability use share an expiry clock that honors fractional
+  seconds and advances with elapsed time when the wall clock is set back. Expired tokens stay
+  expired, and newly issued tokens continue to age. Separate processes maintain independent budgets.
+  The Rust core uses the same elapsed-time rule per vault for whole-second JWE claims and handles.
+  A JWE minted during clock correction carries the issuing instance's absolute timestamps. Other
+  processes evaluate those timestamps against their own clocks, so clock skew can change the
+  recipient's effective validity window.
+- **Delegated access patterns:** `fetch` returns a detached `Response` with the server's body stream,
+  numeric `status`, `ok`, `redirected` flag, response headers, and reason phrase. Native Fetch returns
+  `redirected` as false because delegated redirects are rejected. In the response and its clones,
+  known whole-secret encodings of an injected secret (raw, Latin-1, URL/percent-encoded,
+  base64/base64url including Basic credentials, hex, JSON-escaped, and the value with surrounding HTTP
+  whitespace trimmed) in a header value or `statusText` are replaced with `[REDACTED]` on a best-effort
+  basis, as is the whole of any base64 token whose decoded bytes contain the secret and any IDNA
+  (punycode) hostname label whose Unicode form contains it, and a header whose name contains a secret is dropped. A server that transforms or truncates
+  the secret, or splits it across headers, is not covered. `url` is the request URL template with each
+  placeholder shown as `[REDACTED]`, for diagnostics only. The body is streamed as received and is not
+  redacted. The delegated-launch verb **aligns to `run`** (CLI ubiquitous
   language — the library method today named `exec` and its `Exec*` request/result/error types rename to the
   `run` family at the tiering pass, §2.3, so the launcher is spelled `run` in both surfaces), `FetchRequest`,
   `ExecRequest`, `ExecResult`, `redactSecrets`, `REDACTED`, `FetchError`, `ExecError`.
@@ -282,13 +450,57 @@ whether membership is intentional.
   `SigningBackend`, `isSigningBackend`, and the signing error family.
   TypeScript in-process capabilities from `authorize` and `authorizeSigningKey` are bound to the
   issuing `VaultKeeper` instance, including when instances share configuration or backend storage.
-  A different instance rejects them with `AuthorizationDeniedError` before backend selection or
-  delegated work. For `fetch` and `exec`, the issuer requirement applies to every token in a map.
+  A different instance rejects them with `AuthorizationDeniedError` before evaluating their expiry,
+  selecting a backend, or dispatching delegated work. For `fetch` and `exec`, the issuer requirement
+  applies to every token in a map.
 - **Backends & registry:** `SecretBackend`, `ListableBackend`, `PresenceCapableBackend`, `BackendRegistry`,
   `BackendConfig`, `BackendFactory`, `BackendSetupFactory`, `BackendCapabilities`, `getBackendCapabilities`,
   `isListableBackend`, `isPresenceCapableBackend`, `defaultBackendType`, `platformNativeBackendType`,
   `PresenceOperation`, `PresenceRequirementOptions`, the `Setup*` interactive types (`SetupQuestion`,
   `SetupChoice`, `SetupResult`).
+  YubiKey inventories derive membership from the record files, not from `metadata.json`. The
+  index is still rewritten best-effort after each store and delete, so readers that predate
+  record-derived inventory keep seeing new records. It is never read for membership. It is
+  consulted only as spelling evidence for legacy filenames that contain U+FFFD. Listing needs
+  neither a device touch nor successful decryption. A record is recognized by its envelope version
+  marker, so a truncated `2:` or `3:` record still counts and can be removed. Retired `1:`
+  (HKDF-SHA-256) records are listed so cleanup can find and delete them, but reads refuse them.
+  An ordinary ID is stored at `<hex UTF-8 id>.enc` as a version `2` envelope. An ID whose UTF-8
+  filename could have several JavaScript spellings (it contains U+FFFD, or in TypeScript an
+  unpaired surrogate) is stored as a version `3` envelope:
+  `3:<iv>:<tag>:<ciphertext>:<Base64 UTF-16LE id>`. Version `3` uses the same HKDF-SHA-384 key
+  as version `2` and authenticates the ID as GCM AAD. Its filename is `<hex WTF-8 id>.vk3` for
+  IDs up to 49 bytes, and `id-<SHA-384 hex of the UTF-16LE id>.enc` otherwise. An older reader
+  must upgrade to find or read a version `3` record. Rust addresses Unicode scalar IDs only. It
+  reports a record that belongs to a TypeScript-only unpaired-surrogate ID instead of dropping it.
+  A legacy U+FFFD filename identifies its record only when a unique index entry with the matching
+  filename names the requested spelling. Reads and stores refuse an ambiguous legacy record.
+  Delete removes it, unless the index assigns it to a different spelling.
+  When a legacy record assigned to the requested spelling and that ID's exact record both exist,
+  for example because an older client rewrote the legacy record after the upgrade, reads and stores
+  refuse with a decryption error naming the ambiguous generations, and delete removes both. Writers
+  must therefore upgrade together for IDs that contain U+FFFD or unpaired surrogates.
+  When any candidate cannot be read or identified, `list()` finishes the scan and then fails with
+  `InventoryIncompleteError` (TS, WASM) or `VaultError::InventoryIncomplete` (Rust), code
+  `inventory-incomplete`. The error carries the identified `ids` and the unidentified `paths`, so
+  one bad file neither hides the other records nor disappears silently.
+  A file with a record name is unidentified when it is shorter than a version marker, when its
+  hash-confirmed ID belongs at a compact name rather than the hashed name it occupies, or when its
+  compact-shaped name is not the canonical exact spelling of an ID. Only a record at its ID's
+  canonical path is listed, so every listed ID can be retrieved and deleted by that ID.
+  Stores write the complete record, and the `metadata.json` hint, to an owner-only (`0600`)
+  staging file beside the destination, flush it, and publish it by atomic rename. Staging names do not collide with other hosts'
+  staging prefixes. Replacing or deleting a symbolic link leaves its target alone.
+  Inventory uses a strict record listing: Rust `HostPlatform::list_dir_for_lowercase_lookup` and
+  the optional `WasmHostPlatform.listDirForLowercaseLookup`. Each returns the ASCII-lowercase
+  names, accepted by the caller's `include` filter, of regular files, including through symbolic
+  links. It also returns candidates whose type cannot be resolved for a reason other than absence,
+  so the backend can report them. A missing directory yields an empty list. Other directory
+  failures propagate. The default Rust implementation, and the WASM bridge when a custom host
+  lacks the method, fail closed with a `FilesystemError` of code `ENOTSUP`. Probes for whether an
+  unaddressable exact path is absent use the same strict listing. The native CLI host's
+  `list_dir` propagates per-entry errors instead of dropping them. The TypeScript backend treats
+  only `ENOENT` and `ENOTDIR` as an absent record path.
 - **Config & platform:** `VaultConfig`, `loadConfig`, `getDefaultConfigDir`, `getPlatformDefaultConfigDir`,
   `TrustTier`, `KeyStatus`, `Platform`.
 - **Doctor:** `runDoctor` / `VaultKeeper.doctor`, `RunDoctorOptions`, `PreflightResult`, `PreflightCheck`,
@@ -297,6 +509,128 @@ whether membership is intentional.
   addition:** `UnreachableError` — its constructor accepts a `never`, so a missed `enum`/union arm becomes a
   **compile error at the switch site** (the value that should be `never` still has a type, and passing it
   fails to typecheck) rather than a silent fall-through at runtime.
+
+**Signing algorithms are post-quantum only (owner decision, 2026-12-04).** After NSA's December 2026
+advisory to move to CNSA 2.0, the owner ruled that anything not quantum-safe is treated as already
+compromised. The signing surface therefore supports exactly one algorithm, `ML-DSA-87` (FIPS 204,
+security category 5, the CNSA 2.0 signature parameter set), and Ed25519 was removed as a hard break with
+no compatibility path:
+
+- `SigningAlgorithm` is `'ML-DSA-87'` in TypeScript and `SigningAlgorithm::MlDsa87` in Rust. The Rust enum
+  is `#[non_exhaustive]` and the TS union is documented as open, so further post-quantum algorithms can be
+  added later. Classical algorithms (Ed25519, ECDSA, RSA) are not to be added.
+- Identifiers are fully-specified JOSE `alg` values (one value names one key type). The JWS `alg` header
+  is the key's algorithm. `create_detached_jws`/`createDetachedJws` take the key's `{ kid, algorithm }`
+  rather than a bare `kid`, so the header always names the algorithm the key actually signs with. The
+  verifier accepts only supported algorithms and parses the public key strictly for the header's
+  algorithm; a classical `alg` (including the former `EdDSA`) is a non-verifying signature.
+- Keys are SPKI PEM (public) and RFC 9881 seed-only PKCS#8 PEM (private), as `node:crypto` and `jose`
+  use. `kid` is base64url(SHA-384(SPKI DER)). The Rust file backend's signing-key seal key is
+  HKDF-SHA384 under the `.../signing-key/v2` label. A stored key that is not ML-DSA-87 (for example an
+  Ed25519 key from an earlier version) is refused with `InvalidKeyMaterial`, never used.
+- Rust signs with the FIPS 204 deterministic variant and Node with the hedged variant, both with an empty
+  context. Both verify under either runtime; signature bytes are not reproducible across runtimes.
+- The TypeScript packages require Node.js 24.7 or newer (ML-DSA in `node:crypto` and WebCrypto), and CI
+  runs on Node 24. The CLI's `key create --type` value is `ml-dsa-87`.
+
+**Hashes are SHA-384 (owner decision, 2026-12-04).** Following the same ruling, every hash vaultkeeper
+computes uses SHA-384 (CNSA 2.0), as a hard break:
+
+- Executable identity (`hashExecutable`, `hash_executable`, `ExecutableTrustStatus.hash`, the trust
+  manifest and the JWE `exe` claim) is a lowercase SHA-384 hex digest, 96 characters. Hashes recorded in
+  an existing trust manifest no longer match, so executables must be approved again.
+- The YubiKey backend derives its AES-256-GCM key with HKDF-SHA-384 and writes envelope format version
+  `2`. A version `1` entry (HKDF-SHA-256) is refused with a typed decryption error that says to delete and
+  store the secret again; it is never decrypted.
+- The CLI's token cache file names and the redacted handle fingerprint (`hid_…`) also derive from
+  SHA-384.
+
+File-backed signing enrollment publishes the complete encrypted identity with
+atomic no-replace semantics. A competing enrollment for the same label receives
+the existing duplicate-key error. Rust hosts provide this operation through
+`HostPlatform::write_file_if_absent`. The default returns a typed unsupported
+error, so enrollment requires a host that implements atomic publication. The
+Node WASM host also provides this primitive through
+`WasmHostPlatform.writeFileIfAbsent` for shared wrapping-key initialization.
+Built-in hosts use same-directory hard links for no-replace publication. A hard
+link is already an atomic create-if-absent, so link publication takes no lock.
+On a filesystem without hard links, they publish ordinary storage and key state
+by renaming a private sibling after checking the destination while holding the
+`.vkl` publication lock; only this rename fallback takes the lock. The native
+CLI's rename refuses to replace an existing destination where the platform
+offers it (`renameat2(RENAME_NOREPLACE)` on Linux, `renamex_np(RENAME_EXCL)` on
+macOS). Because a renamer in another runtime, or on a platform without that
+primitive, can still rename over a file linked after its check (and may
+release `.vkl` again before the linker looks), neither a successful link nor
+an "already exists" result decides the outcome by itself. After the link
+attempt, the writer checks `.vkl`; if it is free, it decides at once, and if
+it is held, it waits for the lock and decides inside it. A linker reports
+success only if the destination is still its own file (same device and inode;
+compared by bytes where the filesystem or platform exposes no inode identity),
+and otherwise (including when a peer has already consumed and removed it)
+adopts the file in place; a writer that found the
+destination present returns only after any such pending rename has landed, so
+it never reads a file that is about to be replaced. In the TS library and the
+WASM Node host, a writer that reads an existing key before sealing a record
+under it likewise reads that key again after `.vkl` is seen free, or inside
+it while held, and never keeps a read made before that check (the WASM host
+does this for every read of the key and repair-candidate files `.key`, `.k.r`,
+`.keys.wrap` and `.keys.wrap.r`, including reads for retrieval; other reads
+never wait); the Rust core's read-first path does not yet wait (a known
+limit, tracked as #469).
+Seeing `.vkl` free after the link attempt makes this final: a renamer that checked before the
+destination appeared held `.vkl` until it renamed, and a renamer that checks
+later finds the destination present. A writer that times out waiting for a
+stuck `.vkl` reports the lock error even though its link may already be in
+place; after the abandoned lock is deleted, a retry adopts whichever file is
+there. The lock is published as a complete directory containing its
+writer's unique marker, read without following symlinks or blocking on special
+files and capped at 256 bytes. After an interruption, a local writer can
+reclaim the marker of a process whose exit it can verify in the same boot and
+PID namespace (Linux) or boot session (macOS). A lock that stays held for the
+10-second wait budget fails with a typed filesystem error (`permission: 'lock'`,
+code `EEXIST`) that names the `.vkl` path and its owner, and says the lock can
+be deleted when no vaultkeeper process is using that directory.
+File-backed deletion is authoritative across the current store and the pre-#99
+`$HOME/.vaultkeeper/file` lookup source. That source applies only to the
+implicit default storage directory when the config directory is the machine
+default, compared by identity (path resolution and symlinks), not spelling; a
+custom config directory or a configured file `path` never reads, lists or
+deletes it. Rust hosts expose that source through
+`HostPlatform::legacy_file_store_dir`; the WASM bridge's optional
+`WasmHostPlatform.legacyFileStoreDir` supplies it to embedded hosts. Such hosts
+also resolve directory aliases through `HostPlatform::canonicalize_path` /
+`WasmHostPlatform.canonicalizePath`, preventing one physical store from being
+unlinked twice. Deletion removes legacy copies (`.sec` and `.enc`) before the
+current entry, and publishes a current-store `<hex id>.del` marker before
+removing anything when no current entry exists, or before removing the current
+entry when the legacy store cannot be probed or unlinked, so partial failure
+cannot expose a retired value and a later store takes precedence over the
+marker without being removed by the older deletion. A marker holds only a
+versioned payload, never ciphertext, so it is not a sealed record and never
+blocks key creation or repair. Any existing entry at the marker name (even a
+non-file) already suppresses, so publication is skipped rather than failing.
+Legacy-store names are unlinked without signing-ownership classification by the
+Rust core, since that store is never a native signing directory. A current
+entry that is a link (or other non-regular file) is never followed or removed:
+with the legacy source active, deletion first publishes the marker and unlinks
+the legacy copies where it can, then refuses with `ELOOP`, telling the caller to
+remove the link and run delete again. The machine-default comparison resolves a
+missing config directory through its nearest existing ancestor (a `..` in the
+missing tail never matches), and an empty or relative home grants no legacy
+source. Markers are kept, not cleaned up. Signing enrollment requires
+hard-link support on the built-in hosts when it publishes an identity or must
+create or repair its wrapping key. Repair of a malformed key during a write
+selects one complete candidate atomically. A write never repairs a malformed
+key, nor creates one in place of a missing key, while a record sealed under it
+exists (`file/*.enc` and `file/signing-keys/*.enc` for the file store's `.key`;
+`keys.enc` and `signing/*.enc` for `.keys.wrap`), or while a record location
+cannot be inspected; it fails with a typed decryption error instead, in every
+runtime. Opening existing sealed state
+never triggers repair. A later writer can finish an interrupted repair
+using that candidate after rechecking the active key. Each repairer installs a
+private staging file with the selected bytes, so reusing the shared candidate
+path cannot cause a delayed writer to install a different key.
 
 **Names under workshop (⚠ owner-flagged, decision deferred — no surface change yet):**
 
@@ -447,7 +781,7 @@ edits and ratifies each line.** Tensions are flagged **⚠ OWNER-DECIDES**, not 
 | **issue / redeem / revoke** | The lease lifecycle verbs: issue (create), redeem (present back to the issuer for its accounted, at-most-once effect), revoke (kill). | `lease issue`, `lease redeem` (designed), `lease revoke` | Ratified §3.3.1 r.3 — `mint` replaced by `issue`; `redeem` names the effect at the issuer, not the gesture. |
 | **minting key** | The key that signs (mints) leases. | (no surface name yet) | ⚠ OWNER-DECIDES — **most ambiguous term.** Is the minting key the **vault key** (the AES/KeyManager key that seals leases) or a distinct signing key? *Rec:* define precisely before it reaches any surface; today the vault key both encrypts state and mints leases — if that stays, "minting key" = "vault key" and one term should win. |
 | **vault key** | The `KeyManager` key sealing key-state and lease JWEs. | internal; `rotate-key`, `revoke-key` (CLI) | See minting key. |
-| **signing key** | The Ed25519 key a signing lease authorizes use of (private half never leaves the backend). | `createSigningKey`, `authorizeSigningKey`, `SigningBackend`; `signingKey` (profile entry) | Distinct from vault key; keep separate. |
+| **signing key** | The ML-DSA-87 key a signing lease authorizes use of (private half never leaves the backend). | `createSigningKey`, `authorizeSigningKey`, `SigningBackend`; `signingKey` (profile entry) | Distinct from vault key; keep separate. |
 | **presence** | A human-in-the-loop approval at the moment of an operation. | `--require-presence-per-use` (CLI, see B5); `PresenceOperation`, `PresenceCapableBackend`; `pres` claim | ⚠ OWNER-DECIDES: **presence vs `perApprovalAction`** (the assurance-claim field). *Rec:* "presence" is the user/product term; `perApprovalAction` is the assurance wire field — document them as the same concept at two layers. |
 | **backend** | A storage adapter for a specific OS/store. | `backend` (CLI noun); `SecretBackend`, `BackendRegistry` | Stable. |
 | **profile** | The named, committable **policy contract** for a launched context (var → source → materialization → policy). | `profile` (CLI noun); profile YAML (`.json` accepted, §G9) | Ratified §3.3.1 r.8. Defines an environment; never the reverse. |

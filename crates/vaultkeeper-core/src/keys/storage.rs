@@ -9,10 +9,6 @@
 //!   base64) of the JSON-serialized key state.
 //! - `.keys.wrap` — the random 32-byte wrapping key that protects `keys.enc`.
 //!
-//! First publication of either file must preserve an occupied destination.
-//! Once a snapshot has been authenticated, an update replaces it under the
-//! shared writer lock and carries forward its revocation state.
-//!
 //! Persisting key material lets a JWE minted by one process be authorized by
 //! a later process within the token's validity window: the `kid` a token
 //! embeds still resolves to a known key after the minting process exits.
@@ -25,14 +21,19 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use crate::util::persistent_key::{
+    FileStoreSecrets, Publication, SealedDir, SealedRecords, open_key_for_write_unless_sealed,
+    read_if_present, read_key,
+};
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use base64ct::{Base64, Encoding};
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use crate::backend::HostPlatform;
 use crate::errors::VaultError;
+use crate::keys::KeyManager;
 use crate::keys::types::{JtiEntry, KeyMaterial, KeyStateSnapshot, RevocationState};
 use crate::util::time;
 
@@ -51,14 +52,23 @@ const GCM_TAG_BYTES: usize = 16;
 mod base64_key {
     use base64ct::{Base64, Encoding};
     use serde::{Deserialize, Deserializer, Serializer};
+    use zeroize::Zeroizing;
 
     pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&Base64::encode_string(bytes))
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        Base64::decode_vec(&s).map_err(serde::de::Error::custom)
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Zeroizing<Vec<u8>>, D::Error> {
+        let s = Zeroizing::new(String::deserialize(deserializer)?);
+        // The decoder can write a valid prefix before reporting malformed input.
+        let mut bytes = Zeroizing::new(vec![0; s.len()]);
+        let len = Base64::decode(s.as_bytes(), &mut bytes)
+            .map_err(serde::de::Error::custom)?
+            .len();
+        bytes.truncate(len);
+        Ok(bytes)
     }
 }
 
@@ -69,14 +79,8 @@ mod base64_key {
 struct RawKeyMaterial {
     id: String,
     #[serde(with = "base64_key")]
-    key: Vec<u8>,
+    key: Zeroizing<Vec<u8>>,
     created_at: String,
-}
-
-impl Drop for RawKeyMaterial {
-    fn drop(&mut self) {
-        self.key.zeroize();
-    }
 }
 
 /// On-disk JSON shape for a single revoked-jti entry, matching
@@ -135,20 +139,22 @@ struct RawKeyState {
 fn serialize_key(key: &KeyMaterial) -> RawKeyMaterial {
     RawKeyMaterial {
         id: key.id.clone(),
-        key: key.key.clone(),
+        key: Zeroizing::new(key.key.clone()),
         created_at: epoch_secs_to_iso8601(key.created_at),
     }
 }
 
-/// Convert validated on-disk key material to the in-memory representation.
+/// Validate every field so a corrupt or truncated entry degrades to "no
+/// persisted state" rather than yielding malformed key material (mirrors the
+/// TS `deserializeKey` type guard).
 fn deserialize_key(mut raw: RawKeyMaterial) -> Option<KeyMaterial> {
     if raw.id.is_empty() || raw.key.len() != GCM_KEY_BYTES {
         return None;
     }
     let created_at = iso8601_to_epoch_secs(&raw.created_at)?;
     Some(KeyMaterial {
-        id: std::mem::take(&mut raw.id),
-        key: std::mem::take(&mut raw.key),
+        id: raw.id,
+        key: std::mem::take(&mut *raw.key),
         created_at,
     })
 }
@@ -189,7 +195,7 @@ fn encrypt_gcm(key: &[u8], plaintext: &str) -> Result<String, VaultError> {
 /// malformation or authentication failure — callers treat that as "no
 /// recoverable state" rather than a hard error (a tampered envelope, or a
 /// wrap key that no longer matches, is not distinguishable from corruption).
-fn decrypt_gcm(key: &[u8], encoded: &str) -> Option<String> {
+fn decrypt_gcm(key: &[u8], encoded: &str) -> Option<Zeroizing<Vec<u8>>> {
     let parts: Vec<&str> = encoded.split(':').collect();
     if parts.len() != 3 {
         return None;
@@ -210,125 +216,62 @@ fn decrypt_gcm(key: &[u8], encoded: &str) -> Option<String> {
     let mut combined = ciphertext;
     combined.extend_from_slice(&auth_tag);
 
-    let plaintext = cipher.decrypt(nonce, combined.as_slice()).ok()?;
-    match String::from_utf8(plaintext) {
-        Ok(text) => Some(text),
-        Err(error) => {
-            error.into_bytes().zeroize();
-            None
-        }
-    }
+    cipher
+        .decrypt(nonce, combined.as_slice())
+        .ok()
+        .map(Zeroizing::new)
 }
 
-// Signing shares the wrapping key. It may create a key only while holding
-// the same writer lock and when there is no encrypted key snapshot.
-pub(crate) async fn get_or_create_wrap_key(
-    host: &dyn HostPlatform,
-    wrap_path: &Path,
-) -> Result<Vec<u8>, VaultError> {
-    if let Some(key) = read_existing_wrap_key(host, wrap_path).await? {
-        return Ok(key);
-    }
-    with_revocation_lock(host, async {
-        if let Some(key) = read_existing_wrap_key(host, wrap_path).await? {
-            return Ok(key);
-        }
-        if host
-            .file_exists(&host.config_dir().join(KEY_STATE_FILE))
-            .await?
-        {
-            return Err(invalid_key_state(host));
-        }
-        generate_and_write_wrap_key(host, wrap_path).await
-    })
-    .await
-}
-
-async fn generate_and_write_wrap_key(
-    host: &dyn HostPlatform,
-    wrap_path: &Path,
-) -> Result<Vec<u8>, VaultError> {
-    let mut key = zeroize::Zeroizing::new(vec![0u8; GCM_KEY_BYTES]);
-    getrandom::fill(&mut key)
-        .map_err(|e| VaultError::Other(format!("Failed to generate wrap key: {e}")))?;
-    write_atomically(host, wrap_path, &key, Publication::Create).await?;
-    Ok(std::mem::take(&mut *key))
-}
-
-/// Outcome of reading and authenticating the shared encrypted snapshot.
+/// Outcome of attempting to decode the persisted `keys.enc` envelope.
+/// Distinguishes "nothing was ever persisted" ([`RawLoad::Absent`]) from
+/// "something is persisted but did not authenticate/parse"
+/// ([`RawLoad::Corrupt`]) — [`load_key_state`] collapses both into `None`
+/// for callers inspecting key material, but the revocation-aware
+/// loaders below must not make that same collapse, since silently treating
+/// "corrupt" as "no revocations yet" would be a revocation bypass.
 enum RawLoad {
     Absent,
     Corrupt,
-    Present(Box<RawKeyState>),
+    /// The decoded state and the exact envelope bytes it was read from.
+    Present(Box<RawKeyState>, Vec<u8>),
 }
 
-fn invalid_key_state(host: &dyn HostPlatform) -> VaultError {
-    VaultError::Decryption {
-        message: "Cannot load key state: the wrapping key or encrypted snapshot is missing, invalid, or failed authentication. Restore keys.enc and .keys.wrap from a matching backup before retrying.".to_string(),
-        path: host.config_dir().join(KEY_STATE_FILE).display().to_string(),
-    }
-}
-
-async fn read_existing_wrap_key(
-    host: &dyn HostPlatform,
-    wrap_path: &Path,
-) -> Result<Option<Vec<u8>>, VaultError> {
-    if !host.file_exists(wrap_path).await? {
-        return Ok(None);
-    }
-    let mut data = host.read_file(wrap_path).await?;
-    if data.len() != GCM_KEY_BYTES {
-        data.zeroize();
-        return Err(invalid_key_state(host));
-    }
-    Ok(Some(data))
-}
-
-fn valid_key(raw: &RawKeyMaterial) -> bool {
-    !raw.id.is_empty()
-        && raw.key.len() == GCM_KEY_BYTES
-        && iso8601_to_epoch_secs(&raw.created_at).is_some()
-}
-
+/// Read and decode `keys.enc` into its raw on-disk shape, without validating
+/// individual key-material fields (that is [`deserialize_key`]'s job, used
+/// only by [`load_key_state`]). Shared by every loader in this module so the
+/// envelope-decode logic (read, base64/UTF-8, AES-GCM auth, JSON parse,
+/// version check) lives in exactly one place.
 async fn try_load_raw(host: &dyn HostPlatform) -> Result<RawLoad, VaultError> {
     let state_path = host.config_dir().join(KEY_STATE_FILE);
 
-    // Check for the directory entry first. A writer may publish between an
-    // earlier failed read and a later existence check during bootstrap.
-    if !host.file_exists(&state_path).await? {
+    let Some(envelope_bytes) = read_if_present(host, &state_path).await? else {
         return Ok(RawLoad::Absent);
-    }
-    let envelope_bytes = host.read_file(&state_path).await?;
+    };
     let Ok(envelope) = String::from_utf8(envelope_bytes) else {
         return Ok(RawLoad::Corrupt);
     };
 
     let wrap_path = host.config_dir().join(KEY_WRAP_FILE);
-    let mut wrap_key = match read_existing_wrap_key(host, &wrap_path).await {
-        Ok(Some(key)) => key,
-        Ok(None) | Err(VaultError::Decryption { .. }) => return Ok(RawLoad::Corrupt),
-        Err(error) => return Err(error),
-    };
+    let wrap_key = read_key(host, &wrap_path).await?;
 
     let json = decrypt_gcm(&wrap_key, &envelope);
-    wrap_key.zeroize();
-    let Some(json) = json.map(zeroize::Zeroizing::new) else {
+    drop(wrap_key);
+    let Some(json) = json else {
         return Ok(RawLoad::Corrupt);
     };
 
-    let Ok(parsed) = serde_json::from_str::<RawKeyState>(&json) else {
+    // Validate the entire plaintext, including fields unknown to this version.
+    let Ok(json_text) = std::str::from_utf8(&json) else {
         return Ok(RawLoad::Corrupt);
     };
-    let valid_previous = match (&parsed.previous, parsed.grace_period_expires_at) {
-        (None, None) => true,
-        (Some(previous), Some(_)) => previous.id != parsed.current.id && valid_key(previous),
-        _ => false,
+    let Ok(parsed) = serde_json::from_str::<RawKeyState>(json_text) else {
+        return Ok(RawLoad::Corrupt);
     };
-    if parsed.version != 1 || !valid_key(&parsed.current) || !valid_previous {
+    if parsed.version != 1 {
         return Ok(RawLoad::Corrupt);
     }
 
-    Ok(RawLoad::Present(Box::new(parsed)))
+    Ok(RawLoad::Present(Box::new(parsed), envelope.into_bytes()))
 }
 
 fn revocation_from_raw(parsed: &RawKeyState) -> RevocationState {
@@ -339,19 +282,24 @@ fn revocation_from_raw(parsed: &RawKeyState) -> RevocationState {
     }
 }
 
-/// Load persisted key material. Only a confirmed missing snapshot returns
-/// `None`. Unreadable or invalid state returns an error without modifying
-/// either the snapshot or its wrapping key.
+/// Load persisted token key material. Absent or undecodable state returns
+/// `None`. Filesystem errors and missing or malformed wrapping keys for an
+/// existing record surface as typed errors. Reads never create a wrapping key.
 pub async fn load_key_state(
     host: &dyn HostPlatform,
 ) -> Result<Option<KeyStateSnapshot>, VaultError> {
     let parsed = match try_load_raw(host).await? {
-        RawLoad::Present(parsed) => parsed,
-        RawLoad::Absent => return Ok(None),
-        RawLoad::Corrupt => return Err(invalid_key_state(host)),
+        RawLoad::Present(parsed, _) => parsed,
+        RawLoad::Absent | RawLoad::Corrupt => return Ok(None),
     };
 
-    let current = deserialize_key(parsed.current).ok_or_else(|| invalid_key_state(host))?;
+    Ok(snapshot_from_raw(*parsed))
+}
+
+/// The usable key material in a decoded store: `None` when the current key is
+/// malformed; an expired or malformed previous key is dropped.
+fn snapshot_from_raw(parsed: RawKeyState) -> Option<KeyStateSnapshot> {
+    let current = deserialize_key(parsed.current)?;
 
     let mut snapshot = KeyStateSnapshot {
         current,
@@ -359,19 +307,28 @@ pub async fn load_key_state(
         grace_period_expires_at_ms: None,
     };
 
-    if let (Some(previous), Some(expires_at)) = (parsed.previous, parsed.grace_period_expires_at)
+    if let (Some(prev_raw), Some(expires_at)) = (parsed.previous, parsed.grace_period_expires_at)
+        && let Some(previous) = deserialize_key(prev_raw)
+        // Only surface the previous key while its grace period is still
+        // active; an expired grace period is equivalent to no previous key.
         && time::now_millis() < u128::from(expires_at)
     {
-        snapshot.previous = deserialize_key(previous);
+        snapshot.previous = Some(previous);
         snapshot.grace_period_expires_at_ms = Some(expires_at);
     }
 
-    Ok(Some(snapshot))
+    Some(snapshot)
 }
 
 /// Load the persisted revocation state for **lease validation** (issue #298).
-/// Missing, invalid, and rolled-back state are reported as
-/// [`VaultError::TokenRevoked`]. Reusing `TokenRevoked` (instead of a new
+/// Deliberately a different contract from [`load_key_state`]'s "degrade
+/// silently to no state": silence here would be a revocation bypass —
+/// "absence is not empty". Every failure mode a lease validator must treat
+/// identically — a missing envelope, a broken GCM tag / corrupt payload
+/// (modification), or a `revStateGen` lower than `min_rev_state_gen`
+/// (rollback/replay) — is surfaced as a [`VaultError::TokenRevoked`] with a
+/// message naming which one, rather than collapsed into `None` the way
+/// [`load_key_state`] collapses it. Reusing `TokenRevoked` (instead of a new
 /// error-taxonomy variant) is deliberate: the safe answer to "can this
 /// revocation store be trusted?" being "no" *is* "treat the lease as
 /// revoked" — see this crate's error-taxonomy docs for why a new variant
@@ -394,7 +351,7 @@ pub async fn load_revocation_for_validation(
     min_rev_state_gen: u64,
 ) -> Result<RevocationState, VaultError> {
     let parsed = match try_load_raw(host).await? {
-        RawLoad::Present(parsed) => parsed,
+        RawLoad::Present(parsed, _) => parsed,
         RawLoad::Absent => {
             return Err(VaultError::TokenRevoked {
                 message: "Lease refused: no revocation store is persisted (keys.enc is \
@@ -437,12 +394,16 @@ pub async fn load_revocation_for_validation(
 // works identically under wasm on any host that opts in, exactly like the
 // rest of this module.
 //
-// A single lock guards the *entire* revocation-state read-modify-write
-// surface — both [`mutate_revocation_state`] and [`save_key_state`] acquire
-// it — because the race issue #322 exists to fix is specifically a
-// `rotateKey`/`revokeKey` (`save_key_state`) call overlapping a
-// `session revoke` (`mutate_revocation_state`) call, not just two calls to
-// the same function.
+// A single lock guards every read-modify-write of an existing `keys.enc` —
+// lease revocations ([`mutate_revocation_state`]) and token-key rotation and
+// revocation ([`mutate_key_state`], issue #382) — because the races issues
+// #322 and #382 exist to fix are a `rotateKey`/`revokeKey` call overlapping a
+// `session revoke` call, or a vault opened earlier writing back a stale copy
+// of the key state, not just two calls to the same function.
+//
+// Writes to an existing store fail closed on a host that cannot create the
+// lock file exclusively (`VaultError::LockingNotSupported`): an unlocked
+// read-modify-write could still lose a concurrent writer's revocation.
 // ---------------------------------------------------------------------------
 
 /// Filename of the advisory lock file, co-located with `keys.enc` in the same
@@ -461,90 +422,176 @@ const REVOCATION_LOCK_FILE: &str = "keys.enc.lock";
 /// Staleness is judged against a wall-clock (`SystemTime`/`Date.now()`)
 /// epoch-ms marker, not a monotonic clock, because the marker must be
 /// meaningful when read back by a *different* OS process from disk —
-/// monotonic clocks have no cross-process shared origin. The tradeoff: a
-/// backward wall-clock step (NTP correction, manual clock change) can make an
-/// abandoned lock look artificially fresh for up to the size of the step,
-/// delaying takeover. This is self-healing, not a stuck state — once real
-/// time passes `LOCK_STALE_AFTER_MS` again, the existing bounded retry
-/// (`LOCK_MAX_ATTEMPTS`) takes the lock over exactly as it would have
-/// without the clock step.
+/// monotonic clocks have no cross-process shared origin. A backward
+/// wall-clock step (NTP correction, manual clock change) would make an
+/// abandoned lock look fresh for the size of the step, so a marker more than
+/// this far in the *future* is treated as stale too (see [`lock_is_stale`]).
 const LOCK_STALE_AFTER_MS: u128 = 30_000;
 
-/// Bounded retry count for lock acquisition. Each attempt either succeeds,
-/// hits genuine contention from a still-live holder (retried after a brief
-/// pause), or hits a stale lock (taken over immediately, then retried) — this
-/// bounds the total wait so acquisition fails loudly rather than looping
-/// forever if something keeps re-contending.
-const LOCK_MAX_ATTEMPTS: u32 = 50;
+/// Wall-clock budget for acquiring the lock, on native and wasm32 hosts alike
+/// (the TypeScript library uses the same value). Each attempt
+/// either succeeds, hits genuine contention from a still-live holder
+/// (retried after a jittered back-off pause), or hits a stale lock (taken
+/// over, then retried after the same pause). This bounds the total wait so acquisition
+/// fails loudly rather than looping forever if something keeps re-contending.
+///
+/// The budget is measured in elapsed time, not attempts: how long a waiter
+/// needs depends on how many writers are queued and how long each holds the
+/// lock, and on a loaded CI runner or a slow filesystem (antivirus, slow
+/// `fsync`) each critical section can take tens of milliseconds. An attempt
+/// count turned that into an effective budget that shrank exactly when the
+/// machine was slowest. 10s is ample for many queued writers while staying
+/// well below [`LOCK_STALE_AFTER_MS`]. Staleness is judged by the age of the
+/// holder's marker, not by how long a waiter has waited, so this budget has
+/// no effect on when a lock becomes eligible for takeover.
+const LOCK_WAIT_BUDGET_MS: u64 = 10_000;
 
-/// RAII guard for the revocation-state lock, returned by [`acquire_lock`].
+// Keep the wait budget well below the stale-lock threshold, so a waiter
+// queued behind a crashed holder times out (and reports it) rather than
+// spending most of its wait on a lock that only becomes eligible for
+// takeover much later.
+const _: () = assert!((LOCK_WAIT_BUDGET_MS as u128) < LOCK_STALE_AFTER_MS);
+
+/// RAII guard for the key-state lock, returned by [`acquire_lock`].
 ///
 /// Release the lock via the explicit async [`LockGuard::release`] — every
 /// caller in this module goes through [`with_revocation_lock`], which
-/// guarantees `release()` runs on **every** return from the wrapped critical
-/// section, success or error (issue #322 AC: "guard releases on the
-/// error/early-return path"). `Drop` exists as RAII discipline and a safety
-/// net, but Rust has no async `Drop`: it cannot itself make the
-/// [`HostPlatform::delete_file`] call release needs, so a guard that reaches
-/// `Drop` without having been released (only possible if the critical
-/// section panics — every non-panicking path goes through
-/// `with_revocation_lock`) cannot delete the lock file from that synchronous
-/// callback. That is not silently unsafe: a lock abandoned this way is
-/// recovered by the *next* acquirer's stale-lock takeover in [`acquire_lock`]
-/// (see `LOCK_STALE_AFTER_MS`), not by this `Drop` impl — see
-/// `stale_lock_left_by_a_panicked_holder_is_taken_over` below for the test
-/// that proves that recovery path, and
-/// `lock_is_released_immediately_when_the_critical_section_errors` for the
-/// normal-path release guarantee `Drop` is *not* standing in for.
+/// releases on **every** return from the wrapped critical section, success
+/// or error (issue #322 AC: "guard releases on the error/early-return
+/// path"), and reports a release that fails.
+///
+/// Rust has no async `Drop`, so a guard dropped without `release()` — the
+/// critical section panicked, or the caller dropped the future while it was
+/// pending (task cancellation, a `select!` that lost, a JS promise that was
+/// abandoned) — cannot delete the lock file. That is deliberate rather than
+/// a gap: a cancelled section may have left host I/O in flight (a rename the
+/// host is still performing, a JS promise still pending), so the lock keeps
+/// excluding other writers until it is older than [`LOCK_STALE_AFTER_MS`],
+/// and the next acquirer then takes it over (see [`take_over_if_stale`]). It
+/// never wedges the store permanently. See
+/// `cancelled_writer_keeps_excluding_until_its_lock_is_stale` and
+/// `panicking_critical_section_is_recovered_by_stale_lock_takeover`.
 struct LockGuard<'a> {
     host: &'a dyn HostPlatform,
     lock_path: std::path::PathBuf,
-    /// `true` only when this guard actually holds a lock created via
-    /// [`HostPlatform::try_create_lock_file`] — `false` when the host
-    /// doesn't support locking (the trait's fail-closed default), in which
-    /// case there is nothing to release.
-    held: bool,
-    released: bool,
+    /// The marker this guard wrote. Release deletes the lock file only while
+    /// it still holds this marker: if this holder stalled past
+    /// [`LOCK_STALE_AFTER_MS`] and another writer took the lock over, the
+    /// file now belongs to that writer and must be left alone. A marker
+    /// written after a takeover is always later than this one (takeover
+    /// requires this marker to be stale), so the comparison distinguishes
+    /// the two holders.
+    marker: Vec<u8>,
 }
 
 impl LockGuard<'_> {
-    async fn release(mut self) {
-        if self.held && !self.released {
-            // Best-effort: a failure to delete an already-released lock file
-            // (e.g. a concurrent stale-lock takeover already removed it) is
-            // not itself an error the caller needs to see — the lock is
-            // gone either way.
-            let _ = self.host.delete_file(&self.lock_path).await;
+    /// What a critical section needs to confirm, just before it publishes,
+    /// that this guard still holds the lock.
+    fn fence(&self) -> LockFence {
+        LockFence {
+            lock_path: self.lock_path.clone(),
+            marker: self.marker.clone(),
         }
-        self.released = true;
+    }
+
+    /// Delete the lock file if it is still this guard's. A lock already
+    /// taken over by another writer (or already gone) is left alone and is
+    /// not an error; a failure to read or delete our own lock is returned.
+    async fn release(self) -> Result<(), VaultError> {
+        let current = match self.host.read_file(&self.lock_path).await {
+            Ok(current) => current,
+            Err(err) => {
+                return match self.host.file_exists(&self.lock_path).await {
+                    Ok(false) => Ok(()),
+                    Ok(true) | Err(_) => Err(err),
+                };
+            }
+        };
+        if current != self.marker {
+            return Ok(());
+        }
+        self.host.delete_file(&self.lock_path).await
     }
 }
 
-impl Drop for LockGuard<'_> {
-    fn drop(&mut self) {
-        // See the struct doc comment: this is a safety net for the one path
-        // that can reach here without `release()` having run — a panic
-        // inside the critical section `with_revocation_lock` wraps. Any
-        // other path reaching `Drop` unreleased is a bug in this module
-        // (a future change that forgot to route through
-        // `with_revocation_lock`), so surface it loudly in debug builds
-        // rather than let it silently rely on stale-lock takeover.
-        if self.held && !self.released && !std::thread::panicking() {
-            debug_assert!(
-                false,
-                "LockGuard for {} dropped without release() outside of a panic — route every \
-                 acquisition through with_revocation_lock",
-                self.lock_path.display()
-            );
+/// A critical section's proof of which lock it holds, checked again
+/// immediately before it publishes `keys.enc` (fencing).
+///
+/// Stale-lock takeover can pre-empt a holder that stalled past
+/// [`LOCK_STALE_AFTER_MS`], and the takeover race described on
+/// [`take_over_if_stale`] can, rarely, admit a second holder. Either way the
+/// pre-empted writer finds a marker that is not its own here and abandons
+/// its write instead of publishing over the new holder's update.
+struct LockFence {
+    lock_path: std::path::PathBuf,
+    marker: Vec<u8>,
+}
+
+impl LockFence {
+    /// Confirm that the lock still holds this writer's marker and that
+    /// `keys.enc` still holds exactly `envelope`, the bytes this writer read
+    /// under the lock. Fails with [`VaultError::Filesystem`]
+    /// (`permission: "lock"`) otherwise, before anything is published.
+    async fn confirm(&self, host: &dyn HostPlatform, envelope: &[u8]) -> Result<(), VaultError> {
+        let held =
+            matches!(host.read_file(&self.lock_path).await, Ok(current) if current == self.marker);
+        if !held {
+            return Err(VaultError::Filesystem {
+                message: format!(
+                    "The key-state lock at {} was taken over by another writer before this                      update was saved, so nothing was written. Retry the operation",
+                    self.lock_path.display()
+                ),
+                path: self.lock_path.display().to_string(),
+                permission: "lock".to_string(),
+                code: None,
+            });
         }
+        let state_path = host.config_dir().join(KEY_STATE_FILE);
+        let unchanged = matches!(read_if_present(host, &state_path).await, Ok(Some(current)) if current == envelope);
+        if !unchanged {
+            return Err(VaultError::Filesystem {
+                message: format!(
+                    "{} changed while this update held the key-state lock, so nothing was                      written. Retry the operation",
+                    state_path.display()
+                ),
+                path: state_path.display().to_string(),
+                permission: "lock".to_string(),
+                code: None,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Whether a lock file holding `marker`, last modified at `modified_ms`
+/// (when the host can tell), is abandoned at wall-clock time `now_ms`.
+///
+/// - A decimal epoch-millisecond marker (what every writer of this lock
+///   writes) is stale once it is more than [`LOCK_STALE_AFTER_MS`] away from
+///   `now_ms` in **either** direction. Capping a future-dated marker the same
+///   way bounds the wait after a backward clock step (NTP correction, a bad
+///   RTC) to the stale threshold instead of the size of the step.
+/// - An empty or non-numeric marker is left by a writer killed between
+///   creating the file and writing its marker (creators do not `fsync`), so
+///   power loss can leave a zero-byte file too. It is judged by the file's
+///   own modification time, with the same two-sided threshold. A host that
+///   cannot report modification times (`Ok(None)` from
+///   [`HostPlatform::file_modified_ms`]) never reclaims such a file.
+fn lock_is_stale(marker: &[u8], modified_ms: Option<u64>, now_ms: u128) -> bool {
+    let created_ms = std::str::from_utf8(marker)
+        .ok()
+        .map(str::trim)
+        .filter(|text| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|text| text.parse::<u128>().ok());
+    match (created_ms, modified_ms) {
+        (Some(created_ms), _) => now_ms.abs_diff(created_ms) > LOCK_STALE_AFTER_MS,
+        (None, Some(modified_ms)) => now_ms.abs_diff(u128::from(modified_ms)) > LOCK_STALE_AFTER_MS,
+        (None, None) => false,
     }
 }
 
 /// Attempt to take over `lock_path` if the lock file currently there is
-/// older than [`LOCK_STALE_AFTER_MS`]. A malformed or unreadable marker is
-/// treated as *not* stale (never taken over) — this only ever recovers a
-/// lock this module itself created (whose content is always a plain decimal
-/// millisecond timestamp), never guesses at an unrecognized file.
+/// abandoned (see [`lock_is_stale`]). An unreadable lock file is left alone.
 ///
 /// **TOCTOU note** (issue #322 review): a naive "read, decide stale, delete"
 /// sequence has a real race, not just a theoretical one — a *second*
@@ -556,29 +603,24 @@ impl Drop for LockGuard<'_> {
 /// absence afterward would let a *third* party acquire it too — two holders
 /// believing they exclusively hold the lock simultaneously, exactly the bug
 /// this whole mechanism exists to prevent. This function closes that window
-/// by re-reading the marker immediately before deleting and only deleting
-/// when its content is byte-identical to what was originally observed as
-/// stale — a marker recreated in between (by definition carrying a fresh,
-/// non-stale timestamp) never matches, so it is left alone. This does not
-/// require a new `HostPlatform` primitive (no atomic compare-and-delete
-/// exists in this trait, nor in the POSIX/Windows filesystem calls it maps
-/// to) — it shrinks the race to the residual gap between the confirmation
-/// read and the delete call directly below it, which is now just two
-/// sequential host calls with nothing else in between, rather than the
-/// entire staleness-check-plus-earlier-read window. See
+/// by re-reading the marker (and the modification time, which is what tells
+/// two empty markers apart) immediately before deleting and only deleting
+/// when both are identical to what was originally observed as stale — a
+/// lock recreated in between (by definition carrying a fresh timestamp)
+/// never matches, so it is left alone. This does not require a new atomic
+/// compare-and-delete primitive (none exists in the POSIX/Windows
+/// filesystem calls this maps to) — it shrinks the race to the residual gap
+/// between the confirmation read and the delete call directly below it. A
+/// writer that still loses its lock in that gap is caught before it
+/// publishes: see [`LockFence`]. See
 /// `take_over_if_stale_never_deletes_a_lock_recreated_between_its_reads` for
 /// the regression test that exercises exactly this interleaving.
 async fn take_over_if_stale(host: &dyn HostPlatform, lock_path: &Path) {
     let Ok(existing) = host.read_file(lock_path).await else {
         return;
     };
-    let Ok(existing_str) = String::from_utf8(existing.clone()) else {
-        return;
-    };
-    let Ok(created_at_ms) = existing_str.trim().parse::<u128>() else {
-        return;
-    };
-    if time::now_millis().saturating_sub(created_at_ms) <= LOCK_STALE_AFTER_MS {
+    let modified = host.file_modified_ms(lock_path).await.ok().flatten();
+    if !lock_is_stale(&existing, modified, time::now_millis()) {
         return;
     }
 
@@ -588,8 +630,9 @@ async fn take_over_if_stale(host: &dyn HostPlatform, lock_path: &Path) {
         // to it. Nothing to delete.
         return;
     };
-    if current != existing {
-        // The marker changed since we decided it was stale — a concurrent
+    let current_modified = host.file_modified_ms(lock_path).await.ok().flatten();
+    if current != existing || current_modified != modified {
+        // The lock changed since we decided it was stale — a concurrent
         // acquirer already took over (or the original holder released and
         // someone else acquired). This is no longer the stale lock we
         // observed, so it must not be deleted.
@@ -602,13 +645,64 @@ async fn take_over_if_stale(host: &dyn HostPlatform, lock_path: &Path) {
     let _ = host.delete_file(lock_path).await;
 }
 
-/// How long [`pause_before_retry`] waits between contention retries. Only
-/// meaningful (and only referenced) on the non-wasm32 implementation below
-/// — the wasm32 one never pauses (see its doc comment) — so this is
-/// `cfg`-gated the same way to avoid an unused-constant warning on that
-/// target.
-#[cfg(not(target_arch = "wasm32"))]
+/// Base delay for [`pause_before_retry`]: the ceiling of the pause after
+/// the first contended attempt. Later ceilings double up to
+/// [`RETRY_PAUSE_MAX_MS`] (see [`retry_pause_ms`]).
 const RETRY_PAUSE_MS: u64 = 2;
+
+/// Upper bound on a single [`pause_before_retry`] delay.
+///
+/// Kept small because the critical sections this lock guards are a handful
+/// of small file I/O calls: a long pause mostly leaves the lock idle while
+/// every waiter sleeps. The total wait is bounded separately, by elapsed
+/// time ([`LOCK_WAIT_BUDGET_MS`]), so this cap only trades wake-ups against
+/// idle lock time and does not shrink how long a waiter is willing to wait.
+const RETRY_PAUSE_MAX_MS: u64 = 16;
+
+/// Delay before retry number `attempt` (0-based), using "equal jitter": the
+/// ceiling is `RETRY_PAUSE_MS` doubled per attempt and capped at
+/// [`RETRY_PAUSE_MAX_MS`], and the pause is drawn uniformly from
+/// `[ceiling / 2, ceiling]` using `random`.
+///
+/// Without jitter, writers that start together follow the same schedule,
+/// wake in a burst, one wins, and the rest sleep again in lockstep, leaving
+/// the lock idle for most of each pause. Keeping the lower half of the
+/// ceiling as a floor stops jitter from collapsing pauses towards zero and
+/// busy-spinning.
+fn retry_pause_ms(attempt: u32, random: u64) -> u64 {
+    // Clamp the shift amount first: shifting a u64 by 64 or more panics in
+    // debug builds (and masks the shift amount in release). 2 << 16 is
+    // already far above the cap, so clamping there loses nothing.
+    let ceiling = (RETRY_PAUSE_MS << attempt.min(16)).min(RETRY_PAUSE_MAX_MS);
+    let floor = ceiling / 2;
+    floor + random % (ceiling - floor + 1)
+}
+
+/// A random `u64` for retry jitter. Jitter is a throughput optimisation,
+/// not a correctness or security property, so a failure of the OS random
+/// source must not fail lock acquisition. It also must not fall back to a
+/// constant, which would put every waiter back in lockstep, so the fallback
+/// hashes the current time and thread id with a per-process random key.
+fn jitter_random() -> u64 {
+    let mut bytes = [0u8; 8];
+    if getrandom::fill(&mut bytes).is_ok() {
+        return u64::from_le_bytes(bytes);
+    }
+    use std::hash::BuildHasher;
+    let state = std::collections::hash_map::RandomState::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        state.hash_one((
+            time::now_millis(),
+            std::time::Instant::now(),
+            std::thread::current().id(),
+        ))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        state.hash_one(time::now_millis())
+    }
+}
 
 /// Pause briefly between lock-acquisition retries, without blocking the
 /// calling OS/executor thread.
@@ -631,22 +725,19 @@ const RETRY_PAUSE_MS: u64 = 2;
 /// the executor is free to run other work in the meantime — a small
 /// hand-rolled `Future` rather than a runtime-provided timer, since no async
 /// runtime is a real dependency of this crate. This only ever runs on actual
-/// lock contention (bounded by [`LOCK_MAX_ATTEMPTS`]), so the per-attempt
+/// lock contention (bounded by [`LOCK_WAIT_BUDGET_MS`]), so the per-attempt
 /// cost of a helper thread is acceptable.
 ///
-/// # WASM: no pause at all
+/// # WASM: the JavaScript event loop's timer
 ///
 /// `std::thread::spawn` is unavailable on `wasm32-unknown-unknown` (no OS
-/// threads), and there is no portable non-blocking sleep primitive in this
-/// crate's dependency set for that target either. This only matters once a
-/// wasm host actually implements `try_create_lock_file` contention (no wasm
-/// host does yet — see that trait method's doc comment), so retrying
-/// immediately with no pause there is harmless today; a future wasm host
-/// that adds real lock contention should route its pause through a
-/// `HostPlatform`-supplied primitive (e.g. the JS event loop's
-/// `setTimeout`) instead of extending this function.
+/// threads). The wasm32 implementation instead awaits a promise resolved by
+/// the JS global `setTimeout`, so the event loop — including the lock
+/// holder's own pending host I/O — keeps running while this waiter backs
+/// off. See the wasm32 [`pause_before_retry`].
 #[cfg(not(target_arch = "wasm32"))]
-async fn pause_before_retry() {
+async fn pause_before_retry(attempt: u32) {
+    let pause_ms = retry_pause_ms(attempt, jitter_random());
     use std::sync::{Arc, Mutex};
     use std::task::Waker;
 
@@ -682,8 +773,8 @@ async fn pause_before_retry() {
         waker: None,
     }));
     let thread_state = Arc::clone(&state);
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(RETRY_PAUSE_MS));
+    let spawned = std::thread::Builder::new().spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(pause_ms));
         let mut state = thread_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -692,50 +783,154 @@ async fn pause_before_retry() {
             waker.wake();
         }
     });
+    if spawned.is_err() {
+        // The OS refused a new thread (e.g. a process or cgroup thread
+        // limit). Fall back to a short blocking sleep rather than panic or
+        // retry without pausing: it briefly stalls this executor thread, but
+        // keeps the back-off and still bounds the wait. Then yield once, so
+        // a single-threaded executor can still run other tasks (including a
+        // suspended lock holder) between retries.
+        std::thread::sleep(std::time::Duration::from_millis(pause_ms));
+        struct YieldOnce(bool);
+        impl std::future::Future for YieldOnce {
+            type Output = ();
+            fn poll(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<()> {
+                if self.0 {
+                    std::task::Poll::Ready(())
+                } else {
+                    self.0 = true;
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                }
+            }
+        }
+        YieldOnce(false).await;
+        return;
+    }
 
     Sleep(state).await;
 }
+/// wasm32 back-off: wait `retry_pause_ms` on the JS event loop via the global
+/// `setTimeout`. A JS environment without `setTimeout` still yields to the
+/// event loop once (the promise resolves on the microtask queue) rather than
+/// spinning synchronously.
 #[cfg(target_arch = "wasm32")]
-async fn pause_before_retry() {}
+async fn pause_before_retry(attempt: u32) {
+    use js_sys::wasm_bindgen::{JsCast, JsValue};
+    use js_sys::{Function, Promise, Reflect};
 
-/// Acquire the revocation-state lock, with bounded retry and stale-lock
-/// takeover.
+    let pause_ms = retry_pause_ms(attempt, jitter_random());
+    let promise = Promise::new(&mut |resolve: Function, _reject: Function| {
+        let scheduled = Reflect::get(&js_sys::global(), &JsValue::from_str("setTimeout"))
+            .ok()
+            .and_then(|set_timeout| set_timeout.dyn_into::<Function>().ok())
+            .is_some_and(|set_timeout| {
+                // `pause_ms` is at most RETRY_PAUSE_MAX_MS, so the f64 is exact.
+                #[allow(clippy::cast_precision_loss)]
+                let delay = JsValue::from_f64(pause_ms as f64);
+                set_timeout
+                    .call2(&JsValue::UNDEFINED, &resolve, &delay)
+                    .is_ok()
+            });
+        if !scheduled {
+            let _ = resolve.call0(&JsValue::UNDEFINED);
+        }
+    });
+    // The promise never rejects; either outcome means the pause is over.
+    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+}
+
+/// Tracks how long [`acquire_lock_within`] has been waiting, in elapsed
+/// time: a monotonic clock on native hosts, and the JS wall clock
+/// (`Date.now()`) on wasm32, which has no monotonic clock in this crate's
+/// dependency set. A backward wall-clock step on wasm32 can only lengthen the
+/// wait, never skip it.
+struct LockWait {
+    #[cfg(not(target_arch = "wasm32"))]
+    started: std::time::Instant,
+    #[cfg(target_arch = "wasm32")]
+    started_ms: u128,
+    budget_ms: u64,
+    attempts: u32,
+}
+
+impl LockWait {
+    fn start(budget_ms: u64) -> Self {
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            started: std::time::Instant::now(),
+            #[cfg(target_arch = "wasm32")]
+            started_ms: time::now_millis(),
+            budget_ms,
+            attempts: 0,
+        }
+    }
+
+    fn record_attempt(&mut self) {
+        self.attempts = self.attempts.saturating_add(1);
+    }
+
+    fn elapsed_ms(&self) -> u128 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.started.elapsed().as_millis()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            time::now_millis().saturating_sub(self.started_ms)
+        }
+    }
+
+    fn exhausted(&self) -> bool {
+        self.elapsed_ms() >= u128::from(self.budget_ms)
+    }
+
+    fn describe(&self) -> String {
+        format!("{} attempts over {}ms", self.attempts, self.elapsed_ms())
+    }
+}
+
+/// Acquire the key-state lock, with a bounded wait and stale-lock takeover.
 ///
-/// Returns a [`LockGuard`] in every non-error case, including on a host that
-/// doesn't support [`HostPlatform::try_create_lock_file`] — that guard just
-/// has `held: false` and releasing it is a no-op, so callers never need to
-/// branch on host support themselves.
+/// A host that cannot create the lock file exclusively
+/// ([`VaultError::LockingNotSupported`]) fails the write: proceeding unlocked
+/// could lose a concurrent writer's revocation.
 async fn acquire_lock(host: &dyn HostPlatform) -> Result<LockGuard<'_>, VaultError> {
+    acquire_lock_within(host, LockWait::start(LOCK_WAIT_BUDGET_MS)).await
+}
+
+/// [`acquire_lock`] with the wait bound supplied by the caller, so tests can
+/// exercise the timeout path with a short budget instead of the production
+/// [`LOCK_WAIT_BUDGET_MS`].
+async fn acquire_lock_within(
+    host: &dyn HostPlatform,
+    mut wait: LockWait,
+) -> Result<LockGuard<'_>, VaultError> {
     let lock_path = host.config_dir().join(REVOCATION_LOCK_FILE);
 
-    for attempt in 0..LOCK_MAX_ATTEMPTS {
-        let marker = time::now_millis().to_string();
-        match host
-            .try_create_lock_file(&lock_path, marker.as_bytes())
-            .await
-        {
+    loop {
+        let attempt = wait.attempts;
+        wait.record_attempt();
+        let marker = time::now_millis().to_string().into_bytes();
+        match host.try_create_lock_file(&lock_path, &marker).await {
             Ok(()) => {
                 return Ok(LockGuard {
                     host,
                     lock_path,
-                    held: true,
-                    released: false,
+                    marker,
                 });
             }
-            // The trait's fail-closed default for a host that doesn't
-            // implement locking — proceed under the pre-existing
-            // sequential-ordering-only guarantee (see
-            // `mutate_revocation_state`'s doc comment). Matched by variant,
-            // not by string content: `VaultError::LockingNotSupported` is a
-            // dedicated sentinel a real host's genuine failure can never
-            // produce, unlike `VaultError::Other` which many unrelated
-            // failure paths also use.
-            Err(VaultError::LockingNotSupported { .. }) => {
-                return Ok(LockGuard {
-                    host,
-                    lock_path,
-                    held: false,
-                    released: true,
+            Err(VaultError::LockingNotSupported { message }) => {
+                return Err(VaultError::LockingNotSupported {
+                    message: format!(
+                        "Cannot update key state in {}: writes to keys.enc require exclusive \
+                         lock-file creation (HostPlatform::try_create_lock_file, or \
+                         tryCreateLockFile on a WASM host). {message}",
+                        host.config_dir().display()
+                    ),
                 });
             }
             // Contention: someone else currently holds this lock.
@@ -745,113 +940,139 @@ async fn acquire_lock(host: &dyn HostPlatform) -> Result<LockGuard<'_>, VaultErr
                 ..
             }) if permission == "lock" && code.as_deref() == Some("EEXIST") => {
                 take_over_if_stale(host, &lock_path).await;
-                if attempt + 1 == LOCK_MAX_ATTEMPTS {
+                if wait.exhausted() {
                     return Err(VaultError::Filesystem {
                         message: format!(
-                            "Timed out waiting for the revocation-state lock at {} after {} \
-                             attempts",
+                            "Timed out waiting for the key-state lock at {} after {}. Another \
+                             vaultkeeper process is updating key state; retry the operation. A \
+                             lock left by a process that crashed is reclaimed automatically \
+                             once it is more than {}s old, so do not delete it by hand",
                             lock_path.display(),
-                            LOCK_MAX_ATTEMPTS
+                            wait.describe(),
+                            LOCK_STALE_AFTER_MS / 1000
                         ),
                         path: lock_path.display().to_string(),
                         permission: "lock".to_string(),
                         code: Some("EEXIST".to_string()),
                     });
                 }
-                pause_before_retry().await;
+                // Pause even after a stale-lock takeover. Retrying at once
+                // would land a fresh lock inside the window between a
+                // concurrent taker's confirmation read and its delete (see
+                // `take_over_if_stale`), making that race far more likely,
+                // and a stale lock that cannot be deleted would turn into a
+                // busy loop that never yields the executor thread.
+                pause_before_retry(attempt).await;
             }
-            // A genuine failure (not contention, not "unsupported") — e.g.
-            // permission denied, disk full. Propagate rather than retry.
+            // A genuine failure (not contention) — e.g. permission denied,
+            // disk full. Propagate rather than retry.
             Err(other) => return Err(other),
         }
     }
-
-    unreachable!("the loop above always returns before attempt reaches LOCK_MAX_ATTEMPTS")
 }
 
-/// Run `critical_section` (a lazily-constructed future — nothing inside it
-/// runs until this function polls it, which only happens after the lock is
-/// held) with the revocation-state lock held, guaranteeing the lock is
-/// released before this function returns regardless of whether
-/// `critical_section` succeeds or fails.
-async fn with_revocation_lock<T, F>(
+/// Run `critical_section` with the key-state lock held, releasing the lock
+/// before this function returns whether `critical_section` succeeds or
+/// fails. `critical_section` receives the [`LockFence`] it must confirm
+/// immediately before publishing.
+///
+/// Returns the critical section's own result and, separately, the outcome
+/// of releasing the lock, so a caller whose update was saved can adopt it
+/// before reporting a failed release (see [`release_failure`]). Fails only
+/// when the lock cannot be acquired.
+async fn with_revocation_lock_outcome<T, F, Fut>(
+    host: &dyn HostPlatform,
+    critical_section: F,
+) -> Result<(Result<T, VaultError>, Result<(), VaultError>), VaultError>
+where
+    F: FnOnce(LockFence) -> Fut,
+    Fut: std::future::Future<Output = Result<T, VaultError>>,
+{
+    let guard = acquire_lock(host).await?;
+    let lock_path = guard.lock_path.clone();
+    let result = critical_section(guard.fence()).await;
+    let released = guard
+        .release()
+        .await
+        .map_err(|err| release_failure(&lock_path, &err));
+    Ok((result, released))
+}
+
+/// The error for a lock that could not be released after a saved update. It
+/// says the update itself was persisted, so the caller neither retries
+/// blindly nor loses the fact that other writers will wait until the lock is
+/// reclaimed as stale.
+fn release_failure(lock_path: &Path, err: &VaultError) -> VaultError {
+    VaultError::Filesystem {
+        message: format!(
+            "The key-state update was saved, but releasing the lock at {} failed: {err}. \
+             Other writers wait until the lock is reclaimed as stale ({}s)",
+            lock_path.display(),
+            LOCK_STALE_AFTER_MS / 1000
+        ),
+        path: lock_path.display().to_string(),
+        permission: "lock".to_string(),
+        code: None,
+    }
+}
+
+/// [`with_revocation_lock_outcome`] folded into one result. When the critical
+/// section failed, its error is returned (it is the more useful one); when it
+/// succeeded, a failed release is returned.
+async fn with_revocation_lock<T, F, Fut>(
     host: &dyn HostPlatform,
     critical_section: F,
 ) -> Result<T, VaultError>
 where
-    F: std::future::Future<Output = Result<T, VaultError>>,
+    F: FnOnce(LockFence) -> Fut,
+    Fut: std::future::Future<Output = Result<T, VaultError>>,
 {
-    let guard = acquire_lock(host).await?;
-    let result = critical_section.await;
-    guard.release().await;
-    result
+    let (result, released) = with_revocation_lock_outcome(host, critical_section).await?;
+    let value = result?;
+    released?;
+    Ok(value)
 }
 
 /// Read-modify-write a mutation into the persisted revocation state, without
 /// disturbing whatever key material (`current`/`previous`/grace period) is on
 /// disk at write time — the counterpart a `rotateKey`/`revokeKey` write must
-/// not clobber, and vice versa (issue #298 AC10). Reuses the same atomic
-/// write-temp-then-rename path [`save_key_state`] uses.
+/// not clobber, and vice versa (issue #298 AC10).
 ///
-/// **Concurrency scope** (issue #322): wrapped in the advisory lock
-/// [`with_revocation_lock`] acquires — on a host that implements
-/// [`HostPlatform::try_create_lock_file`] (native — see `NativeHostPlatform`
-/// in `crates/vaultkeeper-cli`), two writers whose read-modify-write windows
-/// genuinely overlap (not just sequenced back-to-back) no longer race
-/// last-writer-wins: the second acquirer waits (bounded retry, with
-/// stale-lock takeover for an abandoned holder) until the first releases.
-/// See `crates/vaultkeeper-cli/src/host.rs`'s
+/// **Concurrency** (issues #322, #382): runs under the key-state lock
+/// [`with_revocation_lock`] acquires, shared with token-key rotation and
+/// revocation, so two writers whose read-modify-write windows genuinely
+/// overlap never race last-writer-wins: the second acquirer waits (bounded
+/// by elapsed time, with stale-lock takeover for an abandoned holder) until
+/// the first releases. See `crates/vaultkeeper-cli/src/host.rs`'s
 /// `ac10_genuinely_concurrent_revoke_and_rotate_lose_neither_mutation` and
 /// `ac10_many_genuinely_concurrent_revokers_lose_no_mutation` for the tests
-/// that prove this against real OS threads and a real filesystem — not two
-/// sequential calls dressed up as concurrent.
+/// that prove this against real OS threads and a real filesystem.
 ///
-/// On a host that does **not** implement `try_create_lock_file`, writes
-/// have a sequential guarantee: a
-/// `rotateKey`/`revokeKey` write and a revocation write that are *sequenced*
-/// one after the other (in either order) each carry the other's portion
-/// forward untouched (`ac10_sequential_revoke_and_rotate_clobber_neither_order`
-/// in `crates/vaultkeeper-core/tests/lease_revocation_integration.rs`), but
-/// two writers whose windows genuinely overlap can still race
-/// last-writer-wins.
+/// A host that does not implement [`HostPlatform::try_create_lock_file`]
+/// gets [`VaultError::LockingNotSupported`] instead of an unlocked write.
 ///
 /// Requires that key state has already been persisted at least once (i.e.
 /// [`crate::vault::VaultKeeper::init`] has run against this config dir) —
 /// there is nothing meaningful to revoke against before any key material
 /// exists. A genuinely corrupt store is also refused rather than silently
-/// reset to empty: a reset would silently discard real revocations.
+/// reset to empty: a reset here would silently discard real revocations
+/// rather than merely refuse to validate against them.
 pub async fn mutate_revocation_state(
     host: &dyn HostPlatform,
     mutate: impl FnOnce(&mut RevocationState),
 ) -> Result<RevocationState, VaultError> {
-    with_revocation_lock(host, mutate_revocation_state_locked(host, mutate)).await
+    with_revocation_lock(host, |fence| {
+        mutate_revocation_state_locked(host, fence, mutate)
+    })
+    .await
 }
 
 async fn mutate_revocation_state_locked(
     host: &dyn HostPlatform,
+    fence: LockFence,
     mutate: impl FnOnce(&mut RevocationState),
 ) -> Result<RevocationState, VaultError> {
-    let parsed = match try_load_raw(host).await? {
-        RawLoad::Present(parsed) => parsed,
-        RawLoad::Absent => {
-            return Err(VaultError::Other(
-                "Cannot revoke: no key state has been persisted yet. Initialize the vault \
-                 first (e.g. run `vaultkeeper doctor`)."
-                    .to_string(),
-            ));
-        }
-        RawLoad::Corrupt => {
-            let state_path = host.config_dir().join(KEY_STATE_FILE);
-            return Err(VaultError::Decryption {
-                message: "Cannot revoke: keys.enc failed to authenticate or parse. Restore \
-                          keys.enc and .keys.wrap from backup before retrying — this write \
-                          must not silently discard whatever revocation state it might \
-                          contain."
-                    .to_string(),
-                path: state_path.display().to_string(),
-            });
-        }
-    };
+    let (parsed, envelope) = load_existing_raw(host, "revoke").await?;
 
     let mut revocation = revocation_from_raw(&parsed);
     mutate(&mut revocation);
@@ -862,129 +1083,200 @@ async fn mutate_revocation_state_locked(
         parsed.previous,
         parsed.grace_period_expires_at,
         &revocation,
-        Publication::Replace,
+        Some(&Replace {
+            fence: &fence,
+            envelope: &envelope,
+        }),
     )
     .await?;
 
     Ok(revocation)
 }
 
-/// Hydrate authenticated state or publish a first snapshot without replacing
-/// a file restored by a writer outside the shared lock on hosts with atomic publication.
-pub(crate) async fn initialize_key_state(
+/// Load the authenticated on-disk state that a read-modify-write starts
+/// from. A missing store or one that fails to authenticate/parse refuses the
+/// write: there is nothing to update, or writing forward would discard
+/// whatever revocation state the unreadable envelope holds.
+async fn load_existing_raw(
     host: &dyn HostPlatform,
-    manager: &mut crate::keys::KeyManager,
-) -> Result<(), VaultError> {
-    with_revocation_lock(host, async {
-        if let Some(snapshot) = load_key_state(host).await? {
-            manager.hydrate(snapshot);
-        } else {
-            let mut fresh = crate::keys::KeyManager::new();
-            fresh.init()?;
-            write_key_snapshot(
-                host,
-                &fresh.snapshot()?,
-                &RevocationState::default(),
-                Publication::Create,
-            )
-            .await?;
-            *manager = fresh;
+    action: &str,
+) -> Result<(Box<RawKeyState>, Vec<u8>), VaultError> {
+    match try_load_raw(host).await? {
+        RawLoad::Present(parsed, envelope) => Ok((parsed, envelope)),
+        RawLoad::Absent => Err(VaultError::Other(format!(
+            "Cannot {action}: no key state has been persisted yet. Initialize the vault \
+             first (e.g. run `vaultkeeper doctor`)."
+        ))),
+        RawLoad::Corrupt => {
+            let state_path = host.config_dir().join(KEY_STATE_FILE);
+            Err(VaultError::Decryption {
+                message: format!(
+                    "Cannot {action}: keys.enc failed to authenticate or parse. Writing forward \
+                     would silently discard whatever revocation state it might contain and \
+                     un-revoke every outstanding lease. Restore keys.enc and .keys.wrap, \
+                     together with the signing/ identities sealed under .keys.wrap, from the \
+                     same backup before retrying."
+                ),
+                path: state_path.display().to_string(),
+            })
         }
-        Ok(())
-    })
-    .await
+    }
 }
 
-pub(crate) async fn update_key_state(
+/// Apply a token-key mutation (rotation or emergency revocation) to the
+/// **authoritative on-disk** key state, under the key-state lock, and return
+/// the manager that now matches what was persisted (issue #382).
+///
+/// The mutation starts from what `keys.enc` holds at the moment the lock is
+/// held, never from a caller's in-memory snapshot, so a vault opened before
+/// another process revoked or rotated a key cannot write the revoked key back
+/// or discard the newer lease revocations. The revocation portion is carried
+/// forward, with `rev_state_gen` bumped so a validator that observed this
+/// write rejects a restored copy from before it (rollback detection, the
+/// same anchor lease revocations use).
+///
+/// Fails without writing when the store is missing or corrupt (see
+/// [`load_existing_raw`]), when `mutate` fails (e.g.
+/// [`VaultError::RotationInProgress`] because another process already
+/// rotated), when the host cannot lock, or when the lock was taken over or
+/// `keys.enc` changed before publication (see [`LockFence`]).
+///
+/// On success, returns the published manager together with the outcome of
+/// releasing the lock: a caller adopts the manager first, since the update
+/// was saved even when the release failed.
+pub(crate) async fn mutate_key_state(
     host: &dyn HostPlatform,
-    update: impl FnOnce(&mut crate::keys::KeyManager) -> Result<(), VaultError>,
-) -> Result<crate::keys::KeyManager, VaultError> {
-    with_revocation_lock(host, async {
-        let snapshot = load_key_state(host)
-            .await?
-            .ok_or_else(|| invalid_key_state(host))?;
-        let mut manager = crate::keys::KeyManager::new();
+    mutate: impl FnOnce(&mut KeyManager) -> Result<(), VaultError>,
+) -> Result<(KeyManager, Result<(), VaultError>), VaultError> {
+    let (result, released) = with_revocation_lock_outcome(host, |fence| async move {
+        let (parsed, envelope) = load_existing_raw(host, "update the token keys").await?;
+        let mut revocation = revocation_from_raw(&parsed);
+        let state_path = host.config_dir().join(KEY_STATE_FILE);
+        let snapshot = snapshot_from_raw(*parsed).ok_or_else(|| VaultError::Decryption {
+            message: unusable_key_state_message(&state_path),
+            path: state_path.display().to_string(),
+        })?;
+        let mut manager = KeyManager::new();
         manager.hydrate(snapshot);
-        update(&mut manager)?;
-        save_key_state_locked(host, &manager.snapshot()?).await?;
+        mutate(&mut manager)?;
+        revocation.rev_state_gen = revocation.rev_state_gen.saturating_add(1);
+        write_snapshot(
+            host,
+            &manager.snapshot()?,
+            &revocation,
+            Some(&Replace {
+                fence: &fence,
+                envelope: &envelope,
+            }),
+        )
+        .await?;
         Ok(manager)
     })
-    .await
+    .await?;
+    Ok((result?, released))
 }
 
-/// Persist `snapshot` to the host's config directory. The state file and its
+/// Create the persisted key state from `snapshot`. The state file and its
 /// wrapping key are both written owner-only (`0o600`).
 ///
-/// Stages the envelope before publishing, so a concurrent [`load_key_state`]
-/// never observes a half-written envelope on hosts with atomic publication.
-/// Creation uses [`HostPlatform::try_link_file`] where available. An update
-/// replaces the authenticated snapshot via [`HostPlatform::rename_file`].
-/// Every filesystem step (wrap-key read/write, temp write, rename) surfaces
-/// the host's typed `VaultError::Filesystem` on failure rather than a generic
-/// error, matching the `HostFilesystemError` contract at the wasm boundary.
-///
-/// Read-modify-write for the revocation portion of the file (issue #298
-/// AC9): this function's caller only ever supplies key material, so before
-/// writing it re-reads whatever revocation state is currently persisted and
-/// carries it through untouched. `rotateKey`/`revokeKey` must never reset
-/// revocation state to empty, or key rotation becomes a revocation bypass.
-///
-/// A currently-corrupt store refuses the write entirely, with the same
-/// typed fail-closed error [`mutate_revocation_state`] uses for exactly this
-/// case, rather than degrading to an empty revocation portion: writing a
-/// fresh, validly-sealed envelope over an unauthenticated one would silently
-/// discard whatever revocations it might contain, so a single flipped bit in
-/// `keys.enc` followed by a routine rotate/revoke would silently un-revoke
-/// every outstanding lease. Only a genuinely *absent* store — nothing has
-/// ever been persisted, so there is nothing to lose — defaults to an empty
-/// revocation portion.
-///
-/// **Concurrency scope** (issue #322): shares [`with_revocation_lock`] with
-/// [`mutate_revocation_state`] — see that function's doc comment for exactly
-/// what guarantee this does and doesn't provide depending on host locking
-/// support. Sharing the same lock (rather than each function having its own)
-/// is what actually closes the race this issue names: a `rotateKey` call
-/// through this function and a `session revoke` call through
-/// `mutate_revocation_state` mutually exclude each other, not just
-/// same-function callers.
+/// **Create-only** (issue #382): an existing store is never replaced from a
+/// caller-held snapshot. A snapshot taken before another process revoked or
+/// rotated a key would otherwise write the revoked key back. An existing
+/// store fails with [`VaultError::Filesystem`] (`code: Some("EEXIST")`);
+/// update it through [`crate::vault::VaultKeeper::rotate_key`] /
+/// [`crate::vault::VaultKeeper::revoke_key`], which read-modify-write the
+/// on-disk state under the key-state lock. A corrupt store fails with the
+/// typed [`VaultError::Decryption`] error lease revocations use. Publication
+/// is single-winner (create-if-absent), so two concurrent first writers
+/// cannot both succeed.
 pub async fn save_key_state(
     host: &dyn HostPlatform,
     snapshot: &KeyStateSnapshot,
 ) -> Result<(), VaultError> {
-    with_revocation_lock(host, save_key_state_locked(host, snapshot)).await
-}
-
-async fn save_key_state_locked(
-    host: &dyn HostPlatform,
-    snapshot: &KeyStateSnapshot,
-) -> Result<(), VaultError> {
-    let (revocation, publication) = match try_load_raw(host).await? {
-        RawLoad::Present(parsed) => (revocation_from_raw(&parsed), Publication::Replace),
-        RawLoad::Absent => (RevocationState::default(), Publication::Create),
+    let state_path = host.config_dir().join(KEY_STATE_FILE);
+    let exists = || VaultError::Filesystem {
+        message: format!(
+            "Key state already exists at {}; save_key_state only creates it. Update an \
+             existing store with VaultKeeper::rotate_key or VaultKeeper::revoke_key",
+            state_path.display()
+        ),
+        path: state_path.display().to_string(),
+        permission: "write".to_string(),
+        code: Some("EEXIST".to_string()),
+    };
+    match try_load_raw(host).await? {
+        RawLoad::Present(..) => return Err(exists()),
         RawLoad::Corrupt => {
-            let state_path = host.config_dir().join(KEY_STATE_FILE);
             return Err(VaultError::Decryption {
-                message: "Cannot persist key state: keys.enc failed to authenticate or \
-                          parse. Writing forward would silently discard whatever \
-                          revocation state it might contain and un-revoke every \
-                          outstanding lease. Restore keys.enc and .keys.wrap from backup \
-                          before retrying."
-                    .to_string(),
+                message: format!(
+                    "Cannot persist key state: {}",
+                    unusable_key_state_message(&state_path)
+                ),
                 path: state_path.display().to_string(),
             });
         }
-    };
-
-    write_key_snapshot(host, snapshot, &revocation, publication).await
+        RawLoad::Absent => {}
+    }
+    if write_snapshot(host, snapshot, &RevocationState::default(), None).await? {
+        Ok(())
+    } else {
+        Err(exists())
+    }
 }
 
-/// Serialize the key portion of the shared envelope while carrying its revocations forward.
-async fn write_key_snapshot(
+/// An existing `keys.enc` that cannot be authenticated or parsed fails closed:
+/// replacing it would discard its revocation state. Say how to recover.
+fn unusable_key_state_message(state_path: &Path) -> String {
+    format!(
+        "Cannot load published key state: {} exists but cannot be authenticated or parsed \
+         with .keys.wrap, so vaultkeeper will not replace it. Restore keys.enc and .keys.wrap, \
+         together with the signing/ identities sealed under .keys.wrap, from the same backup, \
+         or delete keys.enc to start a fresh key state; every token issued so far then stops \
+         working",
+        state_path.display()
+    )
+}
+
+pub(crate) async fn initialize_key_state(
+    host: &dyn HostPlatform,
+    snapshot: KeyStateSnapshot,
+) -> Result<KeyStateSnapshot, VaultError> {
+    // An existing unreadable record is not an invitation to create a new wrap key.
+    // A concurrent winner may have appeared since the caller's initial read.
+    let state_path = host.config_dir().join(KEY_STATE_FILE);
+    if read_if_present(host, &state_path).await?.is_some() {
+        return load_key_state(host)
+            .await?
+            .ok_or_else(|| VaultError::Decryption {
+                message: unusable_key_state_message(&state_path),
+                path: state_path.display().to_string(),
+            });
+    }
+    if write_snapshot(host, &snapshot, &RevocationState::default(), None).await? {
+        return Ok(snapshot);
+    }
+    load_key_state(host)
+        .await?
+        .ok_or_else(|| VaultError::Decryption {
+            message: unusable_key_state_message(&state_path),
+            path: host.config_dir().join(KEY_STATE_FILE).display().to_string(),
+        })
+}
+
+/// How [`write_raw_state`] replaces an existing `keys.enc`: only while the
+/// writer still holds the lock it read `envelope` under, and `keys.enc` still
+/// holds `envelope`.
+struct Replace<'a> {
+    fence: &'a LockFence,
+    envelope: &'a [u8],
+}
+
+async fn write_snapshot(
     host: &dyn HostPlatform,
     snapshot: &KeyStateSnapshot,
     revocation: &RevocationState,
-    publication: Publication,
-) -> Result<(), VaultError> {
+    replace: Option<&Replace<'_>>,
+) -> Result<bool, VaultError> {
     write_raw_state(
         host,
         serialize_key(&snapshot.current),
@@ -994,33 +1286,50 @@ async fn write_key_snapshot(
             _ => None,
         },
         revocation,
-        publication,
+        replace,
     )
     .await
 }
 
 /// Shared envelope-encrypt-and-atomically-write path for both
-/// [`save_key_state`] and [`mutate_revocation_state`].
+/// [`save_key_state`] and [`mutate_revocation_state`]. Without `replace`,
+/// the store is created only if absent; with it, an existing store is
+/// replaced by write-then-rename after [`LockFence::confirm`].
 async fn write_raw_state(
     host: &dyn HostPlatform,
     current: RawKeyMaterial,
     previous: Option<RawKeyMaterial>,
     grace_period_expires_at: Option<u64>,
     revocation: &RevocationState,
-    publication: Publication,
-) -> Result<(), VaultError> {
+    replace: Option<&Replace<'_>>,
+) -> Result<bool, VaultError> {
     let wrap_path = host.config_dir().join(KEY_WRAP_FILE);
-    let wrap_key =
-        zeroize::Zeroizing::new(match read_existing_wrap_key(host, &wrap_path).await? {
-            Some(key) => key,
-            None if !host
-                .file_exists(&host.config_dir().join(KEY_STATE_FILE))
-                .await? =>
-            {
-                generate_and_write_wrap_key(host, &wrap_path).await?
-            }
-            None => return Err(invalid_key_state(host)),
-        });
+    let wrap_key = if replace.is_some() {
+        read_key(host, &wrap_path).await?
+    } else {
+        let repair_path = host.config_dir().join(".keys.wrap.r");
+        // `.keys.wrap` seals `keys.enc` and every enrolled signing identity
+        // (`signing/*.enc` and `signing/*.sig`).
+        let state_path = host.config_dir().join(KEY_STATE_FILE);
+        let signing = host.config_dir().join("signing");
+        open_key_for_write_unless_sealed(
+            host,
+            &wrap_path,
+            &repair_path,
+            Publication::Ordinary,
+            SealedRecords {
+                files: &[&state_path],
+                dirs: &[SealedDir {
+                    path: &signing,
+                    suffixes: &[".enc", ".sig"],
+                    // A configured file store can share the signing
+                    // directory; its secrets are sealed under its own key.
+                    foreign: Some(&FileStoreSecrets),
+                }],
+            },
+        )
+        .await?
+    };
 
     let raw = RawKeyState {
         version: 1,
@@ -1032,57 +1341,43 @@ async fn write_raw_state(
         key_generations: revocation.key_generations.clone(),
     };
 
-    let json = zeroize::Zeroizing::new(
+    let json = Zeroizing::new(
         serde_json::to_string(&raw)
             .map_err(|e| VaultError::Other(format!("Failed to serialize key state: {e}")))?,
     );
-    let envelope = encrypt_gcm(&wrap_key, &json)?;
+    let envelope = encrypt_gcm(&wrap_key, &json);
+    drop(wrap_key);
+    let envelope = envelope?;
 
     let state_path = host.config_dir().join(KEY_STATE_FILE);
-    write_atomically(host, &state_path, envelope.as_bytes(), publication).await
-}
+    let Some(replace) = replace else {
+        return host
+            .publish_file_if_absent(&state_path, envelope.as_bytes())
+            .await;
+    };
 
-/// Whether the caller is creating the first file or updating authenticated state.
-enum Publication {
-    Create,
-    Replace,
-}
-
-/// Stage complete contents before making the destination visible to other readers.
-async fn write_atomically(
-    host: &dyn HostPlatform,
-    path: &Path,
-    content: &[u8],
-    publication: Publication,
-) -> Result<(), VaultError> {
-    let mut suffix = [0u8; 16];
+    let mut suffix = [0u8; 4];
     getrandom::fill(&mut suffix)
         .map_err(|e| VaultError::Other(format!("Failed to generate temp suffix: {e}")))?;
     let suffix_hex: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
-    let tmp_path = path.with_extension(format!("{suffix_hex}.tmp"));
-    let result = async {
-        host.write_file(&tmp_path, content, 0o600).await?;
-        match publication {
-            Publication::Replace => host.rename_file(&tmp_path, path).await,
-            Publication::Create if host.try_link_file(&tmp_path, path).await? => Ok(()),
-            Publication::Create if host.file_exists(path).await? => Err(VaultError::Filesystem {
-                message: format!(
-                    "Cannot publish {} because it already exists",
-                    path.display()
-                ),
-                path: path.display().to_string(),
-                permission: "write".to_string(),
-                code: Some("EEXIST".to_string()),
-            }),
-            Publication::Create => host.rename_file(&tmp_path, path).await,
-        }
+    let tmp_path = host
+        .config_dir()
+        .join(format!("{KEY_STATE_FILE}.{suffix_hex}.tmp"));
+
+    let published = async {
+        host.write_file(&tmp_path, envelope.as_bytes(), 0o600)
+            .await?;
+        replace.fence.confirm(host, replace.envelope).await?;
+        host.rename_file(&tmp_path, &state_path).await
     }
     .await;
-    // Linking publishes the file without consuming its staging name.
-    if matches!(publication, Publication::Create) || result.is_err() {
+    if let Err(err) = published {
+        // Best-effort: do not leave the sealed temp file behind.
         let _ = host.delete_file(&tmp_path).await;
+        return Err(err);
     }
-    result
+
+    Ok(true)
 }
 
 // ---------------------------------------------------------------------------
@@ -1120,9 +1415,6 @@ fn iso8601_to_epoch_secs(s: &str) -> Option<u64> {
 
     let mut date_parts = date.split('-');
     let year: i64 = date_parts.next()?.parse().ok()?;
-    if !(1970..=9999).contains(&year) {
-        return None;
-    }
     let month: u32 = date_parts.next()?.parse().ok()?;
     let day: u32 = date_parts.next()?.parse().ok()?;
     if date_parts.next().is_some() {
@@ -1130,15 +1422,7 @@ fn iso8601_to_epoch_secs(s: &str) -> Option<u64> {
     }
 
     // Fractional seconds (if any) are ignored — created_at has second precision.
-    let time = match time.split_once('.') {
-        Some((whole, fraction))
-            if !fraction.is_empty() && fraction.bytes().all(|b| b.is_ascii_digit()) =>
-        {
-            whole
-        }
-        Some(_) => return None,
-        None => time,
-    };
+    let time = time.split('.').next()?;
     let mut time_parts = time.split(':');
     let hour: u64 = time_parts.next()?.parse().ok()?;
     let minute: u64 = time_parts.next()?.parse().ok()?;
@@ -1221,9 +1505,28 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> Option<i64> {
 mod tests {
     use super::*;
     use crate::backend::{ExecOptions, ExecOutput, Platform};
+    use crate::util::persistent_key::open_key_for_write;
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
+
+    /// Decrypted state remains in a zeroizing owner even on parse failures.
+    #[test]
+    fn decrypted_state_is_owned_by_zeroizing_buffer() {
+        let key = [42; GCM_KEY_BYTES];
+        let envelope = encrypt_gcm(&key, "not valid JSON").unwrap();
+        let plaintext: Zeroizing<Vec<u8>> = decrypt_gcm(&key, &envelope).unwrap();
+        assert!(serde_json::from_slice::<RawKeyState>(&plaintext).is_err());
+    }
+
+    /// Decoded key bytes stay guarded even when the surrounding record is rejected.
+    #[test]
+    fn decoded_key_is_owned_by_zeroizing_buffer() {
+        let raw: RawKeyMaterial =
+            serde_json::from_str(r#"{"id":"","key":"AQID","createdAt":"invalid"}"#).unwrap();
+        let _: &Zeroizing<Vec<u8>> = &raw.key;
+        assert!(deserialize_key(raw).is_none());
+    }
 
     // -------------------------------------------------------------------
     // ISO-8601 conversion
@@ -1292,21 +1595,55 @@ mod tests {
 
     struct TestHost {
         files: Mutex<HashMap<PathBuf, Vec<u8>>>,
+        first_use: Option<tokio::sync::Barrier>,
         config_dir: PathBuf,
         deny_read: Mutex<HashSet<PathBuf>>,
-        // Select which staged file coincides with a restore outside the writer lock.
-        restore_on_stage: Option<&'static str>,
+        /// A file a concurrent writer installs just as `.keys.wrap` is found absent.
+        arrives_with_wrap_check: Mutex<Option<(PathBuf, Vec<u8>)>>,
+        /// Leave every `rename_file` pending forever, like host I/O that a
+        /// cancelled writer started but never saw settle.
+        hang_rename: std::sync::atomic::AtomicBool,
+        /// Fail `delete_file` for the key-state lock file.
+        fail_lock_delete: std::sync::atomic::AtomicBool,
+        /// Fail every `rename_file`.
+        fail_rename: std::sync::atomic::AtomicBool,
+        /// Modification times (epoch ms), set to now on every write and
+        /// back-dated by tests.
+        modified: Mutex<HashMap<PathBuf, u64>>,
     }
 
     impl TestHost {
         fn new() -> Self {
             Self {
                 files: Mutex::new(HashMap::new()),
+                first_use: None,
                 config_dir: PathBuf::from("/test/config"),
                 deny_read: Mutex::new(HashSet::new()),
-                restore_on_stage: None,
+                arrives_with_wrap_check: Mutex::new(None),
+                hang_rename: std::sync::atomic::AtomicBool::new(false),
+                fail_lock_delete: std::sync::atomic::AtomicBool::new(false),
+                fail_rename: std::sync::atomic::AtomicBool::new(false),
+                modified: Mutex::new(HashMap::new()),
             }
         }
+
+        fn touch(&self, path: &Path) {
+            self.modified
+                .lock()
+                .unwrap()
+                .insert(path.to_path_buf(), now_ms());
+        }
+
+        fn set_modified(&self, path: &Path, modified_ms: u64) {
+            self.modified
+                .lock()
+                .unwrap()
+                .insert(path.to_path_buf(), modified_ms);
+        }
+    }
+
+    fn now_ms() -> u64 {
+        u64::try_from(time::now_millis()).unwrap()
     }
 
     #[async_trait::async_trait]
@@ -1345,31 +1682,75 @@ mod tests {
             content: &[u8],
             _mode: u32,
         ) -> Result<(), VaultError> {
-            let mut files = self.files.lock().unwrap();
-            files.insert(path.to_path_buf(), content.to_vec());
-            if self.restore_on_stage.is_some_and(|prefix| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with(prefix) && name.ends_with(".tmp"))
-            }) {
-                files.insert(
-                    self.config_dir.join(KEY_STATE_FILE),
-                    b"restored snapshot".to_vec(),
-                );
-                if self.restore_on_stage == Some(".keys.") {
-                    files.insert(self.config_dir.join(KEY_WRAP_FILE), vec![7; GCM_KEY_BYTES]);
-                }
-            }
+            self.files
+                .lock()
+                .unwrap()
+                .insert(path.to_path_buf(), content.to_vec());
+            self.touch(path);
             Ok(())
         }
+        async fn file_modified_ms(&self, path: &Path) -> Result<Option<u64>, VaultError> {
+            if !self.files.lock().unwrap().contains_key(path) {
+                return Ok(None);
+            }
+            Ok(self.modified.lock().unwrap().get(path).copied())
+        }
+        async fn publish_file_if_absent(
+            &self,
+            path: &Path,
+            content: &[u8],
+        ) -> Result<bool, VaultError> {
+            use std::collections::hash_map::Entry;
+            let mut files = self.files.lock().unwrap();
+            if let Entry::Vacant(entry) = files.entry(path.to_path_buf()) {
+                entry.insert(content.to_vec());
+                self.touch(path);
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
         async fn file_exists(&self, path: &Path) -> Result<bool, VaultError> {
-            Ok(self.files.lock().unwrap().contains_key(path))
+            let exists = self.files.lock().unwrap().contains_key(path);
+            if !exists && path.file_name().is_some_and(|name| name == KEY_WRAP_FILE) {
+                if let Some((arrived, bytes)) = self.arrives_with_wrap_check.lock().unwrap().take()
+                {
+                    self.files.lock().unwrap().insert(arrived, bytes);
+                }
+                if let Some(gate) = &self.first_use {
+                    gate.wait().await;
+                }
+            }
+            Ok(exists)
         }
         async fn delete_file(&self, path: &Path) -> Result<(), VaultError> {
+            if self
+                .fail_lock_delete
+                .load(std::sync::atomic::Ordering::SeqCst)
+                && path.file_name() == Some(std::ffi::OsStr::new(REVOCATION_LOCK_FILE))
+            {
+                return Err(VaultError::Filesystem {
+                    message: "simulated unlink failure".to_string(),
+                    path: path.display().to_string(),
+                    permission: "write".to_string(),
+                    code: Some("EIO".to_string()),
+                });
+            }
             self.files.lock().unwrap().remove(path);
             Ok(())
         }
         async fn rename_file(&self, from: &Path, to: &Path) -> Result<(), VaultError> {
+            if self.hang_rename.load(std::sync::atomic::Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            if self.fail_rename.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(VaultError::Filesystem {
+                    message: "simulated rename failure".to_string(),
+                    path: to.display().to_string(),
+                    permission: "write".to_string(),
+                    code: Some("EIO".to_string()),
+                });
+            }
             let data = self
                 .files
                 .lock()
@@ -1377,10 +1758,18 @@ mod tests {
                 .remove(from)
                 .ok_or_else(|| VaultError::Other(format!("Not found: {}", from.display())))?;
             self.files.lock().unwrap().insert(to.to_path_buf(), data);
+            self.touch(to);
             Ok(())
         }
-        async fn list_dir(&self, _path: &Path) -> Result<Vec<String>, VaultError> {
-            Ok(Vec::new())
+        async fn list_dir(&self, path: &Path) -> Result<Vec<String>, VaultError> {
+            Ok(self
+                .files
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|file| file.parent() == Some(path))
+                .filter_map(|file| file.file_name()?.to_str().map(String::from))
+                .collect())
         }
         /// Real locking support (issue #322), simulating `O_EXCL` via a
         /// single `Mutex` critical section spanning the existence check and
@@ -1402,6 +1791,7 @@ mod tests {
                 });
             }
             files.insert(path.to_path_buf(), content.to_vec());
+            self.touch(path);
             Ok(())
         }
         fn platform(&self) -> Platform {
@@ -1410,42 +1800,6 @@ mod tests {
         fn config_dir(&self) -> &Path {
             &self.config_dir
         }
-    }
-
-    #[tokio::test]
-    async fn bootstrap_preserves_snapshot_restored_during_staging() {
-        let mut host = TestHost::new();
-        host.restore_on_stage = Some("keys.");
-        let mut manager = crate::keys::KeyManager::new();
-        assert!(initialize_key_state(&host, &mut manager).await.is_err());
-        assert_eq!(
-            host.read_file(&host.config_dir.join(KEY_STATE_FILE))
-                .await
-                .unwrap(),
-            b"restored snapshot"
-        );
-    }
-
-    #[tokio::test]
-    async fn bootstrap_preserves_snapshot_and_wrap_restored_during_wrap_staging() {
-        let mut host = TestHost::new();
-        host.restore_on_stage = Some(".keys.");
-        let mut manager = crate::keys::KeyManager::new();
-        assert!(initialize_key_state(&host, &mut manager).await.is_err());
-        let files = host.files.lock().unwrap();
-        assert_eq!(
-            files.get(&host.config_dir.join(KEY_STATE_FILE)).unwrap(),
-            b"restored snapshot"
-        );
-        assert_eq!(
-            files.get(&host.config_dir.join(KEY_WRAP_FILE)).unwrap(),
-            &[7; GCM_KEY_BYTES]
-        );
-        assert_eq!(
-            files.len(),
-            2,
-            "bootstrap must clean up its lock and staging file"
-        );
     }
 
     fn make_key(id: &str, byte: u8, created_at: u64) -> KeyMaterial {
@@ -1476,6 +1830,32 @@ mod tests {
     // -------------------------------------------------------------------
     // Round trip
     // -------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn overlapping_initializers_adopt_the_persisted_token_key() {
+        let host = TestHost {
+            first_use: Some(tokio::sync::Barrier::new(2)),
+            ..TestHost::new()
+        };
+        let candidate = |id, byte| KeyStateSnapshot {
+            current: make_key(id, byte, 1_705_314_600),
+            previous: None,
+            grace_period_expires_at_ms: None,
+        };
+        let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                initialize_key_state(&host, candidate("first", 1)),
+                initialize_key_state(&host, candidate("second", 2)),
+            )
+        })
+        .await
+        .unwrap();
+        let reopened = load_key_state(&host).await.unwrap().unwrap();
+        for snapshot in [first.unwrap(), second.unwrap()] {
+            assert_eq!(snapshot.current.id, reopened.current.id);
+            assert!(snapshot.current.key == reopened.current.key);
+        }
+    }
 
     #[tokio::test]
     async fn save_then_load_round_trips_current_key() {
@@ -1614,7 +1994,7 @@ mod tests {
     // -------------------------------------------------------------------
 
     #[tokio::test]
-    async fn corrupt_envelope_returns_an_error() {
+    async fn corrupt_envelope_degrades_to_no_state() {
         let host = TestHost::new();
         save_key_state(
             &host,
@@ -1629,28 +2009,73 @@ mod tests {
 
         tamper_stored_envelope(&host).await;
 
-        assert!(matches!(
-            load_key_state(&host).await,
-            Err(VaultError::Decryption { .. })
-        ));
+        assert!(load_key_state(&host).await.unwrap().is_none());
     }
 
+    /// An existing but unusable `keys.enc` fails closed on initialization, and
+    /// the error says how to recover rather than only that loading failed.
     #[tokio::test]
-    async fn truncated_store_returns_an_error() {
+    async fn initializing_over_an_unusable_state_names_the_recovery() {
         let host = TestHost::new();
+        open_key_for_write(
+            &host,
+            &host.config_dir().join(KEY_WRAP_FILE),
+            None,
+            Publication::Ordinary,
+        )
+        .await
+        .unwrap();
         let state_path = host.config_dir().join(KEY_STATE_FILE);
         host.write_file(&state_path, b"not-an-envelope", 0o600)
             .await
             .unwrap();
 
-        assert!(matches!(
-            load_key_state(&host).await,
-            Err(VaultError::Decryption { .. })
-        ));
+        let err = initialize_key_state(
+            &host,
+            KeyStateSnapshot {
+                current: make_key("k-new-bbbb", 0x22, 1_705_314_600),
+                previous: None,
+                grace_period_expires_at_ms: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, VaultError::Decryption { message, path }
+                if message.contains("will not replace it")
+                    && message.contains("together with the signing/ identities")
+                    && message.contains("from the same backup")
+                    && message.contains("delete keys.enc to start a fresh key state")
+                    && *path == state_path.display().to_string()),
+            "{err:?}"
+        );
+        assert_eq!(
+            host.read_file(&state_path).await.unwrap(),
+            b"not-an-envelope"
+        );
     }
 
     #[tokio::test]
-    async fn missing_wrap_file_is_not_recreated() {
+    async fn truncated_store_degrades_to_no_state() {
+        let host = TestHost::new();
+        open_key_for_write(
+            &host,
+            &host.config_dir().join(KEY_WRAP_FILE),
+            None,
+            Publication::Ordinary,
+        )
+        .await
+        .unwrap();
+        let state_path = host.config_dir().join(KEY_STATE_FILE);
+        host.write_file(&state_path, b"not-an-envelope", 0o600)
+            .await
+            .unwrap();
+
+        assert!(load_key_state(&host).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn missing_wrap_file_is_never_recreated() {
         let host = TestHost::new();
         save_key_state(
             &host,
@@ -1707,7 +2132,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wrong_length_wrap_key_is_preserved() {
+    async fn wrong_length_wrap_key_is_never_replaced() {
         let host = TestHost::new();
         save_key_state(
             &host,
@@ -1729,7 +2154,7 @@ mod tests {
             load_key_state(&host).await,
             Err(VaultError::Decryption { .. })
         ));
-        assert_eq!(host.read_file(&wrap_path).await.unwrap(), vec![0xab; 7]);
+        assert_eq!(host.read_file(&wrap_path).await.unwrap(), [0xab; 7]);
 
         let fresh = make_key("k-new-bbbb", 0x22, 1_705_314_600);
         let err = save_key_state(
@@ -1743,6 +2168,147 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, VaultError::Decryption { .. }));
+    }
+
+    /// Enrolled signing keys are sealed under the same `.keys.wrap`, so a first
+    /// token-state write must not repair a malformed wrap key underneath them.
+    /// A signing-directory entry that is not an envelope cannot be sealed
+    /// under any key, so it does not block creating `.keys.wrap`.
+    #[tokio::test]
+    async fn first_state_write_ignores_signing_entries_that_are_not_envelopes() {
+        let host = TestHost::new();
+        host.write_file(
+            &host.config_dir().join("signing").join("garbage.enc"),
+            b"not an envelope",
+            0o600,
+        )
+        .await
+        .unwrap();
+        save_key_state(
+            &host,
+            &KeyStateSnapshot {
+                current: make_key("k-new-eeee", 0x55, 1_705_314_600),
+                previous: None,
+                grace_period_expires_at_ms: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    /// A well-formed envelope sealed under a key no test holds. A directory
+    /// entry that is not an envelope cannot be sealed under any key, so it
+    /// would not count as a record.
+    fn sealed_envelope() -> String {
+        let mut lost = [0u8; 32];
+        getrandom::fill(&mut lost).unwrap();
+        encrypt_gcm(&lost, "sealed").unwrap()
+    }
+
+    #[tokio::test]
+    async fn first_state_write_refuses_to_replace_a_wrap_key_sealing_signing_keys() {
+        let host = TestHost::new();
+        let wrap_path = host.config_dir().join(KEY_WRAP_FILE);
+        host.write_file(&wrap_path, &[0xab; 7], 0o600)
+            .await
+            .unwrap();
+        host.write_file(
+            &host.config_dir().join("signing").join("enrolled.enc"),
+            sealed_envelope().as_bytes(),
+            0o600,
+        )
+        .await
+        .unwrap();
+
+        let err = save_key_state(
+            &host,
+            &KeyStateSnapshot {
+                current: make_key("k-new-bbbb", 0x22, 1_705_314_600),
+                previous: None,
+                grace_period_expires_at_ms: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, VaultError::Decryption { message, .. }
+                if message.contains("sealed records depend on it")),
+            "{err:?}"
+        );
+        assert_eq!(host.read_file(&wrap_path).await.unwrap(), [0xab; 7]);
+        assert!(
+            !host
+                .file_exists(&host.config_dir().join(KEY_STATE_FILE))
+                .await
+                .unwrap()
+        );
+    }
+
+    /// `keys.enc` is itself sealed under `.keys.wrap` (parity with the TS
+    /// writer). A `keys.enc` that appears after the initializer's first read
+    /// must stop it from creating a fresh wrapping key underneath it.
+    #[tokio::test]
+    async fn first_state_write_refuses_to_create_a_wrap_key_under_an_existing_keys_enc() {
+        let host = TestHost::new();
+        let wrap_path = host.config_dir().join(KEY_WRAP_FILE);
+        let state_path = host.config_dir().join(KEY_STATE_FILE);
+        *host.arrives_with_wrap_check.lock().unwrap() =
+            Some((state_path.clone(), b"sealed".to_vec()));
+
+        let err = initialize_key_state(
+            &host,
+            KeyStateSnapshot {
+                current: make_key("k-new-dddd", 0x44, 1_705_314_600),
+                previous: None,
+                grace_period_expires_at_ms: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, VaultError::Decryption { message, .. }
+                if message.contains("Refusing to create a new key")
+                    && message.contains(&state_path.display().to_string())
+                    && message.contains("to abandon them, delete the records sealed under it")
+                    && message.contains(&host.config_dir().join("signing").join("*.enc").display().to_string())),
+            "{err:?}"
+        );
+        assert!(!host.file_exists(&wrap_path).await.unwrap());
+        assert_eq!(host.read_file(&state_path).await.unwrap(), b"sealed");
+    }
+
+    /// A missing `.keys.wrap` is not recreated under enrolled signing keys.
+    #[tokio::test]
+    /// Identities enrolled at the signing-only `.sig` name count too.
+    async fn first_state_write_refuses_to_recreate_a_missing_wrap_key_sealing_signing_keys() {
+        for enrolled in ["enrolled.enc", "enrolled.sig"] {
+            let host = TestHost::new();
+            let wrap_path = host.config_dir().join(KEY_WRAP_FILE);
+            host.write_file(
+                &host.config_dir().join("signing").join(enrolled),
+                sealed_envelope().as_bytes(),
+                0o600,
+            )
+            .await
+            .unwrap();
+
+            let err = save_key_state(
+                &host,
+                &KeyStateSnapshot {
+                    current: make_key("k-new-cccc", 0x33, 1_705_314_600),
+                    previous: None,
+                    grace_period_expires_at_ms: None,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(&err, VaultError::Decryption { message, .. }
+                    if message.contains("Refusing to create a new key")),
+                "{enrolled}: {err:?}"
+            );
+            assert!(!host.file_exists(&wrap_path).await.unwrap());
+        }
     }
 
     /// AC4: a genuine read failure (not "missing") on an existing wrap key
@@ -1784,7 +2350,7 @@ mod tests {
     fn deserialize_key_rejects_wrong_length_key_bytes() {
         let raw = RawKeyMaterial {
             id: "k-1".to_string(),
-            key: vec![0u8; 7],
+            key: Zeroizing::new(vec![0u8; 7]),
             created_at: "2024-01-15T10:30:00.000Z".to_string(),
         };
         assert!(deserialize_key(raw).is_none());
@@ -1794,7 +2360,7 @@ mod tests {
     fn deserialize_key_rejects_empty_id() {
         let raw = RawKeyMaterial {
             id: String::new(),
-            key: vec![0u8; GCM_KEY_BYTES],
+            key: Zeroizing::new(vec![0u8; GCM_KEY_BYTES]),
             created_at: "2024-01-15T10:30:00.000Z".to_string(),
         };
         assert!(deserialize_key(raw).is_none());
@@ -2017,30 +2583,25 @@ mod tests {
     /// `revokeKey` use) must never reset revocation state to empty, and
     /// `mutate_revocation_state` must never disturb key material.
     #[tokio::test]
-    async fn revocation_state_survives_a_key_material_only_save() {
+    async fn revocation_state_survives_a_key_rotation() {
         let host = TestHost::new();
         seed_key_state(&host).await;
-        mutate_revocation_state(&host, |state| {
+        let revoked = mutate_revocation_state(&host, |state| {
             state.revoke_jti("survives-rotation", 9_999_999_999);
             state.revoke_key("release-signer");
         })
         .await
         .unwrap();
 
-        // Simulates `rotateKey`'s `persist_key_state`: a fresh snapshot built
-        // purely from key material, with no knowledge of revocation state.
-        save_key_state(
-            &host,
-            &KeyStateSnapshot {
-                current: make_key("k-2-bbbb", 0x22, 1_705_314_600),
-                previous: Some(make_key("k-1-aaaa", 0x11, 1_705_300_000)),
-                grace_period_expires_at_ms: Some((time::now_millis() + 60_000) as u64),
-            },
-        )
-        .await
-        .unwrap();
+        let (rotated, released) = mutate_key_state(&host, |manager| manager.rotate_key(60_000))
+            .await
+            .unwrap();
+        released.unwrap();
+        let rotated_id = rotated.get_current_key().unwrap().id.clone();
 
-        let state = load_revocation_for_validation(&host, 0).await.unwrap();
+        let state = load_revocation_for_validation(&host, revoked.rev_state_gen)
+            .await
+            .unwrap();
         assert!(state.is_jti_revoked("survives-rotation"));
         assert_eq!(state.min_generation_for("release-signer"), 1);
 
@@ -2052,11 +2613,190 @@ mod tests {
         .await
         .unwrap();
         let loaded = load_key_state(&host).await.unwrap().unwrap();
-        assert_eq!(loaded.current.id, "k-2-bbbb");
+        assert_eq!(loaded.current.id, rotated_id);
         assert_eq!(
             loaded.previous.as_ref().map(|k| k.id.as_str()),
             Some("k-1-aaaa")
         );
+    }
+
+    /// Issue #382: a snapshot taken before another writer revoked the key
+    /// cannot be written back over the newer store.
+    #[tokio::test]
+    async fn save_key_state_never_replaces_an_existing_store() {
+        let host = TestHost::new();
+        seed_key_state(&host).await;
+        mutate_key_state(&host, KeyManager::revoke_key)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
+        let state_path = host.config_dir().join(KEY_STATE_FILE);
+        let before = host.read_file(&state_path).await.unwrap();
+
+        let stale = KeyStateSnapshot {
+            current: make_key("k-1-aaaa", 0x11, 1_705_314_600),
+            previous: None,
+            grace_period_expires_at_ms: None,
+        };
+        let err = save_key_state(&host, &stale).await.unwrap_err();
+        assert!(
+            matches!(&err, VaultError::Filesystem { code: Some(code), .. } if code == "EEXIST"),
+            "{err:?}"
+        );
+        assert_eq!(host.read_file(&state_path).await.unwrap(), before);
+        assert_ne!(
+            load_key_state(&host).await.unwrap().unwrap().current.id,
+            "k-1-aaaa"
+        );
+    }
+
+    /// Issue #382: rotation starts from the key on disk, not the caller's
+    /// copy, so a key revoked by another writer never comes back as the
+    /// grace-period `previous` key. Token-key writes also advance
+    /// `rev_state_gen`, so a validator that saw the new state rejects a
+    /// restored pre-revocation copy.
+    #[tokio::test]
+    async fn key_mutations_start_from_disk_and_advance_the_revocation_generation() {
+        let host = TestHost::new();
+        seed_key_state(&host).await;
+        let state_path = host.config_dir().join(KEY_STATE_FILE);
+        let pre_revoke = host.read_file(&state_path).await.unwrap();
+
+        let (revoked, released) = mutate_key_state(&host, KeyManager::revoke_key)
+            .await
+            .unwrap();
+        released.unwrap();
+        let replacement = revoked.get_current_key().unwrap().id.clone();
+        assert_ne!(replacement, "k-1-aaaa");
+        let after_revoke = load_revocation_for_validation(&host, 0).await.unwrap();
+        assert_eq!(after_revoke.rev_state_gen, 1);
+
+        let (rotated, released) = mutate_key_state(&host, |manager| manager.rotate_key(60_000))
+            .await
+            .unwrap();
+        released.unwrap();
+        let persisted = load_key_state(&host).await.unwrap().unwrap();
+        assert_eq!(persisted.current.id, rotated.get_current_key().unwrap().id);
+        assert_eq!(persisted.previous.unwrap().id, replacement);
+        assert_eq!(
+            load_revocation_for_validation(&host, 0)
+                .await
+                .unwrap()
+                .rev_state_gen,
+            2
+        );
+
+        host.write_file(&state_path, &pre_revoke, 0o600)
+            .await
+            .unwrap();
+        let err = load_revocation_for_validation(&host, after_revoke.rev_state_gen)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, VaultError::TokenRevoked { .. }), "{err:?}");
+    }
+
+    /// A rotation another writer already made is seen under the lock: the
+    /// second rotation fails with `RotationInProgress` and writes nothing.
+    #[tokio::test]
+    async fn a_second_rotation_sees_the_first_on_disk() {
+        let host = TestHost::new();
+        seed_key_state(&host).await;
+        mutate_key_state(&host, |manager| manager.rotate_key(60_000))
+            .await
+            .unwrap()
+            .1
+            .unwrap();
+        let state_path = host.config_dir().join(KEY_STATE_FILE);
+        let before = host.read_file(&state_path).await.unwrap();
+        let Err(err) = mutate_key_state(&host, |manager| manager.rotate_key(60_000)).await else {
+            panic!("a second rotation inside the grace period must fail");
+        };
+        assert!(
+            matches!(err, VaultError::RotationInProgress { .. }),
+            "{err:?}"
+        );
+        assert_eq!(host.read_file(&state_path).await.unwrap(), before);
+    }
+
+    /// A writer cancelled while its host I/O is still pending (the future is
+    /// dropped mid-rename) leaves its lock in place, so no other writer can
+    /// interleave with I/O that may still land. The store is not wedged: the
+    /// lock is reclaimed once its marker is older than `LOCK_STALE_AFTER_MS`
+    /// (simulated by back-dating the marker).
+    #[tokio::test]
+    async fn cancelled_writer_keeps_excluding_until_its_lock_is_stale() {
+        let host = TestHost::new();
+        seed_key_state(&host).await;
+        let lock_path = host.config_dir().join(REVOCATION_LOCK_FILE);
+
+        host.hang_rename
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let cancelled = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            mutate_key_state(&host, |manager| manager.rotate_key(60_000)),
+        )
+        .await;
+        assert!(
+            cancelled.is_err(),
+            "the hung rename must keep the write pending"
+        );
+        host.hang_rename
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(host.file_exists(&lock_path).await.unwrap());
+
+        let err = acquire_lock_within(&host, LockWait::start(30))
+            .await
+            .err()
+            .expect("a fresh lock from a cancelled writer must still exclude");
+        assert!(
+            matches!(&err, VaultError::Filesystem { code: Some(code), .. } if code == "EEXIST"),
+            "{err:?}"
+        );
+
+        host.write_file(&lock_path, b"0", 0o600).await.unwrap();
+        mutate_key_state(&host, |manager| manager.rotate_key(60_000))
+            .await
+            .unwrap()
+            .1
+            .unwrap();
+        assert!(!host.file_exists(&lock_path).await.unwrap());
+    }
+
+    /// A holder that stalled past the stale threshold and lost its lock to
+    /// another writer must not delete that writer's lock when it releases.
+    #[tokio::test]
+    async fn release_leaves_a_lock_taken_over_by_another_writer() {
+        let host = TestHost::new();
+        let guard = acquire_lock(&host).await.unwrap();
+        let lock_path = host.config_dir().join(REVOCATION_LOCK_FILE);
+        host.write_file(&lock_path, b"99999999999999", 0o600)
+            .await
+            .unwrap();
+        guard.release().await.unwrap();
+        assert_eq!(host.read_file(&lock_path).await.unwrap(), b"99999999999999");
+    }
+
+    /// A release that fails after a successful update is reported, and says
+    /// the update itself was saved.
+    #[tokio::test]
+    async fn failed_release_after_a_saved_update_is_reported() {
+        let host = TestHost::new();
+        seed_key_state(&host).await;
+        host.fail_lock_delete
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = mutate_revocation_state(&host, |state| {
+            state.revoke_jti("saved-jti", 9_999_999_999);
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, VaultError::Filesystem { permission, message, .. }
+                if permission == "lock" && message.contains("was saved")),
+            "{err:?}"
+        );
+        let state = load_revocation_for_validation(&host, 0).await.unwrap();
+        assert!(state.is_jti_revoked("saved-jti"));
     }
 
     #[tokio::test]
@@ -2352,22 +3092,15 @@ mod tests {
         );
     }
 
-    /// Host double whose lock is permanently contended
-    /// (`try_create_lock_file` unconditionally reports `EEXIST`) and whose
-    /// lock marker always reads back as freshly created (`now_millis()` on
-    /// every read) so `take_over_if_stale` never considers it abandoned.
-    /// Used by
-    /// [`acquire_lock_times_out_after_lock_max_attempts_when_contention_never_clears`]
-    /// to exercise the `attempt + 1 == LOCK_MAX_ATTEMPTS` branch — every
-    /// other contention test in this module resolves via a successful
-    /// retry or a stale-lock takeover, so that timeout arm otherwise has no
-    /// coverage.
-    struct AlwaysContendedFreshHost {
+    /// A live lock that remains busy indefinitely or releases after a prescribed
+    /// number of collisions, independently of wall-clock and executor timing.
+    struct ContendedFreshHost {
         config_dir: PathBuf,
+        remaining_collisions: Mutex<Option<usize>>,
     }
 
     #[async_trait::async_trait]
-    impl HostPlatform for AlwaysContendedFreshHost {
+    impl HostPlatform for ContendedFreshHost {
         async fn exec(
             &self,
             _cmd: &str,
@@ -2407,6 +3140,12 @@ mod tests {
             path: &Path,
             _content: &[u8],
         ) -> Result<(), VaultError> {
+            if let Some(remaining) = self.remaining_collisions.lock().unwrap().as_mut() {
+                if *remaining == 0 {
+                    return Ok(());
+                }
+                *remaining -= 1;
+            }
             Err(VaultError::Filesystem {
                 message: format!("Lock contention: {} is already held", path.display()),
                 path: path.display().to_string(),
@@ -2422,24 +3161,51 @@ mod tests {
         }
     }
 
-    /// Regression test for a coverage gap in `acquire_lock`'s bounded-retry
-    /// loop: the `attempt + 1 == LOCK_MAX_ATTEMPTS` timeout branch (never
-    /// resolving via a successful retry or a stale-lock takeover) had zero
-    /// test coverage. Uses [`AlwaysContendedFreshHost`], whose lock is both
-    /// permanently contended and permanently "fresh", to force every one of
-    /// `LOCK_MAX_ATTEMPTS` attempts to hit contention and run out.
-    ///
-    /// Fast by construction: `pause_before_retry`'s per-attempt delay is
-    /// `RETRY_PAUSE_MS` (2ms, see that constant), so `LOCK_MAX_ATTEMPTS`
-    /// (50) attempts cost roughly 100ms total — comfortably sub-second,
-    /// without touching either production constant or adding a sleep here.
+    /// A live owner may keep colliding with a native acquirer for well over a
+    /// fixed 50-attempt window before releasing the lock.
     #[tokio::test]
-    async fn acquire_lock_times_out_after_lock_max_attempts_when_contention_never_clears() {
-        let host = AlwaysContendedFreshHost {
+    async fn acquire_lock_survives_sustained_native_contention() {
+        let host = ContendedFreshHost {
             config_dir: PathBuf::from("/test/config"),
+            remaining_collisions: Mutex::new(Some(50)),
         };
 
-        let result = acquire_lock(&host).await;
+        let guard = acquire_lock(&host)
+            .await
+            .expect("live owner released the lock");
+        guard.release().await.unwrap();
+    }
+
+    /// Regression test for a coverage gap in `acquire_lock`'s bounded-retry
+    /// loop: the timeout branch (never resolving via a successful retry or a
+    /// stale-lock takeover) had zero test coverage. Uses
+    /// [`ContendedFreshHost`], whose lock is both permanently contended
+    /// and permanently "fresh", so every attempt hits contention until the
+    /// wait budget runs out.
+    ///
+    /// Uses a short injected budget rather than the production
+    /// `LOCK_WAIT_BUDGET_MS`, so the test stays fast, and checks that the
+    /// timeout is driven by elapsed time: it fires no earlier than the budget
+    /// and not long after it.
+    #[tokio::test]
+    async fn acquire_lock_times_out_when_contention_never_clears() {
+        const BUDGET_MS: u64 = 150;
+        let host = ContendedFreshHost {
+            config_dir: PathBuf::from("/test/config"),
+            remaining_collisions: Mutex::new(None),
+        };
+
+        let start = std::time::Instant::now();
+        let result = acquire_lock_within(&host, LockWait::start(BUDGET_MS)).await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(BUDGET_MS),
+            "timed out after {elapsed:?}, before the {BUDGET_MS}ms budget"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(BUDGET_MS + 2_000),
+            "timed out after {elapsed:?}, far past the {BUDGET_MS}ms budget"
+        );
         let err = match result {
             Err(err) => err,
             Ok(_) => panic!("expected acquire_lock to time out, not succeed"),
@@ -2457,42 +3223,91 @@ mod tests {
         );
         if let VaultError::Filesystem { ref message, .. } = err {
             assert!(
-                message.contains("Timed out waiting"),
-                "expected the timeout message, got {message:?}"
+                message.contains("Timed out waiting") && message.contains("attempts over"),
+                "expected the timeout message with attempts and elapsed time, got {message:?}"
             );
         }
     }
 
-    /// `acquire_lock` treats that same fail-closed default as "this host
-    /// doesn't support locking" and proceeds without one, rather than
-    /// propagating it as a hard failure — a `mutate_revocation_state` call
-    /// against a non-locking host must still succeed exactly as it did
-    /// before issue #322 (the pre-existing sequential-ordering-only
-    /// guarantee), not start refusing every call outright.
+    /// Issue #382: a host that cannot create the lock file exclusively (the
+    /// trait's `LockingNotSupported` default) refuses key-state writes rather
+    /// than proceeding unlocked, where a concurrent writer's revocation could
+    /// be lost. The store is left untouched.
     #[tokio::test]
-    async fn non_locking_host_still_completes_revocation_writes() {
-        let host = TestHost::new();
-        seed_key_state(&host).await;
+    async fn non_locking_host_refuses_key_state_writes() {
+        struct NoLockHost(TestHost);
 
-        // TestHost overrides `try_create_lock_file` with real locking
-        // support (used by the concurrency tests below) — this test instead
-        // exercises the *unsupported* path directly through the shared
-        // `acquire_lock`/`with_revocation_lock` machinery via
-        // `DefaultLockHost`, then confirms `mutate_revocation_state` itself
-        // (against the ordinary, locking-capable `TestHost`) is unaffected
-        // either way: both hosts complete the write.
-        let default_host = DefaultLockHost {
-            config_dir: PathBuf::from("/test/config"),
-        };
-        let guard = acquire_lock(&default_host).await.unwrap();
-        guard.release().await;
+        #[async_trait::async_trait]
+        impl HostPlatform for NoLockHost {
+            async fn exec(
+                &self,
+                cmd: &str,
+                args: &[&str],
+                options: ExecOptions<'_>,
+            ) -> Result<ExecOutput, VaultError> {
+                self.0.exec(cmd, args, options).await
+            }
+            async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
+                self.0.read_file(path).await
+            }
+            async fn write_file(
+                &self,
+                path: &Path,
+                content: &[u8],
+                mode: u32,
+            ) -> Result<(), VaultError> {
+                self.0.write_file(path, content, mode).await
+            }
+            async fn publish_file_if_absent(
+                &self,
+                path: &Path,
+                content: &[u8],
+            ) -> Result<bool, VaultError> {
+                self.0.publish_file_if_absent(path, content).await
+            }
+            async fn file_exists(&self, path: &Path) -> Result<bool, VaultError> {
+                self.0.file_exists(path).await
+            }
+            async fn delete_file(&self, path: &Path) -> Result<(), VaultError> {
+                self.0.delete_file(path).await
+            }
+            async fn rename_file(&self, from: &Path, to: &Path) -> Result<(), VaultError> {
+                self.0.rename_file(from, to).await
+            }
+            async fn list_dir(&self, path: &Path) -> Result<Vec<String>, VaultError> {
+                self.0.list_dir(path).await
+            }
+            fn platform(&self) -> Platform {
+                self.0.platform()
+            }
+            fn config_dir(&self) -> &Path {
+                self.0.config_dir()
+            }
+        }
 
-        let result = mutate_revocation_state(&host, |state| {
-            state.revoke_jti("still-works-jti", 9_999_999_999);
+        let host = NoLockHost(TestHost::new());
+        seed_key_state(&host.0).await;
+        let state_path = host.config_dir().join(KEY_STATE_FILE);
+        let before = host.read_file(&state_path).await.unwrap();
+
+        let err = mutate_revocation_state(&host, |state| {
+            state.revoke_jti("never-applied-jti", 9_999_999_999);
         })
         .await
-        .unwrap();
-        assert!(result.is_jti_revoked("still-works-jti"));
+        .unwrap_err();
+        assert!(
+            matches!(err, VaultError::LockingNotSupported { .. }),
+            "{err:?}"
+        );
+
+        let Err(err) = mutate_key_state(&host, |manager| manager.rotate_key(60_000)).await else {
+            panic!("rotation must not succeed without a lock");
+        };
+        assert!(
+            matches!(err, VaultError::LockingNotSupported { .. }),
+            "{err:?}"
+        );
+        assert_eq!(host.read_file(&state_path).await.unwrap(), before);
     }
 
     /// Issue #322 AC: the lock is released promptly on the error/early-return
@@ -2525,7 +3340,7 @@ mod tests {
         // absent": a fresh acquisition succeeds immediately (no contention),
         // which would fail/hang were the lock still held.
         let guard = acquire_lock(&host).await.unwrap();
-        guard.release().await;
+        guard.release().await.unwrap();
     }
 
     /// Issue #322 AC: stale-lock takeover. A lock file left behind with an
@@ -2578,7 +3393,7 @@ mod tests {
 
         let task_host = Arc::clone(&host);
         let join_result = tokio::spawn(async move {
-            with_revocation_lock::<(), _>(&*task_host, async {
+            with_revocation_lock::<(), _, _>(&*task_host, |_fence| async {
                 panic!("simulated panic inside the revocation-state critical section");
             })
             .await
@@ -2612,24 +3427,72 @@ mod tests {
         assert!(result.is_jti_revoked("post-panic-takeover-jti"));
     }
 
-    /// A lock file whose content isn't a parseable timestamp (never written
-    /// by this module) must never be taken over — `take_over_if_stale` only
-    /// recovers locks it recognizes as its own, not an arbitrary file that
-    /// happens to occupy the lock path.
+    /// A lock file whose marker is empty or not a timestamp is left by a
+    /// writer killed between creating the file and writing its marker. It
+    /// is not taken over while the file is fresh (its creator may still be
+    /// writing the marker), and is taken over once the file itself is older
+    /// than the stale threshold, so it cannot block key updates forever.
     #[tokio::test]
-    async fn malformed_lock_marker_is_never_treated_as_stale() {
+    async fn unrecognised_lock_marker_is_reclaimed_once_the_file_is_stale() {
+        for marker in [&b""[..], b"not-a-timestamp"] {
+            let host = TestHost::new();
+            let lock_path = host.config_dir().join(REVOCATION_LOCK_FILE);
+            host.write_file(&lock_path, marker, 0o600).await.unwrap();
+
+            take_over_if_stale(&host, &lock_path).await;
+            assert!(
+                host.file_exists(&lock_path).await.unwrap(),
+                "a fresh lock file must be left in place"
+            );
+
+            host.set_modified(&lock_path, now_ms() - 31_000);
+            take_over_if_stale(&host, &lock_path).await;
+            assert!(
+                !host.file_exists(&lock_path).await.unwrap(),
+                "a stale lock file with marker {marker:?} must be taken over"
+            );
+        }
+    }
+
+    /// An empty lock left by a crashed writer does not block rotation and
+    /// revocation: the next writer takes it over once it is stale.
+    #[tokio::test]
+    async fn key_updates_proceed_past_an_abandoned_empty_lock() {
         let host = TestHost::new();
+        seed_key_state(&host).await;
         let lock_path = host.config_dir().join(REVOCATION_LOCK_FILE);
-        host.write_file(&lock_path, b"not-a-timestamp", 0o600)
+        host.write_file(&lock_path, b"", 0o600).await.unwrap();
+        host.set_modified(&lock_path, now_ms() - 60_000);
+
+        let (_, released) = mutate_key_state(&host, KeyManager::revoke_key)
             .await
             .unwrap();
+        released.unwrap();
+        assert!(!host.file_exists(&lock_path).await.unwrap());
+    }
 
-        take_over_if_stale(&host, &lock_path).await;
+    /// Without a modification time from the host, an unrecognised marker is
+    /// never taken over: there is nothing to judge its age by.
+    #[test]
+    fn unrecognised_lock_marker_without_a_modification_time_is_kept() {
+        assert!(!lock_is_stale(b"", None, time::now_millis()));
+        assert!(!lock_is_stale(b"garbage", None, time::now_millis()));
+    }
 
-        assert!(
-            host.file_exists(&lock_path).await.unwrap(),
-            "a malformed marker must be left in place, not taken over"
-        );
+    /// A marker dated in the future (the clock was stepped back after the
+    /// lock was written) is stale once it is more than the threshold ahead,
+    /// rather than for as long as the clock step.
+    #[test]
+    fn future_dated_lock_marker_is_capped_at_the_stale_threshold() {
+        let now = 10_000_000_u128;
+        let ahead = |ms: u128| (now + ms).to_string().into_bytes();
+        assert!(!lock_is_stale(&ahead(1_000), None, now));
+        assert!(!lock_is_stale(&ahead(LOCK_STALE_AFTER_MS), None, now));
+        assert!(lock_is_stale(&ahead(LOCK_STALE_AFTER_MS + 1), None, now));
+        assert!(lock_is_stale(&ahead(3_600_000), None, now));
+        // A future-dated modification time is capped the same way.
+        let future = u64::try_from(now + 3_600_000).unwrap();
+        assert!(lock_is_stale(b"", Some(future), now));
     }
 
     /// A host wrapper that simulates a *second* contender taking over the
@@ -2643,6 +3506,8 @@ mod tests {
         inner: TestHost,
         /// Number of `read_file` calls observed for the lock path so far.
         lock_reads: std::sync::atomic::AtomicUsize,
+        /// The marker the second contender's fresh lock holds.
+        recreated: &'static [u8],
     }
 
     #[async_trait::async_trait]
@@ -2668,7 +3533,7 @@ mod tests {
                     // deleted the stale marker and created its own fresh,
                     // valid lock, right in this gap.
                     self.inner
-                        .write_file(path, b"fresh-holders-marker", 0o600)
+                        .write_file(path, self.recreated, 0o600)
                         .await
                         .unwrap();
                 }
@@ -2685,6 +3550,9 @@ mod tests {
         }
         async fn file_exists(&self, path: &Path) -> Result<bool, VaultError> {
             self.inner.file_exists(path).await
+        }
+        async fn file_modified_ms(&self, path: &Path) -> Result<Option<u64>, VaultError> {
+            self.inner.file_modified_ms(path).await
         }
         async fn delete_file(&self, path: &Path) -> Result<(), VaultError> {
             self.inner.delete_file(path).await
@@ -2729,6 +3597,7 @@ mod tests {
         let host = RaceDuringTakeoverHost {
             inner,
             lock_reads: std::sync::atomic::AtomicUsize::new(0),
+            recreated: b"fresh-holders-marker",
         };
 
         take_over_if_stale(&host, &lock_path).await;
@@ -2741,35 +3610,259 @@ mod tests {
         );
     }
 
+    /// The same re-read guard for an empty marker: two empty lock files have
+    /// identical contents, so the guard tells them apart by modification
+    /// time and leaves a freshly recreated (still empty) lock alone.
+    #[tokio::test]
+    async fn take_over_if_stale_never_deletes_a_recreated_empty_lock() {
+        let inner = TestHost::new();
+        let lock_path = inner.config_dir().join(REVOCATION_LOCK_FILE);
+        inner.write_file(&lock_path, b"", 0o600).await.unwrap();
+        inner.set_modified(&lock_path, now_ms() - 60_000);
+
+        let host = RaceDuringTakeoverHost {
+            inner,
+            lock_reads: std::sync::atomic::AtomicUsize::new(0),
+            recreated: b"",
+        };
+
+        take_over_if_stale(&host, &lock_path).await;
+
+        assert!(
+            host.inner.file_exists(&lock_path).await.unwrap(),
+            "a lock recreated between the two reads must survive"
+        );
+    }
+
+    /// Fencing: a writer whose lock was taken over while it was inside its
+    /// critical section writes nothing, and leaves no temp file behind.
+    #[tokio::test]
+    async fn writer_whose_lock_was_taken_over_mid_section_writes_nothing() {
+        let host = TestHost::new();
+        seed_key_state(&host).await;
+        let state_path = host.config_dir().join(KEY_STATE_FILE);
+        let lock_path = host.config_dir().join(REVOCATION_LOCK_FILE);
+        let before = host.read_file(&state_path).await.unwrap();
+
+        let err = mutate_key_state(&host, |manager| {
+            // Another writer reclaims the lock as stale and holds it now.
+            host.files
+                .lock()
+                .unwrap()
+                .insert(lock_path.clone(), b"other-holder".to_vec());
+            manager.revoke_key()
+        })
+        .await
+        .err()
+        .expect("a writer that lost its lock must not publish");
+        assert!(
+            matches!(&err, VaultError::Filesystem { permission, message, .. }
+                if permission == "lock" && message.contains("taken over")),
+            "{err:?}"
+        );
+        assert_eq!(host.read_file(&state_path).await.unwrap(), before);
+        assert_eq!(host.read_file(&lock_path).await.unwrap(), b"other-holder");
+        assert_no_temp_files(&host).await;
+
+        // The same for a lease revocation, once that holder has released.
+        host.delete_file(&lock_path).await.unwrap();
+        let err = mutate_revocation_state(&host, |state| {
+            host.files
+                .lock()
+                .unwrap()
+                .insert(lock_path.clone(), b"other-holder".to_vec());
+            state.revoke_jti("lost", 9_999_999_999);
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, VaultError::Filesystem { permission, .. } if permission == "lock"),
+            "{err:?}"
+        );
+        assert_eq!(host.read_file(&state_path).await.unwrap(), before);
+    }
+
+    /// Fencing: if `keys.enc` changed after this writer read it under the
+    /// lock (a second holder admitted by the takeover race published first),
+    /// the writer does not overwrite that update.
+    #[tokio::test]
+    async fn writer_does_not_overwrite_keys_enc_changed_mid_section() {
+        let host = TestHost::new();
+        seed_key_state(&host).await;
+        let state_path = host.config_dir().join(KEY_STATE_FILE);
+        let (_, released) = mutate_key_state(&host, KeyManager::revoke_key)
+            .await
+            .unwrap();
+        released.unwrap();
+        let other = host.read_file(&state_path).await.unwrap();
+        mutate_revocation_state(&host, |state| state.revoke_jti("x", 9_999_999_999))
+            .await
+            .unwrap();
+        let read_under_lock = host.read_file(&state_path).await.unwrap();
+        assert_ne!(other, read_under_lock);
+
+        let err = mutate_key_state(&host, |manager| {
+            host.files
+                .lock()
+                .unwrap()
+                .insert(state_path.clone(), other.clone());
+            manager.revoke_key()
+        })
+        .await
+        .err()
+        .expect("a writer must not overwrite a concurrent update");
+        assert!(
+            matches!(&err, VaultError::Filesystem { permission, message, .. }
+                if permission == "lock" && message.contains("changed")),
+            "{err:?}"
+        );
+        assert_eq!(host.read_file(&state_path).await.unwrap(), other);
+        assert_no_temp_files(&host).await;
+    }
+
+    /// A failed rename removes the sealed temp file it was publishing.
+    #[tokio::test]
+    async fn failed_rename_removes_the_temp_file() {
+        let host = TestHost::new();
+        seed_key_state(&host).await;
+        host.fail_rename
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = mutate_key_state(&host, KeyManager::revoke_key)
+            .await
+            .err()
+            .expect("the rename failure must surface");
+        assert!(
+            matches!(&err, VaultError::Filesystem { message, .. } if message.contains("rename")),
+            "{err:?}"
+        );
+        assert_no_temp_files(&host).await;
+    }
+
+    async fn assert_no_temp_files(host: &TestHost) {
+        let names = host.list_dir(host.config_dir()).await.unwrap();
+        assert!(
+            !names.iter().any(|name| name.ends_with(".tmp")),
+            "temp files left behind: {names:?}"
+        );
+    }
+
     /// Regression test for issue #322 review feedback: `pause_before_retry`
     /// must not block the OS thread it is polled on — a blocking
     /// `std::thread::sleep` there would stall every other task sharing that
     /// thread (all of them, on a single-threaded runtime) for the pause's
     /// duration, not just this lock's own contention loop.
     ///
-    /// Proven by timing, not by inspecting internals: two `pause_before_retry`
-    /// futures run concurrently (`tokio::join!`) on a deliberately
-    /// **single-threaded** runtime. A blocking implementation would
-    /// serialize them — the single worker thread can't poll the second
-    /// future until the first one's blocking sleep call returns — so total
-    /// elapsed time would be roughly double one pause. A genuinely
-    /// non-blocking implementation lets the executor poll both while
-    /// neither is actually occupying the thread, so elapsed time stays close
-    /// to a single pause. The threshold below (`< 3x` a single pause) is
-    /// comfortably below the `~2x` a blocking implementation would produce,
-    /// while generous enough to absorb ordinary CI scheduling jitter on a
-    /// tiny multi-millisecond duration.
+    /// Checked by counting how often a sibling task on the same
+    /// single-threaded runtime gets polled while a pause is in progress,
+    /// rather than by comparing elapsed times: a blocking sleep would starve
+    /// the sibling entirely, while timing thresholds on millisecond pauses
+    /// flake under a loaded test runner. A blocking sleep completes inside
+    /// the first poll, so the sibling sees `done` before its first yield and
+    /// counts 0; a non-blocking pause returns `Pending` first, so the sibling
+    /// always completes at least one yield, however the threads are
+    /// scheduled.
     #[tokio::test(flavor = "current_thread")]
     async fn pause_before_retry_does_not_block_the_polling_thread() {
-        let start = std::time::Instant::now();
-        tokio::join!(pause_before_retry(), pause_before_retry());
-        let elapsed = start.elapsed();
-
-        assert!(
-            elapsed < std::time::Duration::from_millis(RETRY_PAUSE_MS * 3),
-            "two concurrent pauses took {elapsed:?}, suggesting they were serialized by a \
-             blocking sleep rather than run concurrently (single pause is {RETRY_PAUSE_MS}ms)"
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let done = AtomicBool::new(false);
+        let ((), sibling_polls) = tokio::join!(
+            async {
+                // A late attempt: the pause is at least RETRY_PAUSE_MAX_MS / 2.
+                pause_before_retry(16).await;
+                done.store(true, Ordering::SeqCst);
+            },
+            async {
+                let mut polls = 0u32;
+                while !done.load(Ordering::SeqCst) {
+                    tokio::task::yield_now().await;
+                    polls += 1;
+                }
+                polls
+            }
         );
+        assert!(
+            sibling_polls > 0,
+            "a sibling task was polled only {sibling_polls} times during a pause, suggesting \
+             the pause blocked the polling thread"
+        );
+    }
+
+    /// The retry pause ceiling backs off exponentially from `RETRY_PAUSE_MS`
+    /// and stays at `RETRY_PAUSE_MAX_MS`, including for attempt numbers that
+    /// would overflow an unclamped shift; the jittered pause always falls in
+    /// `[ceiling / 2, ceiling]`, so jitter never collapses a pause to zero.
+    #[test]
+    fn retry_pause_uses_equal_jitter_under_an_exponential_ceiling() {
+        let ceilings: Vec<u64> = (0..8)
+            .map(|a| (RETRY_PAUSE_MS << a).min(RETRY_PAUSE_MAX_MS))
+            .collect();
+        assert_eq!(ceilings, vec![2, 4, 8, 16, 16, 16, 16, 16]);
+
+        for attempt in [0u32, 1, 2, 3, 4, 5, 16, 63, 64, u32::MAX] {
+            let ceiling = (RETRY_PAUSE_MS << attempt.min(16)).min(RETRY_PAUSE_MAX_MS);
+            let mut seen_floor = false;
+            let mut seen_ceiling = false;
+            for random in 0..64u64 {
+                let pause = retry_pause_ms(attempt, random);
+                assert!(
+                    (ceiling / 2..=ceiling).contains(&pause),
+                    "attempt {attempt}: pause {pause}ms outside [{}, {ceiling}]",
+                    ceiling / 2
+                );
+                seen_floor |= pause == ceiling / 2;
+                seen_ceiling |= pause == ceiling;
+            }
+            assert!(
+                seen_floor && seen_ceiling,
+                "attempt {attempt}: jitter range not covered"
+            );
+        }
+        assert_eq!(retry_pause_ms(0, 0), RETRY_PAUSE_MS / 2);
+        assert_eq!(retry_pause_ms(u32::MAX, 0), RETRY_PAUSE_MAX_MS / 2);
+        assert_eq!(
+            retry_pause_ms(u32::MAX, RETRY_PAUSE_MAX_MS / 2),
+            RETRY_PAUSE_MAX_MS
+        );
+    }
+
+    /// The flake this budget fixes was driven by slow critical sections, not
+    /// by the number of writers: 24 writers that each hold the lock for
+    /// ~40ms (a slow filesystem or loaded CI runner) need ~1s of serialized
+    /// lock time, more than either the original ~100ms budget or a
+    /// 50-attempt back-off schedule (~0.6s of pauses) could cover. Every writer must get the lock, and no two may ever
+    /// hold it at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn many_writers_with_slow_critical_sections_all_acquire_the_lock() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const N: usize = 24;
+        const HOLD_MS: u64 = 40;
+
+        let host = Arc::new(TestHost::new());
+        let holders = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+
+        let mut tasks = Vec::with_capacity(N);
+        for _ in 0..N {
+            let host = Arc::clone(&host);
+            let holders = Arc::clone(&holders);
+            let completed = Arc::clone(&completed);
+            tasks.push(tokio::spawn(async move {
+                with_revocation_lock(host.as_ref(), |_fence| async {
+                    let concurrent = holders.fetch_add(1, Ordering::SeqCst) + 1;
+                    assert_eq!(concurrent, 1, "two writers held the lock at once");
+                    tokio::time::sleep(std::time::Duration::from_millis(HOLD_MS)).await;
+                    holders.fetch_sub(1, Ordering::SeqCst);
+                    completed.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+                .await
+                .expect("every writer must acquire the lock within the wait budget");
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert_eq!(completed.load(Ordering::SeqCst), N);
     }
 
     /// Issue #322 AC: two genuinely overlapping mutators — real OS threads,

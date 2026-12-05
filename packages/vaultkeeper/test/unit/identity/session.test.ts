@@ -148,7 +148,13 @@ describe('validateCapabilityToken', () => {
 })
 
 function makeSigningClaims(overrides: Partial<SigningClaims> = {}): SigningClaims {
-  return { keyType: 'signing-key', kid: 'test-kid', backendRef: 'signing-key:test', ...overrides }
+  return {
+    keyType: 'signing-key',
+    kid: 'test-kid',
+    algorithm: 'ML-DSA-87',
+    backendRef: 'signing-key:test',
+    ...overrides,
+  }
 }
 
 describe('isSigningClaims', () => {

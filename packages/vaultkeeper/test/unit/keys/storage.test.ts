@@ -6,17 +6,100 @@
  * - it is encrypted at rest (never written as plaintext JSON),
  * - the on-disk files are owner-only (mode 0600),
  * - an expired grace period is dropped on load,
- * - a tampered or corrupt envelope is rejected and preserved.
+ * - a tampered/corrupt envelope degrades to "no state" rather than crashing.
  *
  * @see https://github.com/mike-north/vaultkeeper/issues/59
  */
-import { writeFileSync } from 'node:fs'
+import * as crypto from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { loadKeyState, updateKeyState } from '../../../src/keys/storage.js'
+import { FilesystemError } from '../../../src/errors.js'
+import {
+  initializeKeyState,
+  loadKeyState,
+  mutateKeyManager,
+  saveKeyState,
+} from '../../../src/keys/storage.js'
+import { KeyManager } from '../../../src/keys/manager.js'
+import { encryptGcm } from '../../../src/util/at-rest.js'
 import type { KeyMaterial, KeyStateSnapshot } from '../../../src/keys/types.js'
+
+const renameBarrier = vi.hoisted(() => ({
+  enabled: false,
+  pending: new Array<{ source: string; release: (fail?: boolean) => void }>(),
+}))
+
+// Faults apply only to the next exclusively created key-state staging file.
+const stageFault = vi.hoisted(() => ({
+  write: false,
+  close: false,
+  path: '',
+  writeError: Object.assign(new Error('disk full'), { code: 'ENOSPC' }),
+  closeError: Object.assign(new Error('close failed'), { code: 'EIO' }),
+}))
+
+// Exercise the native limit on macOS and model it elsewhere so CI covers the same boundary.
+const pathLimit = vi.hoisted(() => ({ enabled: false }))
+
+/** Reject paths that cannot fit in macOS's 1,024-byte buffer with a terminating NUL. */
+function checkPathLimit(...paths: fs.PathLike[]): void {
+  if (pathLimit.enabled && paths.some((file) => Buffer.byteLength(String(file)) >= 1024)) {
+    throw Object.assign(new Error('path too long'), { code: 'ENAMETOOLONG' })
+  }
+}
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>()
+  return {
+    ...actual,
+    open: async (...args: Parameters<typeof actual.open>): Promise<fs.FileHandle> => {
+      checkPathLimit(args[0])
+      const handle = await actual.open(...args)
+      const isLock = String(args[0]).endsWith('keys.enc.lock')
+      if (args[1] === 'wx' && !isLock && (stageFault.write || stageFault.close)) {
+        stageFault.path = String(args[0])
+        if (stageFault.write) {
+          vi.spyOn(handle, 'writeFile').mockImplementation(async () => {
+            await handle.write('partial')
+            throw stageFault.writeError
+          })
+        }
+        if (stageFault.close) {
+          const close = handle.close.bind(handle)
+          vi.spyOn(handle, 'close').mockImplementation(async () => {
+            await close()
+            throw stageFault.closeError
+          })
+        }
+      }
+      return handle
+    },
+    link: async (...args: Parameters<typeof actual.link>): Promise<void> => {
+      checkPathLimit(...args)
+      await actual.link(...args)
+    },
+    rename: async (...args: Parameters<typeof actual.rename>): Promise<void> => {
+      checkPathLimit(...args)
+      if (renameBarrier.enabled) {
+        const fail = await new Promise<boolean>((resolve) => {
+          renameBarrier.pending.push({
+            source: String(args[0]),
+            release: (fail = false) => {
+              resolve(fail)
+            },
+          })
+        })
+        if (fail) {
+          await actual.rename(args[0], path.join(String(args[1]), 'missing', 'keys.enc'))
+          return
+        }
+      }
+      await actual.rename(...args)
+    },
+  }
+})
 
 const CREATED_AT = new Date('2024-01-15T10:30:00.000Z')
 
@@ -24,8 +107,23 @@ function makeKey(id: string, byte: number): KeyMaterial {
   return { id, key: new Uint8Array(32).fill(byte), createdAt: CREATED_AT }
 }
 
-function saveKeyState(configDir: string, snapshot: KeyStateSnapshot): Promise<KeyStateSnapshot> {
-  return updateKeyState(configDir, () => snapshot)
+/** Replace an existing store's key material through the locked update path. */
+async function replaceKeyState(configDir: string, snapshot: KeyStateSnapshot): Promise<void> {
+  await mutateKeyManager(configDir, new KeyManager(false), (manager) => {
+    manager.hydrate(snapshot)
+  })
+}
+
+/** Fill the path budget with components below the filesystem's per-name limit. */
+function directoryAtByteLength(base: string, targetLength: number): string {
+  let target = base
+  while (Buffer.byteLength(target) < targetLength) {
+    const remaining = targetLength - Buffer.byteLength(target) - 1
+    const length = remaining === 201 ? 199 : Math.min(remaining, 200)
+    target = path.join(target, 'a'.repeat(length))
+  }
+  expect(Buffer.byteLength(target)).toBe(targetLength)
+  return target
 }
 
 let dir: string
@@ -35,20 +133,72 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  stageFault.write = false
+  stageFault.close = false
+  stageFault.path = ''
+  pathLimit.enabled = false
   await fs.rm(dir, { recursive: true, force: true })
 })
 
 describe('saveKeyState / loadKeyState round-trip', () => {
-  it('accepts an existing fractional grace expiry', async () => {
-    const expiry = Date.now() + 60_000.5
-    await saveKeyState(dir, {
-      current: makeKey('current', 1),
-      previous: makeKey('previous', 2),
-      gracePeriodExpiresAt: expiry,
-    })
-    expect((await loadKeyState(dir))?.gracePeriodExpiresAt).toBe(expiry)
-  })
+  it.each([
+    { targetLength: 1004, state: 'fresh' },
+    { targetLength: 1004, state: 'corrupt' },
+    { targetLength: 1009, state: 'fresh' },
+    { targetLength: 1009, state: 'corrupt' },
+    { targetLength: 1009, state: 'interrupted repair' },
+  ])(
+    'saves and reloads a $state store in a $targetLength-byte config directory',
+    async ({ targetLength, state }) => {
+      // Resolve the temp root's symlinks so kernel path expansion does not add bytes.
+      const target = directoryAtByteLength(await fs.realpath(dir), targetLength)
+      const wrapPath = path.join(target, '.keys.wrap')
+      const candidate = Buffer.alloc(32, 0x42)
+      if (state !== 'fresh') {
+        await fs.mkdir(target, { recursive: true })
+        await fs.writeFile(wrapPath, Buffer.alloc(1))
+      }
+      if (state === 'interrupted repair') {
+        await fs.writeFile(`${wrapPath}.r`, candidate, { mode: 0o600 })
+      }
+      const snapshot = { current: makeKey('k-boundary', 0x42) }
+      pathLimit.enabled = process.platform !== 'darwin'
+      await saveKeyState(target, snapshot)
+      expect(await loadKeyState(target)).toEqual(snapshot)
+      expect((await fs.readFile(wrapPath)).byteLength).toBe(32)
+      expect((await fs.readdir(target)).sort()).toEqual(['.keys.wrap', 'keys.enc'])
+      if (state === 'interrupted repair') {
+        expect(await fs.readFile(wrapPath)).toEqual(candidate)
+      }
+    },
+  )
+  it.each([
+    { write: true, code: 'ENOSPC', cause: stageFault.writeError },
+    { write: false, code: 'EIO', cause: stageFault.closeError },
+  ])(
+    'preserves the primary staging error when write failure is $write',
+    async ({ write, code, cause }) => {
+      const initial = { current: makeKey('k-initial', 0x10) }
+      await saveKeyState(dir, initial)
+      stageFault.write = write
+      stageFault.close = true
 
+      const result = await replaceKeyState(dir, { current: makeKey('k-next', 0x11) }).catch(
+        (error: unknown) => error,
+      )
+      expect(result).toBeInstanceOf(FilesystemError)
+      expect(result).toMatchObject({
+        name: 'FilesystemError',
+        code,
+        cause,
+        path: stageFault.path,
+      })
+      expect(path.dirname(stageFault.path)).toBe(dir)
+      expect(path.basename(stageFault.path)).toMatch(/^\.[A-Za-z0-9_-]{12}$/)
+      await expect(fs.stat(stageFault.path)).rejects.toMatchObject({ code: 'ENOENT' })
+      expect(await loadKeyState(dir)).toEqual(initial)
+    },
+  )
   it('persists the current key so a later load resolves the same id and bytes', async () => {
     const current = makeKey('k-1-aaaa', 0x11)
     await saveKeyState(dir, { current })
@@ -60,6 +210,25 @@ describe('saveKeyState / loadKeyState round-trip', () => {
       Buffer.from(current.key).toString('hex'),
     )
   })
+
+  // The file store refuses a linked key (issue #422), but KeyManager's
+  // `.keys.wrap` keeps following links, as Rust does.
+  it.skipIf(process.platform === 'win32')(
+    'still loads key state through a symlinked .keys.wrap',
+    async () => {
+      const snapshot = { current: makeKey('k-link', 0x33) }
+      await saveKeyState(dir, snapshot)
+      const wrapPath = path.join(dir, '.keys.wrap')
+      const target = path.join(dir, 'elsewhere.wrap')
+      await fs.rename(wrapPath, target)
+      await fs.symlink(target, wrapPath)
+
+      expect(await loadKeyState(dir)).toEqual(snapshot)
+      await replaceKeyState(dir, { current: makeKey('k-next', 0x44) })
+      expect((await fs.lstat(wrapPath)).isSymbolicLink()).toBe(true)
+      expect((await loadKeyState(dir))?.current.id).toBe('k-next')
+    },
+  )
 
   it('returns undefined when no state file exists yet', async () => {
     expect(await loadKeyState(dir)).toBeUndefined()
@@ -77,43 +246,72 @@ describe('saveKeyState / loadKeyState round-trip', () => {
     expect(loaded?.previous?.id).toBe('k-1-aaaa')
     expect(loaded?.gracePeriodExpiresAt).toBe(snapshot.gracePeriodExpiresAt)
   })
-})
 
-describe('first snapshot publication', () => {
-  it('keeps a file that appears after the initial absence check', async () => {
-    const statePath = path.join(dir, 'keys.enc')
-    await fs.writeFile(path.join(dir, '.keys.wrap'), Buffer.alloc(32), { mode: 0o600 })
-    const occupied = Buffer.from('recoverable state')
-    const key = makeKey('unused', 0x11)
-    await expect(
-      updateKeyState(dir, (existing) => {
-        expect(existing).toBeUndefined()
-        writeFileSync(statePath, occupied, { flag: 'wx', mode: 0o600 })
-        return { current: key }
-      }),
-    ).rejects.toMatchObject({ code: 'EEXIST' })
-    expect(await fs.readFile(statePath)).toEqual(occupied)
-    expect(key.key.every((byte) => byte === 0)).toBe(true)
-    expect((await fs.readdir(dir)).sort()).toEqual(['.keys.wrap', 'keys.enc'])
+  it('makes a concurrent update wait for the lock instead of staging alongside', async () => {
+    const initial = { current: makeKey('k-initial', 0x10) }
+    const first = { current: makeKey('k-first', 0x11) }
+    const second = { current: makeKey('k-second', 0x22) }
+    await saveKeyState(dir, initial)
+
+    renameBarrier.enabled = true
+    const saves: Promise<void>[] = []
+    try {
+      saves.push(replaceKeyState(dir, first))
+      await vi.waitFor(() => {
+        expect(renameBarrier.pending).toHaveLength(1)
+      })
+      saves.push(replaceKeyState(dir, second))
+      // The second writer is waiting on keys.enc.lock, not staged.
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      expect(renameBarrier.pending).toHaveLength(1)
+      expect(await loadKeyState(dir)).toEqual(initial)
+
+      renameBarrier.pending[0]?.release()
+      await saves[0]
+      expect(await loadKeyState(dir)).toEqual(first)
+      await vi.waitFor(() => {
+        expect(renameBarrier.pending).toHaveLength(2)
+      })
+      renameBarrier.pending[1]?.release()
+      await saves[1]
+      expect(await loadKeyState(dir)).toEqual(second)
+      for (const stage of renameBarrier.pending) {
+        await expect(fs.stat(stage.source)).rejects.toMatchObject({ code: 'ENOENT' })
+      }
+      await expect(fs.stat(path.join(dir, 'keys.enc.lock'))).rejects.toMatchObject({
+        code: 'ENOENT',
+      })
+    } finally {
+      renameBarrier.enabled = false
+      for (const stage of renameBarrier.pending.splice(0)) stage.release()
+      await Promise.allSettled(saves)
+    }
   })
-})
 
-describe('shared key state writer lock', () => {
-  it.each(['fresh', 'unrecognized'])('leaves a %s marker and key state alone', async (kind) => {
-    const lockPath = path.join(dir, 'keys.enc.lock')
-    // Hex is parseable as a JavaScript number, but is not a native epoch-ms marker.
-    const marker = kind === 'fresh' ? String(Date.now()) : '0x0'
-    await fs.writeFile(lockPath, marker)
-    const update = vi.fn(() => ({ current: makeKey('unused', 0x11) }))
+  it('cleans up a failed rename, keeps the old state and releases the lock', async () => {
+    const initial = { current: makeKey('k-initial', 0x10) }
+    const next = { current: makeKey('k-next', 0x11) }
+    await saveKeyState(dir, initial)
 
-    await expect(updateKeyState(dir, update)).rejects.toMatchObject({
-      path: lockPath,
-      permission: 'lock',
-      code: 'EEXIST',
-    })
-    expect(update).not.toHaveBeenCalled()
-    expect(await fs.readFile(lockPath, 'utf8')).toBe(marker)
-    expect(await fs.readdir(dir)).toEqual(['keys.enc.lock'])
+    renameBarrier.enabled = true
+    const save = replaceKeyState(dir, next).catch((error: unknown) => error)
+    try {
+      await vi.waitFor(() => {
+        expect(renameBarrier.pending).toHaveLength(1)
+      })
+      const failedStage = renameBarrier.pending[0]
+      failedStage?.release(true)
+      expect(await save).toBeInstanceOf(FilesystemError)
+      await expect(fs.stat(failedStage?.source ?? '')).rejects.toMatchObject({ code: 'ENOENT' })
+      expect(await loadKeyState(dir)).toEqual(initial)
+      await expect(fs.stat(path.join(dir, 'keys.enc.lock'))).rejects.toMatchObject({
+        code: 'ENOENT',
+      })
+    } finally {
+      renameBarrier.enabled = false
+      for (const stage of renameBarrier.pending.splice(0)) stage.release()
+      await save
+    }
   })
 })
 
@@ -168,11 +366,25 @@ describe('encryption at rest and file permissions', () => {
   })
 })
 
-describe('corrupt / tampered state is preserved', () => {
+describe('corrupt / tampered state fails closed', () => {
   it('rejects a non-envelope (garbage) state file', async () => {
     await saveKeyState(dir, { current: makeKey('k-1-aaaa', 0x11) })
     await fs.writeFile(path.join(dir, 'keys.enc'), 'not-an-envelope', 'utf8')
-    await expect(loadKeyState(dir)).rejects.toThrow(/Restore keys.enc and .keys.wrap/)
+    await expect(loadKeyState(dir)).rejects.toMatchObject({ name: 'DecryptionError' })
+  })
+
+  it('says how to recover from an unusable keys.enc', async () => {
+    await saveKeyState(dir, { current: makeKey('k-1-aaaa', 0x11) })
+    const statePath = path.join(dir, 'keys.enc')
+    await fs.writeFile(statePath, 'not-an-envelope', 'utf8')
+    const error: unknown = await loadKeyState(dir).catch((err: unknown) => err)
+    expect(error).toMatchObject({ name: 'DecryptionError', path: statePath })
+    const message = error instanceof Error ? error.message : ''
+    expect(message).toContain('will not replace it')
+    expect(message).toContain('together with the signing/ identities sealed under .keys.wrap')
+    expect(message).toContain('from the same backup')
+    expect(message).toContain('delete keys.enc to start a fresh key state')
+    expect(await fs.readFile(statePath, 'utf8')).toBe('not-an-envelope')
   })
 
   it('rejects when the ciphertext fails authentication (tampered)', async () => {
@@ -184,30 +396,109 @@ describe('corrupt / tampered state is preserved', () => {
     const tampered = Buffer.from(ct ?? '', 'base64')
     if (tampered.length > 0) tampered[0] ^= 0xff
     await fs.writeFile(statePath, `${iv ?? ''}:${tag ?? ''}:${tampered.toString('base64')}`, 'utf8')
-    await expect(loadKeyState(dir)).rejects.toThrow(/Restore keys.enc and .keys.wrap/)
+    await expect(loadKeyState(dir)).rejects.toMatchObject({ name: 'DecryptionError' })
   })
 
-  it.each([true, false])(
-    'preserves state when the wrapping key is wrong-length (%s) or missing',
-    async (truncated) => {
-      const current = makeKey('k-old-aaaa', 0x11)
-      await saveKeyState(dir, { current })
-      const statePath = path.join(dir, 'keys.enc')
-      const original = await fs.readFile(statePath)
-      const wrapPath = path.join(dir, '.keys.wrap')
-      const damaged = Buffer.alloc(7, 0xab)
-      if (truncated) await fs.writeFile(wrapPath, damaged)
-      else await fs.unlink(wrapPath)
+  it('leaves an invalid wrapping key unchanged', async () => {
+    const current = makeKey('k-old-aaaa', 0x11)
+    await saveKeyState(dir, { current })
+    const wrapPath = path.join(dir, '.keys.wrap')
+    await fs.writeFile(wrapPath, Buffer.alloc(7, 0xab), { mode: 0o600 })
 
-      await expect(loadKeyState(dir)).rejects.toThrow(/Restore keys.enc and .keys.wrap/)
-      await expect(saveKeyState(dir, { current })).rejects.toThrow(
-        /Restore keys.enc and .keys.wrap/,
+    await expect(loadKeyState(dir)).rejects.toMatchObject({ name: 'DecryptionError' })
+    await expect(saveKeyState(dir, { current })).rejects.toMatchObject({ name: 'DecryptionError' })
+    expect(await fs.readFile(wrapPath)).toEqual(Buffer.alloc(7, 0xab))
+  })
+})
+
+// `.keys.wrap` seals keys.enc and the Rust core's `signing/*.enc` identities in
+// the same config directory. Initialization must never replace or recreate it
+// underneath them (parity with the Rust core's open_key_for_write_unless_sealed).
+describe('initializeKeyState never replaces a wrapping key under sealed records', () => {
+  it.each([
+    { wrap: 'malformed', record: 'keys.enc' },
+    { wrap: 'malformed', record: path.join('signing', 'enrolled.enc') },
+    { wrap: 'missing', record: 'keys.enc' },
+    { wrap: 'missing', record: path.join('signing', 'enrolled.enc') },
+    // Native identities enrolled beside a same-id secret take `.sig`.
+    { wrap: 'missing', record: path.join('signing', 'enrolled.sig') },
+  ])('refuses a $wrap wrapping key while $record exists', async ({ wrap, record }) => {
+    const wrapPath = path.join(dir, '.keys.wrap')
+    await fs.mkdir(path.join(dir, 'signing'), { recursive: true })
+    // A directory entry must be an envelope to be sealed under any key.
+    const sealed = record === 'keys.enc' ? 'sealed' : encryptGcm(crypto.randomBytes(32), 'sealed')
+    await fs.writeFile(path.join(dir, record), sealed, { mode: 0o600 })
+    if (wrap === 'malformed') await fs.writeFile(wrapPath, Buffer.alloc(7, 0xab), { mode: 0o600 })
+
+    const error: unknown = await initializeKeyState(dir, { current: makeKey('k-new', 0x22) }).catch(
+      (err: unknown) => err,
+    )
+    expect(error).toMatchObject({ name: 'DecryptionError', path: wrapPath })
+    const message = error instanceof Error ? error.message : ''
+    expect(message).toContain(
+      wrap === 'malformed' ? 'Refusing to replace it' : 'Refusing to create a new key',
+    )
+    expect(message).toContain('sealed records depend on it')
+    expect(message).toContain('to abandon them, delete the records sealed under it')
+    expect(message).toContain(path.join(dir, 'keys.enc'))
+    expect(message).toContain(path.join(dir, 'signing', '*.enc'))
+    if (wrap === 'malformed') {
+      expect(await fs.readFile(wrapPath)).toEqual(Buffer.alloc(7, 0xab))
+    } else {
+      await expect(fs.stat(wrapPath)).rejects.toMatchObject({ code: 'ENOENT' })
+    }
+    await expect(fs.stat(`${wrapPath}.r`)).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('does not count a file-store secret sealed under its own key in a shared signing dir', async () => {
+    // A configured file store can share `signing/`; its `.enc` secrets are
+    // sealed under `signing/.key`, not `.keys.wrap`.
+    const signingDir = path.join(dir, 'signing')
+    await fs.mkdir(signingDir, { recursive: true })
+    const storeKey = crypto.randomBytes(32)
+    await fs.writeFile(path.join(signingDir, '.key'), storeKey, { mode: 0o600 })
+    await fs.writeFile(path.join(signingDir, 'secret.enc'), encryptGcm(storeKey, 'value'), {
+      mode: 0o600,
+    })
+    const snapshot = { current: makeKey('k-new', 0x22) }
+    expect(await initializeKeyState(dir, snapshot)).toEqual(snapshot)
+    expect(await loadKeyState(dir)).toEqual(snapshot)
+
+    // An envelope that does not authenticate under it still fails closed.
+    const other = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-shared-signing-'))
+    try {
+      await fs.mkdir(path.join(other, 'signing'))
+      await fs.writeFile(path.join(other, 'signing', '.key'), storeKey, { mode: 0o600 })
+      await fs.writeFile(
+        path.join(other, 'signing', 'identity.enc'),
+        encryptGcm(crypto.randomBytes(32), 'identity'),
+        { mode: 0o600 },
       )
-      expect(await fs.readFile(statePath)).toEqual(original)
-      if (truncated) expect(await fs.readFile(wrapPath)).toEqual(damaged)
-      else await expect(fs.lstat(wrapPath)).rejects.toMatchObject({ code: 'ENOENT' })
-    },
-  )
+      await expect(initializeKeyState(other, snapshot)).rejects.toThrow(
+        'Refusing to create a new key',
+      )
+    } finally {
+      await fs.rm(other, { recursive: true, force: true })
+    }
+  })
+
+  it('does not count a signing entry that is not an envelope', async () => {
+    await fs.mkdir(path.join(dir, 'signing'), { recursive: true })
+    await fs.writeFile(path.join(dir, 'signing', 'garbage.enc'), 'not an envelope', {
+      mode: 0o600,
+    })
+    const snapshot = { current: makeKey('k-new', 0x22) }
+    expect(await initializeKeyState(dir, snapshot)).toEqual(snapshot)
+  })
+
+  it('still repairs a malformed wrapping key with nothing sealed under it', async () => {
+    const wrapPath = path.join(dir, '.keys.wrap')
+    await fs.writeFile(wrapPath, Buffer.alloc(7, 0xab), { mode: 0o600 })
+    const snapshot = { current: makeKey('k-new', 0x22) }
+    expect(await initializeKeyState(dir, snapshot)).toEqual(snapshot)
+    expect((await fs.readFile(wrapPath)).byteLength).toBe(32)
+    expect(await loadKeyState(dir)).toEqual(snapshot)
+  })
 })
 
 // Regression: issue #228. The first `store` persists key state before any

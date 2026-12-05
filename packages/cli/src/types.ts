@@ -24,7 +24,7 @@ export interface ExecCommandOptions {
 export interface ApprovalInfo {
   /** Path to the calling script. */
   caller: string
-  /** Trust level description (e.g. "★★☆ Registry (SHA-256: a1b2c3...)"). */
+  /** Trust level description (e.g. "★★☆ Registry (SHA-384: a1b2c3...)"). */
   trustInfo: string
   /** Name of the secret being requested. */
   secret: string

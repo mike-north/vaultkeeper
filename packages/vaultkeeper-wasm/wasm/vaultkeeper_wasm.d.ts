@@ -137,8 +137,7 @@ export class WasmVaultKeeper {
     /**
      * Store a secret via the file backend.
      *
-     * FileBackend is stateless (holds only a host reference), so creating it
-     * per-call avoids lifetime complexity without performance cost.
+     * The resolved configuration selects the file store for every operation.
      */
     store(id: string, secret: string): Promise<void>;
 }
@@ -277,6 +276,14 @@ export function __testPromptApproval(host: any, action: string, detail: string):
  * `VaultClaims`, or when `validate_claims` rejects the parsed claims.
  */
 export function __testValidateClaims(claims_json: string, used_count: bigint): void;
+
+/**
+ * Diagnostic-only export listing a YubiKey record directory through the real
+ * `JsHostPlatform` bridge, so tests can confirm the strict-listing feature
+ * probe fails closed for hosts without `listDirForLowercaseLookup`. Not part
+ * of the SDK's public TypeScript API.
+ */
+export function __testYubikeyList(host: any): Promise<string[]>;
 
 /**
  * The canonical list of every machine-readable `vaultErrorCode` this WASM

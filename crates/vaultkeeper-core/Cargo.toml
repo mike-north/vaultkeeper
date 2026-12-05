@@ -18,11 +18,13 @@ getrandom = { workspace = true }
 rand = { workspace = true }
 uuid = { workspace = true }
 zeroize = { workspace = true }
-ed25519-dalek = { workspace = true }
+ml-dsa = { workspace = true }
+pkcs8 = { workspace = true }
 hkdf = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = { workspace = true }
+wasm-bindgen-futures = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }

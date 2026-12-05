@@ -20,17 +20,22 @@ import type { KeyMaterial, KeyState, KeyStateSnapshot } from './types.js'
  * @internal
  */
 export class KeyManager {
-  #timersEnabled = true
   #state: KeyState | undefined = undefined
   #gracePeriodTimer: ReturnType<typeof setTimeout> | undefined = undefined
   #gracePeriodExpiresAt: number | undefined = undefined
+
+  readonly #scheduleGracePeriod: boolean
+
+  constructor(scheduleGracePeriod = true) {
+    this.#scheduleGracePeriod = scheduleGracePeriod
+  }
 
   /** Generate a new 32-byte key with a timestamp-based id. */
   generateKey(): KeyMaterial {
     const randomSuffix = crypto.randomBytes(4).toString('hex')
     return {
       id: `k-${String(Date.now())}-${randomSuffix}`,
-      key: crypto.randomBytes(32),
+      key: crypto.randomFillSync(new Uint8Array(32)),
       createdAt: new Date(),
     }
   }
@@ -56,23 +61,24 @@ export class KeyManager {
    * on that timer (grace is always re-checked against the wall clock).
    * @internal
    */
-  hydrate(snapshot: KeyStateSnapshot, timersEnabled = true): void {
-    this.#timersEnabled = timersEnabled
+  hydrate(snapshot: KeyStateSnapshot): void {
     this.#clearGracePeriodTimer()
 
     const retainPrevious =
       snapshot.previous !== undefined &&
       snapshot.gracePeriodExpiresAt !== undefined &&
       Date.now() < snapshot.gracePeriodExpiresAt
-    // Snapshots may share buffers with the existing state. Wipe only buffers
-    // that will no longer be owned by this manager after hydration.
-    for (const material of [this.#state?.current, this.#state?.previous, snapshot.previous]) {
+
+    // The manager owns even an expired previous key until its timer runs.
+    // Wipe every displaced buffer, including keys omitted from snapshot().
+    const oldState = this.#state
+    for (const key of [oldState?.current, oldState?.previous]) {
       if (
-        material !== undefined &&
-        material.key !== snapshot.current.key &&
-        (!retainPrevious || material.key !== snapshot.previous?.key)
+        key !== undefined &&
+        key !== snapshot.current &&
+        !(retainPrevious && key === snapshot.previous)
       ) {
-        material.key.fill(0)
+        key.key.fill(0)
       }
     }
 
@@ -165,9 +171,7 @@ export class KeyManager {
 
     const newKey = this.generateKey()
     this.#state = { current: newKey, previous: state.current }
-    // Persist integral milliseconds for compatibility with the native reader,
-    // rounding up so a fractional duration never shortens the grace period.
-    this.#gracePeriodExpiresAt = Math.ceil(Date.now() + gracePeriodMs)
+    this.#gracePeriodExpiresAt = Date.now() + gracePeriodMs
     this.#armGracePeriodTimer(gracePeriodMs)
   }
 
@@ -206,23 +210,15 @@ export class KeyManager {
   }
 
   #armGracePeriodTimer(delayMs: number): void {
-    if (!this.#timersEnabled) return
-    this.#gracePeriodTimer = setTimeout(
-      () => {
-        if (this.isInGracePeriod() && this.#gracePeriodExpiresAt !== undefined) {
-          this.#armGracePeriodTimer(this.#gracePeriodExpiresAt - Date.now())
-          return
-        }
-        if (this.#state !== undefined) {
-          // Remove the previous key once the grace period elapses.
-          this.#state.previous?.key.fill(0)
-          this.#state = { current: this.#state.current }
-        }
-        this.#gracePeriodExpiresAt = undefined
-        this.#gracePeriodTimer = undefined
-      },
-      Math.min(delayMs, 2_147_483_647),
-    )
+    if (!this.#scheduleGracePeriod) return
+    this.#gracePeriodTimer = setTimeout(() => {
+      if (this.#state !== undefined) {
+        // Remove the previous key once the grace period elapses.
+        this.#state = { current: this.#state.current }
+      }
+      this.#gracePeriodExpiresAt = undefined
+      this.#gracePeriodTimer = undefined
+    }, delayMs)
 
     // Allow the timer to be GC'd without keeping the process alive.
     if (typeof this.#gracePeriodTimer.unref === 'function') {

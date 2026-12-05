@@ -9,6 +9,8 @@
 import type { VaultClaims, SigningClaims } from './types.js'
 import { AuthorizationDeniedError, TokenExpiredError } from '../errors.js'
 import { getTokenExpiryError } from '../jwe/claims.js'
+import { tokenExpiryTime } from '../jwe/expiry-clock.js'
+import { isSigningAlgorithm } from '../access/jws.js'
 
 /**
  * The claims a capability token can wrap: either an ordinary secret's
@@ -111,7 +113,8 @@ export function createSigningCapabilityToken(
  *
  * @param token - The opaque capability presented for use.
  * @param owner - The consuming vault's private identity.
- * @param nowSec - The clock sample in epoch seconds for this expiry check.
+ * @param nowSec - An optional shared clock sample in epoch seconds. By default,
+ *   only a live JWE capability presented by its issuer samples the clock.
  * @throws {AuthorizationDeniedError} If the token has no entry or its
  *   issuer differs from the consuming vault.
  * @throws {TokenExpiredError} If the JWE deadline has been reached.
@@ -120,7 +123,7 @@ export function createSigningCapabilityToken(
 export function validateCapabilityToken(
   token: CapabilityToken,
   owner: symbol,
-  nowSec = Date.now() / 1000,
+  nowSec?: number,
 ): StoredClaims {
   const entry = requireCapabilityEntry(token, owner)
   if (entry.kind === 'signing') {
@@ -129,7 +132,7 @@ export function validateCapabilityToken(
   if (entry.kind === 'expired') {
     throw new TokenExpiredError(`Token expired at ${String(entry.deadline)}`, false)
   }
-  const expiryError = getTokenExpiryError(entry.deadline, nowSec)
+  const expiryError = getTokenExpiryError(entry.deadline, nowSec ?? tokenExpiryTime())
   if (expiryError !== undefined) {
     // Drop the claims and prevent a backwards clock correction from reviving them.
     claimsStore.set(token, { kind: 'expired', owner: entry.owner, deadline: entry.deadline })
@@ -168,7 +171,7 @@ export function requireSigningCapabilityClaims(
  * This guards a security discriminator, so it validates the full invariants
  * rather than trusting the shape: the `keyType` must be exactly
  * `'signing-key'`, `kid` and `backendRef` must be present non-empty strings,
- * and — defense in depth — the claims must carry no `val` field. A claims
+ * `algorithm` must be a supported signing algorithm, and — defense in depth — the claims must carry no `val` field. A claims
  * object that presents both the signing markers and secret material (`val`) is
  * malformed or hostile and is rejected outright rather than treated as a
  * signing key.
@@ -185,6 +188,7 @@ export function isSigningClaims(claims: StoredClaims): claims is SigningClaims {
     record.keyType === 'signing-key' &&
     typeof kid === 'string' &&
     kid.length > 0 &&
+    isSigningAlgorithm(record.algorithm) &&
     typeof backendRef === 'string' &&
     backendRef.length > 0 &&
     !('val' in record)

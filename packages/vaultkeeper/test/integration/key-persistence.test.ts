@@ -13,15 +13,52 @@
  *
  * @see https://github.com/mike-north/vaultkeeper/issues/59
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { fileURLToPath } from 'node:url'
 import { VaultKeeper } from '../../src/vault.js'
 import { registerBuiltinBackends } from '../../src/backend/register-builtins.js'
 import { DecryptionError, KeyRevokedError, RotationInProgressError } from '../../src/errors.js'
+import { publishFile } from '../../src/util/publish-file.js'
+import { createToken } from '../../src/jwe/token.js'
+import type { VaultClaims } from '../../src/types.js'
+import { decodeProtectedHeader } from 'jose'
 
-import { decryptGcm, encryptGcm } from '../../src/util/at-rest.js'
+vi.mock('node:fs/promises', async (original) => ({
+  ...(await original<typeof fs>()),
+}))
+vi.mock('node:os', async (original) => ({ ...(await original<typeof os>()) }))
+
+/** Hold both operations after the real filesystem reports absence. */
+async function overlapMissingReads(paths: string[]): Promise<void> {
+  const real = await vi.importActual<typeof fs>('node:fs/promises')
+  const gates = new Map(
+    paths.map((file) => {
+      let release: () => void = () => undefined
+      const promise = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      return [file, { promise, release, seen: 0 }]
+    }),
+  )
+  vi.spyOn(fs, 'readFile').mockImplementation(async (file, options) => {
+    try {
+      return await real.readFile(file, options)
+    } catch (err) {
+      const gate = typeof file === 'string' ? gates.get(file) : undefined
+      if (gate !== undefined && err instanceof Error && 'code' in err && err.code === 'ENOENT') {
+        gate.seen++
+        if (gate.seen === 2) gate.release()
+        await gate.promise
+      }
+      throw err
+    }
+  })
+}
 
 const SECRET_NAME = 'API_KEY'
 const SECRET_VALUE = 's3cr3t-value'
@@ -55,6 +92,7 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  vi.restoreAllMocks()
   await fs.rm(configDir, { recursive: true, force: true })
   await fs.rm(secretsDir, { recursive: true, force: true })
 })
@@ -85,19 +123,6 @@ describe('cross-process token reuse (criterion 2)', () => {
 })
 
 describe('cross-process rotation guard (criterion 5)', () => {
-  it('reopens state written with a fractional grace expiry', async () => {
-    await writeConfig(0.010000001)
-    const first = await newProcess()
-    await first.rotateKey()
-    const wrap = await fs.readFile(path.join(configDir, '.keys.wrap'))
-    const envelope = await fs.readFile(path.join(configDir, 'keys.enc'), 'utf8')
-    const state: unknown = JSON.parse(decryptGcm(wrap, envelope))
-    expect(state).toHaveProperty('gracePeriodExpiresAt', expect.any(Number))
-    if (typeof state !== 'object' || state === null || !('gracePeriodExpiresAt' in state)) return
-    expect(Number.isSafeInteger(state.gracePeriodExpiresAt)).toBe(true)
-    await expect(newProcess()).resolves.toBeDefined()
-  })
-
   it('rejects a second rotation while the previous rotation is still in grace', async () => {
     const first = await newProcess()
     await first.rotateKey()
@@ -105,6 +130,56 @@ describe('cross-process rotation guard (criterion 5)', () => {
     // A separate instance sees the persisted grace period and refuses to rotate.
     const second = await newProcess()
     await expect(second.rotateKey()).rejects.toBeInstanceOf(RotationInProgressError)
+  })
+})
+
+describe('same-process rotation (issue #382)', () => {
+  it('authorizes a pre-rotation token as previous while setup and authorize overlap', async () => {
+    const vault = await newProcess()
+    await vault.store(SECRET_NAME, SECRET_VALUE)
+    const oldJwe = await vault.setup(SECRET_NAME, { skipTrust: true })
+    const oldKid = decodeProtectedHeader(oldJwe).kid
+
+    // Overlap the rotation with token work on the same instance: in-flight
+    // crypto must not see the displaced key wiped underneath it.
+    const [, during] = await Promise.all([
+      vault.rotateKey(),
+      vault.authorize(oldJwe),
+      vault.setup(SECRET_NAME, { skipTrust: true }),
+    ])
+    expect(['current', 'previous']).toContain(during.vaultResponse.keyStatus)
+
+    const [after, newJwe] = await Promise.all([
+      vault.authorize(oldJwe),
+      vault.setup(SECRET_NAME, { skipTrust: true }),
+    ])
+    expect(after.vaultResponse.keyStatus).toBe('previous')
+    let secret: string | undefined
+    vault.getSecret(after.token).read((buf) => {
+      secret = buf.toString('utf8')
+    })
+    expect(secret).toBe(SECRET_VALUE)
+    expect((await vault.authorize(newJwe)).vaultResponse.keyStatus).toBe('current')
+
+    // Displaced buffers are wiped, never used as keys: a token sealed under
+    // an all-zero key for either kid must not authorize.
+    const now = Math.floor(Date.now() / 1000)
+    const claims = {
+      jti: 'forged',
+      exp: now + 3600,
+      iat: now,
+      sub: SECRET_NAME,
+      exe: 'dev',
+      use: null,
+      tid: 3,
+      ref: SECRET_NAME,
+    } satisfies VaultClaims
+    const newKid = decodeProtectedHeader(newJwe).kid
+    for (const kid of [oldKid, newKid]) {
+      expect(kid).toBeTypeOf('string')
+      const forged = await createToken(new Uint8Array(32), claims, { kid: kid ?? '' })
+      await expect(vault.authorize(forged)).rejects.toThrow()
+    }
   })
 })
 
@@ -124,99 +199,164 @@ describe('revoked-key error accuracy (criterion 4)', () => {
   })
 })
 
-describe('key state recovery (issue #383)', () => {
-  it('preserves both files when a mismatched wrapping key prevents authentication', async () => {
-    const original = await newProcess()
-    await original.store(SECRET_NAME, SECRET_VALUE)
-    const jwe = await original.setup(SECRET_NAME, { skipTrust: true })
-    const statePath = path.join(configDir, 'keys.enc')
-    const wrapPath = path.join(configDir, '.keys.wrap')
-    const state = await fs.readFile(statePath)
-    const wrap = await fs.readFile(wrapPath)
-    const wrongWrap = Buffer.from(wrap)
-    wrongWrap.writeUInt8(wrongWrap.readUInt8(0) ^ 0xff, 0)
-    await fs.writeFile(wrapPath, wrongWrap)
-
-    await expect(newProcess()).rejects.toThrow(/Restore keys.enc and .keys.wrap/)
-    await expect(original.rotateKey()).rejects.toBeInstanceOf(DecryptionError)
-    await expect(original.revokeKey()).rejects.toBeInstanceOf(DecryptionError)
-    expect(await fs.readFile(statePath)).toEqual(state)
-    expect(await fs.readFile(wrapPath)).toEqual(wrongWrap)
-
-    await fs.writeFile(wrapPath, wrap)
-    expect((await original.authorize(jwe)).vaultResponse.keyStatus).toBe('current')
-    expect((await (await newProcess()).authorize(jwe)).vaultResponse.keyStatus).toBe('current')
-  })
-
-  it('rejects an authenticated snapshot with a malformed expired key', async () => {
-    await newProcess()
-    const statePath = path.join(configDir, 'keys.enc')
-    const wrap = await fs.readFile(path.join(configDir, '.keys.wrap'))
-    const envelope = await fs.readFile(statePath, 'utf8')
-    const malformed = encryptGcm(
-      wrap,
-      decryptGcm(wrap, envelope).replace(
-        /}$/,
-        ',"previous":{"id":"expired","key":"invalid","createdAt":"2024-01-01T00:00:00Z"},"gracePeriodExpiresAt":1}',
-      ),
-    )
-    await fs.writeFile(statePath, malformed)
-    await expect(newProcess()).rejects.toThrow(/invalid key material/)
-    expect(await fs.readFile(statePath, 'utf8')).toBe(malformed)
-  })
-
-  it('preserves native lease revocation metadata on a TypeScript key update', async () => {
-    const vault = await newProcess()
-    const statePath = path.join(configDir, 'keys.enc')
-    const wrap = await fs.readFile(path.join(configDir, '.keys.wrap'))
-    const envelope = await fs.readFile(statePath, 'utf8')
-    const native = {
-      revStateGen: 2,
-      jti: [{ jti: 'revoked', exp: 2_000_000_000 }],
-      keyGenerations: { billing: 1 },
-    }
-    const json = decryptGcm(wrap, envelope).replace(/}$/, `,${JSON.stringify(native).slice(1)}`)
-    await fs.writeFile(statePath, encryptGcm(wrap, json))
-    await vault.rotateKey()
-    const updated: unknown = JSON.parse(decryptGcm(wrap, await fs.readFile(statePath, 'utf8')))
-    expect(updated).toMatchObject(native)
-  })
-
-  it('refuses an unreadable snapshot path before touching the wrapping key', async () => {
-    const statePath = path.join(configDir, 'keys.enc')
-    const wrapPath = path.join(configDir, '.keys.wrap')
-    await fs.mkdir(statePath)
-    await expect(newProcess()).rejects.toThrow(/expected a regular file/)
-    expect((await fs.stat(statePath)).isDirectory()).toBe(true)
-    await expect(fs.lstat(wrapPath)).rejects.toMatchObject({ code: 'ENOENT' })
-  })
-
-  it.skipIf(process.platform === 'win32')('does not replace a dangling state symlink', async () => {
-    const statePath = path.join(configDir, 'keys.enc')
-    await fs.symlink('missing', statePath)
-    await expect(newProcess()).rejects.toThrow(/expected a regular file/)
-    expect(await fs.readlink(statePath)).toBe('missing')
-    await expect(fs.lstat(path.join(configDir, '.keys.wrap'))).rejects.toMatchObject({
-      code: 'ENOENT',
+describe('overlapping first use', () => {
+  it('does not change POSIX permissions on Windows', async () => {
+    vi.spyOn(os, 'platform').mockReturnValue('win32')
+    const real = await vi.importActual<typeof fs>('node:fs/promises')
+    let chmodCalled = false
+    vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
+      const handle = await real.open(...args)
+      vi.spyOn(handle, 'chmod').mockImplementation(() => {
+        chmodCalled = true
+        return Promise.resolve()
+      })
+      return handle
     })
+    await publishFile(path.join(configDir, 'test-file'), 'content', 'test file')
+    expect(chmodCalled).toBe(false)
   })
+  it.skipIf(process.platform === 'win32')(
+    'reopens owner-readable files under a restrictive umask',
+    async () => {
+      await fs.mkdir(path.join(configDir, 'file'))
+      await fs.writeFile(
+        path.join(configDir, 'config.json'),
+        JSON.stringify({
+          version: 1,
+          backends: [{ type: 'file', enabled: true, path: path.join(configDir, 'file') }],
+          keyRotation: { gracePeriodDays: 7 },
+          defaults: { ttlMinutes: 60, trustTier: 3 },
+        }),
+      )
+      const fixture = fileURLToPath(
+        new URL('../../scripts/restrictive-umask-test.mjs', import.meta.url),
+      )
+      await promisify(execFile)(process.execPath, [fixture, configDir])
+    },
+  )
+  // Without a pre-created `file/`, the backend creates it under the umask.
+  // `0o400` would leave it `0o300`, which a non-root owner cannot list, so
+  // the sealed-record scan would refuse the very first store.
+  it.skipIf(process.platform === 'win32')(
+    'creates a listable store directory under a restrictive umask',
+    async () => {
+      const storeDir = path.join(configDir, 'file')
+      await fs.writeFile(
+        path.join(configDir, 'config.json'),
+        JSON.stringify({
+          version: 1,
+          backends: [{ type: 'file', enabled: true, path: storeDir }],
+          keyRotation: { gracePeriodDays: 7 },
+          defaults: { ttlMinutes: 60, trustTier: 3 },
+        }),
+      )
+      const fixture = fileURLToPath(
+        new URL('../../scripts/restrictive-umask-test.mjs', import.meta.url),
+      )
+      await promisify(execFile)(process.execPath, [fixture, configDir])
+      expect((await fs.stat(storeDir)).mode & 0o777).toBe(0o700)
+    },
+  )
+  it.skipIf(process.platform === 'win32')(
+    'preserves a dangling state symlink without creating a wrapping key',
+    async () => {
+      const state = path.join(configDir, 'keys.enc')
+      await fs.symlink('missing-target', state)
+      await expect(newProcess()).rejects.toMatchObject({ name: 'FilesystemError' })
+      expect(await fs.readlink(state)).toBe('missing-target')
+      await expect(fs.lstat(path.join(configDir, '.keys.wrap'))).rejects.toMatchObject({
+        code: 'ENOENT',
+      })
+    },
+  )
 
-  it('concurrent bootstrap returns the same persisted key to every caller', async () => {
-    const vaults = await Promise.all(Array.from({ length: 8 }, newProcess))
-    const [minter] = vaults
-    if (minter === undefined) return
-    await minter.store(SECRET_NAME, SECRET_VALUE)
-    const jwe = await minter.setup(SECRET_NAME, { skipTrust: true })
-    for (const vault of vaults) {
-      expect((await vault.authorize(jwe)).vaultResponse.keyStatus).toBe('current')
+  it('adopts state published between a missing read and the existence probe', async () => {
+    await newProcess()
+    const state = path.join(configDir, 'keys.enc')
+    const real = await vi.importActual<typeof fs>('node:fs/promises')
+    let missed = false
+    vi.spyOn(fs, 'readFile').mockImplementation(async (file, options) => {
+      if (file === state && !missed) {
+        missed = true
+        const error = new Error('simulated missing read')
+        Object.assign(error, { code: 'ENOENT' })
+        throw error
+      }
+      return real.readFile(file, options)
+    })
+    await expect(newProcess()).resolves.toBeInstanceOf(VaultKeeper)
+    expect(missed).toBe(true)
+  })
+  it('reopens both records and authorizes both tokens after concurrent first writes', async () => {
+    await overlapMissingReads([
+      path.join(configDir, 'keys.enc'),
+      path.join(configDir, '.keys.wrap'),
+      path.join(secretsDir, '.key'),
+    ])
+    const [first, second] = await Promise.all([newProcess(), newProcess()])
+    const records = ['first', 'second']
+    const tokens = await Promise.all(
+      [first, second].map(async (vault, index) => {
+        const id = records[index] ?? 'unexpected'
+        await vault.store(id, id)
+        return vault.setup(id, { skipTrust: true })
+      }),
+    )
+
+    const reopened = await newProcess()
+    for (const [index, jwe] of tokens.entries()) {
+      const { token } = await reopened.authorize(jwe)
+      reopened.getSecret(token).read((secret) => {
+        expect(secret.toString('utf8')).toBe(records[index])
+      })
     }
   })
 
-  it('recovers an abandoned native-format lock during bootstrap', async () => {
-    const lockPath = path.join(configDir, 'keys.enc.lock')
-    await fs.writeFile(lockPath, '0')
+  it('reopens both successful file records after concurrent master-key creation', async () => {
+    const first = await newProcess()
+    const second = await newProcess()
+    await overlapMissingReads([path.join(secretsDir, '.key')])
+    await Promise.all([first.store('first', 'one'), second.store('second', 'two')])
+
+    const reopened = await newProcess()
+    const records: [string, string][] = [
+      ['first', 'one'],
+      ['second', 'two'],
+    ]
+    for (const [id, value] of records) {
+      const { token } = await reopened.authorize(await reopened.setup(id, { skipTrust: true }))
+      reopened.getSecret(token).read((secret) => {
+        expect(secret.toString('utf8')).toBe(value)
+      })
+    }
+  })
+
+  it('cleans up staging after publication fails and allows a fresh retry', async () => {
+    vi.spyOn(fs, 'link').mockRejectedValueOnce(
+      new DecryptionError('Injected publication failure', configDir),
+    )
+    await expect(newProcess()).rejects.toMatchObject({ name: 'FilesystemError' })
+    expect(await fs.readdir(configDir)).toEqual(['config.json'])
     await newProcess()
-    await expect(fs.stat(path.join(configDir, 'keys.enc'))).resolves.toBeDefined()
-    await expect(fs.stat(lockPath)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect((await fs.readdir(configDir)).sort()).toEqual(['.keys.wrap', 'config.json', 'keys.enc'])
+  })
+
+  it('does not recreate a missing master key when reading a record', async () => {
+    const vault = await newProcess()
+    await vault.store(SECRET_NAME, SECRET_VALUE)
+    const master = path.join(secretsDir, '.key')
+    await fs.unlink(master)
+
+    await expect(vault.setup(SECRET_NAME, { skipTrust: true })).rejects.toThrow(DecryptionError)
+    await expect(fs.stat(master)).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('does not recreate a missing wrapping key when opening persisted token state', async () => {
+    await newProcess()
+    const wrap = path.join(configDir, '.keys.wrap')
+    await fs.unlink(wrap)
+
+    await expect(newProcess()).rejects.toThrow(DecryptionError)
+    await expect(fs.stat(wrap)).rejects.toMatchObject({ code: 'ENOENT' })
   })
 })

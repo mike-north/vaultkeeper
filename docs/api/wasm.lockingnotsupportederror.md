@@ -4,9 +4,9 @@
 
 ## LockingNotSupportedError class
 
-Thrown when the active host platform does not implement exclusive lock-file creation (`HostPlatform::try_create_lock_file` on the Rust side). The built-in Node host implements this operation. Custom hosts without it provide sequential ordering for persisted key writes.
+Signals that the active host cannot provide exclusive locking or atomic publication without replacement.
 
-Reserved for forward compatibility with hosts that surface locking errors directly: today the only production caller of `try_create_lock_file` (`acquire_lock` in `keys::storage`<!-- -->) absorbs this variant internally and degrades to unlocked operation, so no current SDK path actually throws this error.
+Publishing a new trust approval requires `WasmHostPlatform.lockTrustManifest`<!-- -->. Ordinary wrapping-key storage can fall back to sequential initialization when `WasmHostPlatform.writeFileIfAbsent` is unavailable. Rotating or revoking the token key requires `WasmHostPlatform.tryCreateLockFile`<!-- -->, the exclusive lock shared with the native CLI and the TypeScript library.
 
 **Signature:**
 

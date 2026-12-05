@@ -22,7 +22,7 @@ import type {
 } from './types.js'
 import { loadConfig, getDefaultConfigDir } from './config.js'
 import { KeyManager } from './keys/manager.js'
-import { loadKeyState, updateKeyState } from './keys/storage.js'
+import { initializeKeyState, loadKeyState, mutateKeyManager } from './keys/storage.js'
 import { BackendRegistry } from './backend/registry.js'
 import { isSigningBackend, getBackendCapabilities } from './backend/types.js'
 import type {
@@ -31,10 +31,11 @@ import type {
   BackendCapabilities,
   PresenceOperation,
 } from './backend/types.js'
-import { createToken, decryptToken, extractKid, validateClaims, blockToken } from './jwe/index.js'
+import { createToken, decryptToken, extractKid, validateClaims } from './jwe/index.js'
+import { tokenExpiryTime } from './jwe/expiry-clock.js'
 import { verifyTrustPending, commitTrust } from './identity/trust.js'
 import { hashExecutable } from './identity/hash.js'
-import { loadManifest, saveManifest, addTrustedHash, isTrusted } from './identity/manifest.js'
+import { loadManifest, updateManifest, addTrustedHash, isTrusted } from './identity/manifest.js'
 import {
   CapabilityToken,
   createCapabilityToken,
@@ -50,7 +51,6 @@ import { createDetachedJws, verifyDetachedJws } from './access/jws.js'
 import { runDoctor } from './doctor/runner.js'
 import type { RunDoctorOptions } from './doctor/runner.js'
 import {
-  DecryptionError,
   AuthorizationDeniedError,
   IdentityMismatchError,
   ExecutableTrustRequiredError,
@@ -216,7 +216,7 @@ export type SetupOptions = SetupOptionsBase &
         /**
          * Path to the calling executable, used to bind the minted token to that
          * executable's identity. `setup()` runs trust-on-first-use (TOFU)
-         * verification: the file is hashed (SHA-256) and checked against the
+         * verification: the file is hashed (SHA-384) and checked against the
          * local trust manifest. This is the safe, production choice.
          *
          * A path registered via `setDevelopmentMode` is still exempted from
@@ -277,7 +277,7 @@ export interface ExecutableTrustStatus {
    * before granting secret access.
    */
   trusted: boolean
-  /** SHA-256 hex digest of the executable's current contents. */
+  /** SHA-384 hex digest of the executable's current contents. */
   hash: string
   /**
    * `true` when the executable is already known to the manifest but its
@@ -322,15 +322,24 @@ const PRESENCE_PER_USE_QUALIFYING_BACKENDS =
   '(which enforces presence for reads only today, not writes). Switch to (or ' +
   'reconfigure) such a backend, or drop the presence requirement.'
 
-/** Usage tracking for tokens with use limits. */
-const usageCounts = new Map<string, number>()
+/** Successful authorizations against a single finite-use JTI. */
+interface UsageRecord {
+  count: number
+  expiresAt: number
+}
 
-/**
- * Maximum number of JTIs the in-memory usage-count map will retain.
- * When the cap is reached, the oldest inserted entry is evicted (FIFO).
- * This prevents unbounded growth for long-running processes.
- */
+/** Volatile finite-use accounting shared by vaults using this loaded module. */
+const usageCounts = new Map<string, UsageRecord>()
 const USAGE_MAP_MAX_SIZE = 10_000
+
+/** Lower bound on tracked deadlines, so denied admissions skip scans until reclamation is possible. */
+let nextUsageExpiry = Number.POSITIVE_INFINITY
+
+/** Clears process-local finite-use accounting for test isolation. @internal */
+export function clearUsageCounts(): void {
+  usageCounts.clear()
+  nextUsageExpiry = Number.POSITIVE_INFINITY
+}
 
 /**
  * Main entry point for vaultkeeper. Orchestrates backends, keys, JWE tokens,
@@ -384,8 +393,6 @@ export class VaultKeeper {
    * {@link VaultKeeper.checkExecutableTrust}) therefore succeed even when the
    * configured backend or plugin is unavailable or unregistered; a
    * misconfigured backend surfaces only when a secret operation is invoked.
-   * @throws {DecryptionError} If persisted key state fails authentication or
-   * validation. Restore the snapshot and its wrapping key from a matching backup.
    */
   static async init(options?: VaultKeeperOptions): Promise<VaultKeeper> {
     const configDir = options?.configDir ?? getDefaultConfigDir()
@@ -411,13 +418,20 @@ export class VaultKeeper {
     const keyManager = new KeyManager()
     if (persistKeys) {
       const loaded = await loadKeyState(configDir)
-      keyManager.hydrate(
-        loaded ??
-          (await updateKeyState(
-            configDir,
-            (current) => current ?? { current: keyManager.generateKey() },
-          )),
-      )
+      if (loaded !== undefined) {
+        keyManager.hydrate(loaded)
+      } else {
+        await keyManager.init()
+        const candidate = keyManager.snapshot()
+        let adopted = false
+        try {
+          const winner = await initializeKeyState(configDir, candidate)
+          adopted = winner === candidate
+          if (!adopted) keyManager.hydrate(winner)
+        } finally {
+          if (!adopted) candidate.current.key.fill(0)
+        }
+      }
     } else {
       await keyManager.init()
     }
@@ -664,7 +678,8 @@ export class VaultKeeper {
 
     const secretValue = await backend.retrieve(secretName)
 
-    const now = Math.floor(Date.now() / 1000)
+    // Keep minted issue times at whole-second precision, as in native tokens.
+    const now = Math.floor(tokenExpiryTime())
     const claims: VaultClaims = {
       jti: crypto.randomUUID(),
       exp: now + ttlMinutes * 60,
@@ -679,7 +694,7 @@ export class VaultKeeper {
     }
 
     const currentKey = this.#keyManager.getCurrentKey()
-    const token = createToken(currentKey.key, claims, { kid: currentKey.id })
+    const token = await createToken(currentKey.key, claims, { kid: currentKey.id })
 
     // Only now that the secret was retrieved and the token minted does a
     // first-encounter (or Sigstore) trust decision become a durable manifest
@@ -694,52 +709,70 @@ export class VaultKeeper {
    * Decrypt a JWE, validate claims, verify executable identity, and return
    * an opaque CapabilityToken.
    *
+   * @remarks
+   * Vault instances using the same loaded TypeScript module share in-memory
+   * accounting for up to 10,000 finite-use tokens. A tracked budget is retained
+   * through expiry. At capacity, a first finite-use authorization requires
+   * an expired entry to reclaim. Unlimited-use tokens need no entry.
+   * JWE redemption and capability use share an expiry clock that advances with
+   * elapsed time during a backward wall-clock adjustment. Expired tokens stay
+   * expired, and newly issued tokens continue to age.
+   * Each process maintains its own accounting.
+   *
    * @param jwe - Compact JWE string from setup()
    * @returns Object containing an opaque {@link CapabilityToken} for use with
    *   this vault instance's fetch/exec/getSecret, and a {@link VaultResponse}
    *   describing key status.
    *   When the JWE was decrypted with a non-current key,
    *   `vaultResponse.rotatedJwt` contains a re-encrypted JWE for the current key.
+   * @throws {@link AuthorizationDeniedError} If a new finite-use budget cannot
+   *   be tracked because all accounting entries are still live.
    */
   async authorize(jwe: string): Promise<{ token: CapabilityToken; vaultResponse: VaultResponse }> {
     const kid = extractKid(jwe)
     const { claims, keyStatus } = await this.#decryptWithKeyResolution(jwe, kid)
 
-    // Validate claims (expiry, blocklist, usage)
     const jti = claims.jti
-    const currentCount = usageCounts.get(jti) ?? 0
-    validateClaims(claims, currentCount)
-
-    // Only track usage for tokens with a finite use limit. Unlimited tokens
-    // (claims.use === null) never need count checks, so tracking them would
-    // waste memory and cause unnecessary evictions of limited-token entries.
-    if (claims.use !== null) {
-      const newCount = currentCount + 1
-      usageCounts.set(jti, newCount)
-
-      // Evict the oldest entry when the map exceeds its size cap to prevent
-      // unbounded memory growth in long-running processes. Block the evicted
-      // JTI so that it cannot be silently re-authorized with a reset count.
-      if (usageCounts.size > USAGE_MAP_MAX_SIZE) {
-        const oldest = usageCounts.keys().next().value
-        if (oldest !== undefined) {
-          usageCounts.delete(oldest)
-          blockToken(oldest)
-        }
-      }
-    }
-
-    const token = createCapabilityToken(claims, this.#capabilityOwner)
-
     const vaultResponse: VaultResponse = { keyStatus }
     if (keyStatus === 'previous') {
-      // Re-encrypt with current key
+      // Refresh can fail without returning a capability, so charge only after it succeeds.
+      validateClaims(claims, usageCounts.get(jti)?.count)
       const currentKey = this.#keyManager.getCurrentKey()
-      const rotatedJwt = await createToken(currentKey.key, claims, { kid: currentKey.id })
-      vaultResponse.rotatedJwt = rotatedJwt
+      vaultResponse.rotatedJwt = await createToken(currentKey.key, claims, { kid: currentKey.id })
     }
 
-    return { token, vaultResponse }
+    // Recheck after any refresh. Validation and accounting share a time snapshot
+    // and run without yielding, so concurrent callers share one budget.
+    const now = tokenExpiryTime()
+    const usage = usageCounts.get(jti)
+    const currentCount = usage?.count ?? 0
+    validateClaims(claims, currentCount, now)
+
+    if (claims.use !== null) {
+      if (usage === undefined && usageCounts.size >= USAGE_MAP_MAX_SIZE) {
+        if (nextUsageExpiry <= now) {
+          nextUsageExpiry = Number.POSITIVE_INFINITY
+          for (const [trackedJti, record] of usageCounts) {
+            if (record.expiresAt <= now) {
+              usageCounts.delete(trackedJti)
+            } else {
+              nextUsageExpiry = Math.min(nextUsageExpiry, record.expiresAt)
+            }
+          }
+        }
+        if (usageCounts.size >= USAGE_MAP_MAX_SIZE) {
+          throw new AuthorizationDeniedError(
+            'Cannot safely admit a finite-use token while live usage accounting is at capacity',
+          )
+        }
+      }
+
+      const expiresAt = Math.max(usage?.expiresAt ?? claims.exp, claims.exp)
+      usageCounts.set(jti, { count: currentCount + 1, expiresAt })
+      nextUsageExpiry = Math.min(nextUsageExpiry, expiresAt)
+    }
+
+    return { token: createCapabilityToken(claims, this.#capabilityOwner), vaultResponse }
   }
 
   /**
@@ -755,12 +788,26 @@ export class VaultKeeper {
    * (301, 302, 303, 307, and 308) reject with {@link FetchError}, including
    * same-origin redirects and requests without placeholders.
    *
+   * The response and its clones expose the server's body stream, `status`,
+   * `ok`, `redirected`, response headers, and reason phrase. Redaction of
+   * injected secrets from header values and `statusText` is best-effort.
+   * These whole-secret forms are replaced with `[REDACTED]`: the raw value, its
+   * Latin-1 decoding, URL/percent encodings, base64 and base64url (including
+   * Basic credentials), hex, JSON string escapes, and the value with
+   * surrounding HTTP whitespace trimmed. A base64 token whose decoded bytes
+   * contain the secret, and an IDNA (punycode) hostname label whose Unicode
+   * form contains it, are replaced whole. A server that transforms or
+   * truncates the secret, or splits it across headers, is not covered. A
+   * header whose name contains a secret is dropped. `url` is the request URL
+   * template with each placeholder shown as `[REDACTED]`, for diagnostics
+   * only. The response has type `default`. The body is streamed as received
+   * and is not redacted: it may contain data the server echoes.
+   *
    * @param token - A single `CapabilityToken` or a `SecretTokenMap` mapping
    *   names to tokens obtained from `authorize()`.
    * @param request - The fetch request template with placeholders.
-   * @returns The `Response` from the underlying `fetch()` call, together with
-   *   the vault metadata (`vaultResponse`). `Response.url` can include
-   * substitutions made in the request URL.
+   * @returns A detached `Response` with best-effort redacted metadata and
+   *   the vault metadata (`vaultResponse`).
    * @throws {AuthorizationDeniedError} If any token is invalid or was not
    *   created by this vault instance.
    * @throws {TokenExpiredError} If any token reaches its JWE deadline before
@@ -897,7 +944,7 @@ export class VaultKeeper {
    *
    * @param name - Caller-facing signing key name. Must not contain `':'` (the
    *   `signing-key:` namespace separator).
-   * @param algorithm - The JOSE signing algorithm (currently only `'EdDSA'`).
+   * @param algorithm - The JOSE signing algorithm (currently only `'ML-DSA-87'`).
    * @returns The public half of the newly enrolled key.
    * @throws {SigningNotSupportedError} If the active backend cannot sign.
    * @throws {InvalidAlgorithmError} If `algorithm` is not supported.
@@ -934,7 +981,8 @@ export class VaultKeeper {
   /**
    * Mint a signing-key capability token for the key named `name`.
    *
-   * The returned token carries only `{ kid, backendRef, keyType: 'signing-key' }`
+   * The returned token carries only
+   * `{ kid, algorithm, backendRef, keyType: 'signing-key' }`
    * — never any key material — and is accepted only by this vault instance's
    * {@link VaultKeeper.sign} method.
    * Passing it to `getSecret`/`fetch`/`exec` is rejected.
@@ -953,7 +1001,7 @@ export class VaultKeeper {
     // getPublicKey validates the key exists (throws SigningKeyNotFoundError).
     const pub = await backend.getPublicKey(id)
     return createSigningCapabilityToken(
-      { keyType: 'signing-key', kid: pub.kid, backendRef: id },
+      { keyType: 'signing-key', kid: pub.kid, algorithm: pub.algorithm, backendRef: id },
       this.#capabilityOwner,
     )
   }
@@ -964,7 +1012,7 @@ export class VaultKeeper {
    * The signature is produced backend-side via {@link SigningBackend.signWithKey}
    * — the private key never leaves the backend and never appears in the token,
    * the claims, or this process. The result is a detached-payload Compact JWS
-   * (RFC 7515 §7.2.2 + RFC 7797 `b64:false`, `crit:["b64"]`, `alg:EdDSA`) that
+   * (RFC 7515 §7.2.2 + RFC 7797 `b64:false`, `crit:["b64"]`, `alg:ML-DSA-87`) that
    * any standards-compliant JOSE library can verify given the payload and the
    * public key.
    *
@@ -995,7 +1043,7 @@ export class VaultKeeper {
     const claims = requireSigningCapabilityClaims(token, this.#capabilityOwner)
     const backend = this.#requireSigningBackend()
     await this.#enforcePresenceRequirement(backend, 'sign', options?.requirePresencePerUse)
-    const jws = await createDetachedJws(claims.kid, request.payload, (data) =>
+    const jws = await createDetachedJws(claims, request.payload, (data) =>
       backend.signWithKey(claims.backendRef, data),
     )
     return {
@@ -1121,12 +1169,21 @@ export class VaultKeeper {
    * grace period return a `rotatedJwt` in the `VaultResponse` so callers can
    * persist the updated token.
    *
+   * With a persisted key store, the rotation is applied to the key state on
+   * disk under the key-state lock shared with the native CLI and the WASM SDK,
+   * and this instance then adopts the result. An instance opened before
+   * another process revoked or rotated a key therefore cannot write the
+   * revoked key back, and sees a rotation another process already made.
+   *
    * @throws {RotationInProgressError} If a rotation is already in progress
-   *   (i.e. a previous key is still within its grace period).
+   *   (i.e. a previous key is still within its grace period), including one
+   *   another process persisted after this instance was opened.
+   * @throws {FilesystemError} If the key-state lock stays held by another
+   *   writer for the whole wait budget (10 seconds).
    */
   async rotateKey(): Promise<void> {
     const gracePeriodMs = this.#config.keyRotation.gracePeriodDays * 24 * 60 * 60 * 1000
-    await this.#updateKeys((manager) => {
+    await this.#updateKeyManager((manager) => {
       manager.rotateKey(gracePeriodMs)
     })
   }
@@ -1136,32 +1193,26 @@ export class VaultKeeper {
    *
    * After revocation, any JWE that was encrypted with the revoked key will
    * be permanently unreadable. A new encryption key is generated automatically
-   * so that `setup()` can be called immediately after revocation.
+   * so that `setup()` can be called immediately after revocation. Like
+   * {@link VaultKeeper.rotateKey}, a persisted store is updated from its
+   * on-disk state under the key-state lock.
    */
   async revokeKey(): Promise<void> {
-    await this.#updateKeys((manager) => {
+    await this.#updateKeyManager((manager) => {
       manager.revokeKey()
     })
   }
 
-  async #updateKeys(update: (manager: KeyManager) => void): Promise<void> {
+  /**
+   * Apply `mutate` to the authoritative key state: the persisted store when
+   * persistence is enabled, otherwise this instance's in-memory keys.
+   */
+  async #updateKeyManager(mutate: (manager: KeyManager) => void): Promise<void> {
     if (!this.#persistKeys) {
-      update(this.#keyManager)
+      mutate(this.#keyManager)
       return
     }
-    const snapshot = await updateKeyState(this.#configDir, (current) => {
-      if (current === undefined) {
-        throw new DecryptionError(
-          'Persisted key state disappeared. Restore keys.enc and .keys.wrap from a matching backup before retrying.',
-          this.#configDir,
-        )
-      }
-      const staged = new KeyManager()
-      staged.hydrate(current, false)
-      update(staged)
-      return staged.snapshot()
-    })
-    this.#keyManager.hydrate(snapshot)
+    await mutateKeyManager(this.#configDir, this.#keyManager, mutate)
   }
 
   /**
@@ -1198,7 +1249,7 @@ export class VaultKeeper {
 
   /**
    * Approve an executable for trust-on-first-use by recording its current
-   * SHA-256 hash in the trust manifest.
+   * SHA-384 hash in the trust manifest.
    *
    * After approval, {@link VaultKeeper.setup} and
    * {@link VaultKeeper.checkExecutableTrust} recognize the executable (matched
@@ -1217,9 +1268,9 @@ export class VaultKeeper {
   async approveExecutable(executablePath: string): Promise<ExecutableTrustStatus> {
     const resolved = path.resolve(executablePath)
     const hash = await hashExecutable(resolved)
-    const manifest = await loadManifest(this.#configDir)
-    const updated = addTrustedHash(manifest, resolved, hash)
-    await saveManifest(this.#configDir, updated)
+    const updated = await updateManifest(this.#configDir, (current) =>
+      addTrustedHash(current, resolved, hash),
+    )
     return {
       trusted: true,
       hash,
@@ -1283,7 +1334,7 @@ export class VaultKeeper {
   } {
     const capabilities: CapabilityToken[] = []
     const beforeDispatch = () => {
-      const nowSec = Date.now() / 1000
+      const nowSec = tokenExpiryTime()
       let earliest: { token: CapabilityToken; deadline: number } | undefined
       for (const capability of capabilities) {
         const claims = validateCapabilityToken(capability, this.#capabilityOwner, nowSec)

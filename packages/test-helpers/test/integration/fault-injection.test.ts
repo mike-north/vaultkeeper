@@ -116,7 +116,7 @@ describe('InMemoryBackend fault injection', () => {
     })
 
     it('key-absent on a signing operation -> SigningKeyNotFoundError', async () => {
-      await backend.generateSigningKey('sk', 'EdDSA')
+      await backend.generateSigningKey('sk', 'ML-DSA-87')
       backend.injectFault('getPublicKey', 'key-absent')
       await expect(backend.getPublicKey('sk')).rejects.toBeInstanceOf(SigningKeyNotFoundError)
     })
@@ -140,7 +140,7 @@ describe('InMemoryBackend fault injection', () => {
         backend.injectFault('generateSigningKey', 'key-absent')
       }).toThrow(/key-absent.*generateSigningKey/)
       // The rejection must not leave a fault armed for the operation.
-      await expect(backend.generateSigningKey('new-key', 'EdDSA')).resolves.toBeUndefined()
+      await expect(backend.generateSigningKey('new-key', 'ML-DSA-87')).resolves.toBeUndefined()
     })
   })
 
@@ -171,7 +171,7 @@ describe('InMemoryBackend fault injection', () => {
     })
 
     it('invalid-algorithm fires before already-exists when no fault is armed', async () => {
-      await backend.generateSigningKey('sk', 'EdDSA')
+      await backend.generateSigningKey('sk', 'ML-DSA-87')
       await expect(
         // @ts-expect-error - deliberately invalid algorithm to prove precedence over already-exists
         backend.generateSigningKey('sk', 'not-a-real-algorithm'),
@@ -179,8 +179,8 @@ describe('InMemoryBackend fault injection', () => {
     })
 
     it('already-exists fires when the algorithm is valid and no fault is armed', async () => {
-      await backend.generateSigningKey('sk', 'EdDSA')
-      await expect(backend.generateSigningKey('sk', 'EdDSA')).rejects.toBeInstanceOf(
+      await backend.generateSigningKey('sk', 'ML-DSA-87')
+      await expect(backend.generateSigningKey('sk', 'ML-DSA-87')).rejects.toBeInstanceOf(
         SigningKeyAlreadyExistsError,
       )
     })
@@ -192,11 +192,11 @@ describe('InMemoryBackend fault injection', () => {
     // key at once, and deleting one leaves the other fully intact.
     it('the same id can hold a secret and a signing key simultaneously, independently', async () => {
       await backend.store('x', 'secret-value')
-      await backend.generateSigningKey('x', 'EdDSA')
+      await backend.generateSigningKey('x', 'ML-DSA-87')
 
       expect(await backend.retrieve('x')).toBe('secret-value')
       const publicKey = await backend.getPublicKey('x')
-      expect(publicKey.algorithm).toBe('EdDSA')
+      expect(publicKey.algorithm).toBe('ML-DSA-87')
       const signature = await backend.signWithKey('x', Buffer.from('payload'))
       expect(signature.byteLength).toBeGreaterThan(0)
 

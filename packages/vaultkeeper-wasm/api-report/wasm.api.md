@@ -187,6 +187,13 @@ export class InvalidTokenError extends VaultError {
 }
 
 // @public
+export class InventoryIncompleteError extends VaultError {
+    constructor(message: string, ids: readonly string[], paths: readonly string[]);
+    readonly ids: readonly string[];
+    readonly paths: readonly string[];
+}
+
+// @public
 export class KeyRevokedError extends VaultError {
     constructor(message: string);
 }
@@ -434,6 +441,7 @@ export interface VaultResponse {
 
 // @public
 export interface WasmHostPlatform {
+    canonicalizePath?(path: string): Promise<string>;
     // (undocumented)
     configDir(): string;
     // (undocumented)
@@ -444,22 +452,28 @@ export interface WasmHostPlatform {
         stderr: Uint8Array;
         exitCode: number;
     }>;
-    // (undocumented)
     fileExists(path: string): Promise<boolean>;
+    fileModifiedMs?(path: string): Promise<number | undefined>;
     httpFetch(request: HttpFetchRequest): Promise<HttpFetchResponse>;
-    linkFile?(from: string, to: string): Promise<void>;
+    legacyFileStoreDir?(): string;
     // (undocumented)
     listDir(path: string): Promise<string[]>;
+    listDirForLowercaseLookup?(path: string, include: (name: string) => boolean): Promise<string[]>;
+    lockTrustManifest?(lockPath: string): Promise<{
+        directory: string;
+        release: () => void;
+    }>;
     // (undocumented)
     platform(): string;
     promptApproval?(context: ApprovalContext): Promise<boolean>;
+    publishFileIfAbsent?(path: string, content: Uint8Array): Promise<boolean>;
     // (undocumented)
     readFile(path: string): Promise<Uint8Array>;
     // (undocumented)
     renameFile(from: string, to: string): Promise<void>;
     tryCreateLockFile?(path: string, content: Uint8Array): Promise<void>;
-    // (undocumented)
     writeFile(path: string, content: Uint8Array, mode: number): Promise<void>;
+    writeFileIfAbsent?(path: string, content: Uint8Array, mode: number): Promise<boolean>;
 }
 
 ```
