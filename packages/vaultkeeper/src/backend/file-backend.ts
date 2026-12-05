@@ -244,16 +244,17 @@ async function ensureStorageDir(storageDir: string): Promise<void> {
  * candidate. Both kinds of record are sealed under it, so the key is never
  * created or repaired while either exists.
  *
- * @param isReservedEntry - Whether the store's ownership rules reserve an
- * established `.enc` entry in `storageDir` for Rust-native signing (sealed
- * under `.keys.wrap`, not this key). Mirrors Rust: in the live signing
- * directory, or while a repair candidate may own it, an entry that does not
- * authenticate as a secret is reserved; elsewhere only a positive signing
- * proof reserves it. An entry it cannot classify still counts as a record.
+ * @param isSigningEntry - Whether an established `.enc` entry in
+ * `storageDir` is proven to be a Rust-native signing identity: it
+ * authenticates under the seal key derived from `.keys.wrap` or its
+ * `.keys.wrap.r` repair candidate, so it is not sealed under this key.
+ * Mirrors Rust. Failing to authenticate under this store's own key is no
+ * such proof (while that key is missing or malformed nothing authenticates
+ * under it), so an entry it cannot prove still counts as a record.
  */
 async function getOrCreateKey(
   storageDir: string,
-  isReservedEntry: (entryPath: string) => Promise<boolean>,
+  isSigningEntry: (entryPath: string) => Promise<boolean>,
   publication: WrapKeyPublication = 'ordinary',
 ): Promise<Buffer> {
   // Creation publishes by hard link (or a `.vkl`-guarded rename) and repair by
@@ -268,7 +269,7 @@ async function getOrCreateKey(
         {
           path: storageDir,
           suffixes: [SECRET_SUFFIX, SECRET_ONLY_SUFFIX],
-          isForeign: isReservedEntry,
+          isForeign: isSigningEntry,
         },
         { path: path.join(storageDir, SIGNING_DIR_NAME), suffixes: [SECRET_SUFFIX] },
       ],
@@ -363,7 +364,7 @@ export class FileBackend implements ListableBackend, SigningBackend {
       }
     }
     const key = await getOrCreateKey(storageDir, (entryPath) =>
-      this.#isReservedEntry(storageDir, entryPath),
+      this.#isProvenSigningEntry(entryPath),
     )
     let encrypted: string
     try {
@@ -710,18 +711,27 @@ export class FileBackend implements ListableBackend, SigningBackend {
   }
 
   /**
-   * Whether the store's ownership rules reserve the established `.enc` entry
-   * at `entryPath`, read without following a link, for signing. Used while
-   * the store's own key is missing or malformed: a reserved entry is not one
-   * of its secrets, so it is not sealed under that key.
+   * Whether the established `.enc` entry at `entryPath`, read without
+   * following a link, is proven to be a Rust-native signing identity: it
+   * authenticates under the seal key derived from `.keys.wrap` or from the
+   * `.keys.wrap.r` repair candidate. Used while the store's own key is missing
+   * or malformed, so the ownership classifier (which reserves anything that
+   * does not authenticate under that key) cannot be used: every real secret
+   * would be reserved. Any error, or a missing wrapping key, proves nothing.
    */
-  async #isReservedEntry(storageDir: string, entryPath: string): Promise<boolean> {
+  async #isProvenSigningEntry(entryPath: string): Promise<boolean> {
     if (!entryPath.endsWith(SECRET_SUFFIX)) return false
     const data = await readRegularEntry(entryPath, 'secret file')
     if (data === undefined) return false
-    return (
-      (await this.#classifyEstablished(storageDir, data.toString('utf8'), entryPath)) === 'reserved'
-    )
+    const encoded = data.toString('utf8')
+    for (const name of [NATIVE_WRAP_FILE, NATIVE_WRAP_REPAIR_FILE]) {
+      const proven = await this.#authenticatesNativeSigning(
+        path.join(this.#configDir, name),
+        encoded,
+      ).catch(() => false)
+      if (proven) return true
+    }
+    return false
   }
 
   async #authenticatesNativeSigning(wrapPath: string, encoded: string): Promise<boolean> {
@@ -846,7 +856,7 @@ export class FileBackend implements ListableBackend, SigningBackend {
     const pkcs8Pem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
     const wrapKey = await getOrCreateKey(
       this.#storageDir,
-      (entryPath) => this.#isReservedEntry(this.#storageDir, entryPath),
+      (entryPath) => this.#isProvenSigningEntry(entryPath),
       'atomic',
     )
     let encrypted: string

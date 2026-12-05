@@ -363,10 +363,7 @@ impl FileBackend {
         // The TypeScript library seals its signing identities under this same
         // master key, in `signing-keys/` beside the secret entries.
         let ts_signing_dir = layout.directory.join(TS_SIGNING_DIR);
-        let classifier = StoreOwnership {
-            backend: self,
-            layout,
-        };
+        let classifier = StoreOwnership { backend: self };
         let key = open_key_for_write_unless_sealed(
             self.host.as_ref(),
             &key_path,
@@ -376,10 +373,9 @@ impl FileBackend {
                 files: &[],
                 dirs: &[
                     // `.enc` is shared with signing identities when this
-                    // directory is, or was, the signing directory. An entry
-                    // this store's ownership rules reserve for signing, or
-                    // one that is not an envelope at all, is not sealed
-                    // under this key.
+                    // directory is, or was, the signing directory. Only an
+                    // entry proven to be a signing identity, or one that is
+                    // not an envelope at all, is not sealed under this key.
                     SealedDir {
                         path: &layout.directory,
                         suffixes: &[SECRET_SUFFIX, SECRET_ONLY_SUFFIX],
@@ -417,33 +413,12 @@ impl FileBackend {
     /// already cannot use configured directories, and entry writes are still
     /// published by rename, which replaces a link rather than its target.
     async fn ensure_unaliased(&self, path: &Path) -> Result<(), VaultError> {
-        let Some(resolved) = self.host.canonicalize_path(path).await? else {
-            return Ok(());
-        };
-        if self.same_location(&resolved, path) {
-            return Ok(());
-        }
-        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-            return Err(unaliased_entry_error(path));
-        };
-        match self.host.canonicalize_path(parent).await? {
-            Some(parent) if self.same_location(&parent.join(name), &resolved) => Ok(()),
-            _ => Err(unaliased_entry_error(path)),
-        }
+        ensure_unaliased_entry(self.host.as_ref(), path).await
     }
 
     /// Whether two spellings name the same location on this host.
-    ///
-    /// Windows file systems ignore ASCII case and accept either separator,
-    /// and wasm32 joins with `/` under a backslash-spelled config directory,
-    /// so one directory can be spelled `C:\cfg\signing`, `C:\cfg/signing`,
-    /// or `c:/CFG/signing`. Other platforms compare paths exactly.
     fn same_location(&self, a: &Path, b: &Path) -> bool {
-        if self.host.platform() != Platform::Windows {
-            return a == b;
-        }
-        let fold = |path: &Path| path.to_string_lossy().replace('\\', "/");
-        fold(a).eq_ignore_ascii_case(&fold(b))
+        same_location(self.host.as_ref(), a, b)
     }
 
     /// Publish a complete file by renaming a private sibling over `path`.
@@ -479,6 +454,42 @@ impl FileBackend {
     }
 }
 
+/// Refuse an entry whose final component resolves somewhere else. See
+/// [`FileBackend::ensure_unaliased`]; shared with ownership probes that run
+/// without a backend.
+pub(crate) async fn ensure_unaliased_entry(
+    host: &dyn HostPlatform,
+    path: &Path,
+) -> Result<(), VaultError> {
+    let Some(resolved) = host.canonicalize_path(path).await? else {
+        return Ok(());
+    };
+    if same_location(host, &resolved, path) {
+        return Ok(());
+    }
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(unaliased_entry_error(path));
+    };
+    match host.canonicalize_path(parent).await? {
+        Some(parent) if same_location(host, &parent.join(name), &resolved) => Ok(()),
+        _ => Err(unaliased_entry_error(path)),
+    }
+}
+
+/// Whether two spellings name the same location on this host.
+///
+/// Windows file systems ignore ASCII case and accept either separator,
+/// and wasm32 joins with `/` under a backslash-spelled config directory,
+/// so one directory can be spelled `C:\cfg\signing`, `C:\cfg/signing`,
+/// or `c:/CFG/signing`. Other platforms compare paths exactly.
+fn same_location(host: &dyn HostPlatform, a: &Path, b: &Path) -> bool {
+    if host.platform() != Platform::Windows {
+        return a == b;
+    }
+    let fold = |path: &Path| path.to_string_lossy().replace('\\', "/");
+    fold(a).eq_ignore_ascii_case(&fold(b))
+}
+
 /// A file store entry that is a link to another location is never followed.
 fn unaliased_entry_error(path: &Path) -> VaultError {
     VaultError::Filesystem {
@@ -492,30 +503,45 @@ fn unaliased_entry_error(path: &Path) -> VaultError {
     }
 }
 
-/// Applies the store's own ownership rules to its directory while its key is
-/// missing or malformed: an established-name entry those rules reserve for
-/// signing is not one of the store's secrets, so it does not depend on the key.
+/// Excludes, from the records that depend on the store's key while that key
+/// is missing or malformed, only established-name entries proven to be
+/// signing identities: they authenticate under the seal key derived from
+/// `.keys.wrap` or its `.keys.wrap.r` repair candidate. The store's ownership
+/// classifier cannot be used here: it reserves any entry that does not
+/// authenticate under the store's own key wherever signing may share the
+/// name, and while that key is missing or malformed nothing authenticates,
+/// so every real secret would be excluded and the key silently replaced. Any
+/// error, or a missing wrapping key, counts the entry as a record.
 struct StoreOwnership<'a> {
     backend: &'a FileBackend,
-    layout: &'a StorageLayout,
 }
 
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 impl ForeignRecords for StoreOwnership<'_> {
     async fn owns(&self, host: &dyn HostPlatform, path: &Path) -> bool {
+        if !path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().ends_with(SECRET_SUFFIX))
+        {
+            return false;
+        }
         if self.backend.ensure_unaliased(path).await.is_err() {
             return false;
         }
         let Ok(Some(data)) = persistent_key::read_if_present(host, path).await else {
             return false;
         };
-        path.file_name()
-            .is_some_and(|name| name.to_string_lossy().ends_with(SECRET_SUFFIX))
-            && matches!(
-                self.backend.classify_legacy(path, &data, self.layout).await,
-                Ok(LegacyEntry::Reserved)
-            )
+        let Ok(envelope) = std::str::from_utf8(&data) else {
+            return false;
+        };
+        matches!(
+            signing_store::authenticates_envelope(host, envelope).await,
+            Ok(true)
+        ) || matches!(
+            signing_store::authenticates_repair_envelope(host, envelope).await,
+            Ok(true)
+        )
     }
 }
 
@@ -532,6 +558,10 @@ pub(crate) async fn authenticates_secret_envelope(
         return Ok(false);
     };
     let key_path = path.with_file_name(KEY_FILE);
+    // A linked key cannot prove the entry belongs to this directory's store.
+    if ensure_unaliased_entry(host, &key_path).await.is_err() {
+        return Ok(false);
+    }
     // Settled read: a concurrent first writer may be publishing the key.
     let Some(key) = persistent_key::read_if_present(host, &key_path).await? else {
         return Ok(false);
@@ -824,6 +854,21 @@ impl SigningBackend for FileBackend {
 }
 
 impl FileBackend {
+    /// Whether a secret-only entry names a secret. Only a dangling link or
+    /// an entry that is gone is omitted. One that exists but cannot be read
+    /// (for example, permission denied) is still listed, as the TypeScript
+    /// backend lists it, so its retrieval reports the real failure; a
+    /// failure to probe its existence propagates.
+    async fn secret_only_entry_present(&self, path: &Path) -> Result<bool, VaultError> {
+        match self.host.read_file(path).await {
+            Ok(_) => Ok(true),
+            Err(VaultError::Filesystem {
+                code: Some(code), ..
+            }) if code == "ENOENT" => Ok(false),
+            Err(_) => self.host.file_exists(path).await,
+        }
+    }
+
     /// Whether a listed established-name entry is a secret. Listing is
     /// best-effort per entry: an entry that disappears or cannot be read
     /// during traversal is skipped instead of failing the whole listing.
@@ -866,9 +911,8 @@ impl ListableBackend for FileBackend {
                 && !seen.contains(&name)
                 && self.ensure_unaliased(&path).await.is_ok()
                 // A dangling link resolves to itself and is an occupied
-                // directory entry, so also require that a secret-only entry
-                // is readable; established entries are read below.
-                && (legacy || self.host.read_file(&path).await.is_ok())
+                // directory entry; established entries are read below.
+                && (legacy || self.secret_only_entry_present(&path).await?)
                 && (!legacy || self.lists_legacy_entry(filename, &layout).await)
             {
                 seen.insert(name.clone());
@@ -990,7 +1034,13 @@ mod tests {
         }
         async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
             if self.dangling.lock().unwrap().contains(path) {
-                return Err(VaultError::Other(format!("Not found: {}", path.display())));
+                // As the real hosts report reading through a dangling link.
+                return Err(VaultError::Filesystem {
+                    message: format!("Not found: {}", path.display()),
+                    path: path.display().to_string(),
+                    permission: "read".to_string(),
+                    code: Some("ENOENT".to_string()),
+                });
             }
             if self.deny_read.lock().unwrap().contains(path) {
                 return Err(VaultError::Filesystem {
@@ -1664,6 +1714,26 @@ mod tests {
         assert_eq!(backend.list().await.unwrap(), ["alpha"]);
     }
 
+    /// A secret-only entry that exists but cannot be read is still a secret:
+    /// listing reports it (as the TypeScript backend does) instead of
+    /// silently omitting it.
+    #[tokio::test]
+    async fn file_backend_list_reports_unreadable_secret_only_entry() {
+        let host = make_test_host();
+        let storage = host.config_dir.join("isolated");
+        let mut config = crate::config::default_config();
+        config.backends[0].path = Some(storage.display().to_string());
+        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        backend.store("alpha", "value").await.unwrap();
+        let locked = storage.join(format!("{}.sec", hex_encode(b"locked")));
+        host.write_file(&locked, b"opaque", 0o600).await.unwrap();
+        host.deny_read.lock().unwrap().insert(locked);
+
+        let mut names = backend.list().await.unwrap();
+        names.sort();
+        assert_eq!(names, ["alpha", "locked"]);
+    }
+
     // -----------------------------------------------------------------
     // SigningBackend (issue #289)
     // -----------------------------------------------------------------
@@ -1733,18 +1803,17 @@ mod tests {
         }
     }
 
-    /// While the key is missing, an established `.enc` entry that cannot be
-    /// authenticated counts as a sealed record exactly when the store's own
-    /// ownership rules would treat it as a secret. In the live signing
-    /// directory such an entry is reserved for signing, so it does not block
-    /// creating the key (the write takes `.sec`); in a separate directory it
-    /// may be a secret sealed under the lost key, so creation is refused.
+    /// While the key is missing, an established `.enc` entry that does not
+    /// authenticate as a signing identity counts as a sealed record wherever
+    /// it lives. Failing to authenticate under the (missing) store key proves
+    /// nothing, so even in the live signing directory it may be a secret
+    /// sealed under the lost key, and creation is refused.
     #[tokio::test]
-    async fn unauthenticated_established_entry_blocks_key_creation_only_where_it_may_be_a_secret() {
+    async fn unauthenticated_established_entry_blocks_key_creation_in_every_layout() {
         let mut unknown_key = [0u8; GCM_KEY_BYTES];
         getrandom::fill(&mut unknown_key).unwrap();
         let envelope = encrypt_gcm(&unknown_key, "unknown-owner").unwrap();
-        for (directory, refused) in [("/custom/file", true), ("/test/config/signing", false)] {
+        for (directory, refused) in [("/custom/file", true), ("/test/config/signing", true)] {
             let host = make_test_host();
             let mut config = crate::config::default_config();
             config.backends[0].path = Some(directory.to_string());
@@ -1774,6 +1843,144 @@ mod tests {
             }
             assert_eq!(host.read_file(&unknown).await.unwrap(), envelope.as_bytes());
         }
+    }
+
+    /// A stale `.keys.wrap.r` (repair pending) makes the ownership
+    /// classifier reserve any `.enc` that does not authenticate under the
+    /// store key. That must not let a missing or malformed key be recreated
+    /// or replaced under the store's real secrets, in the default directory
+    /// or a configured one.
+    #[tokio::test]
+    async fn stale_repair_candidate_does_not_hide_secrets_from_key_repair() {
+        for configured in [None, Some("/custom/file")] {
+            for malformed in [false, true] {
+                let host = make_test_host();
+                let backend = match configured {
+                    None => FileBackend::new(host.clone()),
+                    Some(directory) => {
+                        let mut config = crate::config::default_config();
+                        config.backends[0].path = Some(directory.to_string());
+                        FileBackend::from_config(host.clone(), &config).unwrap()
+                    }
+                };
+                backend.store("record", "secret").await.unwrap();
+                let directory = backend.storage_layout().await.unwrap().directory;
+                let record = directory.join(format!("{}{SECRET_SUFFIX}", hex_encode(b"record")));
+                assert!(host.file_exists(&record).await.unwrap(), "{record:?}");
+                let key_path = directory.join(KEY_FILE);
+                let original = host.read_file(&key_path).await.unwrap();
+                let mut stale = [0u8; GCM_KEY_BYTES];
+                getrandom::fill(&mut stale).unwrap();
+                host.write_file(&host.config_dir.join(".keys.wrap.r"), &stale, 0o600)
+                    .await
+                    .unwrap();
+                // A key with a trailing newline is malformed but recoverable.
+                let damaged = [original.as_slice(), b"\n"].concat();
+                if malformed {
+                    host.write_file(&key_path, &damaged, 0o600).await.unwrap();
+                } else {
+                    host.delete_file(&key_path).await.unwrap();
+                }
+
+                let err = backend.store("another", "value").await.unwrap_err();
+                let refusal = if malformed {
+                    "Refusing to replace it"
+                } else {
+                    "Refusing to create a new key"
+                };
+                assert!(
+                    matches!(&err, VaultError::Decryption { message, .. }
+                        if message.contains(refusal)
+                            && message.contains(&record.display().to_string())),
+                    "{configured:?} malformed={malformed}: {err:?}"
+                );
+                if malformed {
+                    assert_eq!(host.read_file(&key_path).await.unwrap(), damaged);
+                } else {
+                    assert!(!host.file_exists(&key_path).await.unwrap());
+                }
+            }
+        }
+    }
+
+    /// A legacy `.enc` secret in the shared signing directory (written before
+    /// the secret-only `.sec` name existed) still depends on the store key.
+    #[tokio::test]
+    async fn legacy_secret_in_shared_signing_directory_blocks_key_creation() {
+        let host = make_test_host();
+        let directory = host.config_dir.join("signing");
+        let mut key = [0u8; GCM_KEY_BYTES];
+        getrandom::fill(&mut key).unwrap();
+        let legacy = directory.join(format!("{}{SECRET_SUFFIX}", hex_encode(b"legacy")));
+        host.write_file(
+            &legacy,
+            encrypt_gcm(&key, "secret").unwrap().as_bytes(),
+            0o600,
+        )
+        .await
+        .unwrap();
+        let mut config = crate::config::default_config();
+        config.backends[0].path = Some(directory.display().to_string());
+        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+
+        let err = backend.store("fresh", "value").await.unwrap_err();
+        assert!(
+            matches!(&err, VaultError::Decryption { message, .. }
+                if message.contains("Refusing to create a new key")
+                    && message.contains(&legacy.display().to_string())),
+            "{err:?}"
+        );
+        assert!(!host.file_exists(&directory.join(KEY_FILE)).await.unwrap());
+    }
+
+    /// A proven signing identity in the shared directory is sealed under
+    /// `.keys.wrap`, not the store key, so it does not block key creation.
+    #[tokio::test]
+    async fn proven_signing_identity_does_not_block_key_creation() {
+        let host = make_test_host();
+        let mut config = crate::config::default_config();
+        config.backends[0].path = Some(host.config_dir.join("signing").display().to_string());
+        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        backend
+            .generate_signing_key("identity", SigningAlgorithm::MlDsa87)
+            .await
+            .unwrap();
+        backend.store("fresh", "value").await.unwrap();
+        assert_eq!(backend.retrieve("fresh").await.unwrap(), "value");
+        backend.sign_with_key("identity", b"message").await.unwrap();
+    }
+
+    /// While `.keys.wrap` is missing or malformed, only a `.enc` entry in the
+    /// signing directory that authenticates under the directory's own,
+    /// unaliased `.key` is excluded as a file-store secret. A `.sig` is never
+    /// a file-store secret, and a linked `.key` proves nothing.
+    #[tokio::test]
+    async fn file_store_secret_exclusion_requires_enc_and_an_unaliased_key() {
+        use crate::util::persistent_key::{FileStoreSecrets, ForeignRecords};
+        let mut key = [0u8; GCM_KEY_BYTES];
+        getrandom::fill(&mut key).unwrap();
+        let envelope = encrypt_gcm(&key, "secret").unwrap();
+        let host = make_test_host();
+        let signing = host.config_dir.join("signing");
+        let enc = signing.join(format!("{}{SECRET_SUFFIX}", hex_encode(b"record")));
+        let sig = signing.join(format!("{}.sig", hex_encode(b"record")));
+        for path in [&enc, &sig] {
+            host.write_file(path, envelope.as_bytes(), 0o600)
+                .await
+                .unwrap();
+        }
+        host.write_file(&signing.join(KEY_FILE), &key, 0o600)
+            .await
+            .unwrap();
+
+        assert!(FileStoreSecrets.owns(host.as_ref(), &enc).await);
+        assert!(!FileStoreSecrets.owns(host.as_ref(), &sig).await);
+
+        host.aliases
+            .lock()
+            .unwrap()
+            .insert(signing.join(KEY_FILE), PathBuf::from("/elsewhere/.key"));
+        assert!(!FileStoreSecrets.owns(host.as_ref(), &enc).await);
     }
 
     /// Under wasm32 on Windows the core spells the signing directory

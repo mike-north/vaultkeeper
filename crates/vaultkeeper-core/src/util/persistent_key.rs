@@ -121,13 +121,28 @@ pub(crate) trait ForeignRecords: Sync {
 }
 
 /// File-store secrets sealed under the `.key` beside them, which can share the
-/// signing directory with signing identities sealed under `.keys.wrap`.
+/// signing directory with signing identities sealed under `.keys.wrap`. Only
+/// the established `.enc` name is shared; any other suffix is never a file
+/// store secret. The entry and its `.key` must both be the directory's own
+/// regular entries, not links to somewhere else.
 pub(crate) struct FileStoreSecrets;
 
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 impl ForeignRecords for FileStoreSecrets {
     async fn owns(&self, host: &dyn HostPlatform, path: &Path) -> bool {
+        if !path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().ends_with(".enc"))
+        {
+            return false;
+        }
+        if crate::backend::file::ensure_unaliased_entry(host, path)
+            .await
+            .is_err()
+        {
+            return false;
+        }
         let Ok(Some(bytes)) = read_if_present(host, path).await else {
             return false;
         };

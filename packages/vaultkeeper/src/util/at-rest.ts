@@ -108,6 +108,24 @@ export function isGcmEnvelope(encoded: string): boolean {
   )
 }
 
+/**
+ * Whether {@link decryptGcm} could authenticate `encoded` under some key:
+ * three colon-separated parts whose lenient base64 decoding (the decoder
+ * {@link decryptGcm} uses, which tolerates a trailing newline or missing
+ * padding) yields a non-empty IV and a 16-byte tag. Broader than
+ * {@link isGcmEnvelope}, so a key-dependency scan never skips a record this
+ * runtime can still decrypt.
+ */
+function mayDecryptAsGcmEnvelope(encoded: string): boolean {
+  const parts = encoded.split(':')
+  if (parts.length !== 3) return false
+  const [iv = '', authTag = ''] = parts
+  return (
+    Buffer.from(iv, 'base64').byteLength > 0 &&
+    Buffer.from(authTag, 'base64').byteLength === GCM_TAG_LENGTH_BITS / 8
+  )
+}
+
 /** Decrypt to zeroizable bytes; callers own and must clear the returned buffer. */
 function decryptGcmBuffer(key: Buffer, encoded: string, path: string): Buffer {
   const parts = encoded.split(':')
@@ -298,7 +316,9 @@ async function firstSealedRecord(sealed: SealedRecords): Promise<string | undefi
         () => 'unreadable',
       )
       if (content === 'absent') continue
-      if (content !== 'unreadable' && !isGcmEnvelope(content)) continue
+      // Skip only what the decryptor could never parse: a record with a
+      // trailing newline or unpadded base64 still depends on the key.
+      if (content !== 'unreadable' && !mayDecryptAsGcmEnvelope(content)) continue
       if (dir.isForeign !== undefined && (await dir.isForeign(record).catch(() => false))) {
         continue
       }
