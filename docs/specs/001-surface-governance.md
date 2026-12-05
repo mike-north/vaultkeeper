@@ -284,7 +284,7 @@ SHA-384 hex digest (96 characters); Dev-tier leases retain the `dev` sentinel.
   a `.keys.wrap` that is not a regular file is refused rather than replaced. The TypeScript library
   persists `gracePeriodExpiresAt` as integral milliseconds, rounded up, and bounds
   `keyRotation.gracePeriodDays` so the expiry stays a JSON-safe integer the Rust core can read as a
-  `u64`. The Rust core and WASM SDK do not yet match (follow-up): they still drop an invalid
+  `u64`. The Rust core and WASM SDK do not yet match (#476): they still drop an invalid
   previous key, report a `keys.enc` directory as a filesystem error, and can block on a FIFO at
   `keys.enc` or `.keys.wrap`. WASM publishers borrow the content until their promise settles;
   hosts that retain it must copy it before settlement.
