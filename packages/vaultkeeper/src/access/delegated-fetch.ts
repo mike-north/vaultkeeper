@@ -40,15 +40,29 @@ function redactSecretMaterial(
   return redactor.redact(out)
 }
 
-/** Safe metadata that the Response constructor cannot carry, kept for instance cloning. */
+/**
+ * Metadata that the Response constructor cannot carry, kept for instance
+ * cloning and body parsing. Only this module can read it: it lives in a
+ * module-private `WeakMap`, never on the response or in an error message.
+ */
 interface IDetachedMetadata {
   readonly status: number
   readonly redirected: boolean
   readonly url: string
   readonly statusText: string
+  /**
+   * The transport's original `Content-Type`, present only when redaction
+   * changed or dropped it. Redacting a secret out of a multipart boundary or
+   * a media type (for example a secret `form` inside
+   * `application/x-www-form-urlencoded`) would make the unchanged body
+   * unparseable, so `formData()` parses with this value. It may contain the
+   * secret, so it is never exposed: `headers` and `blob().type` derive only
+   * from the redacted value, and `formData()` failures use a fixed message.
+   */
+  readonly contentType?: string
 }
 
-/** Safe metadata associated with each detached response for instance cloning. */
+/** Metadata associated with each detached response for instance cloning and body parsing. */
 const detachedMetadata = new WeakMap<Response, IDetachedMetadata>()
 
 /**
@@ -114,6 +128,31 @@ function clone(this: Response): Response {
   return preserveResponseMetadata(nativeClone, metadata)
 }
 
+/**
+ * Parse the body as form data using the original media type. The redacted
+ * `Content-Type` would not match the body when the secret appears in the
+ * media type or the multipart boundary. The parse result holds only body
+ * content, which is not redacted, so the original media type stays private.
+ */
+async function formData(this: Response): Promise<FormData> {
+  const contentType = detachedMetadata.get(this)?.contentType
+  if (contentType === undefined) {
+    // eslint-disable-next-line @typescript-eslint/no-deprecated -- Forward the native Fetch body operation.
+    return Response.prototype.formData.call(this)
+  }
+  // The native read enforces the used/locked checks and marks the body used.
+  const bytes = await Response.prototype.arrayBuffer.call(this)
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-deprecated -- Parse with the native Fetch form parser.
+    return await new Response(bytes, { headers: { 'content-type': contentType } }).formData()
+  } catch {
+    // Fetch rejects unparseable form bodies with a TypeError. The native
+    // message may quote the original media type, so it is replaced, and the
+    // error is not attached as `cause`.
+    throw new TypeError('The response body could not be parsed as form data')
+  }
+}
+
 /** Preserve safe metadata that the constructor cannot represent on instance clones. */
 function preserveResponseMetadata(response: Response, metadata: IDetachedMetadata): Response {
   const { status, redirected, url, statusText } = metadata
@@ -132,6 +171,9 @@ function preserveResponseMetadata(response: Response, metadata: IDetachedMetadat
 
   detachedMetadata.set(response, metadata)
   Object.defineProperty(response, 'clone', { value: clone })
+  if (metadata.contentType !== undefined) {
+    Object.defineProperty(response, 'formData', { value: formData })
+  }
   return response
 }
 
@@ -195,6 +237,8 @@ function redactedResponseUrl(
  *   not a valid header name.
  * - `url` is the precomputed {@link redactedResponseUrl}. It is informational
  *   and is not meant to be dereferenced.
+ * - When redaction changes `Content-Type`, the original is kept privately so
+ *   `formData()` can still parse the unchanged body (see `IDetachedMetadata`).
  */
 function sanitizeResponse(
   transportResponse: Response,
@@ -216,9 +260,11 @@ function sanitizeResponse(
     }
   }
   const statusText = redactor.redact(transportResponse.statusText)
+  const contentType = transportResponse.headers.get('content-type')
+  const parsing = contentType !== null && contentType !== headers.get('content-type')
   return createResponse(
     body === null ? null : detachBody(transportResponse, body),
-    { status, redirected, url, statusText },
+    { status, redirected, url, statusText, ...(parsing ? { contentType } : {}) },
     headers,
   )
 }

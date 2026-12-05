@@ -170,6 +170,89 @@ describe('delegatedFetch', () => {
       expect(form.get('name')).toBe('value')
     })
 
+    it('parses form bodies whose media type contains the secret', async () => {
+      mockFetch.mockResolvedValueOnce(
+        new Response('name=value&other=2', {
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        }),
+      )
+
+      const result = await delegatedFetch('form', { url: 'https://example.com' })
+      expect(result.headers.get('content-type')).toBe('application/x-www-[REDACTED]-urlencoded')
+      const copy = result.clone()
+      // eslint-disable-next-line @typescript-eslint/no-deprecated -- Verify the URL-encoded body operation.
+      const form = await result.formData()
+      expect(form.get('name')).toBe('value')
+      expect(form.get('other')).toBe('2')
+      // A clone's own clone carries the private media type too.
+      const nested = copy.clone()
+      // eslint-disable-next-line @typescript-eslint/no-deprecated -- Verify the URL-encoded body operation.
+      expect((await copy.formData()).get('name')).toBe('value')
+      // The blob type derives from the redacted header, never the original.
+      // `[REDACTED]` makes it an invalid MIME type, so the type is empty.
+      const blob = await nested.blob()
+      expect(blob.type).toBe('')
+      await expect(blob.text()).resolves.toBe('name=value&other=2')
+    })
+
+    it('parses multipart bodies whose boundary contains the secret, without exposing it', async () => {
+      const secret = 'synthetic-boundary-credential'
+      const boundary = `----${secret}`
+      const body = [
+        `--${boundary}`,
+        'Content-Disposition: form-data; name="field"',
+        '',
+        'value',
+        `--${boundary}--`,
+        '',
+      ].join('\r\n')
+      const contentType = `multipart/form-data; boundary=${boundary}`
+      mockFetch.mockResolvedValueOnce(
+        new Response(body, { headers: { 'Content-Type': contentType } }),
+      )
+
+      const result = await delegatedFetch(secret, { url: 'https://example.com' })
+      expect(result.headers.get('content-type')).toBe(
+        'multipart/form-data; boundary=----[REDACTED]',
+      )
+      const copy = result.clone()
+      // eslint-disable-next-line @typescript-eslint/no-deprecated -- Verify the multipart body operation.
+      expect((await result.formData()).get('field')).toBe('value')
+      // eslint-disable-next-line @typescript-eslint/no-deprecated -- Verify the multipart body operation.
+      expect((await copy.formData()).get('field')).toBe('value')
+
+      // The original media type is not reachable from the response instance.
+      for (const response of [result, copy]) {
+        for (const key of Reflect.ownKeys(response)) {
+          const value: unknown = Reflect.get(response, key)
+          if (typeof value === 'string') {
+            expect(value).not.toContain(secret)
+          }
+        }
+        expect([...response.headers].join('\n')).not.toContain(secret)
+      }
+    })
+
+    it('does not echo the private media type when form parsing fails', async () => {
+      const secret = 'synthetic-boundary-credential'
+      mockFetch.mockResolvedValueOnce(
+        new Response('not multipart', {
+          headers: { 'Content-Type': `multipart/form-data; boundary=${secret}` },
+        }),
+      )
+
+      const result = await delegatedFetch(secret, { url: 'https://example.com' })
+      // eslint-disable-next-line @typescript-eslint/no-deprecated -- Verify the multipart body operation.
+      const error: unknown = await result.formData().then(
+        () => undefined,
+        (reason: unknown) => reason,
+      )
+      expect(error).toBeInstanceOf(TypeError)
+      expect(String(error)).not.toContain(secret)
+      expect(error).not.toHaveProperty('cause')
+      expect(result.bodyUsed).toBe(true)
+    })
+
     it('redacts secrets from header values, the reason phrase, and the URL', async () => {
       const secret = 'synthetic/value+1'
       const transport = new Response('body', {

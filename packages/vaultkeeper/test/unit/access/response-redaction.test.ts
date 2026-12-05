@@ -137,6 +137,8 @@ describe('createMetadataRedactor', () => {
     const redactor = createMetadataRedactor(['my pass'])
     expect(redactor.redact('q=my+pass')).toBe('q=[REDACTED]')
     expect(redactor.redact('q=my+other')).toBe('q=my+other')
+    const ascii = createMetadataRedactor(['synthetic credential'])
+    expect(ascii.redact('k=synthetic+credential')).toBe('k=[REDACTED]')
   })
 
   it('matches percent-encoded base64, hex, and JSON forms', () => {
