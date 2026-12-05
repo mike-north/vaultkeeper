@@ -3,13 +3,20 @@ import { statSync } from 'node:fs'
 import * as path from 'node:path'
 import * as os from 'node:os'
 
+/**
+ * Records every write through a handle returned by the mocked `open`, keyed by
+ * the opened path. Entry stages and wrapping-key stages both publish through
+ * exclusively opened handles, so tests select the entry stage by path.
+ */
+const handleWrite = vi.hoisted(() => vi.fn<(stagePath: string, data: unknown) => Promise<void>>())
+
 vi.mock('node:fs/promises', () => ({
   mkdir: vi.fn(),
   access: vi.fn(),
   unlink: vi.fn(() => Promise.resolve(undefined)),
-  open: vi.fn(() =>
+  open: vi.fn((stagePath: unknown) =>
     Promise.resolve({
-      writeFile: vi.fn(() => Promise.resolve(undefined)),
+      writeFile: (data: unknown) => handleWrite(String(stagePath), data),
       chmod: vi.fn(() => Promise.resolve(undefined)),
       close: vi.fn(() => Promise.resolve(undefined)),
     }),
@@ -31,6 +38,11 @@ import { SecretNotFoundError, FilesystemError, DecryptionError } from '../../../
 
 const mockFs = vi.mocked(fs)
 
+/** Wrapping-key stages are dot-prefixed; secret-entry stages never contain a dot. */
+function entryStageWrites(): [string, unknown][] {
+  return handleWrite.mock.calls.filter(([stagePath]) => !path.basename(stagePath).includes('.'))
+}
+
 /** The new (issue #99) default storage dir: `<configDir>/file`. */
 const defaultStorageDir = path.join(getDefaultConfigDir(), 'file')
 
@@ -40,6 +52,8 @@ describe('FileBackend', () => {
   beforeEach(() => {
     backend = new FileBackend()
     vi.clearAllMocks()
+    handleWrite.mockReset()
+    handleWrite.mockResolvedValue(undefined)
     // Most unit cases model an ordinary current entry. Tests for missing,
     // linked, or legacy entries override this classification explicitly.
     mockFs.lstat.mockImplementation((entryPath) => {
@@ -93,7 +107,7 @@ describe('FileBackend', () => {
         expect(caught.cause).toBe(eexistError)
         // Must not have proceeded to attempt the write as if the directory
         // were ready.
-        expect(mockFs.writeFile).not.toHaveBeenCalled()
+        expect(handleWrite).not.toHaveBeenCalled()
       }
     })
 
@@ -101,7 +115,6 @@ describe('FileBackend', () => {
       mockFs.mkdir.mockResolvedValue(undefined)
       const noFileError = Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
       mockFs.readFile.mockRejectedValueOnce(noFileError) // key not found
-      mockFs.writeFile.mockResolvedValueOnce(undefined) // write encrypted file
 
       await backend.store('my-secret', 'secret-value')
 
@@ -120,10 +133,14 @@ describe('FileBackend', () => {
       expect(mockFs.open).toHaveBeenCalledWith(stage, 'wx', 0o600)
       expect(mockFs.link).toHaveBeenCalledWith(stage, keyPath)
       expect(mockFs.unlink).toHaveBeenCalledWith(stage)
-      expect(mockFs.writeFile).toHaveBeenCalledTimes(1)
-      const encryptedWriteCall = mockFs.writeFile.mock.calls[0]
+      const entryWrites = entryStageWrites()
+      expect(entryWrites).toHaveLength(1)
+      const encryptedWriteCall = entryWrites[0]
       const encryptedStage = encryptedWriteCall?.[0]
       if (typeof encryptedStage !== 'string') throw new TypeError('expected a string stage path')
+      // The entry stage is reserved exclusively, never truncated in place.
+      expect(mockFs.open).toHaveBeenCalledWith(encryptedStage, 'wx', 0o600)
+      expect(mockFs.writeFile).not.toHaveBeenCalled()
       expect(path.dirname(encryptedStage)).toBe(defaultStorageDir)
       expect(path.basename(encryptedStage)).toHaveLength(
         `${Buffer.from('my-secret').toString('hex')}.enc`.length,
@@ -139,16 +156,50 @@ describe('FileBackend', () => {
       )
     })
 
+    it('retries a stage-name collision without truncating or removing the occupied stage', async () => {
+      mockFs.mkdir.mockResolvedValue(undefined)
+      mockFs.readFile.mockResolvedValueOnce(Buffer.alloc(32, 0xcd)) // key exists
+      const occupied = Object.assign(new Error('EEXIST'), { code: 'EEXIST' })
+      mockFs.open.mockRejectedValueOnce(occupied)
+
+      await backend.store('', 'secret-value')
+
+      const [firstStage] = mockFs.open.mock.calls[0] ?? []
+      const [secondStage] = mockFs.open.mock.calls[1] ?? []
+      expect(mockFs.open).toHaveBeenNthCalledWith(1, firstStage, 'wx', 0o600)
+      expect(mockFs.open).toHaveBeenNthCalledWith(2, secondStage, 'wx', 0o600)
+      expect(secondStage).not.toBe(firstStage)
+      // The other publication's stage is neither written nor cleaned up.
+      expect(entryStageWrites().map(([stagePath]) => stagePath)).toEqual([secondStage])
+      expect(mockFs.writeFile).not.toHaveBeenCalled()
+      expect(mockFs.unlink).not.toHaveBeenCalledWith(firstStage)
+      expect(mockFs.rename).toHaveBeenCalledWith(secondStage, path.join(defaultStorageDir, '.enc'))
+    })
+
+    it('removes only its own stage when the stage write fails', async () => {
+      mockFs.mkdir.mockResolvedValue(undefined)
+      mockFs.readFile.mockResolvedValueOnce(Buffer.alloc(32, 0xcd)) // key exists
+      const noSpace = Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
+      handleWrite.mockRejectedValueOnce(noSpace)
+
+      await expect(backend.store('my-secret', 'secret-value')).rejects.toBeInstanceOf(
+        FilesystemError,
+      )
+
+      const [stage] = mockFs.open.mock.calls[0] ?? []
+      expect(mockFs.unlink).toHaveBeenCalledExactlyOnceWith(stage)
+      expect(mockFs.rename).not.toHaveBeenCalled()
+    })
+
     it('should reuse an existing key file', async () => {
       mockFs.mkdir.mockResolvedValue(undefined)
       // Return a valid 32-byte key buffer when key file exists
       const keyBuffer = Buffer.alloc(32, 0xcd)
       mockFs.readFile.mockResolvedValueOnce(keyBuffer) // key exists
-      mockFs.writeFile.mockResolvedValueOnce(undefined) // write encrypted file
 
       await backend.store('my-secret', 'secret-value')
 
-      expect(mockFs.writeFile).toHaveBeenCalledTimes(1)
+      expect(entryStageWrites()).toHaveLength(1)
     })
 
     // Regression: issue #60 — BackendConfig.path was silently ignored.
@@ -158,7 +209,6 @@ describe('FileBackend', () => {
       mockFs.mkdir.mockResolvedValue(undefined)
       const keyBuffer = Buffer.alloc(32, 0xcd)
       mockFs.readFile.mockResolvedValueOnce(keyBuffer) // key exists
-      mockFs.writeFile.mockResolvedValueOnce(undefined) // write encrypted file
 
       await customBackend.store('my-secret', 'secret-value')
 
@@ -166,7 +216,7 @@ describe('FileBackend', () => {
         customDir,
         expect.objectContaining({ recursive: true }),
       )
-      const encryptedWriteCall = mockFs.writeFile.mock.calls[0]
+      const encryptedWriteCall = entryStageWrites()[0]
       expect(encryptedWriteCall?.[0]).toEqual(expect.stringContaining(customDir))
       // Default config-dir-relative location must never be touched.
       expect(mockFs.mkdir).not.toHaveBeenCalledWith(defaultStorageDir, expect.anything())
@@ -180,7 +230,7 @@ describe('FileBackend', () => {
       const keyBuffer = Buffer.alloc(32, 0xcd)
       mockFs.readFile.mockResolvedValueOnce(keyBuffer) // key exists
       const permError = Object.assign(new Error('permission denied'), { code: 'EACCES' })
-      mockFs.writeFile.mockRejectedValueOnce(permError)
+      handleWrite.mockRejectedValueOnce(permError)
 
       let caught: unknown
       try {
@@ -205,7 +255,7 @@ describe('FileBackend', () => {
       const keyBuffer = Buffer.alloc(32, 0xcd)
       mockFs.readFile.mockResolvedValueOnce(keyBuffer) // key exists
       const permError = Object.assign(new Error('permission denied'), { code: 'EACCES' })
-      mockFs.writeFile.mockRejectedValueOnce(permError)
+      handleWrite.mockRejectedValueOnce(permError)
 
       let caught: unknown
       try {
@@ -229,7 +279,7 @@ describe('FileBackend', () => {
       const keyBuffer = Buffer.alloc(32, 0xcd)
       mockFs.readFile.mockResolvedValueOnce(keyBuffer) // key exists
       const noSpaceError = Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
-      mockFs.writeFile.mockRejectedValueOnce(noSpaceError)
+      handleWrite.mockRejectedValueOnce(noSpaceError)
 
       let caught: unknown
       try {
@@ -631,7 +681,7 @@ describe('FileBackend', () => {
     })
 
     it('should return an empty array when storage directory does not exist', async () => {
-      mockFs.readdir.mockRejectedValue(new Error('ENOENT'))
+      mockFs.readdir.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }))
 
       const result = await backend.list()
       expect(result).toEqual([])

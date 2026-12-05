@@ -157,6 +157,38 @@ function getDeletionPath(storageDir: string, id: string): string {
   return path.join(storageDir, `${safeId}${DELETED_ENTRY_SUFFIX}`)
 }
 
+/** Collision retries for a stage name; short targets have a small namespace. */
+const STAGE_ATTEMPTS = 8
+
+/**
+ * Exclusively create a private stage beside `targetPath`. A name collision
+ * with another publication retries instead of truncating that writer's
+ * stage, so cleanup only ever removes a stage this call created.
+ */
+async function reserveStage(
+  storageDir: string,
+  targetPath: string,
+  description: string,
+): Promise<{ stagePath: string; stage: Awaited<ReturnType<typeof fs.open>> }> {
+  const targetName = path.basename(targetPath)
+  for (let attempt = 1; ; attempt++) {
+    // Keep the sibling no longer than the target so atomic publication does not
+    // reduce the backend's macOS path limit. Base64url contains no dot, so the
+    // stage cannot masquerade as an encrypted entry during listing.
+    const stagePath = path.join(
+      storageDir,
+      crypto.randomBytes(targetName.length).toString('base64url').slice(0, targetName.length),
+    )
+    try {
+      return { stagePath, stage: await fs.open(stagePath, 'wx', 0o600) }
+    } catch (err) {
+      const collision = err instanceof Error && 'code' in err && err.code === 'EEXIST'
+      if (collision && attempt < STAGE_ATTEMPTS) continue
+      throw toFilesystemError(err, description, targetPath, 'write')
+    }
+  }
+}
+
 /** Atomically replace one store file without following the target path. */
 async function publishFileAt(
   storageDir: string,
@@ -165,18 +197,14 @@ async function publishFileAt(
   description: string,
 ): Promise<void> {
   await ensureStorageDir(storageDir)
-  const targetName = path.basename(targetPath)
-  // Keep the sibling no longer than the target so atomic publication does not
-  // reduce the backend's macOS path limit. Base64url contains no dot, so the
-  // stage cannot masquerade as an encrypted entry during listing.
-  const stageName = crypto
-    .randomBytes(targetName.length)
-    .toString('base64url')
-    .slice(0, targetName.length)
-  const stagePath = path.join(storageDir, stageName)
+  const { stagePath, stage } = await reserveStage(storageDir, targetPath, description)
   let published = false
   try {
-    await fs.writeFile(stagePath, contents, { mode: 0o600 })
+    try {
+      await stage.writeFile(contents)
+    } finally {
+      await stage.close()
+    }
     await fs.rename(stagePath, targetPath)
     published = true
   } catch (err) {
@@ -459,9 +487,17 @@ export class FileBackend implements ListableBackend, SigningBackend {
       // on disk and the caller must learn that cleanup was incomplete. If the
       // marker cannot be published, the current entry is left untouched so
       // the delete stays retryable without exposing the retired value.
+      //
+      // A current link is moved atomically, as in the normal link branch: a
+      // dangling link already reads as absent, so a marker followed by a
+      // separate unlink could erase a store published after that observation.
       const legacyError = toFilesystemError(err, 'secret file', legacyPath, 'delete')
-      await publishDeletionMarker(this.#storageDir, id)
-      if (currentKind !== 'missing') await unlinkIfPresent(currentPath)
+      if (currentKind === 'symlink') {
+        await moveCurrentToDeletionState(this.#storageDir, id)
+      } else {
+        await publishDeletionMarker(this.#storageDir, id)
+        if (currentKind !== 'missing') await unlinkIfPresent(currentPath)
+      }
       throw legacyError
     }
 
@@ -549,10 +585,16 @@ export class FileBackend implements ListableBackend, SigningBackend {
   }
 
   async list(): Promise<string[]> {
-    const current = await FileBackend.#listEntries(this.#storageDir)
+    // With fallback active, the current directory carries the suppression
+    // markers, so only its absence may read as empty. Any other failure must
+    // surface rather than merge legacy IDs without the markers that retire them.
+    const current = await FileBackend.#listEntries(
+      this.#storageDir,
+      this.#legacyStorageDir !== undefined,
+    )
     const ids = new Set(current.present)
     if (this.#legacyStorageDir !== undefined) {
-      const legacy = await FileBackend.#listEntries(this.#legacyStorageDir)
+      const legacy = await FileBackend.#listEntries(this.#legacyStorageDir, false)
       for (const id of legacy.present) {
         if (!current.deleted.has(id)) ids.add(id)
       }
@@ -563,11 +605,18 @@ export class FileBackend implements ListableBackend, SigningBackend {
   /** Return entry and tombstone ids from filenames without opening payloads. */
   static async #listEntries(
     storageDir: string,
+    strict: boolean,
   ): Promise<{ present: Set<string>; deleted: Set<string> }> {
     let entries: string[]
     try {
       entries = await fs.readdir(storageDir)
-    } catch {
+    } catch (err) {
+      const missing = err instanceof Error && 'code' in err && err.code === 'ENOENT'
+      if (strict && !missing) {
+        throw toFilesystemError(err, 'secret store directory', storageDir, 'read')
+      }
+      // An unreadable legacy directory only hides retired IDs; it never
+      // resurfaces one the current directory suppresses.
       return { present: new Set(), deleted: new Set() }
     }
     const present = new Set<string>()

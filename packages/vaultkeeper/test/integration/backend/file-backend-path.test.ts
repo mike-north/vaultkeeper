@@ -36,6 +36,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   return {
     ...actual,
     lstat: vi.fn(actual.lstat),
+    readdir: vi.fn(actual.readdir),
     readFile: vi.fn(actual.readFile),
     rename: vi.fn(actual.rename),
     unlink: vi.fn(actual.unlink),
@@ -79,10 +80,15 @@ beforeEach(async () => {
   customDir = await fs.mkdtemp(path.join(osModule.tmpdir(), 'vk-custom-'))
   overriddenHome = fakeHome
   defaultConfigDir = path.join(fakeHome, '.config', 'vaultkeeper')
+  // Legacy fallback applies only to the platform-default config directory.
+  // On Windows that is `%APPDATA%/vaultkeeper`, so point it at the same
+  // temporary directory the Unix default resolves to.
+  vi.stubEnv('APPDATA', path.join(fakeHome, '.config'))
 })
 
 afterEach(async () => {
   overriddenHome = ''
+  vi.unstubAllEnvs()
   await fs.rm(fakeHome, { recursive: true, force: true })
   await fs.rm(customDir, { recursive: true, force: true })
   vi.restoreAllMocks()
@@ -813,6 +819,73 @@ describe('BackendConfig.path plumbing (file backend)', () => {
     await expect(backend.retrieve('key')).rejects.toBeInstanceOf(SecretNotFoundError)
     await expect(backend.exists('key')).resolves.toBe(false)
     await expect(backend.list()).resolves.not.toContain('key')
+  })
+
+  it('preserves a replacement after a probe-failure delete of a dangling current link', async () => {
+    const backend = new FileBackend(undefined, defaultConfigDir)
+    const legacyDir = path.join(fakeHome, '.vaultkeeper', 'file')
+    const legacyEntry = path.join(legacyDir, entryFile('key'))
+    await new FileBackend(legacyDir).store('key', 'retired-value')
+    const currentDir = path.join(defaultConfigDir, 'file')
+    await fs.mkdir(currentDir, { recursive: true })
+    await fs.symlink(path.join(currentDir, 'missing'), path.join(currentDir, entryFile('key')))
+
+    const actualFs = await vi.importActual<typeof fs>('node:fs/promises')
+    vi.mocked(fs.lstat).mockImplementation((entryPath, options) => {
+      if (entryPath === legacyEntry) {
+        return Promise.reject(
+          Object.assign(new Error('legacy store is unreadable'), { code: 'EACCES' }),
+        )
+      }
+      return actualFs.lstat(entryPath, options)
+    })
+    // Once deletion is visible to readers, a client stores a replacement.
+    let replaced = false
+    vi.mocked(fs.rename).mockImplementation(async (oldPath, newPath) => {
+      await actualFs.rename(oldPath, newPath)
+      if (!replaced && String(newPath).endsWith('.del')) {
+        replaced = true
+        const reader = new FileBackend(undefined, defaultConfigDir)
+        await expect(reader.retrieve('key')).rejects.toBeInstanceOf(SecretNotFoundError)
+        await reader.store('key', 'replacement')
+      }
+    })
+
+    await expect(backend.delete('key')).rejects.toMatchObject({
+      name: FilesystemError.name,
+      path: legacyEntry,
+    })
+    expect(replaced).toBe(true)
+    await expect(backend.retrieve('key')).resolves.toBe('replacement')
+  })
+
+  it('surfaces a current-directory listing failure instead of resurfacing suppressed legacy ids', async () => {
+    const backend = new FileBackend(undefined, defaultConfigDir)
+    const legacyDir = path.join(fakeHome, '.vaultkeeper', 'file')
+    const currentDir = path.join(defaultConfigDir, 'file')
+    await new FileBackend(legacyDir).store('key', 'retired-value')
+    await fs.mkdir(currentDir, { recursive: true })
+    await fs.writeFile(
+      path.join(currentDir, `${Buffer.from('key', 'utf8').toString('hex')}.del`),
+      'vaultkeeper:file-deleted:v1\n',
+    )
+    await expect(backend.list()).resolves.not.toContain('key')
+
+    const actualFs = await vi.importActual<typeof fs>('node:fs/promises')
+    vi.mocked(fs.readdir).mockImplementation((dir, options) => {
+      if (dir === currentDir) {
+        return Promise.reject(
+          Object.assign(new Error('current store is unreadable'), { code: 'EACCES' }),
+        )
+      }
+      return actualFs.readdir(dir, options)
+    })
+
+    await expect(backend.list()).rejects.toMatchObject({
+      name: FilesystemError.name,
+      path: currentDir,
+      code: 'EACCES',
+    })
   })
 
   it('replaces a moved current link with the versioned deletion marker', async () => {

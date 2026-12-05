@@ -81,8 +81,9 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 }
 
 /// Symbolic errno for a canonicalization failure. Core `FileBackend` treats
-/// only `ENOENT` and `ELOOP` as evidence of a dangling or self-referential
-/// link; every other failure must stay distinguishable so it propagates.
+/// only `ENOENT`, `ELOOP` and `ENOTDIR` as evidence of an unresolvable
+/// (dangling, self-referential, or through-a-file) link; every other failure
+/// must stay distinguishable so it propagates.
 fn canonicalize_error_code(error: &std::io::Error) -> Option<String> {
     if error.kind() == std::io::ErrorKind::NotFound {
         return Some("ENOENT".to_string());
@@ -92,9 +93,16 @@ fn canonicalize_error_code(error: &std::io::Error) -> Option<String> {
     // ERROR_CANT_RESOLVE_FILENAME: a symbolic-link chain that cannot resolve.
     #[cfg(windows)]
     const LOOP_ERRNO: i32 = 1921;
+    #[cfg(unix)]
+    const NOT_DIR_ERRNO: i32 = libc::ENOTDIR;
+    // ERROR_DIRECTORY: a path component that must be a directory is not.
+    #[cfg(windows)]
+    const NOT_DIR_ERRNO: i32 = 267;
     #[cfg(any(unix, windows))]
-    if error.raw_os_error() == Some(LOOP_ERRNO) {
-        return Some("ELOOP".to_string());
+    match error.raw_os_error() {
+        Some(LOOP_ERRNO) => return Some("ELOOP".to_string()),
+        Some(NOT_DIR_ERRNO) => return Some("ENOTDIR".to_string()),
+        _ => {}
     }
     error.raw_os_error().map(|code| code.to_string())
 }
@@ -967,8 +975,9 @@ mod tests {
         }
     }
 
-    /// Canonicalization failures that prove a dangling or looping link get a
-    /// symbolic code; anything else stays distinguishable from them.
+    /// Canonicalization failures that prove an unresolvable link (dangling,
+    /// looping, or through a non-directory) get a symbolic code; anything else
+    /// stays distinguishable from them.
     #[cfg(unix)]
     #[test]
     fn canonicalize_error_code_classifies_link_failures() {
@@ -979,13 +988,18 @@ mod tests {
         std::os::unix::fs::symlink(&looping, &looping).unwrap();
         let not_dir = dir.path().join("file");
         fs::write(&not_dir, b"x").unwrap();
+        let through_file = dir.path().join("through-file");
+        std::os::unix::fs::symlink(not_dir.join("child"), &through_file).unwrap();
 
         let code = |path: &Path| canonicalize_error_code(&fs::canonicalize(path).unwrap_err());
         assert_eq!(code(&dangling).as_deref(), Some("ENOENT"));
         assert_eq!(code(&looping).as_deref(), Some("ELOOP"));
-        let other = code(&not_dir.join("child"));
-        assert_ne!(other.as_deref(), Some("ENOENT"));
-        assert_ne!(other.as_deref(), Some("ELOOP"));
+        assert_eq!(code(&through_file).as_deref(), Some("ENOTDIR"));
+        let other = code(&dir.path().join("n".repeat(300)));
+        assert!(!matches!(
+            other.as_deref(),
+            Some("ENOENT" | "ELOOP" | "ENOTDIR")
+        ));
     }
 
     /// A caller-selected config directory is an isolation boundary and must

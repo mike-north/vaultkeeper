@@ -163,6 +163,10 @@ impl FileBackend {
     }
 
     /// Atomically replace one store file without following the target path.
+    ///
+    /// The stage is reserved with the host's no-replace creation, so a name
+    /// collision with another publication retries instead of truncating that
+    /// writer's stage, and cleanup only ever removes a stage this call owns.
     async fn publish_file_at(
         &self,
         target_path: &std::path::Path,
@@ -174,25 +178,55 @@ impl FileBackend {
             .and_then(|name| name.to_str())
             .map(str::len)
             .ok_or_else(|| VaultError::Other("Store target has no UTF-8 filename".to_string()))?;
-        let mut random = vec![0_u8; target_name_len];
-        getrandom::fill(&mut random).map_err(|error| {
-            VaultError::Other(format!("Failed to generate stage name: {error}"))
-        })?;
-        const STAGE_ALPHABET: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-        // A same-length basename preserves the backend's macOS path budget.
-        // The alphabet excludes dots, so listings cannot mistake the stage
-        // for an encrypted entry.
-        let stage_name = random
-            .into_iter()
-            .map(|byte| char::from(STAGE_ALPHABET[usize::from(byte & 63)]))
-            .collect::<String>();
-        let stage_path = self.storage_dir().join(stage_name);
-        self.host.write_file(&stage_path, contents, 0o600).await?;
-        match self.host.rename_file(&stage_path, target_path).await {
+        for _ in 0..STAGE_ATTEMPTS {
+            let stage_path = self.storage_dir().join(random_stage_name(target_name_len)?);
+            match self
+                .host
+                .write_file_if_absent(&stage_path, contents, 0o600)
+                .await
+            {
+                // The host leaves the destination untouched on failure, so
+                // only a published stage needs cleanup.
+                Ok(true) => return self.rename_owned_stage(&stage_path, target_path).await,
+                Ok(false) => {}
+                Err(VaultError::LockingNotSupported { .. }) => {
+                    // Hosts without no-replace creation get a best-effort
+                    // reservation: never overwrite a stage seen as occupied.
+                    if self.host.file_exists(&stage_path).await? {
+                        continue;
+                    }
+                    if let Err(error) = self.host.write_file(&stage_path, contents, 0o600).await {
+                        // A failed write can still create or partially fill
+                        // the stage (e.g. ENOSPC); never leave it behind.
+                        let _ = self.host.delete_file(&stage_path).await;
+                        return Err(error);
+                    }
+                    return self.rename_owned_stage(&stage_path, target_path).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(VaultError::Filesystem {
+            message: format!(
+                "Failed to reserve a unique stage beside {}",
+                target_path.display()
+            ),
+            path: target_path.display().to_string(),
+            permission: "write".to_string(),
+            code: Some("EEXIST".to_string()),
+        })
+    }
+
+    /// Publish a stage this operation created, removing it if the rename fails.
+    async fn rename_owned_stage(
+        &self,
+        stage_path: &Path,
+        target_path: &Path,
+    ) -> Result<(), VaultError> {
+        match self.host.rename_file(stage_path, target_path).await {
             Ok(()) => Ok(()),
             Err(error) => {
-                let _ = self.host.delete_file(&stage_path).await;
+                let _ = self.host.delete_file(stage_path).await;
                 Err(error)
             }
         }
@@ -270,13 +304,34 @@ impl FileBackend {
     }
 }
 
-/// Whether a canonicalization failure proves the entry is a dangling or
-/// self-referential link. Hosts report these as `ENOENT` and `ELOOP`.
+/// Whether a canonicalization failure proves the entry is an unresolvable
+/// link: dangling (`ENOENT`), self-referential (`ELOOP`), or pointing through
+/// a non-directory such as `ordinary-file/child` (`ENOTDIR`). The entry itself
+/// exists and its parent resolved, so these codes can only come from the link.
 fn is_unresolvable_link_error(error: &VaultError) -> bool {
     matches!(
         error,
-        VaultError::Filesystem { code: Some(code), .. } if code == "ENOENT" || code == "ELOOP"
+        VaultError::Filesystem { code: Some(code), .. }
+            if code == "ENOENT" || code == "ELOOP" || code == "ENOTDIR"
     )
+}
+
+/// Collision retries for a stage name; short targets have a small namespace.
+const STAGE_ATTEMPTS: usize = 8;
+
+/// A random stage basename as long as the target, so atomic publication does
+/// not reduce the backend's macOS path budget. The alphabet excludes dots, so
+/// listings cannot mistake the stage for an encrypted entry or marker.
+fn random_stage_name(len: usize) -> Result<String, VaultError> {
+    const STAGE_ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut random = vec![0_u8; len];
+    getrandom::fill(&mut random)
+        .map_err(|error| VaultError::Other(format!("Failed to generate stage name: {error}")))?;
+    Ok(random
+        .into_iter()
+        .map(|byte| char::from(STAGE_ALPHABET[usize::from(byte & 63)]))
+        .collect())
 }
 
 fn encrypt_gcm(key: &[u8], plaintext: &str) -> Result<String, VaultError> {
@@ -484,9 +539,20 @@ impl SecretBackend for FileBackend {
                 // must learn that cleanup was incomplete. If the marker cannot
                 // be published, the current entry is left untouched so the
                 // delete stays retryable without exposing the retired value.
-                self.publish_deletion_marker(id).await?;
-                if current_exists {
-                    self.delete_entry_if_present(&entry_path).await?;
+                //
+                // A current link is moved atomically, as in the normal link
+                // path: a dangling link already reads as absent, so a marker
+                // followed by a separate unlink could erase a store published
+                // after a reader observed the deletion.
+                let current_is_link =
+                    current_exists && self.current_entry_is_link(&entry_path).await?;
+                if current_is_link {
+                    self.move_current_to_deletion_state(id, &entry_path).await?;
+                } else {
+                    self.publish_deletion_marker(id).await?;
+                    if current_exists {
+                        self.delete_entry_if_present(&entry_path).await?;
+                    }
                 }
                 return Err(legacy_error);
             }
@@ -707,6 +773,22 @@ mod tests {
         replacement_after_delete: Mutex<HashMap<PathBuf, Vec<u8>>>,
         insertion_after_delete: Mutex<HashMap<PathBuf, (PathBuf, Vec<u8>)>>,
         insertion_after_exists: Mutex<HashMap<PathBuf, (PathBuf, Vec<u8>)>>,
+        /// Inserts `(path, bytes)` once a rename onto the key path completes.
+        insertion_after_rename: Mutex<HashMap<PathBuf, (PathBuf, Vec<u8>)>>,
+        /// Number of upcoming stage reservations that find another writer's
+        /// stage already occupying the chosen name.
+        stage_collisions: Mutex<usize>,
+        /// Model a host without no-replace creation.
+        exclusive_unsupported: Mutex<bool>,
+        /// Make a plain stage write fail after partially creating the file.
+        fail_stage_write: Mutex<bool>,
+    }
+
+    /// Stage basenames never contain a dot; every store file name does.
+    fn is_stage(path: &Path) -> bool {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| !name.contains('.'))
     }
 
     #[async_trait::async_trait]
@@ -746,6 +828,18 @@ mod tests {
             content: &[u8],
             _mode: u32,
         ) -> Result<(), VaultError> {
+            if is_stage(path) && *self.fail_stage_write.lock().unwrap() {
+                self.files
+                    .lock()
+                    .unwrap()
+                    .insert(path.to_path_buf(), content[..content.len() / 2].to_vec());
+                return Err(VaultError::Filesystem {
+                    message: format!("No space left writing {}", path.display()),
+                    path: path.display().to_string(),
+                    permission: "write".to_string(),
+                    code: Some("ENOSPC".to_string()),
+                });
+            }
             self.files
                 .lock()
                 .unwrap()
@@ -760,6 +854,22 @@ mod tests {
         ) -> Result<bool, VaultError> {
             use std::collections::hash_map::Entry;
 
+            if *self.exclusive_unsupported.lock().unwrap() {
+                return Err(VaultError::LockingNotSupported {
+                    message: format!("No exclusive creation for {}", path.display()),
+                });
+            }
+            if is_stage(path) {
+                let mut collisions = self.stage_collisions.lock().unwrap();
+                if *collisions > 0 {
+                    *collisions -= 1;
+                    self.files
+                        .lock()
+                        .unwrap()
+                        .insert(path.to_path_buf(), b"other writer".to_vec());
+                    return Ok(false);
+                }
+            }
             match self.files.lock().unwrap().entry(path.to_path_buf()) {
                 Entry::Occupied(_) => Ok(false),
                 Entry::Vacant(entry) => {
@@ -820,7 +930,13 @@ mod tests {
             *self.rename_count.lock().unwrap() += 1;
             let data = self.read_file(from).await?;
             self.write_file(to, &data, 0o600).await?;
-            self.delete_file(from).await
+            self.delete_file(from).await?;
+            if let Some((insertion_path, insertion)) =
+                self.insertion_after_rename.lock().unwrap().remove(to)
+            {
+                self.files.lock().unwrap().insert(insertion_path, insertion);
+            }
+            Ok(())
         }
         async fn list_dir(&self, path: &Path) -> Result<Vec<String>, VaultError> {
             let files = self.files.lock().unwrap();
@@ -880,6 +996,10 @@ mod tests {
             replacement_after_delete: Mutex::new(HashMap::new()),
             insertion_after_delete: Mutex::new(HashMap::new()),
             insertion_after_exists: Mutex::new(HashMap::new()),
+            insertion_after_rename: Mutex::new(HashMap::new()),
+            stage_collisions: Mutex::new(0),
+            exclusive_unsupported: Mutex::new(false),
+            fail_stage_write: Mutex::new(false),
         })
     }
 
@@ -905,6 +1025,10 @@ mod tests {
             replacement_after_delete: Mutex::new(HashMap::new()),
             insertion_after_delete: Mutex::new(HashMap::new()),
             insertion_after_exists: Mutex::new(HashMap::new()),
+            insertion_after_rename: Mutex::new(HashMap::new()),
+            stage_collisions: Mutex::new(0),
+            exclusive_unsupported: Mutex::new(false),
+            fail_stage_write: Mutex::new(false),
         })
     }
 
@@ -1242,6 +1366,135 @@ mod tests {
             backend.retrieve("rotated").await,
             Err(VaultError::SecretNotFound { .. })
         ));
+    }
+
+    /// A stage-name collision must never truncate or remove the other
+    /// writer's stage; the store retries with a fresh name.
+    #[tokio::test]
+    async fn file_backend_store_retries_stage_collisions_without_touching_them() {
+        let host = make_test_host();
+        let backend = FileBackend::new(host.clone());
+        backend.ensure_storage_dir().await.unwrap();
+        *host.stage_collisions.lock().unwrap() = 2;
+
+        backend.store("", "value").await.unwrap();
+
+        assert_eq!(backend.retrieve("").await.unwrap(), "value");
+        let files = host.files.lock().unwrap();
+        let stages: Vec<_> = files.keys().filter(|path| is_stage(path)).collect();
+        assert_eq!(stages.len(), 2);
+        for stage in stages {
+            assert_eq!(
+                files.get(stage).map(Vec::as_slice),
+                Some(&b"other writer"[..])
+            );
+        }
+    }
+
+    /// On a host without no-replace creation, a failed stage write must not
+    /// leave a partially written stage behind, and the original error wins.
+    #[tokio::test]
+    async fn file_backend_store_removes_stage_after_write_failure() {
+        let host = make_test_host();
+        let backend = FileBackend::new(host.clone());
+        backend.ensure_storage_dir().await.unwrap();
+        backend.get_or_create_key().await.unwrap();
+        *host.exclusive_unsupported.lock().unwrap() = true;
+        *host.fail_stage_write.lock().unwrap() = true;
+
+        let error = backend.store("id", "value").await.unwrap_err();
+
+        assert!(matches!(
+            error,
+            VaultError::Filesystem { code: Some(ref code), .. } if code == "ENOSPC"
+        ));
+        assert!(!host.files.lock().unwrap().keys().any(|path| is_stage(path)));
+    }
+
+    /// When the legacy probe fails behind a dangling current link, the link
+    /// must be moved atomically: a store published after readers observed the
+    /// deletion has to survive.
+    #[tokio::test]
+    async fn file_backend_probe_failure_moves_dangling_link_and_preserves_replacement() {
+        let host = make_test_host_with_legacy_store();
+        let backend = FileBackend::new(host.clone());
+        let current_entry = backend.entry_path("rotated");
+        let deletion_entry = backend.deletion_path("rotated");
+        let legacy_entry = host
+            .legacy_file_store_dir
+            .as_ref()
+            .unwrap()
+            .join(format!("{}.enc", hex_encode(b"rotated")));
+        host.files
+            .lock()
+            .unwrap()
+            .insert(current_entry.clone(), b"link".to_vec());
+        host.canonical_errors
+            .lock()
+            .unwrap()
+            .insert(current_entry.clone(), "ENOENT".to_string());
+        host.deny_exists.lock().unwrap().insert(legacy_entry);
+        let key = backend.get_or_create_key().await.unwrap();
+        let replacement = encrypt_gcm(&key, "replacement").unwrap().into_bytes();
+        // The first publication at `.del` makes the deletion visible; a
+        // client then stores a replacement.
+        host.insertion_after_rename
+            .lock()
+            .unwrap()
+            .insert(deletion_entry.clone(), (current_entry.clone(), replacement));
+
+        assert!(matches!(
+            backend.delete("rotated").await,
+            Err(VaultError::Filesystem { .. })
+        ));
+
+        assert_eq!(
+            host.files
+                .lock()
+                .unwrap()
+                .get(&deletion_entry)
+                .map(Vec::as_slice),
+            Some(DELETED_ENTRY_MARKER)
+        );
+        assert_eq!(backend.retrieve("rotated").await.unwrap(), "replacement");
+    }
+
+    /// A link whose target runs through a regular file (`file/child`) fails
+    /// canonicalization with ENOTDIR and must still be deleted as a link.
+    #[tokio::test]
+    async fn file_backend_delete_treats_enotdir_link_as_unresolvable() {
+        let host = make_test_host_with_legacy_store();
+        let backend = FileBackend::new(host.clone());
+        let current_entry = backend.entry_path("rotated");
+        let legacy_entry = host
+            .legacy_file_store_dir
+            .as_ref()
+            .unwrap()
+            .join(format!("{}.enc", hex_encode(b"rotated")));
+        host.files
+            .lock()
+            .unwrap()
+            .insert(current_entry.clone(), b"link".to_vec());
+        host.files
+            .lock()
+            .unwrap()
+            .insert(legacy_entry.clone(), b"retired".to_vec());
+        host.canonical_errors
+            .lock()
+            .unwrap()
+            .insert(current_entry.clone(), "ENOTDIR".to_string());
+
+        backend.delete("rotated").await.unwrap();
+
+        let files = host.files.lock().unwrap();
+        assert!(!files.contains_key(&current_entry));
+        assert!(!files.contains_key(&legacy_entry));
+        assert_eq!(
+            files
+                .get(&backend.deletion_path("rotated"))
+                .map(Vec::as_slice),
+            Some(DELETED_ENTRY_MARKER)
+        );
     }
 
     /// A canonicalization failure that is not link evidence (here EACCES) must

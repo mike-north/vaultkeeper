@@ -15,7 +15,12 @@ deleted. Move them into `<configDir>/file`, or set the file backend's `path` to 
 
 If the old location cannot be probed or unlinked (for example `EACCES`), `delete` now still removes
 the current entry and records a suppression marker so the retired copy cannot resurface, then
-reports the legacy error.
+reports the legacy error. While that fallback is active, `list` reports a failure to read the
+current file store (other than the directory not existing) instead of returning legacy IDs whose
+suppression markers it could not read.
+
+File-backed `store` now reserves its staging file exclusively, so concurrent writes cannot publish
+one another's ciphertext, and removes the staging file when a write fails.
 
 **Host changes:** `fileExists` in the Node host (`createNodeHost`) and the native CLI host no
 longer follows symlinks: a dangling symlink now reports present, so deletion can remove it. The
