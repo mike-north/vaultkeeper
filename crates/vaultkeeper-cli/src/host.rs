@@ -814,6 +814,19 @@ impl HostPlatform for NativeHostPlatform {
         }
     }
 
+    async fn canonicalize_path(&self, path: &Path) -> Result<Option<PathBuf>, VaultError> {
+        match std::fs::canonicalize(path) {
+            Ok(resolved) => Ok(Some(resolved)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Some(path.to_path_buf())),
+            Err(e) => Err(VaultError::Filesystem {
+                message: format!("Failed to resolve {}: {e}", path.display()),
+                path: path.display().to_string(),
+                permission: "read".to_string(),
+                code: None,
+            }),
+        }
+    }
+
     async fn delete_file(&self, path: &Path) -> Result<(), VaultError> {
         std::fs::remove_file(path).map_err(|e| VaultError::Filesystem {
             message: format!("Failed to delete {}: {e}", path.display()),
@@ -2289,6 +2302,61 @@ mod tests {
         assert_eq!(fs::read_dir(root.join("signing")).unwrap().count(), 1);
     }
 
+    /// The master key of a configured file store lives beside its entries.
+    /// Overlapping first writes there must still publish one key, so every
+    /// secret remains readable after reopening, and the key is owner-only.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn racing_first_writes_to_a_configured_store_agree_on_one_key() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+        use tokio::sync::Barrier;
+        use vaultkeeper_core::backend::{FileBackend, SecretBackend};
+
+        for round in 0..10 {
+            let dir = tempfile::tempdir().unwrap();
+            let config_dir = dir.path().join("config");
+            let custom = dir.path().join("custom");
+            let open = || {
+                let mut config = vaultkeeper_core::config::default_config();
+                config.backends[0].path = Some(custom.display().to_string());
+                FileBackend::from_config(
+                    Arc::new(NativeHostPlatform::new(config_dir.clone())),
+                    &config,
+                )
+                .unwrap()
+            };
+            let barrier = Arc::new(Barrier::new(4));
+            let writers: Vec<_> = (0..4)
+                .map(|i| {
+                    let (barrier, backend) = (Arc::clone(&barrier), open());
+                    tokio::spawn(async move {
+                        barrier.wait().await;
+                        backend.store(&format!("s{i}"), &format!("v{i}")).await
+                    })
+                })
+                .collect();
+            for writer in writers {
+                writer.await.unwrap().unwrap();
+            }
+
+            let reopened = open();
+            for i in 0..4 {
+                assert_eq!(
+                    reopened.retrieve(&format!("s{i}")).await.unwrap(),
+                    format!("v{i}"),
+                    "round {round}"
+                );
+            }
+            let key = custom.join(".key");
+            assert_eq!(
+                fs::metadata(&key).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert!(!config_dir.join("file").join(".key").exists());
+        }
+    }
+
     /// A complete candidate left by an interrupted repair still selects the
     /// wrapping key for native signing enrollments in the same store.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2403,6 +2471,93 @@ mod tests {
         let backend = FileBackend::new(Arc::new(NativeHostPlatform::new(root)));
         backend.store("a", "secret").await.unwrap();
         assert_eq!(backend.retrieve("a").await.unwrap(), "secret");
+    }
+
+    /// A configured file store is writable by whoever controls that
+    /// directory. A link planted at an entry name must not let a secret
+    /// operation read or overwrite a signing identity or the signing
+    /// wrapping key in the config directory.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn configured_file_store_refuses_entries_linked_to_signing_state() {
+        use std::os::unix::fs::symlink;
+        use std::sync::Arc;
+        use vaultkeeper_core::backend::{
+            FileBackend, ListableBackend, SecretBackend, SigningBackend,
+        };
+        use vaultkeeper_core::types::SigningAlgorithm;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("config");
+        let custom = dir.path().join("custom");
+        fs::create_dir_all(&custom).unwrap();
+        let host = Arc::new(NativeHostPlatform::new(config_dir.clone()));
+        let mut config = vaultkeeper_core::config::default_config();
+        config.backends[0].path = Some(custom.display().to_string());
+        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        backend
+            .generate_signing_key("ident", SigningAlgorithm::MlDsa87)
+            .await
+            .unwrap();
+        let identity = fs::read_dir(config_dir.join("signing"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "enc"))
+            .unwrap();
+        let identity_bytes = fs::read(&identity).unwrap();
+        let wrap = config_dir.join(".keys.wrap");
+        let wrap_bytes = fs::read(&wrap).unwrap();
+
+        // `<hex("victim")>.sec` -> the signing identity.
+        let sec = custom.join("76696374696d.sec");
+        symlink(&identity, &sec).unwrap();
+        // `<hex("other")>.enc` -> the signing wrapping key.
+        let enc = custom.join("6f74686572.enc");
+        symlink(&wrap, &enc).unwrap();
+
+        for (id, link) in [("victim", &sec), ("other", &enc)] {
+            let error = backend.store(id, "attacker-chosen").await.unwrap_err();
+            assert!(
+                matches!(&error, VaultError::Filesystem { code: Some(code), .. } if code == "ELOOP"),
+                "store through {} must be refused, got {error:?}",
+                link.display()
+            );
+            assert!(backend.retrieve(id).await.is_err());
+            assert!(backend.exists(id).await.is_err());
+            assert!(fs::symlink_metadata(link).unwrap().file_type().is_symlink());
+        }
+        assert_eq!(backend.list().await.unwrap(), Vec::<String>::new());
+        assert_eq!(fs::read(&identity).unwrap(), identity_bytes);
+        assert_eq!(fs::read(&wrap).unwrap(), wrap_bytes);
+        assert!(backend.get_public_key("ident").await.is_ok());
+    }
+
+    /// Entry writes are published by rename, so a hard link planted at an
+    /// entry name is replaced rather than written through.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn configured_file_store_replaces_hard_linked_entries() {
+        use std::sync::Arc;
+        use vaultkeeper_core::backend::{FileBackend, SecretBackend};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("config");
+        let custom = dir.path().join("custom");
+        fs::create_dir_all(&custom).unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
+        let outside = config_dir.join("victim-target");
+        fs::write(&outside, b"not a secret envelope").unwrap();
+        let entry = custom.join("76696374696d.enc");
+        fs::hard_link(&outside, &entry).unwrap();
+
+        let host = Arc::new(NativeHostPlatform::new(config_dir));
+        let mut config = vaultkeeper_core::config::default_config();
+        config.backends[0].path = Some(custom.display().to_string());
+        let backend = FileBackend::from_config(host, &config).unwrap();
+        backend.store("victim", "value").await.unwrap();
+
+        assert_eq!(fs::read(&outside).unwrap(), b"not a secret envelope");
+        assert_eq!(backend.retrieve("victim").await.unwrap(), "value");
     }
 
     /// Non-Unix (Windows) sanity check: `create_dir_all_secure` still

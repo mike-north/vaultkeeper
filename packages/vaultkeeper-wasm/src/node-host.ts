@@ -16,6 +16,7 @@ import {
   mkdir,
   open,
   readdir,
+  realpath,
   readFile,
   readlink,
   rename,
@@ -614,6 +615,15 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
         if (isErrnoException(err) && err.code === 'ENOENT') {
           return false
         }
+        throw toHostFilesystemError(err, path)
+      }
+    },
+
+    async canonicalizePath(path: string): Promise<string> {
+      try {
+        return await realpath(path)
+      } catch (err) {
+        if (isErrnoException(err) && err.code === 'ENOENT') return path
         throw toHostFilesystemError(err, path)
       }
     },

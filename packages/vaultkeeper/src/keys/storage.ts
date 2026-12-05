@@ -21,7 +21,14 @@
 
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
-import { encryptGcm, decryptGcm, openWrapKeyUnlessSealed, readWrapKey } from '../util/at-rest.js'
+import {
+  authenticatesUnderKeyFile,
+  encryptGcm,
+  decryptGcm,
+  openWrapKeyUnlessSealed,
+  readRegularFile,
+  readWrapKey,
+} from '../util/at-rest.js'
 import {
   hasErrorCode,
   makeOwnerOnlyDir,
@@ -280,10 +287,26 @@ async function persistKeyState(
   const wrapKey = stateExists
     ? await readWrapKey(wrapPath)
     : // `.keys.wrap` seals `keys.enc` and, for the Rust core sharing this
-      // config directory, every enrolled `signing/*.enc` identity.
+      // config directory, every enrolled `signing/*.enc` and `signing/*.sig`
+      // identity. A configured file store can share that directory; a secret
+      // it sealed at an `.enc` name under its own `.key` does not count.
       await openWrapKeyUnlessSealed(wrapPath, 'ordinary', `${wrapPath}.r`, {
         files: [statePath],
-        dirs: [path.join(configDir, 'signing')],
+        dirs: [
+          {
+            path: path.join(configDir, 'signing'),
+            suffixes: ['.enc', '.sig'],
+            isForeign: async (entryPath) => {
+              if (!entryPath.endsWith('.enc')) return false
+              const entry = await readRegularFile(entryPath, 'signing entry')
+              if (entry === undefined) return false
+              return authenticatesUnderKeyFile(
+                path.join(path.dirname(entryPath), '.key'),
+                entry.toString('utf8'),
+              )
+            },
+          },
+        ],
       })
   let envelope: string
   try {

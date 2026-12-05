@@ -22,7 +22,8 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::util::persistent_key::{
-    Publication, SealedRecords, open_key_for_write_unless_sealed, read_if_present, read_key,
+    FileStoreSecrets, Publication, SealedDir, SealedRecords, open_key_for_write_unless_sealed,
+    read_if_present, read_key,
 };
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
@@ -1151,7 +1152,8 @@ async fn write_raw_state(
         read_key(host, &wrap_path).await?
     } else {
         let repair_path = host.config_dir().join(".keys.wrap.r");
-        // `.keys.wrap` seals `keys.enc` and every enrolled `signing/*.enc` identity.
+        // `.keys.wrap` seals `keys.enc` and every enrolled signing identity
+        // (`signing/*.enc` and `signing/*.sig`).
         let state_path = host.config_dir().join(KEY_STATE_FILE);
         let signing = host.config_dir().join("signing");
         open_key_for_write_unless_sealed(
@@ -1161,7 +1163,13 @@ async fn write_raw_state(
             Publication::Ordinary,
             SealedRecords {
                 files: &[&state_path],
-                dirs: &[&signing],
+                dirs: &[SealedDir {
+                    path: &signing,
+                    suffixes: &[".enc", ".sig"],
+                    // A configured file store can share the signing
+                    // directory; its secrets are sealed under its own key.
+                    foreign: Some(&FileStoreSecrets),
+                }],
             },
         )
         .await?
@@ -1934,6 +1942,39 @@ mod tests {
 
     /// Enrolled signing keys are sealed under the same `.keys.wrap`, so a first
     /// token-state write must not repair a malformed wrap key underneath them.
+    /// A signing-directory entry that is not an envelope cannot be sealed
+    /// under any key, so it does not block creating `.keys.wrap`.
+    #[tokio::test]
+    async fn first_state_write_ignores_signing_entries_that_are_not_envelopes() {
+        let host = TestHost::new();
+        host.write_file(
+            &host.config_dir().join("signing").join("garbage.enc"),
+            b"not an envelope",
+            0o600,
+        )
+        .await
+        .unwrap();
+        save_key_state(
+            &host,
+            &KeyStateSnapshot {
+                current: make_key("k-new-eeee", 0x55, 1_705_314_600),
+                previous: None,
+                grace_period_expires_at_ms: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    /// A well-formed envelope sealed under a key no test holds. A directory
+    /// entry that is not an envelope cannot be sealed under any key, so it
+    /// would not count as a record.
+    fn sealed_envelope() -> String {
+        let mut lost = [0u8; 32];
+        getrandom::fill(&mut lost).unwrap();
+        encrypt_gcm(&lost, "sealed").unwrap()
+    }
+
     #[tokio::test]
     async fn first_state_write_refuses_to_replace_a_wrap_key_sealing_signing_keys() {
         let host = TestHost::new();
@@ -1943,7 +1984,7 @@ mod tests {
             .unwrap();
         host.write_file(
             &host.config_dir().join("signing").join("enrolled.enc"),
-            b"sealed",
+            sealed_envelope().as_bytes(),
             0o600,
         )
         .await
@@ -2008,33 +2049,36 @@ mod tests {
 
     /// A missing `.keys.wrap` is not recreated under enrolled signing keys.
     #[tokio::test]
+    /// Identities enrolled at the signing-only `.sig` name count too.
     async fn first_state_write_refuses_to_recreate_a_missing_wrap_key_sealing_signing_keys() {
-        let host = TestHost::new();
-        let wrap_path = host.config_dir().join(KEY_WRAP_FILE);
-        host.write_file(
-            &host.config_dir().join("signing").join("enrolled.enc"),
-            b"sealed",
-            0o600,
-        )
-        .await
-        .unwrap();
+        for enrolled in ["enrolled.enc", "enrolled.sig"] {
+            let host = TestHost::new();
+            let wrap_path = host.config_dir().join(KEY_WRAP_FILE);
+            host.write_file(
+                &host.config_dir().join("signing").join(enrolled),
+                sealed_envelope().as_bytes(),
+                0o600,
+            )
+            .await
+            .unwrap();
 
-        let err = save_key_state(
-            &host,
-            &KeyStateSnapshot {
-                current: make_key("k-new-cccc", 0x33, 1_705_314_600),
-                previous: None,
-                grace_period_expires_at_ms: None,
-            },
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(&err, VaultError::Decryption { message, .. }
-                if message.contains("Refusing to create a new key")),
-            "{err:?}"
-        );
-        assert!(!host.file_exists(&wrap_path).await.unwrap());
+            let err = save_key_state(
+                &host,
+                &KeyStateSnapshot {
+                    current: make_key("k-new-cccc", 0x33, 1_705_314_600),
+                    previous: None,
+                    grace_period_expires_at_ms: None,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(&err, VaultError::Decryption { message, .. }
+                    if message.contains("Refusing to create a new key")),
+                "{enrolled}: {err:?}"
+            );
+            assert!(!host.file_exists(&wrap_path).await.unwrap());
+        }
     }
 
     /// AC4: a genuine read failure (not "missing") on an existing wrap key

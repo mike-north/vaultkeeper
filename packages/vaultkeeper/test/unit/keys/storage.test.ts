@@ -10,12 +10,14 @@
  *
  * @see https://github.com/mike-north/vaultkeeper/issues/59
  */
+import * as crypto from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { FilesystemError } from '../../../src/errors.js'
 import { initializeKeyState, loadKeyState, saveKeyState } from '../../../src/keys/storage.js'
+import { encryptGcm } from '../../../src/util/at-rest.js'
 import type { KeyMaterial, KeyStateSnapshot } from '../../../src/keys/types.js'
 
 const renameBarrier = vi.hoisted(() => ({
@@ -194,6 +196,25 @@ describe('saveKeyState / loadKeyState round-trip', () => {
       Buffer.from(current.key).toString('hex'),
     )
   })
+
+  // The file store refuses a linked key (issue #422), but KeyManager's
+  // `.keys.wrap` keeps following links, as Rust does.
+  it.skipIf(process.platform === 'win32')(
+    'still loads key state through a symlinked .keys.wrap',
+    async () => {
+      const snapshot = { current: makeKey('k-link', 0x33) }
+      await saveKeyState(dir, snapshot)
+      const wrapPath = path.join(dir, '.keys.wrap')
+      const target = path.join(dir, 'elsewhere.wrap')
+      await fs.rename(wrapPath, target)
+      await fs.symlink(target, wrapPath)
+
+      expect(await loadKeyState(dir)).toEqual(snapshot)
+      await saveKeyState(dir, { current: makeKey('k-next', 0x44) })
+      expect((await fs.lstat(wrapPath)).isSymbolicLink()).toBe(true)
+      expect((await loadKeyState(dir))?.current.id).toBe('k-next')
+    },
+  )
 
   it('returns undefined when no state file exists yet', async () => {
     expect(await loadKeyState(dir)).toBeUndefined()
@@ -391,10 +412,14 @@ describe('initializeKeyState never replaces a wrapping key under sealed records'
     { wrap: 'malformed', record: path.join('signing', 'enrolled.enc') },
     { wrap: 'missing', record: 'keys.enc' },
     { wrap: 'missing', record: path.join('signing', 'enrolled.enc') },
+    // Native identities enrolled beside a same-id secret take `.sig`.
+    { wrap: 'missing', record: path.join('signing', 'enrolled.sig') },
   ])('refuses a $wrap wrapping key while $record exists', async ({ wrap, record }) => {
     const wrapPath = path.join(dir, '.keys.wrap')
     await fs.mkdir(path.join(dir, 'signing'), { recursive: true })
-    await fs.writeFile(path.join(dir, record), 'sealed', { mode: 0o600 })
+    // A directory entry must be an envelope to be sealed under any key.
+    const sealed = record === 'keys.enc' ? 'sealed' : encryptGcm(crypto.randomBytes(32), 'sealed')
+    await fs.writeFile(path.join(dir, record), sealed, { mode: 0o600 })
     if (wrap === 'malformed') await fs.writeFile(wrapPath, Buffer.alloc(7, 0xab), { mode: 0o600 })
 
     const error: unknown = await initializeKeyState(dir, { current: makeKey('k-new', 0x22) }).catch(
@@ -415,6 +440,47 @@ describe('initializeKeyState never replaces a wrapping key under sealed records'
       await expect(fs.stat(wrapPath)).rejects.toMatchObject({ code: 'ENOENT' })
     }
     await expect(fs.stat(`${wrapPath}.r`)).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('does not count a file-store secret sealed under its own key in a shared signing dir', async () => {
+    // A configured file store can share `signing/`; its `.enc` secrets are
+    // sealed under `signing/.key`, not `.keys.wrap`.
+    const signingDir = path.join(dir, 'signing')
+    await fs.mkdir(signingDir, { recursive: true })
+    const storeKey = crypto.randomBytes(32)
+    await fs.writeFile(path.join(signingDir, '.key'), storeKey, { mode: 0o600 })
+    await fs.writeFile(path.join(signingDir, 'secret.enc'), encryptGcm(storeKey, 'value'), {
+      mode: 0o600,
+    })
+    const snapshot = { current: makeKey('k-new', 0x22) }
+    expect(await initializeKeyState(dir, snapshot)).toEqual(snapshot)
+    expect(await loadKeyState(dir)).toEqual(snapshot)
+
+    // An envelope that does not authenticate under it still fails closed.
+    const other = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-shared-signing-'))
+    try {
+      await fs.mkdir(path.join(other, 'signing'))
+      await fs.writeFile(path.join(other, 'signing', '.key'), storeKey, { mode: 0o600 })
+      await fs.writeFile(
+        path.join(other, 'signing', 'identity.enc'),
+        encryptGcm(crypto.randomBytes(32), 'identity'),
+        { mode: 0o600 },
+      )
+      await expect(initializeKeyState(other, snapshot)).rejects.toThrow(
+        'Refusing to create a new key',
+      )
+    } finally {
+      await fs.rm(other, { recursive: true, force: true })
+    }
+  })
+
+  it('does not count a signing entry that is not an envelope', async () => {
+    await fs.mkdir(path.join(dir, 'signing'), { recursive: true })
+    await fs.writeFile(path.join(dir, 'signing', 'garbage.enc'), 'not an envelope', {
+      mode: 0o600,
+    })
+    const snapshot = { current: makeKey('k-new', 0x22) }
+    expect(await initializeKeyState(dir, snapshot)).toEqual(snapshot)
   })
 
   it('still repairs a malformed wrapping key with nothing sealed under it', async () => {

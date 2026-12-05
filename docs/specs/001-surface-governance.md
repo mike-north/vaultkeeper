@@ -279,6 +279,31 @@ SHA-384 hex digest (96 characters); Dev-tier leases retain the `dev` sentinel.
 
 ### 2.2 The surface by concept (IS)
 
+The Rust `FileBackend::from_config` constructor selects the first enabled
+file backend's configured path for encrypted secret storage, falling back to
+the host's default file directory when no path is configured. It validates the
+complete `VaultConfig` and returns a typed failure before construction when a
+direct library caller supplies invalid configuration, including an empty or
+whitespace-only file path that could otherwise select the working directory.
+Where signing filenames may overlap, new entries use a secret-only suffix and existing
+entries in the live signing directory must authenticate under the secret
+store's key. The Rust and TypeScript file backends both recognize that
+secret-only suffix, so a configured store remains readable, listable, and
+deletable across runtimes. The TypeScript backend authenticates established-name
+native signing envelopes under the Rust signing domain before excluding them
+from secret operations. Signing enrollment selects its own filename when an
+established-name entry authenticates as a secret, preserving equal secret and
+signing-key ids regardless of which resource was created first. Secret
+operations continue to find both kinds of secret entry
+after a signing alias changes and protect envelopes at a former signing path
+that authenticate with the vault's current signing seal key, including when
+the former signing path is the implicit default. An inaccessible
+signing path does not block access to a healthy secret store. Filesystem hosts
+resolve aliases via
+`HostPlatform::canonicalize_path` or `WasmHostPlatform.canonicalizePath` at the
+Node bridge. Explicit overrides require this capability. Virtual hosts with
+alias-free paths can implement it by returning the input path.
+
 On Unix, the native CLI and Node/WASM host create every new persistent key file with mode `0600`,
 re-apply that mode to the open staging file (restoring any bits the umask removed) and verify the
 mode bits before writing key bytes. This guarantee covers mode bits only; ACLs are handled per

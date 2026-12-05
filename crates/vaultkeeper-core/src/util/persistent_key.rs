@@ -93,10 +93,52 @@ pub(crate) async fn open_key_for_write(
 }
 
 /// Where the sealed records that depend on a key live: individual files, and
-/// directories whose `*.enc` entries are sealed under it.
+/// directories whose entries with given suffixes are sealed under it.
 pub(crate) struct SealedRecords<'a> {
     pub(crate) files: &'a [&'a Path],
-    pub(crate) dirs: &'a [&'a Path],
+    pub(crate) dirs: &'a [SealedDir<'a>],
+}
+
+/// A directory holding records sealed under a key.
+pub(crate) struct SealedDir<'a> {
+    pub(crate) path: &'a Path,
+    /// Filename suffixes of the records sealed under the key.
+    pub(crate) suffixes: &'a [&'a str],
+    /// Another key's records that can share this directory and a suffix.
+    /// Only an entry proven to belong to that other key is not counted;
+    /// anything that cannot be classified still counts as a dependent record.
+    pub(crate) foreign: Option<&'a dyn ForeignRecords>,
+}
+
+/// Classifies entries that share a directory and suffix with another key's
+/// records.
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+pub(crate) trait ForeignRecords: Sync {
+    /// Whether `path` is proven not to be sealed under the key being opened.
+    /// Return `false` whenever that cannot be established.
+    async fn owns(&self, host: &dyn HostPlatform, path: &Path) -> bool;
+}
+
+/// File-store secrets sealed under the `.key` beside them, which can share the
+/// signing directory with signing identities sealed under `.keys.wrap`.
+pub(crate) struct FileStoreSecrets;
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl ForeignRecords for FileStoreSecrets {
+    async fn owns(&self, host: &dyn HostPlatform, path: &Path) -> bool {
+        let Ok(Some(bytes)) = read_if_present(host, path).await else {
+            return false;
+        };
+        let Ok(envelope) = std::str::from_utf8(&bytes) else {
+            return false;
+        };
+        matches!(
+            crate::backend::file::authenticates_secret_envelope(host, path, envelope).await,
+            Ok(true)
+        )
+    }
 }
 
 impl SealedRecords<'_> {
@@ -119,28 +161,51 @@ impl SealedRecords<'_> {
             }
         }
         for dir in self.dirs {
-            match host.list_dir(dir).await {
-                Ok(names) => {
-                    if let Some(name) = names.into_iter().find(|name| name.ends_with(".enc")) {
-                        return Some(dir.join(name).display().to_string());
-                    }
+            let names = match host.list_dir(dir.path).await {
+                Ok(names) => names,
+                Err(err) => {
+                    return Some(format!(
+                        "{} (could not be listed: {err})",
+                        dir.path.display()
+                    ));
                 }
-                Err(err) => return Some(format!("{} (could not be listed: {err})", dir.display())),
+            };
+            for name in names {
+                if !dir.suffixes.iter().any(|suffix| name.ends_with(suffix)) {
+                    continue;
+                }
+                let path = dir.path.join(&name);
+                // An entry that is gone, or is not an envelope at all, is not
+                // sealed under any key. One that cannot be read still counts.
+                match read_if_present(host, &path).await {
+                    Ok(None) => continue,
+                    Ok(Some(bytes)) if !crate::backend::file::is_encrypted_entry(&bytes) => {
+                        continue;
+                    }
+                    Ok(Some(_)) | Err(_) => {}
+                }
+                if let Some(foreign) = dir.foreign
+                    && foreign.owns(host, &path).await
+                {
+                    continue;
+                }
+                return Some(path.display().to_string());
             }
         }
         None
     }
 
-    /// Every location named for abandonment: each file, and `*.enc` in each directory.
+    /// Every location named for abandonment: each file, and each record
+    /// pattern in each directory.
     fn locations(&self) -> String {
         self.files
             .iter()
             .map(|file| file.display().to_string())
-            .chain(
-                self.dirs
+            .chain(self.dirs.iter().flat_map(|dir| {
+                dir.suffixes
                     .iter()
-                    .map(|dir| dir.join("*.enc").display().to_string()),
-            )
+                    .map(|suffix| dir.path.join(format!("*{suffix}")).display().to_string())
+            }))
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -313,6 +378,10 @@ mod tests {
             unreachable!()
         }
         async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
+            // The sealed record itself is unreadable, so it still counts.
+            if path.ends_with("record.enc") {
+                return Err(fs_error(path, "EACCES"));
+            }
             let mut reads = self.reads.lock().unwrap();
             *reads += 1;
             Err(fs_error(
@@ -357,7 +426,11 @@ mod tests {
             Publication::Ordinary,
             SealedRecords {
                 files: &[],
-                dirs: &[dir],
+                dirs: &[SealedDir {
+                    path: dir,
+                    suffixes: &[".enc"],
+                    foreign: None,
+                }],
             },
         )
         .await
