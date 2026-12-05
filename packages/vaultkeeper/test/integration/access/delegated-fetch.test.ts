@@ -3,6 +3,7 @@
 import { Buffer } from 'node:buffer'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
+import { createServer as createTcpServer } from 'node:net'
 import type { Server, ServerResponse } from 'node:http'
 import { setImmediate, setTimeout } from 'node:timers/promises'
 import { setFlagsFromString } from 'node:v8'
@@ -171,6 +172,134 @@ describe('VaultKeeper.fetch response metadata', () => {
       expect(response.headers.get('www-authenticate')).toBe(
         'Bearer error="invalid_token", token="[REDACTED]"',
       )
+      await expect(response.text()).resolves.toBe('ok')
+    } finally {
+      await close(server)
+    }
+  })
+
+  it('keeps unrelated metadata intact for secrets with URL delimiters', async () => {
+    for (const secret of ['k/abcdefghij1234', 'P@ss', 'ab#cdefghijkl', 'q?abcdefgh']) {
+      const server = createServer((request, response) => {
+        response.writeHead(200, 'OK', {
+          'Access-Control-Allow-Origin': '*',
+          'Keep-Alive': 'timeout=5',
+          'X-Echo': request.headers['x-key'] ?? '',
+        })
+        response.end('ok')
+      })
+      const endpoint = await listen(server)
+      try {
+        const { vault, token } = await authorizeFixture(secret)
+        const { response } = await vault.fetch(token, {
+          url: `${endpoint}/plain`,
+          headers: { 'X-Key': '{{secret}}' },
+        })
+        expect(response.statusText).toBe('OK')
+        expect(response.headers.get('connection')).toBe('keep-alive')
+        expect(response.headers.get('keep-alive')).toBe('timeout=5')
+        expect(response.headers.get('access-control-allow-origin')).toBe('*')
+        expect(response.headers.get('x-echo')).toBe('[REDACTED]')
+        await expect(response.text()).resolves.toBe('ok')
+      } finally {
+        await close(server)
+      }
+    }
+  })
+
+  it('reports the request URL without a secret that spans the path and query', async () => {
+    const secret = "a{b?c'd-SECRETTAIL"
+    const paths: string[] = []
+    const server = createServer((request, response) => {
+      paths.push(request.url ?? '')
+      response.end('ok')
+    })
+    const endpoint = await listen(server)
+    try {
+      const { vault, token } = await authorizeFixture(secret)
+      const { response } = await vault.fetch(token, { url: `${endpoint}/{{secret}}` })
+      expect(paths).toEqual(['/a%7Bb?c%27d-SECRETTAIL'])
+      expect(response.url).toBe(`${endpoint}/[REDACTED]`)
+      expect(response.url).not.toContain('SECRETTAIL')
+      await expect(response.text()).resolves.toBe('ok')
+    } finally {
+      await close(server)
+    }
+  })
+
+  it('redacts a padded secret after Fetch trims the echoed header value', async () => {
+    const secret = '  synthetic-padded-credential\t'
+    const server = createServer((_request, response) => {
+      response.setHeader('X-Token', secret)
+      response.end('ok')
+    })
+    const endpoint = await listen(server)
+    try {
+      const { vault, token } = await authorizeFixture(secret)
+      const { response } = await vault.fetch(token, { url: `${endpoint}/plain` })
+      expect(response.headers.get('x-token')).toBe('[REDACTED]')
+    } finally {
+      await close(server)
+    }
+  })
+
+  it('returns a UTF-8 reason phrase that the Response constructor rejects', async () => {
+    const server = createTcpServer((socket) => {
+      socket.once('data', () => {
+        socket.end(
+          Buffer.from(
+            'HTTP/1.1 200 Okay \u2713\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok',
+            'utf8',
+          ),
+        )
+      })
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const address = server.address()
+    if (address === null || typeof address === 'string') {
+      throw new VaultError('Expected a loopback TCP server address')
+    }
+    try {
+      const { vault, token } = await authorizeFixture('synthetic credential')
+      const { response } = await vault.fetch(token, {
+        url: `http://127.0.0.1:${String(address.port)}/`,
+      })
+      expect(response.status).toBe(200)
+      expect(response.statusText.startsWith('Okay ')).toBe(true)
+      expect(response.clone().statusText).toBe(response.statusText)
+      await expect(response.text()).resolves.toBe('ok')
+    } finally {
+      const closed = once(server, 'close')
+      server.close()
+      await closed
+    }
+  })
+
+  it('delegates a secret of 32 KB or more without failing after dispatch', async () => {
+    const secret = `${'synthetic+/%? '.repeat(2400)}tail`
+    expect(secret.length).toBeGreaterThan(32 * 1024)
+    let received = ''
+    const server = createServer((request, response) => {
+      request.setEncoding('utf8')
+      request.on('data', (chunk: string) => {
+        received += chunk
+      })
+      request.on('end', () => {
+        response.writeHead(200, { 'Content-Type': 'text/plain', 'X-Request-Id': 'req-1' })
+        response.end('ok')
+      })
+    })
+    const endpoint = await listen(server)
+    try {
+      const { vault, token } = await authorizeFixture(secret)
+      const { response } = await vault.fetch(token, {
+        url: `${endpoint}/upload`,
+        method: 'POST',
+        body: '{{secret}}',
+      })
+      expect(received).toBe(secret)
+      expect(response.headers.get('x-request-id')).toBe('req-1')
       await expect(response.text()).resolves.toBe('ok')
     } finally {
       await close(server)

@@ -5,15 +5,19 @@
  * URL, headers, and body with actual secret values for the initial request.
  * Dispatch requires a live capability and covers only that destination.
  * The returned response keeps the body stream, status, and response headers.
- * Secret occurrences in header values, the reason phrase, and the URL are
- * redacted; headers whose names contain a secret are dropped.
+ * Known encodings of each secret in header values and the reason phrase are
+ * redacted on a best-effort basis; headers whose names contain a secret are
+ * dropped. The URL is rebuilt from the request template with each placeholder
+ * shown as `[REDACTED]`. The body is not redacted.
  */
 
 import type { FetchRequest } from '../types.js'
 import { FetchError } from '../errors.js'
 import { detachBody, replaceDetachedBody, splitDetachedBody } from './detached-body.js'
 import { createMetadataRedactor } from './response-redaction.js'
+import type { IMetadataRedactor } from './response-redaction.js'
 import { resolvePlaceholders, resolvePlaceholdersInRecord } from './placeholder.js'
+import { REDACTED } from './redact.js'
 
 /**
  * Remove any secret material from an underlying error's text before it is
@@ -46,6 +50,7 @@ interface IDetachedMetadata {
   readonly status: number
   readonly redirected: boolean
   readonly url: string
+  readonly statusText: string
 }
 
 /** Safe metadata associated with each detached response for instance cloning. */
@@ -90,7 +95,7 @@ function clone(this: Response): Response {
       const branches = replaceDetachedBody(previousBody)
       if (branches !== undefined) {
         Object.defineProperty(slot, 'stream', { value: branches.original })
-        return createResponse(branches.copy, metadata, this.statusText, this.headers)
+        return createResponse(branches.copy, metadata, this.headers)
       }
     }
   }
@@ -108,7 +113,7 @@ function clone(this: Response): Response {
       // retains both public branches while either is in use, so it cannot
       // release an abandoned sibling independently.
       void nativeCopy.cancel().catch(() => undefined)
-      return createResponse(copy, metadata, nativeClone.statusText, nativeClone.headers)
+      return createResponse(copy, metadata, nativeClone.headers)
     }
   }
   return preserveResponseMetadata(nativeClone, metadata)
@@ -116,7 +121,7 @@ function clone(this: Response): Response {
 
 /** Preserve safe metadata that the constructor cannot represent on instance clones. */
 function preserveResponseMetadata(response: Response, metadata: IDetachedMetadata): Response {
-  const { status, redirected, url } = metadata
+  const { status, redirected, url, statusText } = metadata
   if (response.status !== status) {
     Object.defineProperty(response, 'status', { value: status })
   }
@@ -126,63 +131,99 @@ function preserveResponseMetadata(response: Response, metadata: IDetachedMetadat
   if (response.url !== url) {
     Object.defineProperty(response, 'url', { value: url })
   }
+  if (response.statusText !== statusText) {
+    Object.defineProperty(response, 'statusText', { value: statusText })
+  }
 
   detachedMetadata.set(response, metadata)
   Object.defineProperty(response, 'clone', { value: clone })
   return response
 }
 
+/** Reason phrases the `Response` constructor accepts (RFC 9110 `reason-phrase`). */
+const CONSTRUCTIBLE_STATUS_TEXT = /^[\t \x21-\x7e\x80-\xff]*$/
+
 /** Build a native Response from safe metadata and a public body branch. */
 function createResponse(
   body: ReadableStream<Uint8Array> | null,
   metadata: IDetachedMetadata,
-  statusText: string,
   headers: Headers,
 ): Response {
-  const { status } = metadata
+  const { status, statusText } = metadata
   // Fetch can deliver statuses outside the constructor's range. Use a backing
   // status that permits a body and has the same `ok` value as those statuses.
+  // The constructor also rejects reason phrases that Fetch can deliver (for
+  // example UTF-8 text), so the real phrase is defined on the instance.
   const init: ResponseInit = {
     status: status >= 200 && status <= 599 ? status : 500,
-    statusText,
+    statusText: CONSTRUCTIBLE_STATUS_TEXT.test(statusText) ? statusText : '',
     headers,
   }
   return preserveResponseMetadata(new Response(body, init), metadata)
 }
 
 /**
+ * The response URL for diagnostics. Redirects are rejected, so the response
+ * URL is the request URL: rebuild it from the template with every resolved
+ * placeholder shown as `[REDACTED]`, so no part of a secret can leak through
+ * URL serialization. The fragment is dropped, as in Fetch's response URL.
+ */
+function redactedResponseUrl(
+  urlTemplate: string,
+  secrets: string | Record<string, string>,
+): string {
+  const placeholders =
+    typeof secrets === 'string'
+      ? REDACTED
+      : Object.fromEntries(Object.keys(secrets).map((name) => [name, REDACTED]))
+  const text = resolvePlaceholders(urlTemplate, placeholders)
+  try {
+    const parsed = new URL(text)
+    parsed.hash = ''
+    return parsed.href
+  } catch {
+    // `[REDACTED]` is not a valid host. Keep the template's text instead.
+    const hash = text.indexOf('#')
+    return hash === -1 ? text : text.slice(0, hash)
+  }
+}
+
+/**
  * Detach the response from the transport and redact injected credentials from
  * its metadata. A server can reflect a credential in any header name or value
- * or in the reason phrase, and the response URL is the placeholder-resolved
- * request URL. Each secret is matched in its raw, Latin-1-decoded, URL-encoded,
- * and base64 forms (see `createMetadataRedactor`).
+ * or in the reason phrase. Known whole-secret encodings are matched (see
+ * `createMetadataRedactor`); this is best-effort.
  *
- * - Header values, the reason phrase, and the URL keep their text with each
- *   occurrence replaced by `[REDACTED]`. The redacted URL is informational and
- *   is not meant to be dereferenced.
+ * - Header values and the reason phrase keep their text with each occurrence
+ *   replaced by `[REDACTED]`.
  * - A header whose name contains a secret is dropped, because `[REDACTED]` is
  *   not a valid header name.
+ * - `url` is the precomputed {@link redactedResponseUrl}. It is informational
+ *   and is not meant to be dereferenced.
  */
-function sanitizeResponse(transportResponse: Response, secretValues: readonly string[]): Response {
+function sanitizeResponse(
+  transportResponse: Response,
+  redactor: IMetadataRedactor,
+  url: string,
+): Response {
   const { body, status, redirected } = transportResponse
-  const redactor = createMetadataRedactor(secretValues)
   const headers = new Headers()
   for (const [name, value] of transportResponse.headers) {
     // Iteration joins Set-Cookie values; append them individually below.
-    if (name === 'set-cookie' || redactor.matches(name)) {
+    if (name === 'set-cookie' || redactor.matchesName(name)) {
       continue
     }
     headers.append(name, redactor.redact(value))
   }
-  if (!redactor.matches('set-cookie')) {
+  if (!redactor.matchesName('set-cookie')) {
     for (const cookie of transportResponse.headers.getSetCookie()) {
       headers.append('set-cookie', redactor.redact(cookie))
     }
   }
+  const statusText = redactor.redact(transportResponse.statusText)
   return createResponse(
     body === null ? null : detachBody(transportResponse, body),
-    { status, redirected, url: redactor.redact(transportResponse.url) },
-    redactor.redact(transportResponse.statusText),
+    { status, redirected, url, statusText },
     headers,
   )
 }
@@ -223,6 +264,10 @@ export async function delegatedFetch(
   }
 
   const secretValues = typeof secrets === 'string' ? [secrets] : Object.values(secrets)
+  // Prepare everything that sanitizes the response before the request is
+  // sent, so a failure here cannot happen after the secret has left.
+  const redactor = createMetadataRedactor(secretValues)
+  const responseUrl = redactedResponseUrl(urlTemplate, secrets)
 
   /** Keep fetch lookup and transport failures on the same redacted error path. */
   const fetchFailure = (error: unknown): FetchError => {
@@ -234,7 +279,7 @@ export async function delegatedFetch(
     // so no secret is echoed into the thrown message or the `url` field. The
     // original error is deliberately not attached as `cause`: its message
     // cannot be redacted in place and would reintroduce the leak.
-    const detail = redactSecretMaterial(rawDetail, url, urlTemplate, secretValues)
+    const detail = redactor.redact(redactSecretMaterial(rawDetail, url, urlTemplate, secretValues))
     return new FetchError(`Fetch failed for ${urlTemplate}: ${detail}`, urlTemplate)
   }
 
@@ -248,9 +293,21 @@ export async function delegatedFetch(
   // A lease refusal keeps its authorization error type. Resolve dispatch first
   // because a global getter can run user code before returning the function.
   beforeDispatch?.()
+  let transportResponse: Response
   try {
-    return sanitizeResponse(await dispatch(url, init), secretValues)
+    transportResponse = await dispatch(url, init)
   } catch (error) {
     throw fetchFailure(error)
+  }
+  try {
+    return sanitizeResponse(transportResponse, redactor, responseUrl)
+  } catch {
+    // Never echo a non-transport error: its text can be derived from response
+    // metadata that still holds the secret. Release the connection.
+    void transportResponse.body?.cancel().catch(() => undefined)
+    throw new FetchError(
+      `Fetch failed for ${urlTemplate}: the response metadata could not be processed`,
+      urlTemplate,
+    )
   }
 }

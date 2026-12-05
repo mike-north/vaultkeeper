@@ -206,6 +206,98 @@ describe('delegatedFetch', () => {
       await expect(result.text()).resolves.toBe('body')
     })
 
+    it('rebuilds the URL from the template so no secret suffix survives', async () => {
+      const secret = "a{b?c'd-SECRETTAIL"
+      const transport = new Response('body')
+      Object.defineProperty(transport, 'url', {
+        value: `https://example.com/a%7Bb?c%27d-SECRETTAIL`,
+      })
+      mockFetch.mockResolvedValueOnce(transport)
+
+      const result = await delegatedFetch(secret, { url: 'https://example.com/{{secret}}#frag' })
+
+      expect(result.url).toBe('https://example.com/[REDACTED]')
+      expect(result.clone().url).toBe('https://example.com/[REDACTED]')
+    })
+
+    it('keeps the template text for a URL whose host holds a placeholder', async () => {
+      mockFetch.mockResolvedValueOnce(new Response(null, { status: 204 }))
+
+      const result = await delegatedFetch(
+        { host: 'synthetic' },
+        { url: 'https://{{secret:host}}.example.com/x?q=1#frag' },
+      )
+
+      expect(result.url).toBe('https://[REDACTED].example.com/x?q=1')
+    })
+
+    it.each(['k/abcdefghij1234', 'P@ss', 'ab#cdefghijkl', 'q?abcdefgh'])(
+      'leaves unrelated headers and statusText intact for secret %j',
+      async (secret) => {
+        mockFetch.mockResolvedValueOnce(
+          new Response('body', {
+            statusText: 'OK',
+            headers: {
+              Connection: 'keep-alive',
+              'Keep-Alive': 'timeout=5',
+              'Access-Control-Allow-Origin': '*',
+              'X-Echo': `t=${secret}`,
+            },
+          }),
+        )
+
+        const result = await delegatedFetch(secret, { url: 'https://example.com/?k={{secret}}' })
+
+        expect(result.statusText).toBe('OK')
+        expect(result.headers.get('connection')).toBe('keep-alive')
+        expect(result.headers.get('keep-alive')).toBe('timeout=5')
+        expect(result.headers.get('access-control-allow-origin')).toBe('*')
+        expect(result.headers.get('x-echo')).toBe('t=[REDACTED]')
+      },
+    )
+
+    it('exposes a reason phrase that the Response constructor rejects', async () => {
+      const transport = new Response('body')
+      Object.defineProperty(transport, 'statusText', { value: 'Okay ✓ synthetic-key' })
+      mockFetch.mockResolvedValueOnce(transport)
+
+      const result = await delegatedFetch('synthetic-key', { url: 'https://example.com' })
+
+      expect(result.statusText).toBe('Okay ✓ [REDACTED]')
+      expect(result.clone().statusText).toBe('Okay ✓ [REDACTED]')
+      await expect(result.text()).resolves.toBe('body')
+    })
+
+    it('does not echo a metadata processing failure', async () => {
+      const secret = 'synthetic-metadata-secret'
+      const encoded = Buffer.from(secret).toString('base64')
+      const transport = new Response('body')
+      Object.defineProperty(transport, 'headers', {
+        get: () => {
+          throw new FetchError(`bad header ${secret} ${encoded}`, encoded)
+        },
+      })
+      mockFetch.mockResolvedValueOnce(transport)
+
+      const failure = delegatedFetch(secret, { url: 'https://example.com' })
+
+      await expect(failure).rejects.toThrow(
+        'Fetch failed for https://example.com: the response metadata could not be processed',
+      )
+    })
+
+    it('redacts encoded secret forms from a transport error', async () => {
+      const secret = 'synthetic-transport-secret'
+      const encoded = Buffer.from(secret).toString('base64')
+      mockFetch.mockRejectedValueOnce(new Error(`rejected ${encoded}`))
+
+      const failure = delegatedFetch(secret, { url: 'https://example.com' })
+
+      await expect(failure).rejects.toThrow(
+        'Fetch failed for https://example.com: rejected [REDACTED]',
+      )
+    })
+
     it('drops headers whose names contain a named secret', async () => {
       mockFetch.mockResolvedValueOnce(
         new Response(null, {
