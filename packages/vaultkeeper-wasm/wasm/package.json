@@ -1,7 +1,7 @@
 {
   "name": "vaultkeeper-wasm",
   "description": "WASM bindings for vaultkeeper — used by the npm package",
-  "version": "0.4.0",
+  "version": "0.3.0",
   "license": "MIT",
   "repository": {
     "type": "git",
