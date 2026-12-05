@@ -288,18 +288,36 @@ SHA-384 hex digest (96 characters); Dev-tier leases retain the `dev` sentinel.
   `save_key_state` and the TypeScript `saveKeyState` only create an absent store; an existing store
   fails with a filesystem error (`code: EEXIST`). A corrupt store fails closed with a decryption error
   and is left untouched.
-  The lock is created exclusively (`O_CREAT | O_EXCL`) and holds an epoch-millisecond marker. Waiters
-  retry with jittered back-off within a 10-second elapsed-time budget in every runtime (wasm32 measures
-  it with the JS clock and backs off on the JS event loop's `setTimeout`). A lock whose marker is more
-  than 30 seconds old, left by a writer that crashed, panicked, or was cancelled with host I/O still
-  pending, is taken over by the next waiter, so no manual cleanup is needed. Release deletes the lock
-  only while it still holds the releaser's marker. A failed release after a saved update is reported as
-  a filesystem error (`permission: "lock"`) that says the update was saved. Rust hosts implement
-  `HostPlatform::try_create_lock_file`; WASM hosts implement the optional
-  `WasmHostPlatform.tryCreateLockFile(path, content)` and reject with `code: 'EEXIST'` on contention.
-  Hosts without it can open and read key state, but rotation, revocation, and lease revocation fail
-  with `LockingNotSupported` (`LockingNotSupportedError`). The native CLI host and `createNodeHost()`
-  implement it.
+  The lock holds an epoch-millisecond marker. It is published by writing the marker to a temporary
+  sibling and hard-linking it into place where the filesystem supports links (so it never exists
+  without its marker), and otherwise created exclusively (`O_CREAT | O_EXCL`, mode `0600`, in an
+  owner-only directory). Waiters retry with jittered back-off within a 10-second elapsed-time budget
+  in every runtime (wasm32 measures it with the JS clock and backs off on the JS event loop's
+  `setTimeout`). A lock is abandoned, and the next waiter takes it over with no manual cleanup, when
+  its marker is more than 30 seconds from now in either direction (the future bound caps a backward
+  clock step), or when its marker is empty or not a decimal timestamp (a writer killed between
+  creating the file and writing its marker, or power loss) and the file's modification time is more
+  than 30 seconds from now. The taker re-reads the marker and modification time and deletes only if
+  both are unchanged. Immediately before publishing `keys.enc`, the holder re-reads the lock and
+  `keys.enc` and writes nothing if the lock no longer holds its marker or `keys.enc` no longer holds
+  the envelope it read (a filesystem error, `permission: "lock"`); the temp file of a failed
+  publication is removed. Release deletes the lock only while it still holds the releaser's marker. A
+  failed release after a saved update is reported as a filesystem error (`permission: "lock"`) that
+  says the update was saved, and the instance has already adopted the saved keys. Rust hosts implement
+  `HostPlatform::try_create_lock_file` and, to reclaim empty markers, `HostPlatform::file_modified_ms`
+  (default `Ok(None)`: never reclaimed by age); WASM hosts implement the optional
+  `WasmHostPlatform.tryCreateLockFile(path, content)`, rejecting with `code: 'EEXIST'` on contention,
+  and `WasmHostPlatform.fileModifiedMs(path)`. Hosts without `tryCreateLockFile` can open and read key
+  state, but rotation, revocation, and lease revocation fail with `LockingNotSupported`
+  (`LockingNotSupportedError`). The native CLI host and `createNodeHost()` implement both.
+  Limits: an instance that is already open keeps honouring a key another process revoked until it
+  mutates key state itself or is reopened. TypeScript and WASM key changes do not take the native
+  CLI's `.token-admission.lock`, so they are not ordered against native token admissions. Residual
+  races, each in the gap between two consecutive host calls: two waiters taking over the same stale
+  lock can both hold it if one recreates the lock between the other's confirmation read and delete
+  (the pre-publication check then stops the later writer unless both pass it before either renames);
+  a holder stalled past 30 seconds between its pre-publication check and its rename, or between
+  release's read and delete, can overwrite or remove a new holder's work.
 
 ### 2.2 The surface by concept (IS)
 

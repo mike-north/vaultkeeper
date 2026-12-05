@@ -4,7 +4,7 @@
 
 ## WasmHostPlatform.tryCreateLockFile() method
 
-Create `path` exclusively (`O_CREAT | O_EXCL`<!-- -->, e.g. Node's `open(path, 'wx', 0o600)`<!-- -->) with owner-only permissions and write `content` to it. Reject with an error whose `code` is `EEXIST` when the path already exists.
+Create `path` exclusively (`O_CREAT | O_EXCL`<!-- -->, e.g. Node's `open(path, 'wx', 0o600)`<!-- -->) with owner-only permissions and write `content` to it. Reject with an error whose `code` is `EEXIST` when the path already exists. Where the filesystem supports it, prefer writing `content` to a temp sibling and hard-linking that to `path` (`link` also fails with `EEXIST`<!-- -->), so the lock never exists without its content.
 
 **Signature:**
 
