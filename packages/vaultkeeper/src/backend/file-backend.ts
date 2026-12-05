@@ -431,8 +431,11 @@ export class FileBackend implements ListableBackend, SigningBackend {
         deleted = await unlinkIfPresent(establishedPath)
       } else if (
         secretOnlyExists &&
-        !(await this.#isNativeSigningEnvelope(encoded)) &&
-        !(await this.#sharesSigningDirectory(storageDir))
+        // The shared layout already reserves `.enc` for signing, so check it
+        // first: there, an unreadable wrapping key must not block deleting
+        // the `.sec` secret.
+        !(await this.#sharesSigningDirectory(storageDir)) &&
+        !(await this.#isNativeSigningEnvelope(encoded))
       ) {
         // A pending `.keys.wrap.r` repair may own the older ciphertext, or it
         // may be a secret that becomes readable again once repair completes.

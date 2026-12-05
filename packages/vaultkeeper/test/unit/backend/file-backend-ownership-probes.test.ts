@@ -185,6 +185,30 @@ describe('FileBackend ownership mirrors the Rust layout rules', () => {
     }
   })
 
+  it('deletes a .sec secret beside a reserved .enc in the shared layout without reading .keys.wrap', async () => {
+    const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-shared-delete-'))
+    const signingDir = path.join(configDir, 'signing')
+    await fs.mkdir(signingDir, { recursive: true })
+    const reserved = path.join(signingDir, `${hexId('ident')}.enc`)
+    const reservedEnvelope = encryptGcm(crypto.randomBytes(32), 'signing-owned')
+    await fs.writeFile(reserved, reservedEnvelope, { mode: 0o600 })
+    const backend = new FileBackend(signingDir, configDir)
+
+    try {
+      await backend.store('ident', 'secret')
+      // A directory cannot be read as a key, even by a privileged process.
+      await fs.mkdir(path.join(configDir, '.keys.wrap'))
+
+      await expect(backend.delete('ident')).resolves.toBeUndefined()
+      await expect(fs.access(path.join(signingDir, `${hexId('ident')}.sec`))).rejects.toMatchObject(
+        { code: 'ENOENT' },
+      )
+      await expect(fs.readFile(reserved, 'utf8')).resolves.toBe(reservedEnvelope)
+    } finally {
+      await fs.rm(configDir, { recursive: true, force: true })
+    }
+  })
+
   it('keeps an unauthenticated .enc and writes .sec while a .keys.wrap.r repair is pending', async () => {
     const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-repair-layout-'))
     const storageDir = path.join(configDir, 'isolated')
