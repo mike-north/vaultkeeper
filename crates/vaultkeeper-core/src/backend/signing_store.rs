@@ -26,7 +26,7 @@
 //! `file.rs`'s private helpers, which keeps this module's on-disk contract
 //! independently reviewable.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
@@ -464,7 +464,7 @@ pub(crate) async fn generate_signing_key(
                 });
             }
             if authenticates_secret_envelope(host, &established_path, envelope).await? {
-                signing_only_path
+                signing_only_path.clone()
             } else {
                 // Unknown or damaged established-name state may be a signing
                 // identity whose wrapping material is temporarily unavailable.
@@ -476,7 +476,7 @@ pub(crate) async fn generate_signing_key(
             }
         }
         Err(read_err) => match host.file_exists(&established_path).await {
-            Ok(false) => established_path,
+            Ok(false) => established_path.clone(),
             Ok(true) | Err(_) => return Err(read_err),
         },
     };
@@ -489,16 +489,66 @@ pub(crate) async fn generate_signing_key(
     let envelope = encrypt_gcm(&seal_key, &pem)?;
     drop(seal_key);
 
-    if host
+    if !host
         .write_file_if_absent(&path, envelope.as_bytes(), 0o600)
         .await?
     {
-        Ok(())
-    } else {
-        Err(VaultError::SigningKeyAlreadyExists {
+        return Err(VaultError::SigningKeyAlreadyExists {
             message: format!("Signing key already exists: {id}"),
             id: id.to_string(),
-        })
+        });
+    }
+
+    // Selection and publication are not atomic across the two filenames. If a
+    // same-id secret is deleted between selection and publication, another
+    // enrollment can choose the other filename, and lookup would then prefer
+    // `.sig` and silently shadow one of them. Each publisher re-checks the
+    // other filename after publishing: since both publish before checking, at
+    // least one of two overlapping enrollments sees the other and withdraws
+    // its own file. Both may withdraw, which fails closed (retry enrolls).
+    match sole_identity_after_publication(host, &path, &established_path, &signing_only_path).await
+    {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            host.delete_file(&path).await?;
+            Err(VaultError::SigningKeyAlreadyExists {
+                message: format!(
+                    "Signing key already exists or is being enrolled concurrently: {id}"
+                ),
+                id: id.to_string(),
+            })
+        }
+        Err(error) => {
+            host.delete_file(&path).await?;
+            Err(error)
+        }
+    }
+}
+
+/// Whether the identity just published at `published` is the only signing
+/// identity for its id, i.e. no concurrent enrollment published under the
+/// other filename.
+async fn sole_identity_after_publication(
+    host: &dyn HostPlatform,
+    published: &Path,
+    established_path: &Path,
+    signing_only_path: &Path,
+) -> Result<bool, VaultError> {
+    if published == established_path {
+        return Ok(!host.file_exists(signing_only_path).await?);
+    }
+    // `.sig` was chosen because a secret owned `.enc`. Anything other than a
+    // secret there now (and not merely its absence, which a later `.enc`
+    // publisher detects by finding this `.sig`) may be a concurrent identity.
+    match host.read_file(established_path).await {
+        Ok(data) => match std::str::from_utf8(&data) {
+            Ok(envelope) => authenticates_secret_envelope(host, established_path, envelope).await,
+            Err(_) => Ok(false),
+        },
+        Err(read_err) => match host.file_exists(established_path).await {
+            Ok(false) => Ok(true),
+            Ok(true) | Err(_) => Err(read_err),
+        },
     }
 }
 
@@ -559,7 +609,15 @@ mod tests {
         /// probes are excluded so the double can model the two publication
         /// races the test intends without imposing lockstep on every lookup.
         barrier_missing_paths: HashSet<PathBuf>,
+        /// Runs once, right after `write_file_if_absent` publishes the given
+        /// path, to model a concurrent writer acting at that moment.
+        after_publish: Mutex<Option<AfterPublish>>,
     }
+
+    type AfterPublish = (
+        PathBuf,
+        Box<dyn FnOnce(&mut HashMap<PathBuf, Vec<u8>>) + Send>,
+    );
 
     impl TestHost {
         fn new() -> Self {
@@ -571,6 +629,7 @@ mod tests {
                 no_atomic_wrap: false,
                 missing_key_barrier: None,
                 barrier_missing_paths: HashSet::new(),
+                after_publish: Mutex::new(None),
             }
         }
     }
@@ -654,13 +713,20 @@ mod tests {
                     code: None,
                 });
             }
-            match self.files.lock().unwrap().entry(path.to_path_buf()) {
-                Entry::Occupied(_) => Ok(false),
+            let mut files = self.files.lock().unwrap();
+            match files.entry(path.to_path_buf()) {
+                Entry::Occupied(_) => return Ok(false),
                 Entry::Vacant(entry) => {
                     entry.insert(content.to_vec());
-                    Ok(true)
                 }
             }
+            let mut hook = self.after_publish.lock().unwrap();
+            if hook.as_ref().is_some_and(|(target, _)| target == path)
+                && let Some((_, run)) = hook.take()
+            {
+                run(&mut files);
+            }
+            Ok(true)
         }
         async fn list_dir(&self, path: &Path) -> Result<Vec<String>, VaultError> {
             let files = self.files.lock().unwrap();
@@ -793,6 +859,94 @@ mod tests {
     // sign_with_key returns Vec<u8> signature bytes, get_public_key returns
     // only the public half).
     // -----------------------------------------------------------------
+
+    /// Place a file-backend secret at the established `.enc` name in the
+    /// signing directory, so enrollment selects the `.sig` name.
+    fn seed_secret_at_established_name(host: &TestHost, id: &str) {
+        let key = [7u8; GCM_KEY_BYTES];
+        let envelope = encrypt_gcm(&key, "the-secret-value").unwrap();
+        let mut files = host.files.lock().unwrap();
+        files.insert(signing_dir(host).join(".key"), key.to_vec());
+        files.insert(signing_key_path(host, id), envelope.into_bytes());
+    }
+
+    #[tokio::test]
+    async fn established_name_enrollment_withdraws_when_a_concurrent_sig_identity_appears() {
+        let host = TestHost::new();
+        let sig_path = signing_only_key_path(&host, "raced");
+        let enc_path = signing_key_path(&host, "raced");
+        let concurrent = b"concurrent-identity".to_vec();
+        let injected = concurrent.clone();
+        let target = sig_path.clone();
+        *host.after_publish.lock().unwrap() = Some((
+            enc_path.clone(),
+            Box::new(move |files| {
+                files.insert(target, injected);
+            }),
+        ));
+
+        let err = generate_signing_key(&host, "raced", SigningAlgorithm::MlDsa87)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, VaultError::SigningKeyAlreadyExists { .. }));
+        let files = host.files.lock().unwrap();
+        assert!(
+            !files.contains_key(&enc_path),
+            "the shadowed .enc identity must be withdrawn"
+        );
+        assert_eq!(files.get(&sig_path), Some(&concurrent));
+    }
+
+    #[tokio::test]
+    async fn signing_only_enrollment_withdraws_when_the_secret_is_replaced_by_an_identity() {
+        let host = TestHost::new();
+        seed_secret_at_established_name(&host, "raced");
+        let sig_path = signing_only_key_path(&host, "raced");
+        let enc_path = signing_key_path(&host, "raced");
+        // A concurrent enrollment's sealed identity, published at `.enc`
+        // after the same-id secret was deleted.
+        let seal_key = get_signing_seal_key(&host).await.unwrap();
+        let concurrent = encrypt_gcm(&seal_key, "concurrent-identity")
+            .unwrap()
+            .into_bytes();
+        let injected = concurrent.clone();
+        let target = enc_path.clone();
+        *host.after_publish.lock().unwrap() = Some((
+            sig_path.clone(),
+            Box::new(move |files| {
+                files.insert(target, injected);
+            }),
+        ));
+
+        let err = generate_signing_key(&host, "raced", SigningAlgorithm::MlDsa87)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, VaultError::SigningKeyAlreadyExists { .. }));
+        let files = host.files.lock().unwrap();
+        assert!(
+            !files.contains_key(&sig_path),
+            "a .sig identity must not shadow the concurrent .enc identity"
+        );
+        assert_eq!(files.get(&enc_path), Some(&concurrent));
+    }
+
+    #[tokio::test]
+    async fn signing_only_enrollment_keeps_its_identity_while_the_secret_remains() {
+        let host = TestHost::new();
+        seed_secret_at_established_name(&host, "coexist");
+        generate_signing_key(&host, "coexist", SigningAlgorithm::MlDsa87)
+            .await
+            .unwrap();
+        assert!(
+            host.files
+                .lock()
+                .unwrap()
+                .contains_key(&signing_only_key_path(&host, "coexist"))
+        );
+        get_public_key(&host, "coexist").await.unwrap();
+    }
 
     #[tokio::test]
     async fn private_key_lives_only_under_signing_dir_not_keys_enc() {
