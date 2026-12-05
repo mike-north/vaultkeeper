@@ -174,9 +174,14 @@ pub(crate) async fn open_key_for_write_unless_sealed(
         "create a new key"
     };
     // A concurrent writer may have created or repaired the key, then sealed
-    // its first record under it, since the read above.
-    if let Ok(Some(key)) = read_key_if_present(host, path).await {
-        return Ok(key);
+    // its first record under it, since the read above. Only a key that is
+    // still missing or malformed is refused below: any other failure (an
+    // unreadable file, a stuck publication lock) may hide a valid key, so it
+    // must surface as itself rather than as advice to delete sealed records.
+    match read_key_if_present(host, path).await {
+        Ok(Some(key)) => return Ok(key),
+        Ok(None) | Err(VaultError::Decryption { .. }) => {}
+        Err(err) => return Err(err),
     }
     Err(VaultError::Decryption {
         message: format!(
@@ -277,6 +282,92 @@ fn repair_stage_name(suffix: [u8; 2]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::{ExecOptions, ExecOutput, Platform};
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    /// A key that is missing on the first read, beside an existing sealed
+    /// record, then unreadable (EACCES) on the confirming re-read.
+    struct UnreadableOnRecheck {
+        reads: Mutex<usize>,
+        config_dir: PathBuf,
+    }
+
+    fn fs_error(path: &Path, code: &str) -> VaultError {
+        VaultError::Filesystem {
+            message: format!("{code}: {}", path.display()),
+            path: path.display().to_string(),
+            permission: "read".to_string(),
+            code: Some(code.to_string()),
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl HostPlatform for UnreadableOnRecheck {
+        async fn exec(
+            &self,
+            _cmd: &str,
+            _args: &[&str],
+            _options: ExecOptions<'_>,
+        ) -> Result<ExecOutput, VaultError> {
+            unreachable!()
+        }
+        async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
+            let mut reads = self.reads.lock().unwrap();
+            *reads += 1;
+            Err(fs_error(
+                path,
+                if *reads == 1 { "ENOENT" } else { "EACCES" },
+            ))
+        }
+        async fn write_file(&self, _: &Path, _: &[u8], _: u32) -> Result<(), VaultError> {
+            unreachable!()
+        }
+        async fn file_exists(&self, _path: &Path) -> Result<bool, VaultError> {
+            Ok(false)
+        }
+        async fn delete_file(&self, _path: &Path) -> Result<(), VaultError> {
+            unreachable!()
+        }
+        async fn list_dir(&self, _path: &Path) -> Result<Vec<String>, VaultError> {
+            Ok(vec!["record.enc".to_string()])
+        }
+        fn platform(&self) -> Platform {
+            Platform::Linux
+        }
+        fn config_dir(&self) -> &Path {
+            &self.config_dir
+        }
+    }
+
+    /// The confirming re-read after finding a sealed record must not turn a
+    /// filesystem failure (which may hide a key a concurrent writer already
+    /// published) into a missing-key refusal that advises deleting records.
+    #[tokio::test]
+    async fn recheck_failure_is_not_reported_as_missing_key() {
+        let host = UnreadableOnRecheck {
+            reads: Mutex::new(0),
+            config_dir: PathBuf::from("/vault"),
+        };
+        let dir = Path::new("/vault/file");
+        let err = open_key_for_write_unless_sealed(
+            &host,
+            &dir.join(".key"),
+            &dir.join(".k.r"),
+            Publication::Ordinary,
+            SealedRecords {
+                files: &[],
+                dirs: &[dir],
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, VaultError::Filesystem { code: Some(code), .. } if code == "EACCES"),
+            "{err:?}"
+        );
+        assert_eq!(*host.reads.lock().unwrap(), 2);
+    }
 
     /// The replacement stage must fit anywhere `.key`, the shortest active
     /// key filename, and its equally short repair candidate already fit.
