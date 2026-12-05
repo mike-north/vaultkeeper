@@ -135,6 +135,282 @@ fn create_dir_all_secure_unix(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Establish a macOS staging directory from which a key can inherit no ACL.
+/// Clearing an ACL on the key inode would be too late because readers could
+/// already have opened it. Only the newly created, empty directory is changed.
+#[cfg(target_os = "macos")]
+fn make_staging_dir_private(path: &Path) -> std::io::Result<()> {
+    use std::fs;
+    use std::io::Error;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let path = std::path::absolute(path)?;
+    let chmod = |mode| {
+        let output = Command::new("/bin/chmod")
+            .args(["-h", mode])
+            .arg(&path)
+            .output()?;
+        if !output.status.success() {
+            return Err(Error::other(format!(
+                "Could not secure staging directory: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(())
+    };
+    // The ACL utility opens the directory, so restore any owner bits stripped
+    // by umask while the directory is still empty.
+    if fs::symlink_metadata(&path)?.permissions().mode() & 0o777 != 0o700 {
+        chmod("700")?;
+    }
+    chmod("-N")?;
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() || metadata.permissions().mode() & 0o777 != 0o700 {
+        return Err(Error::other("staging directory is not owner-only"));
+    }
+    Ok(())
+}
+
+/// The effective user that the symlink-ownership check trusts. Tests can
+/// impersonate another user so the check is exercised even when run as root.
+#[cfg(unix)]
+fn effective_uid() -> u32 {
+    #[cfg(test)]
+    if let Some(uid) = tests::FAKE_EUID.with(std::cell::Cell::get) {
+        return uid;
+    }
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// The owner of a symlink. Tests can make a link look foreign without root.
+#[cfg(unix)]
+fn link_owner(metadata: &std::fs::Metadata) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+
+    #[cfg(test)]
+    if let Some(uid) = tests::FAKE_LINK_OWNER.with(std::cell::Cell::get) {
+        return uid;
+    }
+    metadata.uid()
+}
+
+/// Apply Linux's `fs.protected_symlinks` rule to a hop this code follows in
+/// user space, since `rename` never follows the final link and so the kernel
+/// cannot. As in the kernel, a link is trusted when the writer owns it or
+/// when it has the same owner as its directory; this code also trusts links
+/// owned by root, which only root can plant. Any other link is refused when
+/// it sits in a sticky, world-writable directory such as `/tmp`, where
+/// another user could have planted it to redirect the write.
+#[cfg(unix)]
+fn check_symlink_hop(link: &Path, metadata: &std::fs::Metadata) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let owner = link_owner(metadata);
+    if owner == 0 || owner == effective_uid() {
+        return Ok(());
+    }
+    let parent = match link.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let parent_metadata = std::fs::metadata(parent)?;
+    let parent_mode = parent_metadata.mode();
+    if parent_mode & 0o1000 != 0 && parent_mode & 0o002 != 0 && parent_metadata.uid() != owner {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to follow symlink {} owned by another user in a sticky world-writable directory",
+                link.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Linux's `MAXSYMLINKS`: how many links one path resolution may follow.
+#[cfg(unix)]
+const MAX_SYMLINK_HOPS: usize = 40;
+
+/// Follow a destination symlink chain, as a plain `open` of the path would,
+/// so the staged file is published beside the real target and the link
+/// survives. Each hop is subject to [`check_symlink_hop`]. A dangling final
+/// link names the file to create.
+#[cfg(unix)]
+fn resolve_write_target(path: &Path) -> std::io::Result<PathBuf> {
+    use std::io::ErrorKind;
+
+    let mut current = path.to_path_buf();
+    // Match Linux's limit on symlink traversal: a chain of 40 links resolves,
+    // a 41st fails with ELOOP. The final lookup after the 40th hop still runs.
+    for hops in 0..=MAX_SYMLINK_HOPS {
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                if hops == MAX_SYMLINK_HOPS {
+                    break;
+                }
+                check_symlink_hop(&current, &metadata)?;
+                let target = std::fs::read_link(&current)?;
+                // `Path::join` keeps `..` components, so the kernel resolves
+                // them relative to the link's directory exactly as open would.
+                current = match current.parent() {
+                    Some(parent) if target.is_relative() => parent.join(target),
+                    _ => target,
+                };
+            }
+            Ok(_) => return Ok(current),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(current),
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::from_raw_os_error(libc::ELOOP))
+}
+
+/// Filesystems that do not implement `fsync` (some FUSE and network mounts)
+/// reject it with one of these errors. The rename is still atomic there; it
+/// just is not durable across a crash, which such a filesystem cannot offer.
+#[cfg(unix)]
+fn fsync_unsupported(error: &std::io::Error) -> bool {
+    // ENOTSUP and EOPNOTSUPP are equal on Linux but distinct on macOS.
+    error.raw_os_error().is_some_and(|code| {
+        [libc::EINVAL, libc::ENOSYS, libc::ENOTSUP, libc::EOPNOTSUPP].contains(&code)
+    })
+}
+
+/// Write staged content. In tests, the interrupt fixture pauses the process
+/// after a partial write so a parent can inspect and kill it.
+fn write_staged(file: &mut std::fs::File, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    #[cfg(test)]
+    let first_len = if std::env::var_os("VAULTKEEPER_TEST_INTERRUPT_DIR").is_some() {
+        content.len().min(1024)
+    } else {
+        content.len()
+    };
+    #[cfg(not(test))]
+    let first_len = content.len();
+    file.write_all(&content[..first_len])?;
+    #[cfg(test)]
+    if std::env::var_os("VAULTKEEPER_TEST_INTERRUPT_DIR").is_some() {
+        loop {
+            std::thread::park();
+        }
+    }
+    file.write_all(&content[first_len..])
+}
+
+/// Restore any mode bits stripped by umask while the staged inode is empty,
+/// and confirm the requested mode is in effect before any bytes are written.
+#[cfg(unix)]
+fn apply_staging_mode(file: &std::fs::File, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    if file.metadata()?.permissions().mode() & 0o777 != mode & 0o777 {
+        return Err(std::io::Error::other(
+            "requested permissions were not applied",
+        ));
+    }
+    Ok(())
+}
+
+/// Publish a complete file with its requested permissions already in effect.
+#[cfg(unix)]
+fn write_file_secure_unix(path: &Path, content: &[u8], mode: u32) -> std::io::Result<()> {
+    use std::fs::{self, OpenOptions};
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let path = resolve_write_target(path)?;
+    let path = path.as_path();
+
+    // Rename checks directory access. Also require write access to any
+    // existing regular file, without following links or blocking on a FIFO.
+    match OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) if file.metadata()?.is_file() => {}
+        Ok(_) => {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "expected a regular file",
+            ));
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+
+    // Stage on the same filesystem for atomic rename. Exclusive creation gives
+    // concurrent writers distinct inodes, including after PID reuse. A short
+    // name keeps the stage within the path budget of short key filenames.
+    static WRITE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let (staging, mut file, staging_dir) = loop {
+        let sequence = WRITE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let sibling = path.with_file_name(format!(".w{:x}-{sequence:x}", std::process::id()));
+        if sibling == path {
+            continue;
+        }
+        #[cfg(target_os = "macos")]
+        let (staging, staging_dir) = {
+            use std::os::unix::fs::DirBuilderExt;
+
+            match fs::DirBuilder::new().mode(0o700).create(&sibling) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+            if let Err(err) = make_staging_dir_private(&sibling) {
+                let _ = fs::remove_dir(sibling);
+                return Err(err);
+            }
+            (sibling.join("c"), Some(sibling))
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (staging, staging_dir): (_, Option<PathBuf>) = (sibling, None);
+
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&staging)
+        {
+            Ok(file) => break (staging, file, staging_dir),
+            Err(err) if staging_dir.is_none() && err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                if let Some(dir) = staging_dir {
+                    let _ = fs::remove_dir(dir);
+                }
+                return Err(err);
+            }
+        }
+    };
+
+    let result = (|| {
+        apply_staging_mode(&file, mode)?;
+        write_staged(&mut file, content)?;
+        // Make the bytes durable before the rename can publish them, so a
+        // crash cannot leave the destination naming an empty or short file.
+        match file.sync_all() {
+            Err(err) if !fsync_unsupported(&err) => return Err(err),
+            _ => {}
+        }
+        // Readers holding an older inode can only see the previous bytes.
+        fs::rename(&staging, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(staging);
+    }
+    if let Some(dir) = staging_dir {
+        let _ = fs::remove_dir(dir);
+    }
+    result
+}
+
 #[async_trait::async_trait]
 impl HostPlatform for NativeHostPlatform {
     async fn exec(
@@ -204,8 +480,6 @@ impl HostPlatform for NativeHostPlatform {
     }
 
     async fn write_file(&self, path: &Path, content: &[u8], mode: u32) -> Result<(), VaultError> {
-        use std::io::Write;
-
         // Ensure parent directory exists, created owner-only (0o700) on Unix
         // per #255 — matches the TS library's `fs.mkdir(dir, { mode: 0o700 })`
         // contract for config/key/secret storage directories.
@@ -218,40 +492,19 @@ impl HostPlatform for NativeHostPlatform {
             })?;
         }
 
-        let error = |e| VaultError::Filesystem {
+        #[cfg(unix)]
+        let result = write_file_secure_unix(path, content, mode);
+        #[cfg(not(unix))]
+        let result = {
+            let _ = mode;
+            std::fs::write(path, content)
+        };
+        result.map_err(|e| VaultError::Filesystem {
             message: format!("Failed to write {}: {e}", path.display()),
             path: path.display().to_string(),
             permission: "write".to_string(),
             code: None,
-        };
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        // Newly created wrapping-key stages must be owner-only before the
-        // first byte is written, even when atomic publication is unavailable.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(mode);
-        }
-        let mut file = options.open(path).map_err(error)?;
-        file.write_all(content).map_err(error)?;
-
-        // Set permissions on Unix
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = std::fs::Permissions::from_mode(mode);
-            file.set_permissions(perms)
-                .map_err(|e| VaultError::Filesystem {
-                    message: format!("Failed to set permissions on {}: {e}", path.display()),
-                    path: path.display().to_string(),
-                    permission: "write".to_string(),
-                    code: None,
-                })?;
-        }
-
-        let _ = mode; // suppress unused warning on non-Unix
-        Ok(())
+        })
     }
 
     async fn write_file_if_absent(
@@ -260,7 +513,7 @@ impl HostPlatform for NativeHostPlatform {
         content: &[u8],
         mode: u32,
     ) -> Result<bool, VaultError> {
-        use std::io::{ErrorKind, Write};
+        use std::io::ErrorKind;
         use std::sync::atomic::{AtomicU64, Ordering};
 
         static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
@@ -296,12 +549,11 @@ impl HostPlatform for NativeHostPlatform {
             }
         };
 
-        let written = file.write_all(content);
         #[cfg(unix)]
-        let written = written.and_then(|()| {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(mode))
-        });
+        let written = apply_staging_mode(&file, mode);
+        #[cfg(not(unix))]
+        let written = Ok(());
+        let written = written.and_then(|()| write_staged(&mut file, content));
         drop(file);
         let published =
             written
@@ -777,6 +1029,584 @@ mod tests {
 
         let mode = fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700, "freshly created parent dir must be 0o700");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn secure_write_replaces_legacy_inode() {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = NativeHostPlatform::new(dir.path().to_path_buf());
+        let target = dir.path().join("key");
+        fs::write(&target, b"old").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o666)).unwrap();
+        let mut previous = fs::File::open(&target).unwrap();
+        host.write_file(&target, b"replacement", 0o600)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"replacement");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let mut bytes = Vec::new();
+        previous.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"old");
+    }
+
+    /// A symlinked destination (for example a dotfile-managed config.json)
+    /// is written through, as a plain open would: the bytes land at the link
+    /// target, the link survives, and the staged file is published beside the
+    /// target so old descriptors still see only the previous bytes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn secure_write_follows_destination_symlinks() {
+        use std::io::Read;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let real_dir = dir.path().join("dotfiles");
+        let vault_dir = dir.path().join("vault");
+        fs::create_dir(&real_dir).unwrap();
+        fs::create_dir(&vault_dir).unwrap();
+        let host = NativeHostPlatform::new(vault_dir.clone());
+
+        // Relative link through a second link, both to an existing file.
+        let target = real_dir.join("config.json");
+        fs::write(&target, b"old").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        let mut previous = fs::File::open(&target).unwrap();
+        symlink("../dotfiles/config.json", vault_dir.join("hop")).unwrap();
+        let link = vault_dir.join("config.json");
+        symlink("hop", &link).unwrap();
+        host.write_file(&link, b"replacement", 0o600).await.unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"replacement");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let mut bytes = Vec::new();
+        previous.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"old");
+
+        // A dangling link names the file to create.
+        let dangling = vault_dir.join("profile.json");
+        symlink(real_dir.join("new.json"), &dangling).unwrap();
+        host.write_file(&dangling, b"created", 0o600).await.unwrap();
+        assert!(
+            fs::symlink_metadata(&dangling)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(real_dir.join("new.json")).unwrap(), b"created");
+
+        // No staging entries are left beside either the link or the target.
+        let mut names: Vec<_> = fs::read_dir(&vault_dir)
+            .unwrap()
+            .chain(fs::read_dir(&real_dir).unwrap())
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "config.json",
+                "config.json",
+                "hop",
+                "new.json",
+                "profile.json"
+            ]
+        );
+
+        // A symlink loop still fails rather than spinning.
+        let looped = vault_dir.join("loop");
+        symlink("loop", &looped).unwrap();
+        assert!(matches!(
+            host.write_file(&looped, b"x", 0o600).await,
+            Err(VaultError::Filesystem { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    thread_local! {
+        /// Impersonate another effective user in [`effective_uid`].
+        pub(super) static FAKE_EUID: std::cell::Cell<Option<u32>> =
+            const { std::cell::Cell::new(None) };
+        /// Report every symlink as owned by this user in [`link_owner`].
+        pub(super) static FAKE_LINK_OWNER: std::cell::Cell<Option<u32>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// Clear the identity fakes when a test ends, even by panicking.
+    #[cfg(unix)]
+    struct FakeIdsGuard;
+
+    #[cfg(unix)]
+    impl Drop for FakeIdsGuard {
+        fn drop(&mut self) {
+            FAKE_EUID.with(|fake| fake.set(None));
+            FAKE_LINK_OWNER.with(|fake| fake.set(None));
+        }
+    }
+
+    /// Make every symlink look owned by a non-root user other than both the
+    /// writer and the owner of the link's directory (the writer, in these
+    /// tests), until the [`FakeIdsGuard`] drops.
+    #[cfg(unix)]
+    fn make_link_foreign() {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        FAKE_LINK_OWNER.with(|fake| fake.set(Some(euid.wrapping_add(1).max(1))));
+    }
+
+    /// A chain of exactly 40 links resolves, as it does for the kernel's own
+    /// path lookup; a 41st link fails with `ELOOP`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn secure_write_follows_exactly_forty_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = NativeHostPlatform::new(dir.path().to_path_buf());
+        let target = dir.path().join("target");
+        fs::write(&target, b"old").unwrap();
+        let mut previous = String::from("target");
+        for hop in 1..=41 {
+            let name = format!("link{hop}");
+            symlink(&previous, dir.path().join(&name)).unwrap();
+            previous = name;
+        }
+        // Linux's kernel agrees on both sides of the boundary. macOS stops
+        // at 32 links per lookup, so only the host resolver is checked there.
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(fs::read(dir.path().join("link40")).unwrap(), b"old");
+            assert_eq!(
+                fs::read(dir.path().join("link41"))
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::ELOOP)
+            );
+        }
+
+        host.write_file(&dir.path().join("link40"), b"forty", 0o600)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"forty");
+        assert!(
+            fs::symlink_metadata(dir.path().join("link1"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        match host
+            .write_file(&dir.path().join("link41"), b"forty-one", 0o600)
+            .await
+        {
+            Err(VaultError::Filesystem { message, .. }) => {
+                assert!(message.contains("symbolic links"), "{message}");
+            }
+            other => panic!("expected ELOOP, got {other:?}"),
+        }
+        assert_eq!(fs::read(&target).unwrap(), b"forty");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 42);
+    }
+
+    /// The kernel's third `fs.protected_symlinks` exemption: a link whose
+    /// owner also owns its sticky, world-writable directory is followed even
+    /// by another user.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn secure_write_follows_symlink_owned_by_its_directory_owner() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let _guard = FakeIdsGuard;
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared");
+        fs::create_dir(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
+        let victim = dir.path().join("target");
+        fs::write(&victim, b"old").unwrap();
+        let link = shared.join("config.json");
+        symlink(&victim, &link).unwrap();
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        if euid == 0 {
+            // Root's own links are always trusted, so give the directory
+            // and the link a shared, non-root owner.
+            std::os::unix::fs::chown(&shared, Some(4242), Some(4242)).unwrap();
+            FAKE_LINK_OWNER.with(|fake| fake.set(Some(4242)));
+        } else {
+            // The link and directory belong to the real user; write as another.
+            FAKE_EUID.with(|fake| fake.set(Some(euid.wrapping_add(1))));
+        }
+        let host = NativeHostPlatform::new(shared.clone());
+        host.write_file(&link, b"followed", 0o600).await.unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"followed");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    /// Following a destination link in user space must not bypass Linux's
+    /// `fs.protected_symlinks`: another user's link planted in a sticky,
+    /// world-writable directory must not redirect the write to a victim file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn secure_write_refuses_foreign_symlink_in_sticky_shared_dir() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared");
+        let victim_dir = dir.path().join("victim");
+        fs::create_dir(&shared).unwrap();
+        fs::create_dir(&victim_dir).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
+        let victim = victim_dir.join("important");
+        fs::write(&victim, b"keep").unwrap();
+        let link = shared.join("config.json");
+        symlink(&victim, &link).unwrap();
+        let guard = FakeIdsGuard;
+        make_link_foreign();
+        let host = NativeHostPlatform::new(shared.clone());
+
+        let result = host.write_file(&link, b"clobber", 0o600).await;
+        match result {
+            Err(VaultError::Filesystem { message, path, .. }) => {
+                assert!(message.contains(&link.display().to_string()), "{message}");
+                assert_eq!(path, link.display().to_string());
+            }
+            other => panic!("expected a filesystem error, got {other:?}"),
+        }
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_dir(&shared).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&victim_dir).unwrap().count(), 1);
+
+        // Outside a sticky world-writable directory, the link is followed.
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+        host.write_file(&link, b"followed", 0o600).await.unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"followed");
+
+        // A link owned by the writer is followed even in a sticky directory.
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
+        drop(guard);
+        host.write_file(&link, b"own link", 0o600).await.unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"own link");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fsync_rejections_from_unsupporting_filesystems_are_tolerated() {
+        for code in [libc::EINVAL, libc::ENOSYS, libc::ENOTSUP, libc::EOPNOTSUPP] {
+            assert!(fsync_unsupported(&std::io::Error::from_raw_os_error(code)));
+        }
+        for code in [libc::EIO, libc::ENOSPC, libc::EDQUOT, libc::EBADF] {
+            assert!(!fsync_unsupported(&std::io::Error::from_raw_os_error(code)));
+        }
+        assert!(!fsync_unsupported(&std::io::Error::other("no errno")));
+    }
+
+    /// `write_file_if_absent` must establish and verify the requested mode
+    /// before any key bytes reach the staged inode, even when the umask
+    /// strips owner bits from the creation mode.
+    #[cfg(unix)]
+    #[test]
+    fn publish_if_absent_sets_mode_before_writing() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "umask 0277; exec \"$@\"", "vaultkeeper-test"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "host::tests::publish_if_absent_interrupted_child",
+            ])
+            .env("VAULTKEEPER_TEST_INTERRUPT_DIR", dir.path())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let staging = loop {
+            let staging = fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| fs::metadata(path).is_ok_and(|m| m.len() > 0));
+            if staging.is_some()
+                || child.try_wait().unwrap().is_some()
+                || Instant::now() >= deadline
+            {
+                break staging;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        child.kill().unwrap();
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+        let staging = staging.expect("child must pause after writing staged bytes");
+        let metadata = fs::metadata(&staging).unwrap();
+        assert_eq!(metadata.len(), 1024);
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        assert!(!dir.path().join("wrap-key").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn publish_if_absent_interrupted_child() {
+        let Some(dir) = std::env::var_os("VAULTKEEPER_TEST_INTERRUPT_DIR").map(PathBuf::from)
+        else {
+            return;
+        };
+        let host = NativeHostPlatform::new(dir.clone());
+        host.write_file_if_absent(&dir.join("wrap-key"), &[1; 16 * 1024], 0o600)
+            .await
+            .unwrap();
+    }
+
+    /// The staging name must fit wherever a short key filename does: a
+    /// storage directory with only 16 bytes to spare under `PATH_MAX` worked
+    /// before staging was introduced and must keep working.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn secure_write_fits_long_storage_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        // PATH_MAX counts the terminating NUL; leave room for "/" plus a
+        // 16-byte entry name (`.w` + pid + `-` + counter, or `.w…/c` on macOS).
+        let budget = usize::try_from(libc::PATH_MAX).unwrap() - 1 - 1 - 16;
+        let mut storage = dir.path().to_path_buf();
+        while storage.as_os_str().len() < budget {
+            let remaining = budget - storage.as_os_str().len() - 1;
+            storage.push("d".repeat(remaining.clamp(1, 200)));
+        }
+        assert_eq!(storage.as_os_str().len(), budget);
+        fs::create_dir_all(&storage).unwrap();
+        let host = NativeHostPlatform::new(storage.clone());
+        let key = storage.join(".key");
+        host.write_file(&key, &[7; 32], 0o600).await.unwrap();
+        assert_eq!(fs::read(&key).unwrap(), [7; 32]);
+        assert_eq!(fs::read_dir(&storage).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secure_write_cleans_up_after_write_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        for umask in ["000", "0777"] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+            let child = Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "umask \"$1\"; shift; ulimit -c 0; ulimit -f 1 || exit; trap \"$1\" XFSZ; shift; exec \"$@\"",
+                    "vaultkeeper-test",
+                    umask,
+                    "",
+                ])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", "host::tests::secure_write_limited_child"])
+                .env("VAULTKEEPER_TEST_WRITE_DIR", dir.path())
+                .output()
+                .unwrap();
+            assert!(child.status.success(), "{child:?}");
+
+            let existing = dir.path().join("existing-key");
+            assert_eq!(fs::read(&existing).unwrap(), b"old fixture");
+            assert_eq!(
+                fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert!(!dir.path().join("missing-key").exists());
+
+            let staging: Vec<_> = fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| *path != existing)
+                .collect();
+            assert_eq!(staging.len(), 0);
+        }
+    }
+
+    /// Prove the fixture has an effective read grant despite an owner-only mode.
+    #[cfg(target_os = "macos")]
+    fn grant_inherited_read(dir: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            std::process::Command::new("/bin/chmod")
+                .args(["+a", "everyone allow read,file_inherit,directory_inherit"])
+                .arg(dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let probe = dir.join("acl-probe");
+        fs::write(&probe, []).unwrap();
+        fs::set_permissions(&probe, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(acl_listing(&probe).contains("everyone inherited allow read"));
+        fs::remove_file(probe).unwrap();
+    }
+
+    /// Inspect ACL entries separately from the file's Unix mode bits.
+    #[cfg(target_os = "macos")]
+    fn acl_listing(path: &Path) -> String {
+        let output = std::process::Command::new("/bin/ls")
+            .arg("-led")
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// Publishing a key within an inheriting directory must preserve owner-only access.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn secure_write_excludes_inherited_read_acl() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        grant_inherited_read(dir.path());
+        let parent_acl = acl_listing(dir.path());
+        let host = NativeHostPlatform::new(dir.path().to_path_buf());
+        let target = dir.path().join("key");
+        host.write_file(&target, &[1; 32], 0o600).await.unwrap();
+        assert_eq!(fs::read(&target).unwrap(), [1; 32]);
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let acl = acl_listing(&target);
+        assert_eq!(acl.lines().count(), 1, "unexpected ACL: {acl}");
+        assert!(
+            acl_listing(dir.path())
+                .lines()
+                .skip(1)
+                .eq(parent_acl.lines().skip(1))
+        );
+        assert_eq!(
+            fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// An interrupted write must leave any partial staging inode private and
+    /// must not replace the previously published key.
+    #[cfg(unix)]
+    #[test]
+    fn secure_write_interrupted_after_partial_write() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing-key");
+        fs::write(&existing, b"old fixture").unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o600)).unwrap();
+        #[cfg(target_os = "macos")]
+        grant_inherited_read(dir.path());
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "umask 000; exec \"$@\"", "vaultkeeper-test"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "host::tests::secure_write_interrupted_child"])
+            .env("VAULTKEEPER_TEST_INTERRUPT_DIR", dir.path())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let staging = loop {
+            let staging = fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| {
+                    path.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with(".w")
+                })
+                .map(|path| if path.is_dir() { path.join("c") } else { path })
+                .find(|path| *path != existing && fs::metadata(path).is_ok_and(|m| m.len() > 0));
+            if let Some(path) = staging {
+                break Some(path);
+            }
+            if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        child.kill().unwrap();
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+        let staging = staging.expect("child must pause after writing staged bytes");
+        let metadata = fs::metadata(&staging).unwrap();
+        assert_eq!(metadata.len(), 1024);
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        #[cfg(target_os = "macos")]
+        {
+            let acl = acl_listing(&staging);
+            assert_eq!(acl.lines().count(), 1, "unexpected ACL: {acl}");
+        }
+        assert_eq!(fs::read(&existing).unwrap(), b"old fixture");
+        assert_eq!(
+            fs::metadata(existing).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn secure_write_interrupted_child() {
+        let Some(dir) = std::env::var_os("VAULTKEEPER_TEST_INTERRUPT_DIR").map(PathBuf::from)
+        else {
+            return;
+        };
+        let host = NativeHostPlatform::new(dir.clone());
+        host.write_file(&dir.join("existing-key"), &[1; 16 * 1024], 0o600)
+            .await
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn secure_write_limited_child() {
+        let Some(dir) = std::env::var_os("VAULTKEEPER_TEST_WRITE_DIR").map(PathBuf::from) else {
+            return;
+        };
+        let host = NativeHostPlatform::new(dir.clone());
+        let existing = dir.join("existing-key");
+        host.write_file(&existing, b"old fixture", 0o600)
+            .await
+            .unwrap();
+        for path in [dir.join("missing-key"), existing] {
+            assert!(matches!(
+                host.write_file(&path, &[1; 16 * 1024], 0o600).await,
+                Err(VaultError::Filesystem { permission, .. }) if permission == "write"
+            ));
+        }
     }
 
     /// AC2: an already-existing directory with broader permissions must be

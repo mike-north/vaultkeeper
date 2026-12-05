@@ -7,20 +7,27 @@
 
 import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
+import { constants } from 'node:fs'
 import {
   access,
+  chmod,
   link,
-  open,
+  lstat,
   mkdir,
+  open,
   readdir,
   readFile,
+  readlink,
   rename,
+  rmdir,
+  stat,
   unlink,
   writeFile,
-  chmod,
 } from 'node:fs/promises'
+import type { FileHandle } from 'node:fs/promises'
 import { homedir, platform as osPlatform } from 'node:os'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, isAbsolute, join } from 'node:path'
+import { promisify } from 'node:util'
 import { lockTrustManifest } from '../host/trust-lock.js'
 import { LockingNotSupportedError } from './errors.js'
 import type { ExecOptions, HttpFetchRequest, HttpFetchResponse, WasmHostPlatform } from './types.js'
@@ -62,6 +69,206 @@ function toHostFilesystemError(err: unknown, path: string): HostFilesystemError 
   const message = err instanceof Error ? err.message : String(err)
   const code = isErrnoException(err) && typeof err.code === 'string' ? err.code : undefined
   return new HostFilesystemError(message, path, code)
+}
+
+/**
+ * Remove inherited macOS ACLs from a new, empty staging directory before
+ * creating the file. Clearing the file's ACL would leave a window for other
+ * users to open it and retain a descriptor that could read later writes.
+ */
+async function makeStagingDirPrivate(directory: string): Promise<void> {
+  // Node has no macOS ACL API. Use the system utility and pass only the path.
+  const operand = isAbsolute(directory) ? directory : `./${directory}`
+  const chmod = promisify(execFile)
+  // The ACL utility opens the directory, so restore any owner bits stripped
+  // by umask while the directory is still empty.
+  if (((await lstat(directory)).mode & 0o777) !== 0o700) {
+    await chmod('/bin/chmod', ['-h', '700', operand])
+  }
+  await chmod('/bin/chmod', ['-h', '-N', operand])
+  const metadata = await lstat(directory)
+  if (!metadata.isDirectory() || (metadata.mode & 0o777) !== 0o700) {
+    throw new HostFilesystemError('Staging directory is not owner-only', directory, undefined)
+  }
+}
+
+/** Establish the requested mode on the open staging inode before any bytes are written. */
+async function applyStagingMode(file: FileHandle, staging: string, mode: number): Promise<void> {
+  try {
+    await file.chmod(mode)
+  } catch (err) {
+    if (!isErrnoException(err) || err.code !== 'ERR_ACCESS_DENIED') {
+      throw err
+    }
+    // Node's permission model can disable descriptor chmod while granting
+    // pathname chmod inside the vault. Only restore bits that umask removed.
+    const opened = await file.stat({ bigint: true })
+    if ((opened.mode & 0o777n) !== BigInt(mode & 0o777)) {
+      // The vault owner controls parent mutations. Check the staging name
+      // still refers to the open inode before a path-based permission change.
+      const named = await lstat(staging, { bigint: true })
+      if (!named.isFile() || named.dev !== opened.dev || named.ino !== opened.ino) {
+        throw new HostFilesystemError(
+          'Staging path no longer names the open file',
+          staging,
+          undefined,
+        )
+      }
+      await chmod(staging, mode)
+    }
+  }
+  if (((await file.stat()).mode & 0o777) !== (mode & 0o777)) {
+    throw new HostFilesystemError('Requested permissions were not applied', staging, undefined)
+  }
+}
+
+/**
+ * fsync failures that mean the flush is unavailable rather than failed:
+ * Node's permission model disables fsync, and some FUSE and network
+ * filesystems reject it. The rename is still atomic there, just not durable
+ * across a crash.
+ */
+const FSYNC_UNAVAILABLE = new Set([
+  'ERR_ACCESS_DENIED',
+  'EINVAL',
+  'ENOSYS',
+  'ENOTSUP',
+  'EOPNOTSUPP',
+])
+
+/**
+ * Make staged bytes durable before a rename can publish them, so a crash
+ * cannot leave the destination naming an empty or short file.
+ */
+async function syncStagedFile(file: FileHandle): Promise<void> {
+  try {
+    await file.sync()
+  } catch (err) {
+    if (!isErrnoException(err) || err.code === undefined || !FSYNC_UNAVAILABLE.has(err.code)) {
+      throw err
+    }
+  }
+}
+
+/**
+ * Apply Linux's `fs.protected_symlinks` rule to a hop followed in user space,
+ * since `rename` never follows the final link and so the kernel cannot. As in
+ * the kernel, a link is trusted when the writer owns it or when it has the
+ * same owner as its directory; this code also trusts links owned by root,
+ * which only root can plant. Any other link is refused when it sits in a
+ * sticky, world-writable directory such as `/tmp`, where another user could
+ * have planted it to redirect the write.
+ */
+async function checkSymlinkHop(link: string, owner: number): Promise<void> {
+  if (owner === 0 || owner === process.geteuid?.()) return
+  const parent = await stat(dirname(link))
+  if ((parent.mode & 0o1000) !== 0 && (parent.mode & 0o002) !== 0 && parent.uid !== owner) {
+    throw new HostFilesystemError(
+      `Refusing to follow symlink ${link} owned by another user in a sticky world-writable directory`,
+      link,
+      'EACCES',
+    )
+  }
+}
+
+/** Linux's `MAXSYMLINKS`: how many links one path resolution may follow. */
+const MAX_SYMLINK_HOPS = 40
+
+/**
+ * Follow a destination symlink chain, as a plain open of the path would, so
+ * the staged file is published beside the real target and the link survives.
+ * Each hop is subject to {@link checkSymlinkHop}. A dangling final link names
+ * the file to create.
+ */
+async function resolveWriteTarget(path: string): Promise<string> {
+  let current = path
+  // Match Linux's limit on symlink traversal: a chain of 40 links resolves, a
+  // 41st fails with ELOOP. The final lookup after the 40th hop still runs.
+  for (let hop = 0; hop <= MAX_SYMLINK_HOPS; hop++) {
+    let metadata: Awaited<ReturnType<typeof lstat>>
+    try {
+      metadata = await lstat(current)
+    } catch (err) {
+      if (isErrnoException(err) && err.code === 'ENOENT') return current
+      throw err
+    }
+    if (!metadata.isSymbolicLink()) return current
+    if (hop === MAX_SYMLINK_HOPS) break
+    await checkSymlinkHop(current, metadata.uid)
+    const target = await readlink(current)
+    // Concatenate rather than join so the kernel resolves `..` relative to
+    // the link's directory exactly as open would.
+    current = isAbsolute(target) ? target : `${dirname(current)}/${target}`
+  }
+  throw new HostFilesystemError('Too many levels of symbolic links', path, 'ELOOP')
+}
+
+/**
+ * Publish complete bytes from a fresh inode with the requested permissions.
+ * Readers holding the previous inode can only see the previous contents.
+ */
+async function writeFileSecureUnix(
+  requested: string,
+  content: Uint8Array,
+  mode: number,
+): Promise<void> {
+  const path = await resolveWriteTarget(requested)
+  // Preserve the existing destination's write-access check without following
+  // symlinks or blocking on a FIFO.
+  const previous = await open(
+    path,
+    constants.O_WRONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  ).catch((err: unknown) => {
+    if (isErrnoException(err) && err.code === 'ENOENT') return undefined
+    throw err
+  })
+  if (previous !== undefined) {
+    try {
+      if (!(await previous.stat()).isFile()) {
+        throw new HostFilesystemError('Expected a regular file', path, undefined)
+      }
+    } finally {
+      await previous.close()
+    }
+  }
+
+  // A short name keeps the stage within the path budget of short key filenames.
+  let name: string
+  do {
+    name = `.vk-${randomBytes(9).toString('base64url')}`
+  } while (name === basename(path))
+  // Keep the kernel's resolution of parent components such as symlink/..
+  const sibling = `${dirname(path)}/${name}`
+  const stagingDir = osPlatform() === 'darwin' ? sibling : undefined
+  const staging = stagingDir === undefined ? sibling : `${stagingDir}/c`
+  if (stagingDir !== undefined) {
+    await mkdir(stagingDir, { mode: 0o700 })
+  }
+  try {
+    if (stagingDir !== undefined) {
+      await makeStagingDirPrivate(stagingDir)
+    }
+    const file = await open(staging, 'wx', mode)
+    try {
+      try {
+        await applyStagingMode(file, staging, mode)
+        await file.writeFile(content)
+        await syncStagedFile(file)
+      } catch (err) {
+        await file.close().catch(() => undefined)
+        throw err
+      }
+      await file.close()
+      await rename(staging, path)
+    } catch (err) {
+      await unlink(staging).catch(() => undefined)
+      throw err
+    }
+  } finally {
+    if (stagingDir !== undefined) {
+      await rmdir(stagingDir).catch(() => undefined)
+    }
+  }
 }
 
 /**
@@ -130,17 +337,16 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
       const dir = dirname(path)
       if (dir && dir !== '.') {
         try {
-          await mkdir(dir, { recursive: true })
+          await mkdir(dir, { recursive: true, mode: 0o700 })
         } catch (err) {
           throw toHostFilesystemError(err, dir)
         }
       }
       try {
-        // Private files must have their requested mode from the first write.
-        await writeFile(path, content, { mode })
-        // chmod is a no-op on Windows; skip to avoid errors
-        if (osPlatform() !== 'win32') {
-          await chmod(path, mode)
+        if (osPlatform() === 'win32') {
+          await writeFile(path, content)
+        } else {
+          await writeFileSecureUnix(path, content, mode)
         }
       } catch (err) {
         throw toHostFilesystemError(err, path)
@@ -162,8 +368,8 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
       }
       try {
         try {
+          if (osPlatform() !== 'win32') await applyStagingMode(file, temp, mode)
           await file.writeFile(content)
-          if (osPlatform() !== 'win32') await file.chmod(mode)
         } catch (err) {
           await file.close().catch(() => undefined)
           throw err
