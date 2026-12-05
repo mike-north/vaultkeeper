@@ -10,7 +10,7 @@ subprocess.
 pnpm add -D @vaultkeeper/cli-test-helpers
 ```
 
-**Requirements:** Node >= 20
+**Requirements:** Node >= 24.7.0
 
 ## Quick start
 

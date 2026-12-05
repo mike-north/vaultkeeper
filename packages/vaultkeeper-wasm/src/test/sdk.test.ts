@@ -12,13 +12,29 @@
 
 import { describe, it } from 'node:test'
 import * as assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { EventEmitter, once } from 'node:events'
+import { promises } from 'node:fs'
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { chmod, readFile, writeFile } from 'node:fs/promises'
-import { createHash } from 'node:crypto'
+import { setTimeout } from 'node:timers/promises'
+import { createCipheriv, createHash, randomBytes } from 'node:crypto'
+import { lockTrustManifest } from '../../host/trust-lock.js'
 import {
   VaultKeeper,
+  createNodeHost,
   VaultError,
   SecretNotFoundError,
   DecryptionError,
@@ -78,9 +94,9 @@ async function createTestVault(dir: string): Promise<VaultKeeper> {
   return VaultKeeper.create({ skipDoctor: true }, dir)
 }
 
-/** SHA-256 hex digest of `content`, matching the core's executable hashing. */
-function sha256Hex(content: string): string {
-  return createHash('sha256').update(content).digest('hex')
+/** SHA-384 hex digest of `content`, matching the core's executable hashing. */
+function sha384Hex(content: string): string {
+  return createHash('sha384').update(content).digest('hex')
 }
 
 /**
@@ -94,7 +110,7 @@ async function writeFakeExecutable(
 ): Promise<{ path: string; hash: string }> {
   const path = join(dir, name)
   await writeFile(path, content)
-  return { path, hash: sha256Hex(content) }
+  return { path, hash: sha384Hex(content) }
 }
 
 /**
@@ -130,11 +146,354 @@ async function readApprovedHashes(configDir: string, namespace: string): Promise
 }
 
 describe('@vaultkeeper/wasm SDK', () => {
+  it(
+    'keeps overlapping first-use commits in their locked directories when a config alias is retargeted',
+    { skip: process.platform === 'win32', timeout: 10_000 },
+    async () => {
+      await withTempDir(async (dir) => {
+        const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+        const original = join(dir, 'original')
+        const replacement = join(dir, 'replacement')
+        const alias = join(dir, 'config')
+        const nextAlias = join(dir, 'next-config')
+        await mkdir(original)
+        await mkdir(replacement)
+        await symlink(original, alias)
+        await symlink(replacement, nextAlias)
+        const first = await writeFakeExecutable(dir, 'first-app', 'first executable')
+        const second = await writeFakeExecutable(dir, 'second-app', 'second executable')
+
+        const gates = new EventEmitter()
+        const locked = once(gates, 'locked')
+        const host = createNodeHost(alias)
+        const lockManifest = host.lockTrustManifest?.bind(host)
+        assert.ok(lockManifest)
+        const aliasVault = await createVaultKeeper(
+          {
+            ...host,
+            async lockTrustManifest(path: string): ReturnType<typeof lockManifest> {
+              const lock = await lockManifest(path)
+              // Let the other first-use commit run while this lock is held
+              // and before the bridge can start reading the manifest.
+              const resume = once(gates, 'resume')
+              gates.emit('locked')
+              await resume
+              return lock
+            },
+          },
+          { skipDoctor: true },
+        )
+        const replacementVault = await VaultKeeper.create({ skipDoctor: true }, replacement)
+        const firstSetup = aliasVault.setup('s', 'v', { executablePath: first.path })
+        try {
+          await Promise.race([locked, firstSetup])
+          await rename(nextAlias, alias)
+          await replacementVault.setup('s', 'v', { executablePath: second.path })
+        } finally {
+          gates.emit('resume')
+          try {
+            await firstSetup
+          } finally {
+            aliasVault.free()
+            replacementVault.dispose()
+          }
+        }
+
+        assert.deepEqual(await readApprovedHashes(original, first.path), [first.hash])
+        assert.deepEqual(await readApprovedHashes(original, second.path), [])
+        assert.deepEqual(await readApprovedHashes(replacement, first.path), [])
+        assert.deepEqual(await readApprovedHashes(replacement, second.path), [second.hash])
+      })
+    },
+  )
+
+  it(
+    'publishes the wrapping key and waits for the actual manifest lock when the config path traverses a symlink',
+    { skip: process.platform === 'win32' },
+    async () => {
+      await withTempDir(async (dir) => {
+        const real = join(dir, 'real')
+        await mkdir(join(real, 'nested'), { recursive: true })
+        await mkdir(join(real, 'config'))
+        await symlink(join(real, 'nested'), join(dir, 'link'))
+        const vault = await VaultKeeper.create({ skipDoctor: true }, `${dir}/link/../config`)
+        const executable = await writeFakeExecutable(dir, 'executable', 'executable')
+        const { release } = await lockTrustManifest(
+          join(real, 'config', 'trust-manifest.json.lock'),
+        )
+        let completed = false
+        const setup = vault
+          .setup('secret', 'value', { executablePath: executable.path })
+          .then(() => {
+            completed = true
+          })
+        try {
+          await setTimeout(200)
+          assert.equal(completed, false, 'setup must wait for the canonical manifest lock')
+        } finally {
+          release()
+          await setup
+          vault.dispose()
+        }
+        assert.deepEqual(await readApprovedHashes(join(real, 'config'), executable.path), [
+          executable.hash,
+        ])
+        assert.ok((await stat(join(real, 'config', '.keys.wrap'))).isFile())
+        assert.ok(!(await readdir(dir)).includes('config'))
+      })
+    },
+  )
   it('creates a VaultKeeper instance', async () => {
     await withTempDir(async (dir) => {
       const vault = await createTestVault(dir)
       assert.ok(vault)
       vault.dispose()
+    })
+  })
+
+  it('atomically publishes one complete file across independent Node hosts', async () => {
+    await withTempDir(async (dir) => {
+      const first = createNodeHost(dir)
+      const second = createNodeHost(dir)
+      const file = join(dir, 'published')
+      const firstContent = Buffer.from('first')
+      const secondContent = Buffer.from('second')
+
+      const [firstPublished, secondPublished] = await Promise.all([
+        first.writeFileIfAbsent?.(file, firstContent, 0o600),
+        second.writeFileIfAbsent?.(file, secondContent, 0o600),
+      ])
+      assert.equal(typeof firstPublished, 'boolean')
+      assert.equal(typeof secondPublished, 'boolean')
+      assert.notEqual(firstPublished, secondPublished)
+      assert.deepEqual(await readFile(file), firstPublished ? firstContent : secondContent)
+    })
+  })
+
+  it('publishes the initial wrapping key and locks first-use trust through the same WASM host bridge', async () => {
+    await withTempDir(async (dir) => {
+      const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+      const host = createNodeHost(dir)
+      const writeFileIfAbsent = host.writeFileIfAbsent?.bind(host)
+      const lockManifest = host.lockTrustManifest?.bind(host)
+      assert.ok(writeFileIfAbsent)
+      assert.ok(lockManifest)
+      const publishedPaths: string[] = []
+      const lockedPaths: string[] = []
+      const executable = await writeFakeExecutable(dir, 'app.bin', 'first-encounter-bytes')
+
+      // Observe actual publication without retaining any wrapping-key bytes.
+      const vault = await createVaultKeeper(
+        {
+          ...host,
+          async writeFileIfAbsent(
+            path: string,
+            content: Uint8Array,
+            mode: number,
+          ): Promise<boolean> {
+            const published = await writeFileIfAbsent(path, content, mode)
+            if (published) {
+              publishedPaths.push(path)
+            }
+            return published
+          },
+          async lockTrustManifest(path: string): ReturnType<typeof lockManifest> {
+            const lock = await lockManifest(path)
+            lockedPaths.push(path)
+            return lock
+          },
+        },
+        { skipDoctor: true },
+      )
+      try {
+        assert.deepEqual(publishedPaths, [join(dir, '.keys.wrap')])
+        await vault.setup('s', 'v', { executablePath: executable.path })
+        assert.deepEqual(lockedPaths, [join(dir, 'trust-manifest.json.lock')])
+        assert.deepEqual(await readApprovedHashes(dir, executable.path), [executable.hash])
+      } finally {
+        vault.free()
+      }
+    })
+  })
+
+  for (const code of ['ENOTSUP', 'EPERM', 'EISDIR']) {
+    it(`stores and repairs wrapping keys when the filesystem rejects hard links with ${code}`, async (t) => {
+      await withTempDir(async (dir) => {
+        const unsupported = Object.assign(new Error('hard links unavailable'), { code })
+        const link = t.mock.method(promises, 'link', async () => {
+          await Promise.reject(unsupported)
+        })
+        const platform = process.platform
+        // Simulate libuv's Windows exFAT error without an external volume.
+        if (code === 'EISDIR') Object.defineProperty(process, 'platform', { value: 'win32' })
+        syncBuiltinESMExports()
+        try {
+          const vault = await createTestVault(dir)
+          try {
+            await vault.store('example', 'value')
+          } finally {
+            vault.dispose()
+          }
+          const reopened = await createTestVault(dir)
+          try {
+            assert.equal(await reopened.retrieve('example'), 'value')
+            assert.ok(link.mock.callCount() > 0)
+          } finally {
+            reopened.dispose()
+          }
+
+          // Simulate a completed selection followed by an interruption before installation.
+          const repairDir = join(dir, 'repair')
+          await mkdir(repairDir)
+          const keyPath = join(repairDir, '.keys.wrap')
+          const candidatePath = `${keyPath}.r`
+          const candidate = Buffer.alloc(32, 0x42)
+          await writeFile(keyPath, Buffer.alloc(1), { mode: 0o600 })
+          await writeFile(candidatePath, candidate, { mode: 0o600 })
+          const repaired = await createTestVault(repairDir)
+          try {
+            assert.ok((await readFile(keyPath)).equals(candidate))
+            await assert.rejects(readFile(candidatePath), { code: 'ENOENT' })
+          } finally {
+            repaired.dispose()
+          }
+        } finally {
+          Object.defineProperty(process, 'platform', { value: platform })
+          link.mock.restore()
+          syncBuiltinESMExports()
+        }
+      })
+    })
+  }
+
+  it('keeps the active wrapping-key path clear after a partial fallback write', async () => {
+    await withTempDir(async (dir) => {
+      const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+      // A host without the optional atomic publisher uses sequential storage.
+      const host = createNodeHost(dir)
+      delete host.writeFileIfAbsent
+      await assert.rejects(
+        createVaultKeeper(
+          {
+            ...host,
+            async writeFile(path: string, content: Uint8Array, mode: number): Promise<void> {
+              await host.writeFile(path, content.subarray(0, 1), mode)
+              throw Object.assign(new Error('disk full'), { code: 'ENOSPC' })
+            },
+          },
+          { skipDoctor: true },
+        ),
+        { vaultErrorCode: 'filesystem', code: 'ENOSPC', message: /disk full/ },
+      )
+      assert.deepEqual(await readdir(dir), [])
+    })
+  })
+
+  it('reopens a vault whose host retains the bytes supplied to writeFile', async () => {
+    await withTempDir(async (dir) => {
+      const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+      const host = createNodeHost(dir)
+      delete host.writeFileIfAbsent
+      const files = new Map<string, Uint8Array>()
+      const open = () =>
+        createVaultKeeper(
+          {
+            ...host,
+            fileExists: (path: string) => Promise.resolve(files.has(path)),
+            readFile(path: string): Promise<Uint8Array> {
+              const content = files.get(path)
+              if (content !== undefined) return Promise.resolve(content)
+              return Promise.reject(Object.assign(new Error('missing file'), { code: 'ENOENT' }))
+            },
+            writeFile(path: string, content: Uint8Array): Promise<void> {
+              // A host can persist the array it receives without copying it again.
+              files.set(path, content)
+              return Promise.resolve()
+            },
+            renameFile(from: string, to: string): Promise<void> {
+              const content = files.get(from)
+              assert.ok(content)
+              files.set(to, content)
+              files.delete(from)
+              return Promise.resolve()
+            },
+          },
+          { skipDoctor: true },
+        )
+
+      try {
+        const first = await open()
+        let token: string
+        try {
+          token = await first.setup('example', 'value', { skipTrust: true })
+        } finally {
+          first.free()
+        }
+        const reopened = await open()
+        try {
+          const auth = reopened.authorize(token)
+          try {
+            assert.equal(auth.readSecret(), 'value')
+          } finally {
+            auth.free()
+          }
+        } finally {
+          reopened.free()
+        }
+      } finally {
+        for (const content of files.values()) content.fill(0)
+      }
+    })
+  })
+
+  for (const state of ['fresh', 'repair']) {
+    it(
+      `initializes a ${state} vault at the macOS path boundary`,
+      { skip: process.platform !== 'darwin' },
+      async () => {
+        await withTempDir(async (dir) => {
+          let target = dir
+          while (Buffer.byteLength(target) < 990) {
+            const remaining = 989 - Buffer.byteLength(target)
+            target = join(target, 'a'.repeat(remaining === 201 ? 199 : Math.min(remaining, 200)))
+          }
+          assert.equal(Buffer.byteLength(target), 990)
+          await mkdir(target, { recursive: true })
+          const keyPath = join(target, '.keys.wrap')
+          const candidate = Buffer.alloc(32, 0x42)
+          if (state === 'repair') {
+            await writeFile(keyPath, Buffer.alloc(1))
+            await writeFile(`${keyPath}.r`, candidate, { mode: 0o600 })
+          }
+          const vault = await createTestVault(target)
+          try {
+            const key = await readFile(keyPath)
+            assert.equal(key.byteLength, 32)
+            if (state === 'repair') assert.deepEqual(key, candidate)
+          } finally {
+            vault.dispose()
+          }
+        })
+      },
+    )
+  }
+
+  it('resumes an interrupted wrapping-key repair during WASM initialization', async () => {
+    await withTempDir(async (dir) => {
+      const keyPath = join(dir, '.keys.wrap')
+      const candidatePath = `${keyPath}.r`
+      const candidate = Buffer.alloc(32, 0x42)
+      // A prior writer published its complete candidate before installing it.
+      await writeFile(keyPath, Buffer.alloc(1), { mode: 0o600 })
+      await writeFile(candidatePath, candidate, { mode: 0o600 })
+
+      const vault = await createTestVault(dir)
+      try {
+        assert.deepEqual(await readFile(keyPath), candidate)
+        await assert.rejects(readFile(candidatePath), { code: 'ENOENT' })
+      } finally {
+        vault.dispose()
+      }
     })
   })
 
@@ -207,6 +566,65 @@ describe('@vaultkeeper/wasm SDK', () => {
       assert.equal(secret, 'super-secret')
       assert.equal(result.response.keyStatus, 'current')
       vault.dispose()
+    })
+  })
+
+  it('authorizes legacy TypeScript tokens with a numeric wire trust tier (#423)', async () => {
+    await withTempDir(async (dir) => {
+      // Use the shared TypeScript-written key-state fixture and mint a fresh
+      // payload in the old format so the token is always within its TTL.
+      const fixture = new URL(
+        '../../../../crates/vaultkeeper-core/tests/fixtures/ts-written-keystate/',
+        import.meta.url,
+      )
+      for (const name of ['.keys.wrap', 'keys.enc']) {
+        await writeFile(join(dir, name), await readFile(new URL(name, fixture)), { mode: 0o600 })
+      }
+      const header = Buffer.from(
+        JSON.stringify({ alg: 'dir', enc: 'A256GCM', kid: 'k-fixture-1705314600000-abcd' }),
+      ).toString('base64url')
+      const key = Buffer.from(Array.from({ length: 32 }, (_, index) => 0x10 + index))
+      const iv = randomBytes(12)
+      const cipher = createCipheriv('aes-256-gcm', key, iv)
+      key.fill(0)
+      cipher.setAAD(Buffer.from(header, 'ascii'))
+      const iat = Math.floor(Date.now() / 1000)
+      const ciphertext = Buffer.concat([
+        cipher.update(
+          JSON.stringify({
+            jti: 'legacy-numeric-tier',
+            iat,
+            exp: iat + 60,
+            sub: 'fixture',
+            exe: 'dev',
+            use: null,
+            tid: 3,
+            bkd: 'file',
+            ref: 'fixture',
+            val: 'fixture-value',
+          }),
+        ),
+        cipher.final(),
+      ])
+      const token = [
+        header,
+        '',
+        iv.toString('base64url'),
+        ciphertext.toString('base64url'),
+        cipher.getAuthTag().toString('base64url'),
+      ].join('.')
+
+      const vault = await createTestVault(dir)
+      try {
+        const result = vault.authorize(token)
+        assert.equal(result.claims.tid, '3')
+        assert.equal(
+          result.secret.read((value) => value),
+          'fixture-value',
+        )
+      } finally {
+        vault.dispose()
+      }
     })
   })
 
@@ -300,7 +718,7 @@ describe('@vaultkeeper/wasm SDK', () => {
 
         const overflow = await mint()
         assert.throws(() => vault.authorize(overflow), AuthorizationDeniedError)
-        // A distinct table can admit the overflow token and displace the original
+        // A distinct table can admit another token and displace the original
         // JTI in the shared blocklist. The original table must still deny it.
         await withTempDir(async (otherDir) => {
           const other = await createTestVault(otherDir)
@@ -898,7 +1316,7 @@ describe('@vaultkeeper/wasm setup() explicit-trust contract (issue #147)', () =>
 
       const token = await vault.setup('bound-path', 'value', { executablePath: exe.path })
       const result = vault.authorize(token)
-      // The exe claim holds the verified SHA-256 hash, not the raw path.
+      // The exe claim holds the verified SHA-384 hash, not the raw path.
       assert.equal(result.claims.exe, exe.hash)
       vault.dispose()
     })
@@ -944,6 +1362,28 @@ describe('@vaultkeeper/wasm setup() executable-trust verification (issue #166)',
     })
   })
 
+  it('preserves independent first-use approvals when setups overlap', async () => {
+    await withTempDir(async (dir) => {
+      const vault = await createTestVault(dir)
+      try {
+        const executables = await Promise.all(
+          Array.from({ length: 8 }, (_, i) =>
+            writeFakeExecutable(dir, `app-${String(i)}`, `app ${String(i)}`),
+          ),
+        )
+
+        await Promise.all(
+          executables.map((exe) => vault.setup('s', 'v', { executablePath: exe.path })),
+        )
+        for (const exe of executables) {
+          assert.deepEqual(await readApprovedHashes(dir, exe.path), [exe.hash])
+        }
+      } finally {
+        vault.dispose()
+      }
+    })
+  })
+
   it('a matching hash on a later setup passes and binds the same hash', async () => {
     await withTempDir(async (dir) => {
       const vault = await createTestVault(dir)
@@ -968,7 +1408,7 @@ describe('@vaultkeeper/wasm setup() executable-trust verification (issue #166)',
 
       // Tamper with the executable so its hash changes.
       await writeFile(exe.path, 'tampered-bytes')
-      const tamperedHash = sha256Hex('tampered-bytes')
+      const tamperedHash = sha384Hex('tampered-bytes')
 
       await assert.rejects(
         () => vault.setup('s', 'v', { executablePath: exe.path }),

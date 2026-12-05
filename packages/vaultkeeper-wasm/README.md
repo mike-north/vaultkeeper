@@ -21,7 +21,7 @@ what `setup()` encapsulates.
 pnpm add @vaultkeeper/wasm
 ```
 
-**Requirements:** Node >= 20.13.0
+**Requirements:** Node >= 24.7.0
 
 ## Quick start
 
@@ -108,6 +108,16 @@ either `executablePath` (production) or `skipTrust: true` (development only). An
 neither (or both), and a 2-argument `setup(name, value)` call, are compile-time type errors — the
 type system enforces the choice, with `ExecutableTrustRequiredError` as a runtime backstop for plain
 JavaScript callers.
+
+## Node permission model
+
+With `skipDoctor: true`, file-backed operation requires read access to the SDK and read/write
+access to the vault directory. On macOS, the SDK also needs `--allow-child-process`: every
+`writeFile` (config, profiles, the trust manifest, secret entries and the file backend's key, not
+only key files) runs `/bin/chmod -N` to clear inherited ACLs from its staging directory. With
+filesystem-only grants on macOS, those writes fail with `FilesystemError`. Node's permission model
+also disables `fsync`, so under `--permission` staged files are published without being flushed to
+disk first. The same applies on filesystems that reject `fsync` (`EINVAL`, `ENOSYS`, `ENOTSUP`).
 
 ## Doctor / preflight checks
 

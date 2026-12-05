@@ -10,7 +10,8 @@
     ],
     "sharedGlobals": [
       "{workspaceRoot}/tsconfig.base.json",
-      "{workspaceRoot}/eslint.config.ts"
+      "{workspaceRoot}/eslint.config.ts",
+      "{workspaceRoot}/packages/vaultkeeper-wasm/host/trust-lock.js"
     ]
   },
   "targetDefaults": {
@@ -42,13 +43,13 @@
       "dependsOn": ["build"],
       "cache": true,
       "inputs": ["production", "^production"],
-      "outputs": ["{projectRoot}/api-report"]
+      "outputs": ["{projectRoot}/api-report", "{projectRoot}/tmp/api-extractor"]
     },
     "generate:api-report": {
       "dependsOn": ["build"],
       "cache": true,
       "inputs": ["production", "^production"],
-      "outputs": ["{projectRoot}/api-report"]
+      "outputs": ["{projectRoot}/api-report", "{projectRoot}/tmp/api-extractor"]
     },
     "clean": {
       "cache": false

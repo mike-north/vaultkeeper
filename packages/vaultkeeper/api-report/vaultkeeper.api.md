@@ -396,7 +396,7 @@ export interface SetupResult {
 }
 
 // @public
-export type SigningAlgorithm = 'EdDSA';
+export type SigningAlgorithm = 'ML-DSA-87';
 
 // @public
 export interface SigningBackend extends SecretBackend {

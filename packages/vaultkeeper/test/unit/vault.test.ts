@@ -318,6 +318,18 @@ describe('VaultKeeper', () => {
       expect(typeof jwe).toBe('string')
     })
 
+    it('rejects a nonnumeric trust tier supplied by an untyped caller', async () => {
+      const backend = createMockBackend({ 'my-secret': 'hunter2' })
+      const vault = await VaultKeeper.init({ skipDoctor: true, backend })
+      await expect(
+        vault.setup('my-secret', {
+          skipTrust: true,
+          // @ts-expect-error Exercise an invalid JavaScript caller.
+          trustTier: [1],
+        }),
+      ).rejects.toBeInstanceOf(VaultError)
+    })
+
     it('does not share/mutate config between two instances created with the backend option', async () => {
       // Regression: init() previously reused a single shared
       // DEFAULT_INJECTED_BACKEND_CONFIG object whenever `backend` was set
@@ -1091,7 +1103,7 @@ describe('VaultKeeper', () => {
         exp: now + 3600,
         iat: now,
         sub: 'release-key',
-        exe: 'a'.repeat(64),
+        exe: 'a'.repeat(96),
         use: null,
         tid: 1,
         ref: 'release-key',
@@ -1153,10 +1165,10 @@ describe('VaultKeeper', () => {
     // never a silent emulation. The mock 'test' backend has no signing methods.
     it('createSigningKey throws SigningNotSupportedError naming file backend', async () => {
       const vault = await initVault()
-      await expect(vault.createSigningKey('k', 'EdDSA')).rejects.toBeInstanceOf(
+      await expect(vault.createSigningKey('k', 'ML-DSA-87')).rejects.toBeInstanceOf(
         SigningNotSupportedError,
       )
-      await expect(vault.createSigningKey('k', 'EdDSA')).rejects.toMatchObject({
+      await expect(vault.createSigningKey('k', 'ML-DSA-87')).rejects.toMatchObject({
         backendType: 'test',
         builtInSigningBackends: ['file'],
       })
@@ -1178,7 +1190,7 @@ describe('VaultKeeper', () => {
     // name must not be reported as a "secret" name.
     it('createSigningKey rejects an empty name with a signing-key message', async () => {
       const vault = await initVault()
-      await expect(vault.createSigningKey('', 'EdDSA')).rejects.toThrow(
+      await expect(vault.createSigningKey('', 'ML-DSA-87')).rejects.toThrow(
         'Signing key name must not be empty',
       )
     })
@@ -1215,14 +1227,14 @@ describe('VaultKeeper', () => {
 
   describe('verify (offline, static)', () => {
     // Produce a detached compact JWS with jose (b64:false, crit:["b64"],
-    // alg EdDSA) so verify() is exercised against an independently-produced
+    // alg ML-DSA-87) so verify() is exercised against an independently-produced
     // signature — not vaultkeeper's own signing path.
     async function makeDetachedJws(
       payload: string,
     ): Promise<{ jws: string; publicKeyPem: string }> {
-      const { privateKey, publicKey } = crypto.generateKeyPairSync('ed25519')
+      const { privateKey, publicKey } = crypto.generateKeyPairSync('ml-dsa-87')
       const jws = await new CompactSign(Buffer.from(payload, 'utf8'))
-        .setProtectedHeader({ alg: 'EdDSA', b64: false, crit: ['b64'] })
+        .setProtectedHeader({ alg: 'ML-DSA-87', b64: false, crit: ['b64'] })
         .sign(privateKey)
       return { jws, publicKeyPem: publicKey.export({ type: 'spki', format: 'pem' }).toString() }
     }
@@ -1257,7 +1269,7 @@ describe('VaultKeeper', () => {
     })
 
     it('throws InvalidKeyMaterialError when a private key is supplied as the public key', async () => {
-      const { privateKey } = crypto.generateKeyPairSync('ed25519')
+      const { privateKey } = crypto.generateKeyPairSync('ml-dsa-87')
       const privatePem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
       const { jws } = await makeDetachedJws('x')
       await expect(
@@ -1292,7 +1304,7 @@ describe('VaultKeeper', () => {
       // ':' name is rejected outright — a crafted name cannot reshape the
       // signing-key:<name> id it is prefixed into.
       const vault = await initVault()
-      await expect(vault.createSigningKey('foo:bar', 'EdDSA')).rejects.toThrow(
+      await expect(vault.createSigningKey('foo:bar', 'ML-DSA-87')).rejects.toThrow(
         /must not contain ':'/,
       )
     })

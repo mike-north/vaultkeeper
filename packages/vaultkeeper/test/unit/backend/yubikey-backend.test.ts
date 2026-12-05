@@ -76,7 +76,7 @@ function makeEncryptedBlob(plaintext: string, id: string): string {
   // Replicate the backend's key derivation inline.
   const ikm = Buffer.from(FAKE_HMAC_RESPONSE, 'hex')
   const info = Buffer.from(`vaultkeeper-yubikey:${id}`, 'utf8')
-  const keyMaterial = crypto.hkdfSync('sha256', ikm, Buffer.alloc(0), info, 32)
+  const keyMaterial = crypto.hkdfSync('sha384', ikm, Buffer.alloc(0), info, 32)
   const key = Buffer.from(keyMaterial)
 
   const iv = crypto.randomBytes(12)
@@ -85,7 +85,7 @@ function makeEncryptedBlob(plaintext: string, id: string): string {
   const authTag = cipher.getAuthTag()
 
   return [
-    '1',
+    '2',
     iv.toString('base64'),
     authTag.toString('base64'),
     encrypted.toString('base64'),
@@ -160,7 +160,7 @@ describe('YubikeyBackend', () => {
       expect(mockFs.writeFile).toHaveBeenCalledTimes(2)
 
       // Verify the encrypted payload written to the secret file is a valid
-      // versioned GCM blob (1:<iv>:<authTag>:<ciphertext>).
+      // versioned GCM blob (2:<iv>:<authTag>:<ciphertext>).
       const secretFileCall = mockFs.writeFile.mock.calls.find(
         ([p]) => typeof p === 'string' && p.endsWith('.enc'),
       )
@@ -169,8 +169,8 @@ describe('YubikeyBackend', () => {
       expect(typeof writtenContent).toBe('string')
       if (typeof writtenContent === 'string') {
         const parts = writtenContent.split(':')
-        expect(parts[0]).toBe('1') // version prefix
-        expect(parts).toHaveLength(4) // 1:iv:authTag:ciphertext
+        expect(parts[0]).toBe('2') // version prefix
+        expect(parts).toHaveLength(4) // 2:iv:authTag:ciphertext
       }
     })
 
@@ -262,7 +262,7 @@ describe('YubikeyBackend', () => {
       const blob = makeEncryptedBlob('original', id)
 
       // Corrupt the ciphertext bytes by flipping a bit in the raw binary before
-      // re-encoding. The blob format is 1:iv:authTag:ciphertext.
+      // re-encoding. The blob format is 2:iv:authTag:ciphertext.
       const lastColon = blob.lastIndexOf(':')
       const ciphertextB64 = blob.slice(lastColon + 1)
       const ciphertextBytes = Buffer.from(ciphertextB64, 'base64')
@@ -334,6 +334,22 @@ describe('YubikeyBackend', () => {
       mockFs.readFile.mockResolvedValue(legacyContent)
 
       await expect(backend.retrieve('legacy-secret')).rejects.toBeInstanceOf(DecryptionError)
+    })
+
+    it('refuses a version 1 (HKDF-SHA-256) file with re-store guidance', async () => {
+      const retiredBlob = '1:aXY=:dGFn:Y2lwaGVydGV4dA=='
+
+      mockDeviceAvailable()
+      mockChallengeResponse(FAKE_HMAC_RESPONSE)
+      mockFs.access.mockResolvedValue(undefined)
+      mockFs.readFile.mockResolvedValue(retiredBlob)
+
+      const error: unknown = await backend.retrieve('retired-secret').catch((e: unknown) => e)
+      expect(error).toBeInstanceOf(DecryptionError)
+      expect(error).toHaveProperty(
+        'message',
+        expect.stringMatching(/version 1 .*no longer supported.*store it again/),
+      )
     })
 
     it('should give a clear "unsupported version" error for a future format version', async () => {

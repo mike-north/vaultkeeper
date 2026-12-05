@@ -71,7 +71,7 @@ string
 
 </td><td>
 
-Stable key identifier: the base64url-encoded SHA-256 of the SPKI DER. Used as the JWS `kid` protected-header value so a verifier can select the key.
+Stable key identifier: the base64url-encoded SHA-384 of the SPKI DER. Used as the JWS `kid` protected-header value so a verifier can select the key.
 
 
 </td></tr>

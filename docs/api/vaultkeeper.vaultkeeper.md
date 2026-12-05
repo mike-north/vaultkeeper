@@ -86,7 +86,7 @@ Description
 
 </td><td>
 
-Approve an executable for trust-on-first-use by recording its current SHA-256 hash in the trust manifest.
+Approve an executable for trust-on-first-use by recording its current SHA-384 hash in the trust manifest.
 
 After approval, [VaultKeeper.setup()](./vaultkeeper.vaultkeeper.setup.md) and [VaultKeeper.checkExecutableTrust()](./vaultkeeper.vaultkeeper.checkexecutabletrust.md) recognize the executable (matched by its resolved absolute path and content hash) as trusted, so callers can skip an interactive approval prompt.
 
@@ -120,7 +120,7 @@ Decrypt a JWE, validate claims, verify executable identity, and return an opaque
 
 Mint a signing-key capability token for the key named `name`<!-- -->.
 
-The returned token carries only `{ kid, backendRef, keyType: 'signing-key' }` — never any key material — and is accepted only by this vault instance's [VaultKeeper.sign()](./vaultkeeper.vaultkeeper.sign.md) method. Passing it to `getSecret`<!-- -->/`fetch`<!-- -->/`exec` is rejected.
+The returned token carries only `{ kid, algorithm, backendRef, keyType: 'signing-key' }` — never any key material — and is accepted only by this vault instance's [VaultKeeper.sign()](./vaultkeeper.vaultkeeper.sign.md) method. Passing it to `getSecret`<!-- -->/`fetch`<!-- -->/`exec` is rejected.
 
 
 </td></tr>
@@ -384,7 +384,7 @@ Read a stored secret from the backend and mint a JWE token that encapsulates it.
 
 Sign a caller-supplied payload with a signing-key capability token.
 
-The signature is produced backend-side via [SigningBackend.signWithKey()](./vaultkeeper.signingbackend.signwithkey.md) — the private key never leaves the backend and never appears in the token, the claims, or this process. The result is a detached-payload Compact JWS (RFC 7515 §7.2.2 + RFC 7797 `b64:false`<!-- -->, `crit:["b64"]`<!-- -->, `alg:EdDSA`<!-- -->) that any standards-compliant JOSE library can verify given the payload and the public key.
+The signature is produced backend-side via [SigningBackend.signWithKey()](./vaultkeeper.signingbackend.signwithkey.md) — the private key never leaves the backend and never appears in the token, the claims, or this process. The result is a detached-payload Compact JWS (RFC 7515 §7.2.2 + RFC 7797 `b64:false`<!-- -->, `crit:["b64"]`<!-- -->, `alg:ML-DSA-87`<!-- -->) that any standards-compliant JOSE library can verify given the payload and the public key.
 
 
 </td></tr>

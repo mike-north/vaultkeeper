@@ -28,8 +28,12 @@ use vaultkeeper_core::{ClaimsKind, ExecutableTrustRequiredReason, VaultClaims, V
 ///   `options` is `{ stdin?, env?, cwd? }` (issue #239)
 /// - `readFile(path)` → `Promise<Uint8Array>`
 /// - `writeFile(path, content, mode)` → `Promise<void>`
+/// - `writeFileIfAbsent?(path, content, mode)` → `Promise<boolean>`
 /// - `fileExists(path)` → `Promise<boolean>`
 /// - `deleteFile(path)` → `Promise<void>`
+/// - `lockTrustManifest?(lockPath)` → `Promise<{ directory, release }>`, where
+///   `directory` is the resolved directory holding the lock (used for all
+///   manifest I/O) and `release` is a synchronous `() => void` (issue #389)
 /// - `renameFile(from, to)` → `Promise<void>`
 /// - `listDir(path)` → `Promise<string[]>`
 /// - `platform()` → `string` ("darwin"|"linux"|"win32")
@@ -38,7 +42,12 @@ use vaultkeeper_core::{ClaimsKind, ExecutableTrustRequiredReason, VaultClaims, V
 /// - `promptApproval?(context)` → `Promise<boolean>` (issue #239, optional —
 ///   absent means fail closed, never an automatic allow)
 ///
-/// # Locking contract (issue #322)
+/// New trust approvals require `lockTrustManifest`. The Node host supplies
+/// an interprocess lock shared with the native CLI and TypeScript SDK.
+/// `writeFileIfAbsent` independently provides no-replace publication for
+/// shared wrapping keys so concurrent initializers can reuse one key.
+///
+/// # Revocation-state locking contract (issue #322)
 ///
 /// This bridge deliberately does **not** implement
 /// `HostPlatform::try_create_lock_file` — there is no `createLockFile`/
@@ -300,6 +309,19 @@ fn validate_handle_id_shape(handle_id: &str) -> Result<(), JsValue> {
     })
 }
 
+/// Owns the host's lock result so its synchronous release method can use the
+/// result object as its receiver.
+struct JsTrustLock {
+    acquired: JsValue,
+    release: Function,
+}
+
+impl Drop for JsTrustLock {
+    fn drop(&mut self) {
+        let _ = self.release.call0(&self.acquired);
+    }
+}
+
 #[async_trait::async_trait(?Send)]
 impl HostPlatform for JsHostPlatform {
     async fn exec(
@@ -396,12 +418,13 @@ impl HostPlatform for JsHostPlatform {
             get_method(&self.host, "writeFile").map_err(|e| js_err(&format!("{e:?}")))?;
 
         let js_path = JsValue::from_str(&path.to_string_lossy());
-        let js_content = Uint8Array::new_with_length(content.len() as u32);
-        js_content.copy_from(content);
+        // A legacy host may retain this independent array as its persisted
+        // data. Only writeFileIfAbsent declares its input to be borrowed.
+        let js_content = Uint8Array::from(content);
         let js_mode = JsValue::from_f64(f64::from(mode));
 
         let promise = write_fn
-            .call3(&self.host, &js_path, &js_content.into(), &js_mode)
+            .call3(&self.host, &js_path, js_content.as_ref(), &js_mode)
             .map_err(|e| js_err(&format!("writeFile() call failed: {e:?}")))?;
 
         JsFuture::from(Promise::from(promise))
@@ -409,6 +432,81 @@ impl HostPlatform for JsHostPlatform {
             .map_err(|e| fs_rejection_to_vault_error(&e, path, "write"))?;
 
         Ok(())
+    }
+
+    async fn lock_trust_manifest(
+        &self,
+        path: &Path,
+        _nonce: &str,
+    ) -> Result<(PathBuf, Box<dyn Send>), VaultError> {
+        let lock = get_method(&self.host, "lockTrustManifest").map_err(|_| {
+            VaultError::LockingNotSupported {
+                message: "Trust manifest locking is not supported by this WASM host".to_string(),
+            }
+        })?;
+        let promise = lock
+            .call1(&self.host, &JsValue::from_str(&path.to_string_lossy()))
+            .map_err(|e| fs_rejection_to_vault_error(&e, path, "lock"))?;
+        let acquired = JsFuture::from(Promise::from(promise))
+            .await
+            .map_err(|e| fs_rejection_to_vault_error(&e, path, "lock"))?;
+        let release = get_method(&acquired, "release")
+            .map_err(|_| js_err("lockTrustManifest must return a release function"))?;
+        // Own the callback before validating the path so an invalid result
+        // still releases the host lock without starting manifest I/O.
+        let guard = JsTrustLock { acquired, release };
+        let directory = Reflect::get(&guard.acquired, &JsValue::from_str("directory"))
+            .ok()
+            .and_then(|value| value.as_string())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| js_err("lockTrustManifest must return the resolved directory"))?;
+        Ok((PathBuf::from(directory), Box::new(guard)))
+    }
+
+    async fn write_file_if_absent(
+        &self,
+        path: &Path,
+        content: &[u8],
+        mode: u32,
+    ) -> Result<bool, VaultError> {
+        let name = "writeFileIfAbsent";
+        let callback = Reflect::get(&self.host, &JsValue::from_str(name))
+            .map_err(|e| fs_rejection_to_vault_error(&e, path, "write"))?;
+        if callback.is_undefined() {
+            return Err(VaultError::LockingNotSupported {
+                message: format!(
+                    "Atomic file creation is not supported for {}",
+                    path.display()
+                ),
+            });
+        }
+        let callback = callback
+            .dyn_into::<Function>()
+            .map_err(|_| js_err("writeFileIfAbsent is not a function"))?;
+        let js_path = JsValue::from_str(&path.to_string_lossy());
+        let js_content = Uint8Array::from(content);
+        let js_mode = JsValue::from_f64(f64::from(mode));
+        let promise = callback.call3(&self.host, &js_path, js_content.as_ref(), &js_mode);
+        let result = match promise {
+            Ok(promise) => JsFuture::from(Promise::from(promise)).await,
+            Err(err) => Err(err),
+        };
+        js_content.fill(0, 0, js_content.length());
+        let result = result.map_err(|e| {
+            // Honor the JS host's typed capability signal across realms.
+            let name = Reflect::get(&e, &JsValue::from_str("name"))
+                .ok()
+                .and_then(|value| value.as_string());
+            if name.as_deref() == Some("LockingNotSupportedError") {
+                let (_, message, _) = read_fs_rejection(&e);
+                VaultError::LockingNotSupported { message }
+            } else {
+                fs_rejection_to_vault_error(&e, path, "write")
+            }
+        })?;
+        result
+            .as_bool()
+            .ok_or_else(|| js_err("writeFileIfAbsent must resolve to a boolean"))
     }
 
     async fn file_exists(&self, path: &Path) -> Result<bool, VaultError> {

@@ -63,10 +63,10 @@ export interface MockPresenceBackendOptions {
 }
 
 /** Signing algorithms this mock can generate keys for. */
-const SUPPORTED_SIGNING_ALGORITHMS: readonly SigningAlgorithm[] = ['EdDSA']
+const SUPPORTED_SIGNING_ALGORITHMS: readonly SigningAlgorithm[] = ['ML-DSA-87']
 
 function computeKid(spkiDer: Buffer): string {
-  return crypto.createHash('sha256').update(spkiDer).digest('base64url')
+  return crypto.createHash('sha384').update(spkiDer).digest('base64url')
 }
 
 export class MockPresenceBackend implements SigningBackend, PresenceCapableBackend {
@@ -178,7 +178,7 @@ export class MockPresenceBackend implements SigningBackend, PresenceCapableBacke
         new SigningKeyAlreadyExistsError(`Signing key already exists: ${id}`, id),
       )
     }
-    const { privateKey } = crypto.generateKeyPairSync('ed25519')
+    const { privateKey } = crypto.generateKeyPairSync('ml-dsa-87')
     this.#signingKeys.set(id, privateKey)
     return Promise.resolve()
   }
@@ -193,7 +193,7 @@ export class MockPresenceBackend implements SigningBackend, PresenceCapableBacke
     const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' }).toString()
     return Promise.resolve({
       publicKeyPem,
-      algorithm: 'EdDSA',
+      algorithm: 'ML-DSA-87',
       kid: computeKid(spkiDer),
     })
   }
