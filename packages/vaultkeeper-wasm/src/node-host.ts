@@ -648,7 +648,15 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
         const staged = `${path}.${randomBytes(8).toString('hex')}.tmp`
         let linked: boolean
         try {
-          await writeFile(staged, content, { flag: 'wx', mode: 0o600 })
+          const file = await open(staged, 'wx', 0o600)
+          try {
+            // A restrictive umask strips owner read; the writer must be
+            // able to re-read its own marker.
+            if (osPlatform() !== 'win32') await applyStagingMode(file, staged, 0o600)
+            await file.writeFile(content)
+          } finally {
+            await file.close()
+          }
           await link(staged, path)
           linked = true
         } catch (err) {
@@ -664,6 +672,7 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
         const lock = await open(path, 'wx', 0o600)
         try {
           try {
+            if (osPlatform() !== 'win32') await applyStagingMode(lock, path, 0o600)
             await lock.writeFile(content)
           } finally {
             await lock.close()

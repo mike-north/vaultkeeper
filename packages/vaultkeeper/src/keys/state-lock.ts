@@ -111,6 +111,22 @@ async function takeOverIfStale(lockPath: string): Promise<void> {
 }
 
 /**
+ * A restrictive umask (for example 0o400) strips owner read from the
+ * creation mode. Restore 0o600 so this writer can re-read its own marker
+ * when it checks the lock is still held. Node's permission model can block
+ * descriptor chmod; fall back to the path, which this writer just created.
+ */
+async function restoreOwnerAccess(file: fs.FileHandle, filePath: string): Promise<void> {
+  if (process.platform === 'win32') return
+  try {
+    await file.chmod(0o600)
+  } catch (err) {
+    if (!hasErrorCode(err, 'ERR_ACCESS_DENIED')) throw err
+    await fs.chmod(filePath, 0o600)
+  }
+}
+
+/**
  * Publish the lock with its marker atomically: write a temp sibling, then
  * hard-link it to `lockPath`. Resolves `true` when published, `false` when the
  * lock is held, and `undefined` when hard links are unavailable here.
@@ -118,7 +134,13 @@ async function takeOverIfStale(lockPath: string): Promise<void> {
 async function tryLink(lockPath: string, marker: string): Promise<boolean | undefined> {
   const staged = `${lockPath}.${randomBytes(8).toString('hex')}.tmp`
   try {
-    await fs.writeFile(staged, marker, { flag: 'wx', mode: 0o600 })
+    const file = await fs.open(staged, 'wx', 0o600)
+    try {
+      await restoreOwnerAccess(file, staged)
+      await file.writeFile(marker)
+    } finally {
+      await file.close()
+    }
     await fs.link(staged, lockPath)
     return true
   } catch (err) {
@@ -140,6 +162,7 @@ async function tryCreate(lockPath: string, marker: string): Promise<boolean> {
   }
   try {
     try {
+      await restoreOwnerAccess(lock, lockPath)
       await lock.writeFile(marker)
     } finally {
       await lock.close()

@@ -1015,9 +1015,13 @@ fn link_lock_file(path: &Path, content: &[u8]) -> Option<std::io::Result<()>> {
     name.push(format!(".{suffix}.tmp"));
     let staged = path.with_file_name(name);
 
-    let written = owner_only_create_new()
-        .open(&staged)
-        .and_then(|mut file| file.write_all(content));
+    // A restrictive umask strips owner read from the creation mode; restore
+    // 0o600 so the writer can re-read its own marker.
+    let written = owner_only_create_new().open(&staged).and_then(|mut file| {
+        #[cfg(unix)]
+        apply_staging_mode(&file, 0o600)?;
+        file.write_all(content)
+    });
     if written.is_err() {
         let _ = std::fs::remove_file(&staged);
         return None;
