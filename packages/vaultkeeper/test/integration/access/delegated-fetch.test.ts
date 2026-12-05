@@ -1,5 +1,6 @@
 /** Exercises the public delegation boundary with native Fetch and loopback HTTP. */
 
+import { Buffer } from 'node:buffer'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import type { Server, ServerResponse } from 'node:http'
@@ -63,21 +64,30 @@ async function collectGarbage(): Promise<void> {
 }
 
 describe('VaultKeeper.fetch response metadata', () => {
-  it('hides reflected metadata on a direct request', async () => {
+  it('keeps response headers and redacts reflected credentials on a direct request', async () => {
     // A space and non-ASCII text force URL serialization to differ from the injected value.
     const secret = 'synthetic café credential'
     const credentialPath = `?credential=${encodeURIComponent(secret)}`
+    const utf8AsLatin1 = Buffer.from(secret, 'utf8').toString('latin1')
     const paths: string[] = []
     const server = createServer((request, response) => {
       const url = request.url ?? ''
       paths.push(url)
       // The body is independent of the request URI. Metadata can still reflect it.
-      response.writeHead(201, url, {
-        'Content-Type': 'application/json',
-        'Content-Location': url,
-        'X-Result': url,
-        [`x-${encodeURIComponent(secret)}`]: 'present',
-      })
+      response.setHeader('Content-Type', 'application/json')
+      response.setHeader('X-Request-Id', 'req-123')
+      response.setHeader('Set-Cookie', ['session=abc; Path=/', 'theme=dark'])
+      response.setHeader('Content-Location', url)
+      response.setHeader('X-Raw', `token ${utf8AsLatin1} end`)
+      response.setHeader('X-Lower', `v=${encodeURIComponent(secret).toLowerCase()}`)
+      response.setHeader('X-Form', new URLSearchParams([['k', secret]]).toString())
+      response.setHeader(
+        'X-Basic',
+        `Basic ${Buffer.from(`user:${secret}`, 'utf8').toString('base64')}`,
+      )
+      response.setHeader('X-Base64', Buffer.from(secret, 'utf8').toString('base64url'))
+      response.setHeader(`x-${encodeURIComponent(secret)}`, 'present')
+      response.writeHead(201, `Created ${url}`)
       response.end('{"stored":true}')
     })
     const endpoint = await listen(server)
@@ -94,15 +104,35 @@ describe('VaultKeeper.fetch response metadata', () => {
       const reclone = clone.clone()
       for (const result of [response, clone, reclone]) {
         expect(result).toBeInstanceOf(Response)
-        expect(result.url).toBe('')
+        expect(result.url).toBe(`${endpoint}/result?credential=[REDACTED]`)
         expect(result.redirected).toBe(false)
-        expect(result.statusText).toBe('')
-        expect([...result.headers]).toEqual([])
+        expect(result.statusText).toBe('Created /result?credential=[REDACTED]')
         expect(result.type).toBe('default')
         expect(result.status).toBe(201)
         expect(result.ok).toBe(true)
         expect(result.bodyUsed).toBe(false)
+
+        const { headers } = result
+        // Ordinary headers survive unchanged.
+        expect(headers.get('content-type')).toBe('application/json')
+        expect(headers.get('x-request-id')).toBe('req-123')
+        expect(headers.getSetCookie()).toEqual(['session=abc; Path=/', 'theme=dark'])
+        // Reflected credentials are redacted in every serialized form.
+        expect(headers.get('content-location')).toBe('/result?credential=[REDACTED]')
+        expect(headers.get('x-raw')).toBe('token [REDACTED] end')
+        expect(headers.get('x-lower')).toBe('v=[REDACTED]')
+        expect(headers.get('x-form')).toBe('k=[REDACTED]')
+        expect(headers.get('x-basic')).toMatch(/^Basic .*\[REDACTED\]/)
+        expect(headers.get('x-base64')).toBe('[REDACTED]')
+        // A header name cannot hold `[REDACTED]`, so the reflecting header is dropped.
+        expect([...headers.keys()].some((name) => name.startsWith('x-synthetic'))).toBe(false)
+        const metadata = [result.url, result.statusText, ...[...headers].flat()].join('\n')
+        expect(metadata).not.toContain(secret)
+        expect(metadata).not.toContain(utf8AsLatin1)
+        expect(metadata.toLowerCase()).not.toContain(encodeURIComponent(secret).toLowerCase())
+        expect(metadata).not.toContain(Buffer.from(secret, 'utf8').toString('base64url'))
       }
+      expect(await response.clone().blob()).toHaveProperty('type', 'application/json')
       await expect(response.text()).resolves.toBe('{"stored":true}')
       await expect(clone.json()).resolves.toEqual({ stored: true })
       await expect(reclone.arrayBuffer()).resolves.toEqual(
@@ -112,6 +142,36 @@ describe('VaultKeeper.fetch response metadata', () => {
       expect(clone.bodyUsed).toBe(true)
       expect(reclone.bodyUsed).toBe(true)
       expect(() => response.clone()).toThrow(TypeError)
+    } finally {
+      await close(server)
+    }
+  })
+
+  it('redacts a secret injected only into a request header when the server echoes it', async () => {
+    const secret = 'synthetic-bearer-credential'
+    const server = createServer((request, response) => {
+      response.writeHead(200, {
+        'Content-Type': 'text/plain',
+        'X-Echo-Authorization': request.headers.authorization ?? '',
+        'WWW-Authenticate': `Bearer error="invalid_token", token="${secret}"`,
+      })
+      response.end('ok')
+    })
+    const endpoint = await listen(server)
+
+    try {
+      const { vault, token } = await authorizeFixture(secret)
+      const { response } = await vault.fetch(token, {
+        url: `${endpoint}/plain`,
+        headers: { Authorization: 'Bearer {{secret}}' },
+      })
+      expect(response.url).toBe(`${endpoint}/plain`)
+      expect(response.headers.get('content-type')).toBe('text/plain')
+      expect(response.headers.get('x-echo-authorization')).toBe('Bearer [REDACTED]')
+      expect(response.headers.get('www-authenticate')).toBe(
+        'Bearer error="invalid_token", token="[REDACTED]"',
+      )
+      await expect(response.text()).resolves.toBe('ok')
     } finally {
       await close(server)
     }
@@ -471,15 +531,24 @@ describe('VaultKeeper.fetch response metadata', () => {
         })
         const clone = response.clone()
         const nativeClone = Response.prototype.clone.call(response)
-        for (const result of [response, clone, clone.clone(), nativeClone]) {
+        for (const result of [response, clone, clone.clone()]) {
           expect(result.status).toBe(status)
           expect(result.ok).toBe(false)
           expect(result.redirected).toBe(false)
-          expect(result.url).toBe('')
-          expect(result.statusText).toBe('')
-          expect([...result.headers]).toEqual([])
+          expect(result.url).toBe(`${endpoint}/result?credential=[REDACTED]`)
+          expect(result.statusText).toBe('/result?credential=[REDACTED]')
+          expect(result.headers.get('content-location')).toBe('/result?credential=[REDACTED]')
           await expect(result.text()).resolves.toBe(expected)
         }
+        // A borrowed native clone sees only the constructed backing response:
+        // its status is clamped into the constructor's range with the same `ok`,
+        // and it has no URL. Redacted metadata and the body still carry over.
+        expect(nativeClone.status).toBe(status <= 599 ? status : 500)
+        expect(nativeClone.ok).toBe(false)
+        expect(nativeClone.url).toBe('')
+        expect(nativeClone.statusText).toBe('/result?credential=[REDACTED]')
+        expect(nativeClone.headers.get('content-location')).toBe('/result?credential=[REDACTED]')
+        await expect(nativeClone.text()).resolves.toBe(expected)
       } finally {
         await close(server)
       }

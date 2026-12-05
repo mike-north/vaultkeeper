@@ -289,7 +289,7 @@ const jwe = await vault.setup('MY_API_KEY', { skipTrust: true })
 // 4. Authorize: decrypt and validate the token
 const { token, vaultResponse } = await vault.authorize(jwe)
 
-// 5a. Delegated fetch — inject the secret and strip transport response metadata
+// 5a. Delegated fetch — inject the secret and redact it from response metadata
 const { response: httpResponse } = await vault.fetch(token, {
   url: 'https://api.example.com/data',
   headers: { Authorization: 'Bearer {{secret}}' },
@@ -453,7 +453,7 @@ To use the native Linux credential store instead, install `secret-tool` (`sudo a
 
 ### Delegated fetch
 
-The secret is substituted for every `{{secret}}` placeholder in `url`, `headers`, and `body` before the request is sent. `VaultKeeper.fetch()` rejects HTTP redirects with `FetchError`, including same-origin redirects and requests without placeholders. The returned response and its clones preserve `status`, `ok`, `redirected`, and the body stream. They start with empty `url`, `statusText`, and `headers` so response metadata cannot echo the substituted URL or credentials. The body is streamed as received and may contain data the server echoes. `blob()` initially has no media type, and `formData()` requires a caller-supplied `Content-Type`.
+The secret is substituted for every `{{secret}}` placeholder in `url`, `headers`, and `body` before the request is sent. `VaultKeeper.fetch()` rejects HTTP redirects with `FetchError`, including same-origin redirects and requests without placeholders. The returned response and its clones preserve `status`, `ok`, `redirected`, response headers, `statusText`, and the body stream. Every occurrence of a substituted secret in a header value, `statusText`, or `url` is replaced with `[REDACTED]` (raw, Latin-1, URL-encoded, and base64 forms are matched), and a header whose name contains a secret is dropped. `url` is the request URL with secrets redacted and is meant for diagnostics. The body is streamed as received and is not redacted: it may contain data the server echoes.
 
 ```ts
 const { response } = await vault.fetch(token, {

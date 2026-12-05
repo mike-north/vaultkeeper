@@ -795,7 +795,7 @@ describe('VaultKeeper', () => {
     })
 
     it.each([false, true])(
-      'checks expiry before dispatching and returns a detached response (expired during lookup: %s)',
+      'checks expiry before dispatching and returns a detached response with its metadata (expired during lookup: %s)',
       async (expiresDuringLookup) => {
         const { vault, token } = await authorizeLease()
         const dispatch = vi.fn<typeof fetch>().mockResolvedValue(
@@ -827,8 +827,8 @@ describe('VaultKeeper', () => {
         } else {
           const { response } = await pending
           expect(response.status).toBe(201)
-          expect(response.statusText).toBe('')
-          expect([...response.headers]).toEqual([])
+          expect(response.statusText).toBe('synthetic reason phrase')
+          expect(response.headers.get('x-reflected')).toBe('synthetic response metadata')
           await expect(response.text()).resolves.toBe('ok')
           expect(dispatch).toHaveBeenCalledExactlyOnceWith(url, { redirect: 'error' })
         }

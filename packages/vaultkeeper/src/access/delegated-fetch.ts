@@ -4,13 +4,15 @@
  * Replaces `{{secret}}` or `{{secret:name}}` placeholders in the request
  * URL, headers, and body with actual secret values for the initial request.
  * Dispatch requires a live capability and covers only that destination.
- * The returned response exposes the body stream and safe status information
- * without transport text.
+ * The returned response keeps the body stream, status, and response headers.
+ * Secret occurrences in header values, the reason phrase, and the URL are
+ * redacted; headers whose names contain a secret are dropped.
  */
 
 import type { FetchRequest } from '../types.js'
 import { FetchError } from '../errors.js'
 import { detachBody, replaceDetachedBody, splitDetachedBody } from './detached-body.js'
+import { createMetadataRedactor } from './response-redaction.js'
 import { resolvePlaceholders, resolvePlaceholdersInRecord } from './placeholder.js'
 
 /**
@@ -39,11 +41,15 @@ function redactSecretMaterial(
   return out
 }
 
+/** Safe metadata that the Response constructor cannot carry, kept for instance cloning. */
+interface IDetachedMetadata {
+  readonly status: number
+  readonly redirected: boolean
+  readonly url: string
+}
+
 /** Safe metadata associated with each detached response for instance cloning. */
-const detachedMetadata = new WeakMap<
-  Response,
-  { readonly status: number; readonly redirected: boolean }
->()
+const detachedMetadata = new WeakMap<Response, IDetachedMetadata>()
 
 /**
  * Find the writable body slot on an already-detached, symbol-backed Undici
@@ -77,7 +83,6 @@ function clone(this: Response): Response {
     return Response.prototype.clone.call(this)
   }
 
-  const { status, redirected } = metadata
   const previousBody = this.body
   if (previousBody !== null && !previousBody.locked && !this.bodyUsed) {
     const slot = legacyBodySlot(this, previousBody)
@@ -85,7 +90,7 @@ function clone(this: Response): Response {
       const branches = replaceDetachedBody(previousBody)
       if (branches !== undefined) {
         Object.defineProperty(slot, 'stream', { value: branches.original })
-        return createResponse(branches.copy, status, redirected, this.headers)
+        return createResponse(branches.copy, metadata, this.statusText, this.headers)
       }
     }
   }
@@ -103,26 +108,26 @@ function clone(this: Response): Response {
       // retains both public branches while either is in use, so it cannot
       // release an abandoned sibling independently.
       void nativeCopy.cancel().catch(() => undefined)
-      return createResponse(copy, status, redirected, nativeClone.headers)
+      return createResponse(copy, metadata, nativeClone.statusText, nativeClone.headers)
     }
   }
-  return preserveResponseMetadata(nativeClone, status, redirected)
+  return preserveResponseMetadata(nativeClone, metadata)
 }
 
 /** Preserve safe metadata that the constructor cannot represent on instance clones. */
-function preserveResponseMetadata(
-  response: Response,
-  status: number,
-  redirected: boolean,
-): Response {
+function preserveResponseMetadata(response: Response, metadata: IDetachedMetadata): Response {
+  const { status, redirected, url } = metadata
   if (response.status !== status) {
     Object.defineProperty(response, 'status', { value: status })
   }
   if (redirected) {
     Object.defineProperty(response, 'redirected', { value: true })
   }
+  if (response.url !== url) {
+    Object.defineProperty(response, 'url', { value: url })
+  }
 
-  detachedMetadata.set(response, { status, redirected })
+  detachedMetadata.set(response, metadata)
   Object.defineProperty(response, 'clone', { value: clone })
   return response
 }
@@ -130,31 +135,55 @@ function preserveResponseMetadata(
 /** Build a native Response from safe metadata and a public body branch. */
 function createResponse(
   body: ReadableStream<Uint8Array> | null,
-  status: number,
-  redirected: boolean,
-  headers?: Headers,
+  metadata: IDetachedMetadata,
+  statusText: string,
+  headers: Headers,
 ): Response {
+  const { status } = metadata
   // Fetch can deliver statuses outside the constructor's range. Use a backing
   // status that permits a body and has the same `ok` value as those statuses.
   const init: ResponseInit = {
     status: status >= 200 && status <= 599 ? status : 500,
-    ...(headers === undefined ? {} : { headers }),
+    statusText,
+    headers,
   }
-  return preserveResponseMetadata(new Response(body, init), status, redirected)
+  return preserveResponseMetadata(new Response(body, init), metadata)
 }
 
 /**
- * Detach the response from the transport so callers can consume the original
- * body stream without receiving metadata that can contain injected credentials.
- * Any response header name or value and the reason phrase can reflect a URL
- * or credential, including serialized forms that literal redaction would miss.
+ * Detach the response from the transport and redact injected credentials from
+ * its metadata. A server can reflect a credential in any header name or value
+ * or in the reason phrase, and the response URL is the placeholder-resolved
+ * request URL. Each secret is matched in its raw, Latin-1-decoded, URL-encoded,
+ * and base64 forms (see `createMetadataRedactor`).
+ *
+ * - Header values, the reason phrase, and the URL keep their text with each
+ *   occurrence replaced by `[REDACTED]`. The redacted URL is informational and
+ *   is not meant to be dereferenced.
+ * - A header whose name contains a secret is dropped, because `[REDACTED]` is
+ *   not a valid header name.
  */
-function sanitizeResponse(transportResponse: Response): Response {
+function sanitizeResponse(transportResponse: Response, secretValues: readonly string[]): Response {
   const { body, status, redirected } = transportResponse
+  const redactor = createMetadataRedactor(secretValues)
+  const headers = new Headers()
+  for (const [name, value] of transportResponse.headers) {
+    // Iteration joins Set-Cookie values; append them individually below.
+    if (name === 'set-cookie' || redactor.matches(name)) {
+      continue
+    }
+    headers.append(name, redactor.redact(value))
+  }
+  if (!redactor.matches('set-cookie')) {
+    for (const cookie of transportResponse.headers.getSetCookie()) {
+      headers.append('set-cookie', redactor.redact(cookie))
+    }
+  }
   return createResponse(
     body === null ? null : detachBody(transportResponse, body),
-    status,
-    redirected,
+    { status, redirected, url: redactor.redact(transportResponse.url) },
+    redactor.redact(transportResponse.statusText),
+    headers,
   )
 }
 
@@ -165,7 +194,8 @@ function sanitizeResponse(transportResponse: Response): Response {
  *   name-to-value map (replaces `{{secret:name}}`)
  * @param request - The fetch request template with placeholders
  * @param beforeDispatch - Lease check before handing the prepared request to fetch
- * @returns A detached response carrying the body stream, numeric status, and redirect flag.
+ * @returns A detached response carrying the body stream, status, redirect flag,
+ *   and response headers, with secrets redacted from its metadata.
  * @throws {FetchError} If the URL is malformed, the server sends a Fetch
  *   redirect, or the underlying network request fails.
  * @internal
@@ -192,6 +222,8 @@ export async function delegatedFetch(
     init.body = resolvePlaceholders(body, secrets)
   }
 
+  const secretValues = typeof secrets === 'string' ? [secrets] : Object.values(secrets)
+
   /** Keep fetch lookup and transport failures on the same redacted error path. */
   const fetchFailure = (error: unknown): FetchError => {
     const rawDetail = error instanceof Error ? error.message : String(error)
@@ -202,7 +234,6 @@ export async function delegatedFetch(
     // so no secret is echoed into the thrown message or the `url` field. The
     // original error is deliberately not attached as `cause`: its message
     // cannot be redacted in place and would reintroduce the leak.
-    const secretValues = typeof secrets === 'string' ? [secrets] : Object.values(secrets)
     const detail = redactSecretMaterial(rawDetail, url, urlTemplate, secretValues)
     return new FetchError(`Fetch failed for ${urlTemplate}: ${detail}`, urlTemplate)
   }
@@ -218,7 +249,7 @@ export async function delegatedFetch(
   // because a global getter can run user code before returning the function.
   beforeDispatch?.()
   try {
-    return sanitizeResponse(await dispatch(url, init))
+    return sanitizeResponse(await dispatch(url, init), secretValues)
   } catch (error) {
     throw fetchFailure(error)
   }

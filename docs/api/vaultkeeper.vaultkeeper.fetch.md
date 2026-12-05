@@ -12,7 +12,7 @@ Execute a delegated HTTP fetch, injecting secrets from the token(s).
 
 The delegation covers only the requested URL. Fetch redirect statuses (301, 302, 303, 307, and 308) reject with [FetchError](./vaultkeeper.fetcherror.md)<!-- -->, including same-origin redirects and requests without placeholders.
 
-The response and its clones expose the server's body stream, `status`<!-- -->, `ok`<!-- -->, and `redirected`<!-- -->. The response has type `default`<!-- -->, empty strings for `url` and `statusText`<!-- -->, and initially empty `headers` to keep reflected credentials out of metadata. The body is streamed as received and may contain data the server echoes. Consumers can use `text()`<!-- -->, `json()`<!-- -->, `arrayBuffer()`<!-- -->, and `blob()`<!-- -->. `blob()` initially has no media type, and `formData()` requires a caller-supplied `Content-Type`<!-- -->.
+The response and its clones expose the server's body stream, `status`<!-- -->, `ok`<!-- -->, `redirected`<!-- -->, response headers, and reason phrase. Every occurrence of an injected secret in a header value, `statusText`<!-- -->, or `url` is replaced with `[REDACTED]`<!-- -->, matching the raw value and its Latin-1, URL-encoded, and base64 forms. A header whose name contains a secret is dropped. `url` is the request URL with secrets redacted, for diagnostics only. The response has type `default`<!-- -->. The body is streamed as received and is not redacted: it may contain data the server echoes.
 
 **Signature:**
 
@@ -79,7 +79,7 @@ The fetch request template with placeholders.
 
 Promise&lt;{ response: Response; vaultResponse: [VaultResponse](./vaultkeeper.vaultresponse.md)<!-- -->; }&gt;
 
-A detached `Response` and the vault metadata (`vaultResponse`<!-- -->).
+A detached `Response` with redacted metadata and the vault metadata (`vaultResponse`<!-- -->).
 
 ## Exceptions
 

@@ -85,7 +85,7 @@ const jwe = await vault.setup('MY_API_KEY', { skipTrust: true })
 // 4. Authorize: decrypt and validate the token
 const { token, vaultResponse } = await vault.authorize(jwe)
 
-// 5. Delegated fetch — inject the secret and strip transport response metadata
+// 5. Delegated fetch — inject the secret and redact it from response metadata
 const { response } = await vault.fetch(token, {
   url: 'https://api.example.com/data',
   headers: { Authorization: 'Bearer {{secret}}' },
@@ -184,7 +184,7 @@ signatures.
 
 ## Delegated fetch redirects
 
-`VaultKeeper.fetch()` rejects HTTP redirects with `FetchError`, including same-origin redirects and requests without placeholders. The error’s `url` field contains the original request template. Returned responses have empty `url`, `statusText`, and headers; the server can echo secrets in the body.
+`VaultKeeper.fetch()` rejects HTTP redirects with `FetchError`, including same-origin redirects and requests without placeholders. The error’s `url` field contains the original request template. Returned responses keep their headers and `statusText`, with secrets in header values, `statusText`, and `url` replaced by `[REDACTED]`; the server can still echo secrets in the body.
 
 ## Multiple secrets in one request
 
