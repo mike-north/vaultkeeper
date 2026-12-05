@@ -37,7 +37,7 @@ import {
   InvalidKeyMaterialError,
 } from '../errors.js'
 import { encryptGcm, decryptGcm, openWrapKeyUnlessSealed, readWrapKey } from '../util/at-rest.js'
-import { publishFile } from '../util/publish-file.js'
+import { makeOwnerOnlyDir, publishFile } from '../util/publish-file.js'
 import { getDefaultConfigDir } from '../config.js'
 import type { ListableBackend, SigningBackend } from './types.js'
 import type { SigningAlgorithm, SigningPublicKey } from '../types.js'
@@ -109,7 +109,7 @@ function getEntryPath(storageDir: string, id: string): string {
 
 async function ensureStorageDir(storageDir: string): Promise<void> {
   try {
-    await fs.mkdir(storageDir, { recursive: true, mode: 0o700 })
+    await makeOwnerOnlyDir(storageDir)
   } catch (err) {
     // With `recursive: true`, mkdir never throws EEXIST for a directory that
     // already exists — that case resolves silently. An EEXIST here means
@@ -371,7 +371,7 @@ export class FileBackend implements ListableBackend, SigningBackend {
     }
     await ensureStorageDir(this.#storageDir)
     try {
-      await fs.mkdir(this.#signingDir, { recursive: true, mode: 0o700 })
+      await makeOwnerOnlyDir(this.#signingDir)
     } catch (err) {
       throw toFilesystemError(err, 'signing-key directory', this.#signingDir, 'create')
     }

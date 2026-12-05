@@ -22,7 +22,12 @@
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import { encryptGcm, decryptGcm, openWrapKeyUnlessSealed, readWrapKey } from '../util/at-rest.js'
-import { hasErrorCode, publishFile } from '../util/publish-file.js'
+import {
+  hasErrorCode,
+  makeOwnerOnlyDir,
+  publishFile,
+  settleExistingFile,
+} from '../util/publish-file.js'
 import { DecryptionError, FilesystemError, toFilesystemError } from '../errors.js'
 import type { KeyMaterial, KeyStateSnapshot } from './types.js'
 
@@ -145,6 +150,24 @@ export async function loadKeyState(configDir: string): Promise<KeyStateSnapshot 
     }
   }
 
+  // A linker's initial `keys.enc` can appear after a rename-fallback
+  // initializer found it absent under `.vkl`; that initializer then renames
+  // over it. Adopting the displaced state would issue tokens under a key that
+  // no reopened process will know, so only a read made once `.vkl` is seen
+  // free (or inside it) is used.
+  envelope = await settleExistingFile(
+    statePath,
+    envelope,
+    async () => {
+      try {
+        return await fs.readFile(statePath, 'utf8')
+      } catch (err) {
+        throw toFilesystemError(err, 'key state file', statePath, 'read')
+      }
+    },
+    () => undefined,
+  )
+
   const wrapKey = await readWrapKey(path.join(configDir, KEY_WRAP_FILE))
   try {
     envelope = decryptGcm(wrapKey, envelope, statePath)
@@ -226,7 +249,7 @@ async function persistKeyState(
   // Surface a typed FilesystemError rather than leaking the raw Node
   // `EACCES: … mkdir '<path>'` text (issue #228).
   try {
-    await fs.mkdir(configDir, { recursive: true, mode: 0o700 })
+    await makeOwnerOnlyDir(configDir)
   } catch (err) {
     throw toFilesystemError(err, 'config directory', configDir, 'create')
   }

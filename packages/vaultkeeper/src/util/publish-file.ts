@@ -11,6 +11,36 @@ export function hasErrorCode(error: unknown, code: string): boolean {
   return error instanceof Error && 'code' in error && error.code === code
 }
 
+/**
+ * `fs.mkdir(dir, { recursive: true, mode: 0o700 })`, then restore owner access
+ * on the directories this call created. A restrictive umask (such as `0o400`)
+ * strips owner bits from the requested mode, leaving a fresh directory its
+ * owner cannot list, so the sealed-record scan would refuse the first write.
+ * Restoring `0o700` only adds back owner bits the umask removed (never group
+ * or world access). Directories that already existed keep their permissions,
+ * so an existing unlistable directory still fails closed. Mirrors the native
+ * CLI's `create_dir_all_secure`.
+ */
+export async function makeOwnerOnlyDir(dir: string): Promise<void> {
+  const first = await fs.mkdir(dir, { recursive: true, mode: 0o700 })
+  if (first === undefined || platform() === 'win32') return
+  const created = path.resolve(first)
+  for (let current = dir; ; current = path.dirname(current)) {
+    await fs.chmod(current, 0o700)
+    if (path.resolve(current).length <= created.length) return
+  }
+}
+
+/**
+ * `name` in `dir` as the kernel resolves it. `path.join` would fold `hop/..`
+ * lexically and, when `hop` is a symlink, name a different directory than the
+ * destination's: a stage that cannot be linked into place, or a `.vkl` probe
+ * that misses the lock {@link withPublicationLock} takes (via `realpath`).
+ */
+function entryIn(dir: string, name: string): string {
+  return dir.endsWith('/') || dir.endsWith(path.sep) ? `${dir}${name}` : `${dir}${path.sep}${name}`
+}
+
 /** A compact stage also fits when .key or .enc is at the platform path limit. */
 async function openStage(destination: string): Promise<{ stage: string; file: fs.FileHandle }> {
   const dir = path.dirname(destination)
@@ -19,7 +49,7 @@ async function openStage(destination: string): Promise<{ stage: string; file: fs
     const name = compact
       ? randomBytes(3).toString('base64url')
       : `.${randomBytes(9).toString('base64url')}`
-    const stage = path.join(dir, name)
+    const stage = entryIn(dir, name)
     try {
       return { stage, file: await fs.open(stage, 'wx', 0o600) }
     } catch (error) {
@@ -46,7 +76,7 @@ function hardLinksUnavailable(error: unknown): boolean {
  */
 async function renameFallbackMayBeActive(dir: string): Promise<boolean> {
   try {
-    return (await fs.lstat(path.join(dir, '.vkl'))).isDirectory()
+    return (await fs.lstat(entryIn(dir, '.vkl'))).isDirectory()
   } catch (error) {
     return !hasErrorCode(error, 'ENOENT')
   }

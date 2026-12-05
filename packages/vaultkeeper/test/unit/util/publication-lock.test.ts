@@ -5,6 +5,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { loadKeyState, saveKeyState } from '../../../src/keys/storage.js'
 import { openWrapKeyUnlessSealed } from '../../../src/util/at-rest.js'
 import { publishFile, settleExistingFile } from '../../../src/util/publish-file.js'
 import {
@@ -252,6 +253,73 @@ describe('publication lock', () => {
     )
     expect(result).toEqual(renamed)
     expect(discarded).toHaveLength(1)
+  })
+
+  // `dirname` keeps a `hop/..` spelling, and the kernel resolves `..` from
+  // the symlink's target. The `.vkl` probe must look where the lock is taken,
+  // not where `path.join` would fold the path lexically.
+  it('an adopter finds a pending rename through a symlink/.. spelling of the directory', async () => {
+    const vault = path.join(dir, 'real', 'vault')
+    await fs.mkdir(path.join(dir, 'real', 'sub'), { recursive: true })
+    await fs.mkdir(vault)
+    await fs.symlink(path.join('real', 'sub'), path.join(dir, 'hop'))
+    const spelled = `${dir}/hop/../vault`
+    await fs.writeFile(path.join(vault, '.key'), 'linker')
+    let entered = (): void => undefined
+    const holding = new Promise<void>((resolve) => {
+      entered = resolve
+    })
+    const renamer = withPublicationLock(vault, async () => {
+      entered()
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      await fs.writeFile(path.join(vault, 'renamed'), 'renamer')
+      await fs.rename(path.join(vault, 'renamed'), path.join(vault, '.key'))
+    })
+    await holding
+    await expect(publishFile(`${spelled}/.key`, 'adopter', 'key', 'atomic')).resolves.toBe(false)
+    expect(await fs.readFile(path.join(vault, '.key'), 'utf8')).toBe('renamer')
+    await renamer
+  })
+
+  // A renamer holding `.vkl` found `keys.enc` absent; a linker then published
+  // its initial state. A process that loads that state must not adopt it,
+  // because the rename is about to replace it: tokens it issued would fail
+  // after reopening.
+  it('loading key state waits for a pending rename of keys.enc and re-reads', async () => {
+    const key = (fill: number, id: string) => ({
+      id,
+      key: new Uint8Array(32).fill(fill),
+      createdAt: new Date(),
+    })
+    const statePath = path.join(dir, 'keys.enc')
+    await saveKeyState(dir, { current: key(1, 'linked') })
+    const linked = await fs.readFile(statePath)
+    await saveKeyState(dir, { current: key(2, 'renamed') })
+    await fs.rename(statePath, path.join(dir, 'renamed'))
+    await fs.writeFile(statePath, linked)
+    let entered = (): void => undefined
+    const holding = new Promise<void>((resolve) => {
+      entered = resolve
+    })
+    let release = (): void => undefined
+    const released = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const renamer = withPublicationLock(dir, async () => {
+      entered()
+      await released
+      await fs.rename(path.join(dir, 'renamed'), statePath)
+    })
+    await holding
+    let settled = false
+    const loader = loadKeyState(dir).finally(() => {
+      settled = true
+    })
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    expect(settled).toBe(false)
+    release()
+    await renamer
+    expect((await loader)?.current.id).toBe('renamed')
   })
 
   it('a writer reading an existing key does not wait when no rename is pending', async () => {

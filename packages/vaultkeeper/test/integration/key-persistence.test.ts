@@ -173,6 +173,21 @@ describe('overlapping first use', () => {
     const fixture = fileURLToPath(new URL('../../scripts/restrictive-umask-test.mjs', import.meta.url))
     await promisify(execFile)(process.execPath, [fixture, configDir])
   })
+  // Without a pre-created `file/`, the backend creates it under the umask.
+  // `0o400` would leave it `0o300`, which a non-root owner cannot list, so
+  // the sealed-record scan would refuse the very first store.
+  it.skipIf(process.platform === 'win32')('creates a listable store directory under a restrictive umask', async () => {
+    const storeDir = path.join(configDir, 'file')
+    await fs.writeFile(path.join(configDir, 'config.json'), JSON.stringify({
+      version: 1,
+      backends: [{ type: 'file', enabled: true, path: storeDir }],
+      keyRotation: { gracePeriodDays: 7 },
+      defaults: { ttlMinutes: 60, trustTier: 3 },
+    }))
+    const fixture = fileURLToPath(new URL('../../scripts/restrictive-umask-test.mjs', import.meta.url))
+    await promisify(execFile)(process.execPath, [fixture, configDir])
+    expect((await fs.stat(storeDir)).mode & 0o777).toBe(0o700)
+  })
   it.skipIf(process.platform === 'win32')('preserves a dangling state symlink without creating a wrapping key', async () => {
     const state = path.join(configDir, 'keys.enc')
     await fs.symlink('missing-target', state)
