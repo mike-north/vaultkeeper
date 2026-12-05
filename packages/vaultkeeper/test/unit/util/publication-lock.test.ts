@@ -5,7 +5,8 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { loadKeyState, saveKeyState } from '../../../src/keys/storage.js'
+import { KeyManager } from '../../../src/keys/manager.js'
+import { loadKeyState, mutateKeyManager, saveKeyState } from '../../../src/keys/storage.js'
 import { openWrapKeyUnlessSealed } from '../../../src/util/at-rest.js'
 import { publishFile, settleExistingFile } from '../../../src/util/publish-file.js'
 import {
@@ -294,7 +295,9 @@ describe('publication lock', () => {
     const statePath = path.join(dir, 'keys.enc')
     await saveKeyState(dir, { current: key(1, 'linked') })
     const linked = await fs.readFile(statePath)
-    await saveKeyState(dir, { current: key(2, 'renamed') })
+    await mutateKeyManager(dir, new KeyManager(false), (manager) => {
+      manager.hydrate({ current: key(2, 'renamed') })
+    })
     await fs.rename(statePath, path.join(dir, 'renamed'))
     await fs.writeFile(statePath, linked)
     let entered = (): void => undefined

@@ -36,6 +36,8 @@ import {
   settleExistingFile,
 } from '../util/publish-file.js'
 import { DecryptionError, FilesystemError, toFilesystemError } from '../errors.js'
+import { KeyManager } from './manager.js'
+import { withKeyStateLock } from './state-lock.js'
 import type { KeyMaterial, KeyStateSnapshot } from './types.js'
 
 const KEY_STATE_FILE = 'keys.enc'
@@ -131,6 +133,16 @@ function unusableKeyState(reason: string, statePath: string): DecryptionError {
  * @internal
  */
 export async function loadKeyState(configDir: string): Promise<KeyStateSnapshot | undefined> {
+  return (await readKeyState(configDir))?.snapshot
+}
+
+/** The decoded store: its usable key material and the exact plaintext JSON. */
+interface LoadedKeyState {
+  snapshot: KeyStateSnapshot
+  json: string
+}
+
+async function readKeyState(configDir: string): Promise<LoadedKeyState | undefined> {
   const statePath = path.join(configDir, KEY_STATE_FILE)
 
   let envelope: string
@@ -195,6 +207,7 @@ export async function loadKeyState(configDir: string): Promise<KeyStateSnapshot 
   if (!isRawKeyState(parsed) || parsed.version !== 1) {
     throw unusableKeyState('Invalid key state', statePath)
   }
+  const json = envelope
 
   const current = deserializeKey(parsed.current)
   if (current === undefined) throw unusableKeyState('Invalid current token key', statePath)
@@ -215,21 +228,28 @@ export async function loadKeyState(configDir: string): Promise<KeyStateSnapshot 
     }
   }
 
-  return snapshot
+  return { snapshot, json }
 }
 
 /**
- * Persist `snapshot` to `configDir`, creating the directory if necessary. The
- * state file and its wrapping key are both written owner-only (`0o600`).
+ * Create the persisted key state in `configDir` from `snapshot`, creating the
+ * directory if necessary. The state file and its wrapping key are both written
+ * owner-only (`0o600`).
  *
- * Uses atomic write-then-rename so a concurrent {@link loadKeyState} never sees
- * a half-written envelope.
+ * Create-only (issue #382): an existing store is never replaced from a
+ * caller-held snapshot, which may predate another process revoking or rotating
+ * a key. Update an existing store with {@link mutateKeyManager}.
  * @internal
  */
 export async function saveKeyState(configDir: string, snapshot: KeyStateSnapshot): Promise<void> {
-  if (!(await persistKeyState(configDir, snapshot, true))) {
+  if (!(await persistKeyState(configDir, snapshot, false))) {
     const statePath = path.join(configDir, KEY_STATE_FILE)
-    throw new FilesystemError('Key state was initialized concurrently', statePath, 'write')
+    throw new FilesystemError(
+      `Key state already exists at ${statePath}; update it by rotating or revoking the key`,
+      statePath,
+      'write',
+      Object.assign(new Error('Key state already exists'), { code: 'EEXIST' }),
+    )
   }
 }
 
@@ -316,4 +336,151 @@ async function persistKeyState(
   }
 
   return publishFile(statePath, envelope, 'key state file', stateExists ? 'replace' : 'ordinary')
+}
+
+/** Members of the key-state JSON object that this module owns. */
+const KEY_FIELDS = new Set(['version', 'current', 'previous', 'gracePeriodExpiresAt'])
+
+/** Largest value of the Rust core's `u64` `revStateGen`. */
+const MAX_REV_STATE_GEN = (1n << 64n) - 1n
+
+/**
+ * The members of the key-state JSON object that this module does not own —
+ * the Rust core's lease-revocation metadata (`revStateGen`, `jti`,
+ * `keyGenerations`) and anything a newer version adds — as their exact
+ * source text. Copying the text rather than a parsed value keeps 64-bit
+ * integers that a JavaScript number cannot represent exactly.
+ *
+ * `json` has already passed `JSON.parse`, so scanning string literals and
+ * bracket depth is enough to find the top-level member boundaries.
+ */
+function retainMetadata(json: string): string[] {
+  const retained: string[] = []
+  const first = json.indexOf('{') + 1
+  let start = first
+  let depth = 0
+  for (const token of json.slice(first).matchAll(/"(?:[^"\\]|\\[\s\S])*"|[{}[\],]/g)) {
+    const index = first + token.index
+    if (depth === 0 && (token[0] === ',' || token[0] === '}')) {
+      const member = json.slice(start, index).trim()
+      const name = /^("(?:[^"\\]|\\[\s\S])*")\s*:/.exec(member)?.[1]
+      if (name !== undefined) {
+        const decoded: unknown = JSON.parse(name)
+        if (typeof decoded === 'string' && !KEY_FIELDS.has(decoded)) retained.push(member)
+      }
+      start = index + 1
+    } else if (token[0] === '{' || token[0] === '[') {
+      depth++
+    } else if (token[0] === '}' || token[0] === ']') {
+      depth--
+    }
+  }
+  return retained
+}
+
+/**
+ * Advance the anti-rollback counter `revStateGen` (saturating at the Rust
+ * core's `u64` maximum), adding it when the store has none yet. A lease
+ * validator that saw this write then rejects a restored copy from before it.
+ */
+function bumpRevStateGen(members: string[]): string[] {
+  const bumped: string[] = []
+  let found = false
+  for (const member of members) {
+    const value = /^"revStateGen"\s*:\s*(\d+)$/.exec(member)?.[1]
+    if (value === undefined) {
+      bumped.push(member)
+      continue
+    }
+    found = true
+    const next = BigInt(value) + 1n
+    bumped.push(`"revStateGen":${String(next > MAX_REV_STATE_GEN ? MAX_REV_STATE_GEN : next)}`)
+  }
+  if (!found) bumped.push('"revStateGen":1')
+  return bumped
+}
+
+/**
+ * Apply a token-key mutation (rotation or emergency revocation) to the
+ * authoritative on-disk key state under the key-state lock shared with the
+ * native CLI and the WASM SDK, then make `liveManager` match what was
+ * published (issue #382).
+ *
+ * The mutation starts from `keys.enc` as it is once the lock is held, never
+ * from `liveManager`'s copy, so an instance opened before another process
+ * revoked or rotated a key cannot write the revoked key back, and a rotation
+ * another process already made makes this one fail with
+ * `RotationInProgressError`. Lease-revocation metadata written by the Rust
+ * core is carried forward byte-for-byte, with `revStateGen` advanced.
+ *
+ * Displaced key buffers are wiped once publication succeeds; in-flight token
+ * operations use their own copies (see `jwe/token.ts`).
+ * @internal
+ */
+export async function mutateKeyManager(
+  configDir: string,
+  liveManager: KeyManager,
+  mutate: (manager: KeyManager) => void,
+): Promise<void> {
+  await withKeyStateLock(configDir, async () => {
+    const statePath = path.join(configDir, KEY_STATE_FILE)
+    const loaded = await readKeyState(configDir)
+    if (loaded === undefined) {
+      throw new DecryptionError(
+        'Cannot update the token keys: no key state has been persisted yet',
+        statePath,
+      )
+    }
+    // No grace timer: this manager only lives for the transaction.
+    const manager = new KeyManager(false)
+    manager.hydrate(loaded.snapshot)
+    let updated: KeyStateSnapshot | undefined
+    let published = false
+    try {
+      mutate(manager)
+      updated = manager.snapshot()
+      await writeExistingKeyState(configDir, updated, bumpRevStateGen(retainMetadata(loaded.json)))
+      liveManager.hydrate(updated)
+      published = true
+    } finally {
+      const adopted = published ? liveManager.snapshot() : undefined
+      const kept = [adopted?.current, adopted?.previous]
+      for (const key of [
+        loaded.snapshot.current,
+        loaded.snapshot.previous,
+        updated?.current,
+        updated?.previous,
+      ]) {
+        if (key !== undefined && !kept.includes(key)) key.key.fill(0)
+      }
+    }
+  })
+}
+
+/** Replace an existing `keys.enc`, sealed under its established wrapping key. */
+async function writeExistingKeyState(
+  configDir: string,
+  snapshot: KeyStateSnapshot,
+  metadata: string[],
+): Promise<void> {
+  const raw: RawKeyState = {
+    version: 1,
+    current: serializeKey(snapshot.current),
+  }
+  if (snapshot.previous !== undefined && snapshot.gracePeriodExpiresAt !== undefined) {
+    raw.previous = serializeKey(snapshot.previous)
+    raw.gracePeriodExpiresAt = snapshot.gracePeriodExpiresAt
+  }
+  const keys = JSON.stringify(raw)
+  const json = metadata.length === 0 ? keys : `${keys.slice(0, -1)},${metadata.join(',')}}`
+
+  const statePath = path.join(configDir, KEY_STATE_FILE)
+  const wrapKey = await readWrapKey(path.join(configDir, KEY_WRAP_FILE))
+  let envelope: string
+  try {
+    envelope = encryptGcm(wrapKey, json)
+  } finally {
+    wrapKey.fill(0)
+  }
+  await publishFile(statePath, envelope, 'key state file', 'replace')
 }

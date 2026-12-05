@@ -22,7 +22,7 @@ import type {
 } from './types.js'
 import { loadConfig, getDefaultConfigDir } from './config.js'
 import { KeyManager } from './keys/manager.js'
-import { initializeKeyState, loadKeyState, saveKeyState } from './keys/storage.js'
+import { initializeKeyState, loadKeyState, mutateKeyManager } from './keys/storage.js'
 import { BackendRegistry } from './backend/registry.js'
 import { isSigningBackend, getBackendCapabilities } from './backend/types.js'
 import type {
@@ -1155,15 +1155,23 @@ export class VaultKeeper {
    * grace period return a `rotatedJwt` in the `VaultResponse` so callers can
    * persist the updated token.
    *
+   * With a persisted key store, the rotation is applied to the key state on
+   * disk under the key-state lock shared with the native CLI and the WASM SDK,
+   * and this instance then adopts the result. An instance opened before
+   * another process revoked or rotated a key therefore cannot write the
+   * revoked key back, and sees a rotation another process already made.
+   *
    * @throws {RotationInProgressError} If a rotation is already in progress
-   *   (i.e. a previous key is still within its grace period).
+   *   (i.e. a previous key is still within its grace period), including one
+   *   another process persisted after this instance was opened.
+   * @throws {FilesystemError} If the key-state lock stays held by another
+   *   writer for the whole wait budget (10 seconds).
    */
   async rotateKey(): Promise<void> {
     const gracePeriodMs = this.#config.keyRotation.gracePeriodDays * 24 * 60 * 60 * 1000
-    // Throws RotationInProgressError synchronously if a prior rotation's grace
-    // period is still active — including one persisted by an earlier process.
-    this.#keyManager.rotateKey(gracePeriodMs)
-    await this.#persistKeyState()
+    await this.#updateKeyManager((manager) => {
+      manager.rotateKey(gracePeriodMs)
+    })
   }
 
   /**
@@ -1171,22 +1179,26 @@ export class VaultKeeper {
    *
    * After revocation, any JWE that was encrypted with the revoked key will
    * be permanently unreadable. A new encryption key is generated automatically
-   * so that `setup()` can be called immediately after revocation.
+   * so that `setup()` can be called immediately after revocation. Like
+   * {@link VaultKeeper.rotateKey}, a persisted store is updated from its
+   * on-disk state under the key-state lock.
    */
   async revokeKey(): Promise<void> {
-    this.#keyManager.revokeKey()
-    await this.#persistKeyState()
+    await this.#updateKeyManager((manager) => {
+      manager.revokeKey()
+    })
   }
 
   /**
-   * Persist the current key state to the config dir when persistence is
-   * enabled. A no-op for injected-config/backend instances (in-memory keys).
+   * Apply `mutate` to the authoritative key state: the persisted store when
+   * persistence is enabled, otherwise this instance's in-memory keys.
    */
-  async #persistKeyState(): Promise<void> {
+  async #updateKeyManager(mutate: (manager: KeyManager) => void): Promise<void> {
     if (!this.#persistKeys) {
+      mutate(this.#keyManager)
       return
     }
-    await saveKeyState(this.#configDir, this.#keyManager.snapshot())
+    await mutateKeyManager(this.#configDir, this.#keyManager, mutate)
   }
 
   /**

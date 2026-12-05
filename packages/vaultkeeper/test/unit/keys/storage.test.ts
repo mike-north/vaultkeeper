@@ -16,7 +16,13 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { FilesystemError } from '../../../src/errors.js'
-import { initializeKeyState, loadKeyState, saveKeyState } from '../../../src/keys/storage.js'
+import {
+  initializeKeyState,
+  loadKeyState,
+  mutateKeyManager,
+  saveKeyState,
+} from '../../../src/keys/storage.js'
+import { KeyManager } from '../../../src/keys/manager.js'
 import { encryptGcm } from '../../../src/util/at-rest.js'
 import type { KeyMaterial, KeyStateSnapshot } from '../../../src/keys/types.js'
 
@@ -51,7 +57,8 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     open: async (...args: Parameters<typeof actual.open>): Promise<fs.FileHandle> => {
       checkPathLimit(args[0])
       const handle = await actual.open(...args)
-      if (args[1] === 'wx' && (stageFault.write || stageFault.close)) {
+      const isLock = String(args[0]).endsWith('keys.enc.lock')
+      if (args[1] === 'wx' && !isLock && (stageFault.write || stageFault.close)) {
         stageFault.path = String(args[0])
         if (stageFault.write) {
           vi.spyOn(handle, 'writeFile').mockImplementation(async () => {
@@ -98,6 +105,13 @@ const CREATED_AT = new Date('2024-01-15T10:30:00.000Z')
 
 function makeKey(id: string, byte: number): KeyMaterial {
   return { id, key: new Uint8Array(32).fill(byte), createdAt: CREATED_AT }
+}
+
+/** Replace an existing store's key material through the locked update path. */
+async function replaceKeyState(configDir: string, snapshot: KeyStateSnapshot): Promise<void> {
+  await mutateKeyManager(configDir, new KeyManager(false), (manager) => {
+    manager.hydrate(snapshot)
+  })
 }
 
 /** Fill the path budget with components below the filesystem's per-name limit. */
@@ -169,7 +183,7 @@ describe('saveKeyState / loadKeyState round-trip', () => {
       stageFault.write = write
       stageFault.close = true
 
-      const result = await saveKeyState(dir, { current: makeKey('k-next', 0x11) }).catch(
+      const result = await replaceKeyState(dir, { current: makeKey('k-next', 0x11) }).catch(
         (error: unknown) => error,
       )
       expect(result).toBeInstanceOf(FilesystemError)
@@ -210,7 +224,7 @@ describe('saveKeyState / loadKeyState round-trip', () => {
       await fs.symlink(target, wrapPath)
 
       expect(await loadKeyState(dir)).toEqual(snapshot)
-      await saveKeyState(dir, { current: makeKey('k-next', 0x44) })
+      await replaceKeyState(dir, { current: makeKey('k-next', 0x44) })
       expect((await fs.lstat(wrapPath)).isSymbolicLink()).toBe(true)
       expect((await loadKeyState(dir))?.current.id).toBe('k-next')
     },
@@ -233,7 +247,7 @@ describe('saveKeyState / loadKeyState round-trip', () => {
     expect(loaded?.gracePeriodExpiresAt).toBe(snapshot.gracePeriodExpiresAt)
   })
 
-  it('publishes each complete snapshot from its own staging file', async () => {
+  it('makes a concurrent update wait for the lock instead of staging alongside', async () => {
     const initial = { current: makeKey('k-initial', 0x10) }
     const first = { current: makeKey('k-first', 0x11) }
     const second = { current: makeKey('k-second', 0x22) }
@@ -242,30 +256,31 @@ describe('saveKeyState / loadKeyState round-trip', () => {
     renameBarrier.enabled = true
     const saves: Promise<void>[] = []
     try {
-      saves.push(saveKeyState(dir, first))
+      saves.push(replaceKeyState(dir, first))
       await vi.waitFor(() => {
         expect(renameBarrier.pending).toHaveLength(1)
       })
-      saves.push(saveKeyState(dir, second))
+      saves.push(replaceKeyState(dir, second))
+      // The second writer is waiting on keys.enc.lock, not staged.
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      expect(renameBarrier.pending).toHaveLength(1)
+      expect(await loadKeyState(dir)).toEqual(initial)
+
+      renameBarrier.pending[0]?.release()
+      await saves[0]
+      expect(await loadKeyState(dir)).toEqual(first)
       await vi.waitFor(() => {
         expect(renameBarrier.pending).toHaveLength(2)
       })
-
-      expect(await loadKeyState(dir)).toEqual(initial)
-      const [firstStage, secondStage] = renameBarrier.pending
-      expect(firstStage).toBeDefined()
-      expect(secondStage).toBeDefined()
-
-      firstStage?.release()
-      await saves[0]
-      expect(await loadKeyState(dir)).toEqual(first)
-      await expect(fs.stat(firstStage?.source ?? '')).rejects.toMatchObject({ code: 'ENOENT' })
-      await expect(fs.stat(secondStage?.source ?? '')).resolves.toBeDefined()
-
-      secondStage?.release()
+      renameBarrier.pending[1]?.release()
       await saves[1]
       expect(await loadKeyState(dir)).toEqual(second)
-      await expect(fs.stat(secondStage?.source ?? '')).rejects.toMatchObject({ code: 'ENOENT' })
+      for (const stage of renameBarrier.pending) {
+        await expect(fs.stat(stage.source)).rejects.toMatchObject({ code: 'ENOENT' })
+      }
+      await expect(fs.stat(path.join(dir, 'keys.enc.lock'))).rejects.toMatchObject({
+        code: 'ENOENT',
+      })
     } finally {
       renameBarrier.enabled = false
       for (const stage of renameBarrier.pending.splice(0)) stage.release()
@@ -273,36 +288,29 @@ describe('saveKeyState / loadKeyState round-trip', () => {
     }
   })
 
-  it('cleans up a failed rename while leaving the other save staged', async () => {
+  it('cleans up a failed rename, keeps the old state and releases the lock', async () => {
     const initial = { current: makeKey('k-initial', 0x10) }
     const next = { current: makeKey('k-next', 0x11) }
     await saveKeyState(dir, initial)
 
     renameBarrier.enabled = true
-    const saves = [saveKeyState(dir, next), saveKeyState(dir, next)]
-    const completed = Promise.allSettled(saves)
+    const save = replaceKeyState(dir, next).catch((error: unknown) => error)
     try {
       await vi.waitFor(() => {
-        expect(renameBarrier.pending).toHaveLength(2)
+        expect(renameBarrier.pending).toHaveLength(1)
       })
-      const [failedStage, survivingStage] = renameBarrier.pending
+      const failedStage = renameBarrier.pending[0]
       failedStage?.release(true)
-      await vi.waitFor(async () => {
-        await expect(fs.stat(failedStage?.source ?? '')).rejects.toMatchObject({ code: 'ENOENT' })
-      })
-      await expect(fs.stat(survivingStage?.source ?? '')).resolves.toBeDefined()
+      expect(await save).toBeInstanceOf(FilesystemError)
+      await expect(fs.stat(failedStage?.source ?? '')).rejects.toMatchObject({ code: 'ENOENT' })
       expect(await loadKeyState(dir)).toEqual(initial)
-
-      survivingStage?.release()
-      const results = await completed
-      expect(results).toContainEqual({ status: 'fulfilled', value: undefined })
-      const failure = results.find((result) => result.status === 'rejected')
-      expect(failure?.reason).toBeInstanceOf(FilesystemError)
-      expect(await loadKeyState(dir)).toEqual(next)
+      await expect(fs.stat(path.join(dir, 'keys.enc.lock'))).rejects.toMatchObject({
+        code: 'ENOENT',
+      })
     } finally {
       renameBarrier.enabled = false
       for (const stage of renameBarrier.pending.splice(0)) stage.release()
-      await completed
+      await save
     }
   })
 })
