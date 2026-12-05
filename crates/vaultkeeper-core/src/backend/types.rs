@@ -254,6 +254,21 @@ pub trait HostPlatform: Send + Sync {
         })
     }
 
+    /// When `path` was last modified, in milliseconds since the Unix epoch,
+    /// or `Ok(None)` when it does not exist or the host cannot tell.
+    ///
+    /// The key-state lock (see [`HostPlatform::try_create_lock_file`]) uses
+    /// it to reclaim a lock file whose marker is empty or not a timestamp —
+    /// left by a writer killed between creating the file and writing its
+    /// marker — once the file itself is older than the stale-lock threshold.
+    /// With the default `Ok(None)`, such a lock file is never reclaimed
+    /// automatically. `NativeHostPlatform` and the WASM bridge (through the
+    /// optional JS `fileModifiedMs`) implement it.
+    async fn file_modified_ms(&self, path: &Path) -> Result<Option<u64>, VaultError> {
+        let _ = path;
+        Ok(None)
+    }
+
     /// Acquire the exclusive trust-manifest lock for this config directory.
     ///
     /// `path` names the lock and `nonce` uniquely identifies this acquisition

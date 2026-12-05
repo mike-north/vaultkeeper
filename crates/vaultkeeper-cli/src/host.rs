@@ -892,12 +892,21 @@ impl HostPlatform for NativeHostPlatform {
         Ok((directory, Box::new(guard)))
     }
 
-    /// `create_new(true)` atomically claims the revocation-state lock file
-    /// using `O_EXCL` on Unix and `CREATE_NEW` on Windows. A competing
+    /// Claim the key-state lock file `path` with `content` as its marker.
+    ///
+    /// Where the filesystem supports hard links, the marker is written to a
+    /// private temp sibling first and then linked into place: `link` fails
+    /// with `EEXIST` when the lock is held, and a lock file never exists
+    /// without its marker, even if this process is killed mid-acquisition.
+    /// Otherwise `create_new(true)` (`O_EXCL` on Unix, `CREATE_NEW` on
+    /// Windows) claims it and the marker is written afterwards; a lock left
+    /// empty that way is reclaimed by its modification time (see
+    /// [`HostPlatform::file_modified_ms`]). The parent directory is created
+    /// owner-only and the lock file is created with mode `0600`. A competing
     /// creator receives the typed contention signal.
     async fn try_create_lock_file(&self, path: &Path, content: &[u8]) -> Result<(), VaultError> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| VaultError::Filesystem {
+            create_dir_all_secure(parent).map_err(|e| VaultError::Filesystem {
                 message: format!("Failed to create directory {}: {e}", parent.display()),
                 path: parent.display().to_string(),
                 permission: "lock".to_string(),
@@ -905,19 +914,26 @@ impl HostPlatform for NativeHostPlatform {
             })?;
         }
 
-        let file = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-        {
+        let contention = || VaultError::Filesystem {
+            message: format!("Lock contention: {} is already held", path.display()),
+            path: path.display().to_string(),
+            permission: "lock".to_string(),
+            code: Some("EEXIST".to_string()),
+        };
+
+        match link_lock_file(path, content) {
+            Some(Ok(())) => return Ok(()),
+            Some(Err(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(contention());
+            }
+            // Hard links unavailable here: fall back to an exclusive create.
+            Some(Err(_)) | None => {}
+        }
+
+        let file = match owner_only_create_new().open(path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(VaultError::Filesystem {
-                    message: format!("Lock contention: {} is already held", path.display()),
-                    path: path.display().to_string(),
-                    permission: "lock".to_string(),
-                    code: Some("EEXIST".to_string()),
-                });
+                return Err(contention());
             }
             Err(e) => {
                 return Err(VaultError::Filesystem {
@@ -930,6 +946,30 @@ impl HostPlatform for NativeHostPlatform {
         };
 
         write_lock_file_contents(path, file, content)
+    }
+
+    /// The modification time of `path` from its metadata, in milliseconds
+    /// since the Unix epoch.
+    async fn file_modified_ms(&self, path: &Path) -> Result<Option<u64>, VaultError> {
+        let modified = match std::fs::metadata(path).and_then(|meta| meta.modified()) {
+            Ok(modified) => modified,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(VaultError::Filesystem {
+                    message: format!(
+                        "Failed to read the modification time of {}: {e}",
+                        path.display()
+                    ),
+                    path: path.display().to_string(),
+                    permission: "read".to_string(),
+                    code: None,
+                });
+            }
+        };
+        Ok(modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|since| u64::try_from(since.as_millis()).ok()))
     }
 
     fn platform(&self) -> Platform {
@@ -945,6 +985,46 @@ impl HostPlatform for NativeHostPlatform {
     fn config_dir(&self) -> &Path {
         &self.config_dir
     }
+}
+
+/// `OpenOptions` that create a new file exclusively, owner-only (`0600`) on
+/// Unix from the moment it exists.
+fn owner_only_create_new() -> std::fs::OpenOptions {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+}
+
+/// Publish the lock file `path` holding `content` atomically: write a
+/// private temp sibling, then hard-link it to `path` (which fails with
+/// `AlreadyExists` when the lock is held), then remove the temp name.
+/// Returns `None` when the temp file cannot be prepared, so the caller falls
+/// back to an exclusive create.
+fn link_lock_file(path: &Path, content: &[u8]) -> Option<std::io::Result<()>> {
+    use std::io::Write;
+
+    let mut suffix = [0u8; 8];
+    getrandom::fill(&mut suffix).ok()?;
+    let suffix: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
+    let mut name = path.file_name()?.to_os_string();
+    name.push(format!(".{suffix}.tmp"));
+    let staged = path.with_file_name(name);
+
+    let written = owner_only_create_new()
+        .open(&staged)
+        .and_then(|mut file| file.write_all(content));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&staged);
+        return None;
+    }
+    let linked = std::fs::hard_link(&staged, path);
+    let _ = std::fs::remove_file(&staged);
+    Some(linked)
 }
 
 /// Write `content` to an already-`create_new`-opened lock `file` at `path`,
@@ -3002,6 +3082,68 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// A zero-byte lock file — left by a writer killed between creating
+    /// the file and writing its marker, or by power loss — does not block
+    /// key updates forever: once the file is older than the stale threshold
+    /// it is reclaimed by its modification time.
+    #[tokio::test]
+    async fn abandoned_empty_lock_file_is_reclaimed_by_its_age() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = NativeHostPlatform::new(dir.path().to_path_buf());
+        let mut vault = open_vault(&host).await;
+
+        let lock_path = dir.path().join("keys.enc.lock");
+        let lock = fs::File::create(&lock_path).unwrap();
+        lock.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120))
+            .unwrap();
+        drop(lock);
+
+        vault.revoke_key(&host).await.unwrap();
+        assert!(!lock_path.exists());
+    }
+
+    #[tokio::test]
+    async fn file_modified_ms_reports_the_modification_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = NativeHostPlatform::new(dir.path().to_path_buf());
+        let path = dir.path().join("f");
+        assert_eq!(host.file_modified_ms(&path).await.unwrap(), None);
+        let file = fs::File::create(&path).unwrap();
+        let then = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_700_000_000_123);
+        file.set_modified(then).unwrap();
+        drop(file);
+        assert_eq!(
+            host.file_modified_ms(&path).await.unwrap(),
+            Some(1_700_000_000_123)
+        );
+    }
+
+    /// The lock is created owner-only from the start, in an owner-only
+    /// directory, and leaves no temp file behind whether it wins or loses.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn try_create_lock_file_is_owner_only_and_leaves_no_temp_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let host = NativeHostPlatform::new(dir.path().to_path_buf());
+        let config = dir.path().join("fresh");
+        let lock_path = config.join("keys.enc.lock");
+
+        host.try_create_lock_file(&lock_path, b"1").await.unwrap();
+        host.try_create_lock_file(&lock_path, b"2")
+            .await
+            .unwrap_err();
+
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&lock_path), 0o600);
+        assert_eq!(mode(&config), 0o700);
+        let names: Vec<_> = fs::read_dir(&config)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, vec!["keys.enc.lock".to_string()]);
     }
 
     // ── StubTool through a real HostPlatform::exec (issue #313 AC2) ────────

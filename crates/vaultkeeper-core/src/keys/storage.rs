@@ -232,7 +232,8 @@ fn decrypt_gcm(key: &[u8], encoded: &str) -> Option<Zeroizing<Vec<u8>>> {
 enum RawLoad {
     Absent,
     Corrupt,
-    Present(Box<RawKeyState>),
+    /// The decoded state and the exact envelope bytes it was read from.
+    Present(Box<RawKeyState>, Vec<u8>),
 }
 
 /// Read and decode `keys.enc` into its raw on-disk shape, without validating
@@ -270,7 +271,7 @@ async fn try_load_raw(host: &dyn HostPlatform) -> Result<RawLoad, VaultError> {
         return Ok(RawLoad::Corrupt);
     }
 
-    Ok(RawLoad::Present(Box::new(parsed)))
+    Ok(RawLoad::Present(Box::new(parsed), envelope.into_bytes()))
 }
 
 fn revocation_from_raw(parsed: &RawKeyState) -> RevocationState {
@@ -288,7 +289,7 @@ pub async fn load_key_state(
     host: &dyn HostPlatform,
 ) -> Result<Option<KeyStateSnapshot>, VaultError> {
     let parsed = match try_load_raw(host).await? {
-        RawLoad::Present(parsed) => parsed,
+        RawLoad::Present(parsed, _) => parsed,
         RawLoad::Absent | RawLoad::Corrupt => return Ok(None),
     };
 
@@ -350,7 +351,7 @@ pub async fn load_revocation_for_validation(
     min_rev_state_gen: u64,
 ) -> Result<RevocationState, VaultError> {
     let parsed = match try_load_raw(host).await? {
-        RawLoad::Present(parsed) => parsed,
+        RawLoad::Present(parsed, _) => parsed,
         RawLoad::Absent => {
             return Err(VaultError::TokenRevoked {
                 message: "Lease refused: no revocation store is persisted (keys.enc is \
@@ -421,13 +422,10 @@ const REVOCATION_LOCK_FILE: &str = "keys.enc.lock";
 /// Staleness is judged against a wall-clock (`SystemTime`/`Date.now()`)
 /// epoch-ms marker, not a monotonic clock, because the marker must be
 /// meaningful when read back by a *different* OS process from disk —
-/// monotonic clocks have no cross-process shared origin. The tradeoff: a
-/// backward wall-clock step (NTP correction, manual clock change) can make an
-/// abandoned lock look artificially fresh for up to the size of the step,
-/// delaying takeover. This is self-healing, not a stuck state — once real
-/// time passes `LOCK_STALE_AFTER_MS` again, the existing bounded retry
-/// (`LOCK_WAIT_BUDGET_MS`) takes the lock over exactly as it would have
-/// without the clock step.
+/// monotonic clocks have no cross-process shared origin. A backward
+/// wall-clock step (NTP correction, manual clock change) would make an
+/// abandoned lock look fresh for the size of the step, so a marker more than
+/// this far in the *future* is treated as stale too (see [`lock_is_stale`]).
 const LOCK_STALE_AFTER_MS: u128 = 30_000;
 
 /// Wall-clock budget for acquiring the lock, on native and wasm32 hosts alike
@@ -487,6 +485,15 @@ struct LockGuard<'a> {
 }
 
 impl LockGuard<'_> {
+    /// What a critical section needs to confirm, just before it publishes,
+    /// that this guard still holds the lock.
+    fn fence(&self) -> LockFence {
+        LockFence {
+            lock_path: self.lock_path.clone(),
+            marker: self.marker.clone(),
+        }
+    }
+
     /// Delete the lock file if it is still this guard's. A lock already
     /// taken over by another writer (or already gone) is left alone and is
     /// not an error; a failure to read or delete our own lock is returned.
@@ -507,11 +514,84 @@ impl LockGuard<'_> {
     }
 }
 
+/// A critical section's proof of which lock it holds, checked again
+/// immediately before it publishes `keys.enc` (fencing).
+///
+/// Stale-lock takeover can pre-empt a holder that stalled past
+/// [`LOCK_STALE_AFTER_MS`], and the takeover race described on
+/// [`take_over_if_stale`] can, rarely, admit a second holder. Either way the
+/// pre-empted writer finds a marker that is not its own here and abandons
+/// its write instead of publishing over the new holder's update.
+struct LockFence {
+    lock_path: std::path::PathBuf,
+    marker: Vec<u8>,
+}
+
+impl LockFence {
+    /// Confirm that the lock still holds this writer's marker and that
+    /// `keys.enc` still holds exactly `envelope`, the bytes this writer read
+    /// under the lock. Fails with [`VaultError::Filesystem`]
+    /// (`permission: "lock"`) otherwise, before anything is published.
+    async fn confirm(&self, host: &dyn HostPlatform, envelope: &[u8]) -> Result<(), VaultError> {
+        let held =
+            matches!(host.read_file(&self.lock_path).await, Ok(current) if current == self.marker);
+        if !held {
+            return Err(VaultError::Filesystem {
+                message: format!(
+                    "The key-state lock at {} was taken over by another writer before this                      update was saved, so nothing was written. Retry the operation",
+                    self.lock_path.display()
+                ),
+                path: self.lock_path.display().to_string(),
+                permission: "lock".to_string(),
+                code: None,
+            });
+        }
+        let state_path = host.config_dir().join(KEY_STATE_FILE);
+        let unchanged = matches!(read_if_present(host, &state_path).await, Ok(Some(current)) if current == envelope);
+        if !unchanged {
+            return Err(VaultError::Filesystem {
+                message: format!(
+                    "{} changed while this update held the key-state lock, so nothing was                      written. Retry the operation",
+                    state_path.display()
+                ),
+                path: state_path.display().to_string(),
+                permission: "lock".to_string(),
+                code: None,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Whether a lock file holding `marker`, last modified at `modified_ms`
+/// (when the host can tell), is abandoned at wall-clock time `now_ms`.
+///
+/// - A decimal epoch-millisecond marker (what every writer of this lock
+///   writes) is stale once it is more than [`LOCK_STALE_AFTER_MS`] away from
+///   `now_ms` in **either** direction. Capping a future-dated marker the same
+///   way bounds the wait after a backward clock step (NTP correction, a bad
+///   RTC) to the stale threshold instead of the size of the step.
+/// - An empty or non-numeric marker is left by a writer killed between
+///   creating the file and writing its marker (creators do not `fsync`), so
+///   power loss can leave a zero-byte file too. It is judged by the file's
+///   own modification time, with the same two-sided threshold. A host that
+///   cannot report modification times (`Ok(None)` from
+///   [`HostPlatform::file_modified_ms`]) never reclaims such a file.
+fn lock_is_stale(marker: &[u8], modified_ms: Option<u64>, now_ms: u128) -> bool {
+    let created_ms = std::str::from_utf8(marker)
+        .ok()
+        .map(str::trim)
+        .filter(|text| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|text| text.parse::<u128>().ok());
+    match (created_ms, modified_ms) {
+        (Some(created_ms), _) => now_ms.abs_diff(created_ms) > LOCK_STALE_AFTER_MS,
+        (None, Some(modified_ms)) => now_ms.abs_diff(u128::from(modified_ms)) > LOCK_STALE_AFTER_MS,
+        (None, None) => false,
+    }
+}
+
 /// Attempt to take over `lock_path` if the lock file currently there is
-/// older than [`LOCK_STALE_AFTER_MS`]. A malformed or unreadable marker is
-/// treated as *not* stale (never taken over) — this only ever recovers a
-/// lock this module itself created (whose content is always a plain decimal
-/// millisecond timestamp), never guesses at an unrecognized file.
+/// abandoned (see [`lock_is_stale`]). An unreadable lock file is left alone.
 ///
 /// **TOCTOU note** (issue #322 review): a naive "read, decide stale, delete"
 /// sequence has a real race, not just a theoretical one — a *second*
@@ -523,29 +603,24 @@ impl LockGuard<'_> {
 /// absence afterward would let a *third* party acquire it too — two holders
 /// believing they exclusively hold the lock simultaneously, exactly the bug
 /// this whole mechanism exists to prevent. This function closes that window
-/// by re-reading the marker immediately before deleting and only deleting
-/// when its content is byte-identical to what was originally observed as
-/// stale — a marker recreated in between (by definition carrying a fresh,
-/// non-stale timestamp) never matches, so it is left alone. This does not
-/// require a new `HostPlatform` primitive (no atomic compare-and-delete
-/// exists in this trait, nor in the POSIX/Windows filesystem calls it maps
-/// to) — it shrinks the race to the residual gap between the confirmation
-/// read and the delete call directly below it, which is now just two
-/// sequential host calls with nothing else in between, rather than the
-/// entire staleness-check-plus-earlier-read window. See
+/// by re-reading the marker (and the modification time, which is what tells
+/// two empty markers apart) immediately before deleting and only deleting
+/// when both are identical to what was originally observed as stale — a
+/// lock recreated in between (by definition carrying a fresh timestamp)
+/// never matches, so it is left alone. This does not require a new atomic
+/// compare-and-delete primitive (none exists in the POSIX/Windows
+/// filesystem calls this maps to) — it shrinks the race to the residual gap
+/// between the confirmation read and the delete call directly below it. A
+/// writer that still loses its lock in that gap is caught before it
+/// publishes: see [`LockFence`]. See
 /// `take_over_if_stale_never_deletes_a_lock_recreated_between_its_reads` for
 /// the regression test that exercises exactly this interleaving.
 async fn take_over_if_stale(host: &dyn HostPlatform, lock_path: &Path) {
     let Ok(existing) = host.read_file(lock_path).await else {
         return;
     };
-    let Ok(existing_str) = String::from_utf8(existing.clone()) else {
-        return;
-    };
-    let Ok(created_at_ms) = existing_str.trim().parse::<u128>() else {
-        return;
-    };
-    if time::now_millis().saturating_sub(created_at_ms) <= LOCK_STALE_AFTER_MS {
+    let modified = host.file_modified_ms(lock_path).await.ok().flatten();
+    if !lock_is_stale(&existing, modified, time::now_millis()) {
         return;
     }
 
@@ -555,8 +630,9 @@ async fn take_over_if_stale(host: &dyn HostPlatform, lock_path: &Path) {
         // to it. Nothing to delete.
         return;
     };
-    if current != existing {
-        // The marker changed since we decided it was stale — a concurrent
+    let current_modified = host.file_modified_ms(lock_path).await.ok().flatten();
+    if current != existing || current_modified != modified {
+        // The lock changed since we decided it was stale — a concurrent
         // acquirer already took over (or the original holder released and
         // someone else acquired). This is no longer the stale lock we
         // observed, so it must not be deleted.
@@ -895,44 +971,66 @@ async fn acquire_lock_within(
     }
 }
 
-/// Run `critical_section` (a lazily-constructed future — nothing inside it
-/// runs until this function polls it, which only happens after the lock is
-/// held) with the key-state lock held, releasing the lock before this
-/// function returns whether `critical_section` succeeds or fails.
+/// Run `critical_section` with the key-state lock held, releasing the lock
+/// before this function returns whether `critical_section` succeeds or
+/// fails. `critical_section` receives the [`LockFence`] it must confirm
+/// immediately before publishing.
 ///
-/// A failed release is not swallowed. When the critical section itself
-/// failed, its error is returned (it is the more useful one). When the
-/// critical section succeeded, the release failure is returned as a
-/// [`VaultError::Filesystem`] that says the update itself was persisted, so
-/// the caller neither retries blindly nor loses the fact that other writers
-/// will wait until the lock is reclaimed as stale.
-async fn with_revocation_lock<T, F>(
+/// Returns the critical section's own result and, separately, the outcome
+/// of releasing the lock, so a caller whose update was saved can adopt it
+/// before reporting a failed release (see [`release_failure`]). Fails only
+/// when the lock cannot be acquired.
+async fn with_revocation_lock_outcome<T, F, Fut>(
+    host: &dyn HostPlatform,
+    critical_section: F,
+) -> Result<(Result<T, VaultError>, Result<(), VaultError>), VaultError>
+where
+    F: FnOnce(LockFence) -> Fut,
+    Fut: std::future::Future<Output = Result<T, VaultError>>,
+{
+    let guard = acquire_lock(host).await?;
+    let lock_path = guard.lock_path.clone();
+    let result = critical_section(guard.fence()).await;
+    let released = guard
+        .release()
+        .await
+        .map_err(|err| release_failure(&lock_path, &err));
+    Ok((result, released))
+}
+
+/// The error for a lock that could not be released after a saved update. It
+/// says the update itself was persisted, so the caller neither retries
+/// blindly nor loses the fact that other writers will wait until the lock is
+/// reclaimed as stale.
+fn release_failure(lock_path: &Path, err: &VaultError) -> VaultError {
+    VaultError::Filesystem {
+        message: format!(
+            "The key-state update was saved, but releasing the lock at {} failed: {err}. \
+             Other writers wait until the lock is reclaimed as stale ({}s)",
+            lock_path.display(),
+            LOCK_STALE_AFTER_MS / 1000
+        ),
+        path: lock_path.display().to_string(),
+        permission: "lock".to_string(),
+        code: None,
+    }
+}
+
+/// [`with_revocation_lock_outcome`] folded into one result. When the critical
+/// section failed, its error is returned (it is the more useful one); when it
+/// succeeded, a failed release is returned.
+async fn with_revocation_lock<T, F, Fut>(
     host: &dyn HostPlatform,
     critical_section: F,
 ) -> Result<T, VaultError>
 where
-    F: std::future::Future<Output = Result<T, VaultError>>,
+    F: FnOnce(LockFence) -> Fut,
+    Fut: std::future::Future<Output = Result<T, VaultError>>,
 {
-    let guard = acquire_lock(host).await?;
-    let lock_path = guard.lock_path.clone();
-    let result = critical_section.await;
-    let released = guard.release().await;
-    match (result, released) {
-        (Err(err), _) => Err(err),
-        (Ok(value), Ok(())) => Ok(value),
-        (Ok(_), Err(err)) => Err(VaultError::Filesystem {
-            message: format!(
-                "The key-state update was saved, but releasing the lock at {} failed: {err}. \
-                 Other writers wait until the lock is reclaimed as stale ({}s); reopen the \
-                 vault to use the saved state",
-                lock_path.display(),
-                LOCK_STALE_AFTER_MS / 1000
-            ),
-            path: lock_path.display().to_string(),
-            permission: "lock".to_string(),
-            code: None,
-        }),
-    }
+    let (result, released) = with_revocation_lock_outcome(host, critical_section).await?;
+    let value = result?;
+    released?;
+    Ok(value)
 }
 
 /// Read-modify-write a mutation into the persisted revocation state, without
@@ -963,14 +1061,18 @@ pub async fn mutate_revocation_state(
     host: &dyn HostPlatform,
     mutate: impl FnOnce(&mut RevocationState),
 ) -> Result<RevocationState, VaultError> {
-    with_revocation_lock(host, mutate_revocation_state_locked(host, mutate)).await
+    with_revocation_lock(host, |fence| {
+        mutate_revocation_state_locked(host, fence, mutate)
+    })
+    .await
 }
 
 async fn mutate_revocation_state_locked(
     host: &dyn HostPlatform,
+    fence: LockFence,
     mutate: impl FnOnce(&mut RevocationState),
 ) -> Result<RevocationState, VaultError> {
-    let parsed = load_existing_raw(host, "revoke").await?;
+    let (parsed, envelope) = load_existing_raw(host, "revoke").await?;
 
     let mut revocation = revocation_from_raw(&parsed);
     mutate(&mut revocation);
@@ -981,7 +1083,10 @@ async fn mutate_revocation_state_locked(
         parsed.previous,
         parsed.grace_period_expires_at,
         &revocation,
-        true,
+        Some(&Replace {
+            fence: &fence,
+            envelope: &envelope,
+        }),
     )
     .await?;
 
@@ -995,9 +1100,9 @@ async fn mutate_revocation_state_locked(
 async fn load_existing_raw(
     host: &dyn HostPlatform,
     action: &str,
-) -> Result<Box<RawKeyState>, VaultError> {
+) -> Result<(Box<RawKeyState>, Vec<u8>), VaultError> {
     match try_load_raw(host).await? {
-        RawLoad::Present(parsed) => Ok(parsed),
+        RawLoad::Present(parsed, envelope) => Ok((parsed, envelope)),
         RawLoad::Absent => Err(VaultError::Other(format!(
             "Cannot {action}: no key state has been persisted yet. Initialize the vault \
              first (e.g. run `vaultkeeper doctor`)."
@@ -1033,13 +1138,18 @@ async fn load_existing_raw(
 /// Fails without writing when the store is missing or corrupt (see
 /// [`load_existing_raw`]), when `mutate` fails (e.g.
 /// [`VaultError::RotationInProgress`] because another process already
-/// rotated), or when the host cannot lock.
+/// rotated), when the host cannot lock, or when the lock was taken over or
+/// `keys.enc` changed before publication (see [`LockFence`]).
+///
+/// On success, returns the published manager together with the outcome of
+/// releasing the lock: a caller adopts the manager first, since the update
+/// was saved even when the release failed.
 pub(crate) async fn mutate_key_state(
     host: &dyn HostPlatform,
     mutate: impl FnOnce(&mut KeyManager) -> Result<(), VaultError>,
-) -> Result<KeyManager, VaultError> {
-    with_revocation_lock(host, async {
-        let parsed = load_existing_raw(host, "update the token keys").await?;
+) -> Result<(KeyManager, Result<(), VaultError>), VaultError> {
+    let (result, released) = with_revocation_lock_outcome(host, |fence| async move {
+        let (parsed, envelope) = load_existing_raw(host, "update the token keys").await?;
         let mut revocation = revocation_from_raw(&parsed);
         let state_path = host.config_dir().join(KEY_STATE_FILE);
         let snapshot = snapshot_from_raw(*parsed).ok_or_else(|| VaultError::Decryption {
@@ -1050,10 +1160,20 @@ pub(crate) async fn mutate_key_state(
         manager.hydrate(snapshot);
         mutate(&mut manager)?;
         revocation.rev_state_gen = revocation.rev_state_gen.saturating_add(1);
-        write_snapshot(host, &manager.snapshot()?, &revocation, true).await?;
+        write_snapshot(
+            host,
+            &manager.snapshot()?,
+            &revocation,
+            Some(&Replace {
+                fence: &fence,
+                envelope: &envelope,
+            }),
+        )
+        .await?;
         Ok(manager)
     })
-    .await
+    .await?;
+    Ok((result?, released))
 }
 
 /// Create the persisted key state from `snapshot`. The state file and its
@@ -1085,7 +1205,7 @@ pub async fn save_key_state(
         code: Some("EEXIST".to_string()),
     };
     match try_load_raw(host).await? {
-        RawLoad::Present(_) => return Err(exists()),
+        RawLoad::Present(..) => return Err(exists()),
         RawLoad::Corrupt => {
             return Err(VaultError::Decryption {
                 message: format!(
@@ -1097,7 +1217,7 @@ pub async fn save_key_state(
         }
         RawLoad::Absent => {}
     }
-    if write_snapshot(host, snapshot, &RevocationState::default(), false).await? {
+    if write_snapshot(host, snapshot, &RevocationState::default(), None).await? {
         Ok(())
     } else {
         Err(exists())
@@ -1132,7 +1252,7 @@ pub(crate) async fn initialize_key_state(
                 path: state_path.display().to_string(),
             });
     }
-    if write_snapshot(host, &snapshot, &RevocationState::default(), false).await? {
+    if write_snapshot(host, &snapshot, &RevocationState::default(), None).await? {
         return Ok(snapshot);
     }
     load_key_state(host)
@@ -1143,11 +1263,19 @@ pub(crate) async fn initialize_key_state(
         })
 }
 
+/// How [`write_raw_state`] replaces an existing `keys.enc`: only while the
+/// writer still holds the lock it read `envelope` under, and `keys.enc` still
+/// holds `envelope`.
+struct Replace<'a> {
+    fence: &'a LockFence,
+    envelope: &'a [u8],
+}
+
 async fn write_snapshot(
     host: &dyn HostPlatform,
     snapshot: &KeyStateSnapshot,
     revocation: &RevocationState,
-    replace: bool,
+    replace: Option<&Replace<'_>>,
 ) -> Result<bool, VaultError> {
     write_raw_state(
         host,
@@ -1164,17 +1292,19 @@ async fn write_snapshot(
 }
 
 /// Shared envelope-encrypt-and-atomically-write path for both
-/// [`save_key_state`] and [`mutate_revocation_state`].
+/// [`save_key_state`] and [`mutate_revocation_state`]. Without `replace`,
+/// the store is created only if absent; with it, an existing store is
+/// replaced by write-then-rename after [`LockFence::confirm`].
 async fn write_raw_state(
     host: &dyn HostPlatform,
     current: RawKeyMaterial,
     previous: Option<RawKeyMaterial>,
     grace_period_expires_at: Option<u64>,
     revocation: &RevocationState,
-    replace: bool,
+    replace: Option<&Replace<'_>>,
 ) -> Result<bool, VaultError> {
     let wrap_path = host.config_dir().join(KEY_WRAP_FILE);
-    let wrap_key = if replace {
+    let wrap_key = if replace.is_some() {
         read_key(host, &wrap_path).await?
     } else {
         let repair_path = host.config_dir().join(".keys.wrap.r");
@@ -1220,11 +1350,11 @@ async fn write_raw_state(
     let envelope = envelope?;
 
     let state_path = host.config_dir().join(KEY_STATE_FILE);
-    if !replace {
+    let Some(replace) = replace else {
         return host
             .publish_file_if_absent(&state_path, envelope.as_bytes())
             .await;
-    }
+    };
 
     let mut suffix = [0u8; 4];
     getrandom::fill(&mut suffix)
@@ -1234,9 +1364,18 @@ async fn write_raw_state(
         .config_dir()
         .join(format!("{KEY_STATE_FILE}.{suffix_hex}.tmp"));
 
-    host.write_file(&tmp_path, envelope.as_bytes(), 0o600)
-        .await?;
-    host.rename_file(&tmp_path, &state_path).await?;
+    let published = async {
+        host.write_file(&tmp_path, envelope.as_bytes(), 0o600)
+            .await?;
+        replace.fence.confirm(host, replace.envelope).await?;
+        host.rename_file(&tmp_path, &state_path).await
+    }
+    .await;
+    if let Err(err) = published {
+        // Best-effort: do not leave the sealed temp file behind.
+        let _ = host.delete_file(&tmp_path).await;
+        return Err(err);
+    }
 
     Ok(true)
 }
@@ -1466,6 +1605,11 @@ mod tests {
         hang_rename: std::sync::atomic::AtomicBool,
         /// Fail `delete_file` for the key-state lock file.
         fail_lock_delete: std::sync::atomic::AtomicBool,
+        /// Fail every `rename_file`.
+        fail_rename: std::sync::atomic::AtomicBool,
+        /// Modification times (epoch ms), set to now on every write and
+        /// back-dated by tests.
+        modified: Mutex<HashMap<PathBuf, u64>>,
     }
 
     impl TestHost {
@@ -1478,8 +1622,28 @@ mod tests {
                 arrives_with_wrap_check: Mutex::new(None),
                 hang_rename: std::sync::atomic::AtomicBool::new(false),
                 fail_lock_delete: std::sync::atomic::AtomicBool::new(false),
+                fail_rename: std::sync::atomic::AtomicBool::new(false),
+                modified: Mutex::new(HashMap::new()),
             }
         }
+
+        fn touch(&self, path: &Path) {
+            self.modified
+                .lock()
+                .unwrap()
+                .insert(path.to_path_buf(), now_ms());
+        }
+
+        fn set_modified(&self, path: &Path, modified_ms: u64) {
+            self.modified
+                .lock()
+                .unwrap()
+                .insert(path.to_path_buf(), modified_ms);
+        }
+    }
+
+    fn now_ms() -> u64 {
+        u64::try_from(time::now_millis()).unwrap()
     }
 
     #[async_trait::async_trait]
@@ -1522,7 +1686,14 @@ mod tests {
                 .lock()
                 .unwrap()
                 .insert(path.to_path_buf(), content.to_vec());
+            self.touch(path);
             Ok(())
+        }
+        async fn file_modified_ms(&self, path: &Path) -> Result<Option<u64>, VaultError> {
+            if !self.files.lock().unwrap().contains_key(path) {
+                return Ok(None);
+            }
+            Ok(self.modified.lock().unwrap().get(path).copied())
         }
         async fn publish_file_if_absent(
             &self,
@@ -1533,6 +1704,7 @@ mod tests {
             let mut files = self.files.lock().unwrap();
             if let Entry::Vacant(entry) = files.entry(path.to_path_buf()) {
                 entry.insert(content.to_vec());
+                self.touch(path);
                 Ok(true)
             } else {
                 Ok(false)
@@ -1571,6 +1743,14 @@ mod tests {
             if self.hang_rename.load(std::sync::atomic::Ordering::SeqCst) {
                 std::future::pending::<()>().await;
             }
+            if self.fail_rename.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(VaultError::Filesystem {
+                    message: "simulated rename failure".to_string(),
+                    path: to.display().to_string(),
+                    permission: "write".to_string(),
+                    code: Some("EIO".to_string()),
+                });
+            }
             let data = self
                 .files
                 .lock()
@@ -1578,6 +1758,7 @@ mod tests {
                 .remove(from)
                 .ok_or_else(|| VaultError::Other(format!("Not found: {}", from.display())))?;
             self.files.lock().unwrap().insert(to.to_path_buf(), data);
+            self.touch(to);
             Ok(())
         }
         async fn list_dir(&self, path: &Path) -> Result<Vec<String>, VaultError> {
@@ -1610,6 +1791,7 @@ mod tests {
                 });
             }
             files.insert(path.to_path_buf(), content.to_vec());
+            self.touch(path);
             Ok(())
         }
         fn platform(&self) -> Platform {
@@ -2411,9 +2593,10 @@ mod tests {
         .await
         .unwrap();
 
-        let rotated = mutate_key_state(&host, |manager| manager.rotate_key(60_000))
+        let (rotated, released) = mutate_key_state(&host, |manager| manager.rotate_key(60_000))
             .await
             .unwrap();
+        released.unwrap();
         let rotated_id = rotated.get_current_key().unwrap().id.clone();
 
         let state = load_revocation_for_validation(&host, revoked.rev_state_gen)
@@ -2445,6 +2628,8 @@ mod tests {
         seed_key_state(&host).await;
         mutate_key_state(&host, KeyManager::revoke_key)
             .await
+            .unwrap()
+            .1
             .unwrap();
         let state_path = host.config_dir().join(KEY_STATE_FILE);
         let before = host.read_file(&state_path).await.unwrap();
@@ -2478,17 +2663,19 @@ mod tests {
         let state_path = host.config_dir().join(KEY_STATE_FILE);
         let pre_revoke = host.read_file(&state_path).await.unwrap();
 
-        let revoked = mutate_key_state(&host, KeyManager::revoke_key)
+        let (revoked, released) = mutate_key_state(&host, KeyManager::revoke_key)
             .await
             .unwrap();
+        released.unwrap();
         let replacement = revoked.get_current_key().unwrap().id.clone();
         assert_ne!(replacement, "k-1-aaaa");
         let after_revoke = load_revocation_for_validation(&host, 0).await.unwrap();
         assert_eq!(after_revoke.rev_state_gen, 1);
 
-        let rotated = mutate_key_state(&host, |manager| manager.rotate_key(60_000))
+        let (rotated, released) = mutate_key_state(&host, |manager| manager.rotate_key(60_000))
             .await
             .unwrap();
+        released.unwrap();
         let persisted = load_key_state(&host).await.unwrap().unwrap();
         assert_eq!(persisted.current.id, rotated.get_current_key().unwrap().id);
         assert_eq!(persisted.previous.unwrap().id, replacement);
@@ -2517,6 +2704,8 @@ mod tests {
         seed_key_state(&host).await;
         mutate_key_state(&host, |manager| manager.rotate_key(60_000))
             .await
+            .unwrap()
+            .1
             .unwrap();
         let state_path = host.config_dir().join(KEY_STATE_FILE);
         let before = host.read_file(&state_path).await.unwrap();
@@ -2568,6 +2757,8 @@ mod tests {
         host.write_file(&lock_path, b"0", 0o600).await.unwrap();
         mutate_key_state(&host, |manager| manager.rotate_key(60_000))
             .await
+            .unwrap()
+            .1
             .unwrap();
         assert!(!host.file_exists(&lock_path).await.unwrap());
     }
@@ -3202,7 +3393,7 @@ mod tests {
 
         let task_host = Arc::clone(&host);
         let join_result = tokio::spawn(async move {
-            with_revocation_lock::<(), _>(&*task_host, async {
+            with_revocation_lock::<(), _, _>(&*task_host, |_fence| async {
                 panic!("simulated panic inside the revocation-state critical section");
             })
             .await
@@ -3236,24 +3427,72 @@ mod tests {
         assert!(result.is_jti_revoked("post-panic-takeover-jti"));
     }
 
-    /// A lock file whose content isn't a parseable timestamp (never written
-    /// by this module) must never be taken over — `take_over_if_stale` only
-    /// recovers locks it recognizes as its own, not an arbitrary file that
-    /// happens to occupy the lock path.
+    /// A lock file whose marker is empty or not a timestamp is left by a
+    /// writer killed between creating the file and writing its marker. It
+    /// is not taken over while the file is fresh (its creator may still be
+    /// writing the marker), and is taken over once the file itself is older
+    /// than the stale threshold, so it cannot block key updates forever.
     #[tokio::test]
-    async fn malformed_lock_marker_is_never_treated_as_stale() {
+    async fn unrecognised_lock_marker_is_reclaimed_once_the_file_is_stale() {
+        for marker in [&b""[..], b"not-a-timestamp"] {
+            let host = TestHost::new();
+            let lock_path = host.config_dir().join(REVOCATION_LOCK_FILE);
+            host.write_file(&lock_path, marker, 0o600).await.unwrap();
+
+            take_over_if_stale(&host, &lock_path).await;
+            assert!(
+                host.file_exists(&lock_path).await.unwrap(),
+                "a fresh lock file must be left in place"
+            );
+
+            host.set_modified(&lock_path, now_ms() - 31_000);
+            take_over_if_stale(&host, &lock_path).await;
+            assert!(
+                !host.file_exists(&lock_path).await.unwrap(),
+                "a stale lock file with marker {marker:?} must be taken over"
+            );
+        }
+    }
+
+    /// An empty lock left by a crashed writer does not block rotation and
+    /// revocation: the next writer takes it over once it is stale.
+    #[tokio::test]
+    async fn key_updates_proceed_past_an_abandoned_empty_lock() {
         let host = TestHost::new();
+        seed_key_state(&host).await;
         let lock_path = host.config_dir().join(REVOCATION_LOCK_FILE);
-        host.write_file(&lock_path, b"not-a-timestamp", 0o600)
+        host.write_file(&lock_path, b"", 0o600).await.unwrap();
+        host.set_modified(&lock_path, now_ms() - 60_000);
+
+        let (_, released) = mutate_key_state(&host, KeyManager::revoke_key)
             .await
             .unwrap();
+        released.unwrap();
+        assert!(!host.file_exists(&lock_path).await.unwrap());
+    }
 
-        take_over_if_stale(&host, &lock_path).await;
+    /// Without a modification time from the host, an unrecognised marker is
+    /// never taken over: there is nothing to judge its age by.
+    #[test]
+    fn unrecognised_lock_marker_without_a_modification_time_is_kept() {
+        assert!(!lock_is_stale(b"", None, time::now_millis()));
+        assert!(!lock_is_stale(b"garbage", None, time::now_millis()));
+    }
 
-        assert!(
-            host.file_exists(&lock_path).await.unwrap(),
-            "a malformed marker must be left in place, not taken over"
-        );
+    /// A marker dated in the future (the clock was stepped back after the
+    /// lock was written) is stale once it is more than the threshold ahead,
+    /// rather than for as long as the clock step.
+    #[test]
+    fn future_dated_lock_marker_is_capped_at_the_stale_threshold() {
+        let now = 10_000_000_u128;
+        let ahead = |ms: u128| (now + ms).to_string().into_bytes();
+        assert!(!lock_is_stale(&ahead(1_000), None, now));
+        assert!(!lock_is_stale(&ahead(LOCK_STALE_AFTER_MS), None, now));
+        assert!(lock_is_stale(&ahead(LOCK_STALE_AFTER_MS + 1), None, now));
+        assert!(lock_is_stale(&ahead(3_600_000), None, now));
+        // A future-dated modification time is capped the same way.
+        let future = u64::try_from(now + 3_600_000).unwrap();
+        assert!(lock_is_stale(b"", Some(future), now));
     }
 
     /// A host wrapper that simulates a *second* contender taking over the
@@ -3267,6 +3506,8 @@ mod tests {
         inner: TestHost,
         /// Number of `read_file` calls observed for the lock path so far.
         lock_reads: std::sync::atomic::AtomicUsize,
+        /// The marker the second contender's fresh lock holds.
+        recreated: &'static [u8],
     }
 
     #[async_trait::async_trait]
@@ -3292,7 +3533,7 @@ mod tests {
                     // deleted the stale marker and created its own fresh,
                     // valid lock, right in this gap.
                     self.inner
-                        .write_file(path, b"fresh-holders-marker", 0o600)
+                        .write_file(path, self.recreated, 0o600)
                         .await
                         .unwrap();
                 }
@@ -3309,6 +3550,9 @@ mod tests {
         }
         async fn file_exists(&self, path: &Path) -> Result<bool, VaultError> {
             self.inner.file_exists(path).await
+        }
+        async fn file_modified_ms(&self, path: &Path) -> Result<Option<u64>, VaultError> {
+            self.inner.file_modified_ms(path).await
         }
         async fn delete_file(&self, path: &Path) -> Result<(), VaultError> {
             self.inner.delete_file(path).await
@@ -3353,6 +3597,7 @@ mod tests {
         let host = RaceDuringTakeoverHost {
             inner,
             lock_reads: std::sync::atomic::AtomicUsize::new(0),
+            recreated: b"fresh-holders-marker",
         };
 
         take_over_if_stale(&host, &lock_path).await;
@@ -3362,6 +3607,142 @@ mod tests {
             b"fresh-holders-marker",
             "the concurrent contender's freshly recreated lock must survive \
              take_over_if_stale untouched"
+        );
+    }
+
+    /// The same re-read guard for an empty marker: two empty lock files have
+    /// identical contents, so the guard tells them apart by modification
+    /// time and leaves a freshly recreated (still empty) lock alone.
+    #[tokio::test]
+    async fn take_over_if_stale_never_deletes_a_recreated_empty_lock() {
+        let inner = TestHost::new();
+        let lock_path = inner.config_dir().join(REVOCATION_LOCK_FILE);
+        inner.write_file(&lock_path, b"", 0o600).await.unwrap();
+        inner.set_modified(&lock_path, now_ms() - 60_000);
+
+        let host = RaceDuringTakeoverHost {
+            inner,
+            lock_reads: std::sync::atomic::AtomicUsize::new(0),
+            recreated: b"",
+        };
+
+        take_over_if_stale(&host, &lock_path).await;
+
+        assert!(
+            host.inner.file_exists(&lock_path).await.unwrap(),
+            "a lock recreated between the two reads must survive"
+        );
+    }
+
+    /// Fencing: a writer whose lock was taken over while it was inside its
+    /// critical section writes nothing, and leaves no temp file behind.
+    #[tokio::test]
+    async fn writer_whose_lock_was_taken_over_mid_section_writes_nothing() {
+        let host = TestHost::new();
+        seed_key_state(&host).await;
+        let state_path = host.config_dir().join(KEY_STATE_FILE);
+        let lock_path = host.config_dir().join(REVOCATION_LOCK_FILE);
+        let before = host.read_file(&state_path).await.unwrap();
+
+        let err = mutate_key_state(&host, |manager| {
+            // Another writer reclaims the lock as stale and holds it now.
+            host.files
+                .lock()
+                .unwrap()
+                .insert(lock_path.clone(), b"other-holder".to_vec());
+            manager.revoke_key()
+        })
+        .await
+        .err()
+        .expect("a writer that lost its lock must not publish");
+        assert!(
+            matches!(&err, VaultError::Filesystem { permission, message, .. }
+                if permission == "lock" && message.contains("taken over")),
+            "{err:?}"
+        );
+        assert_eq!(host.read_file(&state_path).await.unwrap(), before);
+        assert_eq!(host.read_file(&lock_path).await.unwrap(), b"other-holder");
+        assert_no_temp_files(&host).await;
+
+        // The same for a lease revocation, once that holder has released.
+        host.delete_file(&lock_path).await.unwrap();
+        let err = mutate_revocation_state(&host, |state| {
+            host.files
+                .lock()
+                .unwrap()
+                .insert(lock_path.clone(), b"other-holder".to_vec());
+            state.revoke_jti("lost", 9_999_999_999);
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, VaultError::Filesystem { permission, .. } if permission == "lock"),
+            "{err:?}"
+        );
+        assert_eq!(host.read_file(&state_path).await.unwrap(), before);
+    }
+
+    /// Fencing: if `keys.enc` changed after this writer read it under the
+    /// lock (a second holder admitted by the takeover race published first),
+    /// the writer does not overwrite that update.
+    #[tokio::test]
+    async fn writer_does_not_overwrite_keys_enc_changed_mid_section() {
+        let host = TestHost::new();
+        seed_key_state(&host).await;
+        let state_path = host.config_dir().join(KEY_STATE_FILE);
+        let (_, released) = mutate_key_state(&host, KeyManager::revoke_key)
+            .await
+            .unwrap();
+        released.unwrap();
+        let other = host.read_file(&state_path).await.unwrap();
+        mutate_revocation_state(&host, |state| state.revoke_jti("x", 9_999_999_999))
+            .await
+            .unwrap();
+        let read_under_lock = host.read_file(&state_path).await.unwrap();
+        assert_ne!(other, read_under_lock);
+
+        let err = mutate_key_state(&host, |manager| {
+            host.files
+                .lock()
+                .unwrap()
+                .insert(state_path.clone(), other.clone());
+            manager.revoke_key()
+        })
+        .await
+        .err()
+        .expect("a writer must not overwrite a concurrent update");
+        assert!(
+            matches!(&err, VaultError::Filesystem { permission, message, .. }
+                if permission == "lock" && message.contains("changed")),
+            "{err:?}"
+        );
+        assert_eq!(host.read_file(&state_path).await.unwrap(), other);
+        assert_no_temp_files(&host).await;
+    }
+
+    /// A failed rename removes the sealed temp file it was publishing.
+    #[tokio::test]
+    async fn failed_rename_removes_the_temp_file() {
+        let host = TestHost::new();
+        seed_key_state(&host).await;
+        host.fail_rename
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = mutate_key_state(&host, KeyManager::revoke_key)
+            .await
+            .err()
+            .expect("the rename failure must surface");
+        assert!(
+            matches!(&err, VaultError::Filesystem { message, .. } if message.contains("rename")),
+            "{err:?}"
+        );
+        assert_no_temp_files(&host).await;
+    }
+
+    async fn assert_no_temp_files(host: &TestHost) {
+        let names = host.list_dir(host.config_dir()).await.unwrap();
+        assert!(
+            !names.iter().any(|name| name.ends_with(".tmp")),
+            "temp files left behind: {names:?}"
         );
     }
 
@@ -3466,7 +3847,7 @@ mod tests {
             let holders = Arc::clone(&holders);
             let completed = Arc::clone(&completed);
             tasks.push(tokio::spawn(async move {
-                with_revocation_lock(host.as_ref(), async {
+                with_revocation_lock(host.as_ref(), |_fence| async {
                     let concurrent = holders.fetch_add(1, Ordering::SeqCst) + 1;
                     assert_eq!(concurrent, 1, "two writers held the lock at once");
                     tokio::time::sleep(std::time::Duration::from_millis(HOLD_MS)).await;

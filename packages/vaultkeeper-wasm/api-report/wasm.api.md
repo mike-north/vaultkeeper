@@ -446,6 +446,7 @@ export interface WasmHostPlatform {
         exitCode: number;
     }>;
     fileExists(path: string): Promise<boolean>;
+    fileModifiedMs?(path: string): Promise<number | undefined>;
     httpFetch(request: HttpFetchRequest): Promise<HttpFetchResponse>;
     // (undocumented)
     listDir(path: string): Promise<string[]>;

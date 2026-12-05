@@ -639,9 +639,28 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
     async tryCreateLockFile(path: string, content: Uint8Array): Promise<void> {
       try {
         await makeOwnerOnlyDir(dirname(path))
-        // `wx` is O_CREAT | O_EXCL: exactly one creator wins. The native CLI
-        // and the TypeScript library create the same `keys.enc.lock` the
-        // same way, so all three runtimes exclude each other.
+        // Publish atomically where hard links work: write the marker to a
+        // private temp sibling, then link it into place. `link` fails with
+        // EEXIST while the lock is held, and the lock never exists without
+        // its marker. The native CLI and the TypeScript library create the
+        // same `keys.enc.lock` the same way, so all three runtimes exclude
+        // each other.
+        const staged = `${path}.${randomBytes(8).toString('hex')}.tmp`
+        let linked: boolean
+        try {
+          await writeFile(staged, content, { flag: 'wx', mode: 0o600 })
+          await link(staged, path)
+          linked = true
+        } catch (err) {
+          if (isErrnoException(err) && err.code === 'EEXIST') throw err
+          linked = false
+        } finally {
+          await unlink(staged).catch(() => undefined)
+        }
+        if (linked) return
+        // No hard links here: `wx` is O_CREAT | O_EXCL, so exactly one
+        // creator wins. A lock left empty by a crash before the marker is
+        // written is reclaimed by its age (`fileModifiedMs`).
         const lock = await open(path, 'wx', 0o600)
         try {
           try {
@@ -650,12 +669,19 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
             await lock.close()
           }
         } catch (err) {
-          // A lock file without its marker would never be recognised as
-          // stale, so remove the failed acquisition.
           await unlink(path).catch(() => undefined)
           throw err
         }
       } catch (err) {
+        throw toHostFilesystemError(err, path)
+      }
+    },
+
+    async fileModifiedMs(path: string): Promise<number | undefined> {
+      try {
+        return (await stat(path)).mtimeMs
+      } catch (err) {
+        if (isErrnoException(err) && err.code === 'ENOENT') return undefined
         throw toHostFilesystemError(err, path)
       }
     },

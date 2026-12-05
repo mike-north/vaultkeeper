@@ -15,6 +15,7 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import {
   mkdtemp,
+  readdir,
   readFile,
   rm,
   unlink,
@@ -22,6 +23,7 @@ import {
   symlink,
   readlink,
   lstat,
+  utimes,
   writeFile,
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -833,6 +835,42 @@ describe('persistent keys on the WASM host bridge', () => {
       })
       assert.equal(await readFile(path, 'utf8'), '1')
       if (process.platform !== 'win32') assert.equal((await stat(path)).mode & 0o777, 0o600)
+      // The marker is staged in a temp sibling and linked into place; no temp
+      // file outlives either attempt.
+      assert.deepEqual(
+        (await readdir(dir)).filter((name) => name.startsWith('keys.enc.lock')),
+        ['keys.enc.lock'],
+      )
+    })
+  })
+  it('reports file modification times for stale-lock recovery', async () => {
+    await withTempConfigDir(async (dir) => {
+      const host = createNodeHost(dir)
+      assert.ok(typeof host.fileModifiedMs === 'function')
+      const path = join(dir, 'f')
+      assert.equal(await host.fileModifiedMs(path), undefined)
+      await writeFile(path, '')
+      await utimes(path, 1_700_000_000, 1_700_000_000)
+      assert.equal(await host.fileModifiedMs(path), 1_700_000_000_000)
+    })
+  })
+  it('reclaims an abandoned empty key-state lock by its age', async () => {
+    await withTempConfigDir(async (dir) => {
+      const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+      const vault = await createVaultKeeper(createNodeHost(dir), { skipDoctor: true })
+      try {
+        // A writer killed between creating the lock and writing its marker.
+        const lockPath = join(dir, 'keys.enc.lock')
+        await writeFile(lockPath, '')
+        const old = Date.now() / 1000 - 120
+        await utimes(lockPath, old, old)
+        const before = await readFile(join(dir, 'keys.enc'))
+        await vault.revokeKey()
+        assert.notDeepEqual(await readFile(join(dir, 'keys.enc')), before)
+        await assert.rejects(stat(lockPath), { code: 'ENOENT' })
+      } finally {
+        vault.free()
+      }
     })
   })
   it('publishes owner-readable files under a restrictive umask', async () => {

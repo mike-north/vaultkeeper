@@ -455,8 +455,11 @@ impl VaultKeeper {
         if !self.persist_keys {
             return mutate(&mut self.key_manager);
         }
-        self.key_manager = crate::keys::storage::mutate_key_state(host, mutate).await?;
-        Ok(())
+        let (manager, released) = crate::keys::storage::mutate_key_state(host, mutate).await?;
+        // The update was published even if releasing the lock failed: adopt
+        // it first, so this instance never keeps using a key it just revoked.
+        self.key_manager = manager;
+        released
     }
 
     // --- Lease revocation store (issue #298) -------------------------------
@@ -1455,6 +1458,9 @@ mod mint_signing_lease_tests {
         config_dir: PathBuf,
         approve: bool,
         prompt_calls: AtomicUsize,
+        /// Fail `delete_file` for the key-state lock, like a release that
+        /// cannot remove the lock after the update was published.
+        fail_lock_delete: std::sync::atomic::AtomicBool,
     }
 
     impl TestHost {
@@ -1464,6 +1470,7 @@ mod mint_signing_lease_tests {
                 config_dir: PathBuf::from("/test/config"),
                 approve,
                 prompt_calls: AtomicUsize::new(0),
+                fail_lock_delete: std::sync::atomic::AtomicBool::new(false),
             }
         }
     }
@@ -1543,6 +1550,16 @@ mod mint_signing_lease_tests {
             Ok(self.files.lock().unwrap().contains_key(path))
         }
         async fn delete_file(&self, path: &Path) -> Result<(), VaultError> {
+            if self.fail_lock_delete.load(Ordering::SeqCst)
+                && path.file_name() == Some(std::ffi::OsStr::new("keys.enc.lock"))
+            {
+                return Err(VaultError::Filesystem {
+                    message: "simulated unlink failure".to_string(),
+                    path: path.display().to_string(),
+                    permission: "write".to_string(),
+                    code: Some("EIO".to_string()),
+                });
+            }
             self.files.lock().unwrap().remove(path);
             Ok(())
         }
@@ -1663,6 +1680,31 @@ mod mint_signing_lease_tests {
         )
         .await
         .expect("vault init")
+    }
+
+    /// A key change that was published but whose lock could not be released
+    /// reports the release failure, and the instance has already adopted the
+    /// published keys: it must not keep minting with the key it revoked.
+    #[tokio::test]
+    async fn key_change_is_adopted_even_when_releasing_the_lock_fails() {
+        let host = TestHost::new(false);
+        let mut vault = init_vault(&host).await;
+        let revoked = vault.key_manager().get_current_key().unwrap().id.clone();
+
+        host.fail_lock_delete.store(true, Ordering::SeqCst);
+        let err = vault.revoke_key(&host).await.unwrap_err();
+        assert!(
+            matches!(&err, VaultError::Filesystem { permission, message, .. }
+                if permission == "lock" && message.contains("was saved")),
+            "{err:?}"
+        );
+
+        let persisted = crate::keys::load_key_state(&host).await.unwrap().unwrap();
+        assert_ne!(persisted.current.id, revoked);
+        assert_eq!(
+            vault.key_manager().get_current_key().unwrap().id,
+            persisted.current.id
+        );
     }
 
     /// The signing-key name every [`base_options`] call resolves to.

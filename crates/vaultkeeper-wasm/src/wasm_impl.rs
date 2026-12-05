@@ -49,6 +49,8 @@ fn is_uint8_array(value: &JsValue) -> bool {
 /// - `fileExists(path)` → `Promise<boolean>`
 /// - `canonicalizePath?(path)` → `Promise<string>` (required for explicit file paths)
 /// - `deleteFile(path)` → `Promise<void>`
+/// - `tryCreateLockFile?(path, content)` → `Promise<void>` (see below)
+/// - `fileModifiedMs?(path)` → `Promise<number | undefined>` (see below)
 /// - `publishFileIfAbsent(path, content)` → `Promise<boolean>`
 /// - `lockTrustManifest?(lockPath)` → `Promise<{ directory, release }>`, where
 ///   `directory` is the resolved directory holding the lock (used for all
@@ -78,7 +80,10 @@ fn is_uint8_array(value: &JsValue) -> bool {
 /// `tryCreateLockFile` (or one that rejects with a `LockingNotSupportedError`)
 /// gets `LockingNotSupported` (`locking-not-supported`) from those writes
 /// instead of an unlocked write; opening a vault and reading key state do not
-/// need it. `createNodeHost()` implements it.
+/// need it. The optional `fileModifiedMs(path)` lets the core reclaim a lock
+/// file left with an empty or unreadable marker (a writer killed mid-create)
+/// once the file is older than the stale threshold. `createNodeHost()`
+/// implements both.
 ///
 /// # No-reentrancy contract
 ///
@@ -622,6 +627,39 @@ impl HostPlatform for JsHostPlatform {
                 fs_rejection_to_vault_error(&e, path, "lock")
             }
         })
+    }
+
+    /// Forwards to the optional JS `fileModifiedMs(path)`, which resolves to
+    /// the file's modification time in epoch milliseconds, or `undefined`
+    /// when the file does not exist. A host without it reports `None`, so a
+    /// key-state lock with an empty marker is never reclaimed by age.
+    async fn file_modified_ms(&self, path: &Path) -> Result<Option<u64>, VaultError> {
+        let callback = Reflect::get(&self.host, &JsValue::from_str("fileModifiedMs"))
+            .map_err(|e| fs_rejection_to_vault_error(&e, path, "read"))?;
+        if callback.is_undefined() || callback.is_null() {
+            return Ok(None);
+        }
+        let callback = callback
+            .dyn_into::<Function>()
+            .map_err(|_| js_err("fileModifiedMs is not a function"))?;
+        let promise = callback
+            .call1(&self.host, &JsValue::from_str(&path.to_string_lossy()))
+            .map_err(|e| fs_rejection_to_vault_error(&e, path, "read"))?;
+        let result = JsFuture::from(Promise::from(promise))
+            .await
+            .map_err(|e| fs_rejection_to_vault_error(&e, path, "read"))?;
+        if result.is_undefined() || result.is_null() {
+            return Ok(None);
+        }
+        let millis = result
+            .as_f64()
+            .filter(|ms| ms.is_finite() && *ms >= 0.0)
+            .ok_or_else(|| {
+                js_err("fileModifiedMs must resolve to a non-negative number or undefined")
+            })?;
+        // Epoch milliseconds are far below 2^53, so truncation is exact.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        Ok(Some(millis as u64))
     }
 
     async fn publish_file_if_absent(
