@@ -507,35 +507,88 @@ describe('@vaultkeeper/wasm SDK', () => {
   // The core opens an existing key for a write with a plain read. While a
   // renamer that found the key absent still holds `.vkl`, the key it reads
   // (a linker's) is about to be replaced: the read must wait and re-read.
-  it('a read waits for a pending rename and returns the renamed file', async () => {
+  // Initial `keys.enc` is published the same way, and adopting a displaced
+  // token state would make the tokens issued under it fail after reopen.
+  // The `.vkl` probe must also follow a `symlink/..` spelling of the
+  // directory the way the kernel (and the lock) does.
+  for (const { name, spelled } of [
+    { name: '.key', spelled: false },
+    { name: 'keys.enc', spelled: false },
+    { name: '.key', spelled: true },
+  ]) {
+    const label = `${name}${spelled ? ' via a symlink/.. spelling' : ''}`
+    it(`a read of ${label} waits for a pending rename and returns the renamed file`, async () => {
+      await withTempDir(async (root) => {
+        let dir = root
+        let readDir = root
+        if (spelled) {
+          dir = join(root, 'real', 'vault')
+          await mkdir(join(root, 'real', 'sub'), { recursive: true })
+          await mkdir(dir)
+          await symlink(join('real', 'sub'), join(root, 'hop'))
+          readDir = `${root}/hop/../vault`
+        }
+        const host = createNodeHost(dir)
+        const destination = join(dir, name)
+        await writeFile(destination, Buffer.from([1]))
+        let entered = (): void => undefined
+        const holding = new Promise<void>((resolve) => {
+          entered = resolve
+        })
+        let release = (): void => undefined
+        const released = new Promise<void>((resolve) => {
+          release = resolve
+        })
+        const renamer = withPublicationLock(dir, async () => {
+          entered()
+          await released
+          await writeFile(join(dir, 'renamed'), Buffer.from([2]))
+          await rename(join(dir, 'renamed'), destination)
+        })
+        await holding
+        let settled = false
+        const read = host.readFile(`${readDir}/${name}`).finally(() => {
+          settled = true
+        })
+        await sleep(100)
+        assert.equal(settled, false)
+        release()
+        await renamer
+        assert.deepEqual(await read, new Uint8Array([2]))
+      })
+    })
+  }
+
+  // A restrictive umask strips owner bits from a fresh directory's 0o700
+  // mode. Left as 0o300, `file/` could not be listed by its non-root owner
+  // and the core's sealed-record scan would refuse the first store.
+  it('restores owner access to directories it creates under a restrictive umask', async () => {
     await withTempDir(async (dir) => {
       const host = createNodeHost(dir)
-      const destination = join(dir, '.key')
-      await writeFile(destination, Buffer.from([1]))
-      let entered = (): void => undefined
-      const holding = new Promise<void>((resolve) => {
-        entered = resolve
-      })
-      let release = (): void => undefined
-      const released = new Promise<void>((resolve) => {
-        release = resolve
-      })
-      const renamer = withPublicationLock(dir, async () => {
-        entered()
-        await released
-        await writeFile(join(dir, 'renamed'), Buffer.from([2]))
-        await rename(join(dir, 'renamed'), destination)
-      })
-      await holding
-      let settled = false
-      const read = host.readFile(destination).finally(() => {
-        settled = true
-      })
-      await sleep(100)
-      assert.equal(settled, false)
-      release()
-      await renamer
-      assert.deepEqual(await read, new Uint8Array([2]))
+      const previous = process.umask(0o400)
+      try {
+        await host.writeFile(join(dir, 'a', 'b', '.keep'), new Uint8Array(), 0o600)
+        assert.equal(
+          await host.publishFileIfAbsent?.(join(dir, 'c', '.key'), new Uint8Array([1])),
+          true,
+        )
+      } finally {
+        process.umask(previous)
+      }
+      for (const created of ['a', join('a', 'b'), 'c']) {
+        assert.equal((await stat(join(dir, created))).mode & 0o777, 0o700, created)
+      }
+      // A directory that already existed keeps its permissions.
+      await chmod(join(dir, 'c'), 0o300)
+      process.umask(0o400)
+      try {
+        await host.writeFile(join(dir, 'c', 'd', '.keep'), new Uint8Array(), 0o600)
+      } finally {
+        process.umask(previous)
+      }
+      assert.equal((await stat(join(dir, 'c'))).mode & 0o777, 0o300)
+      assert.equal((await stat(join(dir, 'c', 'd'))).mode & 0o777, 0o700)
+      await chmod(join(dir, 'c'), 0o700)
     })
   })
 
