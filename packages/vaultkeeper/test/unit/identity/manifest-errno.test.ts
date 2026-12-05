@@ -1,13 +1,25 @@
+/** Filesystem paths and error propagation for trust-manifest transactions. */
+
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import * as path from 'node:path'
 
+vi.mock('../../../../vaultkeeper-wasm/host/trust-lock.js', () => ({
+  lockTrustManifest: vi.fn((lockPath: string) =>
+    Promise.resolve({ directory: path.dirname(lockPath), release: vi.fn() }),
+  ),
+}))
+
 vi.mock('node:fs/promises', () => ({
   readFile: vi.fn(),
-  writeFile: vi.fn(),
   mkdir: vi.fn(),
+  realpath: vi.fn((dir: string) => Promise.resolve(dir)),
+  writeFile: vi.fn(),
+  unlink: vi.fn().mockResolvedValue(undefined),
+  rename: vi.fn(),
 }))
 
 import * as fs from 'node:fs/promises'
+import { lockTrustManifest } from '../../../../vaultkeeper-wasm/host/trust-lock.js'
 import { loadManifest, saveManifest } from '../../../src/identity/manifest.js'
 import { FilesystemError } from '../../../src/errors.js'
 
@@ -74,8 +86,36 @@ describe('saveManifest (errno propagation)', () => {
     vi.clearAllMocks()
   })
 
+  it('reads, stages, and publishes in the directory returned by the lock', async () => {
+    const directory = path.resolve('/directory-protected-by-lock')
+    const manifestPath = path.join(directory, 'trust-manifest.json')
+    const release = vi.fn()
+    vi.mocked(lockTrustManifest).mockResolvedValueOnce({ directory, release })
+    mockFs.readFile.mockRejectedValueOnce(fsError('ENOENT', 'manifest does not exist'))
+
+    await saveManifest('/fake', new Map())
+
+    const temporaryPath = mockFs.writeFile.mock.calls[0]?.[0]
+    expect(typeof temporaryPath === 'string' && path.dirname(temporaryPath)).toBe(directory)
+    expect(mockFs.readFile).toHaveBeenCalledWith(manifestPath, 'utf8')
+    expect(mockFs.rename).toHaveBeenCalledWith(temporaryPath, manifestPath)
+    expect(release).toHaveBeenCalledOnce()
+  })
+
+  it('reports a directory creation failure at the config directory', async () => {
+    const error = fsError('EACCES', 'permission denied')
+    mockFs.mkdir.mockRejectedValueOnce(error)
+    await expect(saveManifest('/fake', new Map())).rejects.toMatchObject({
+      path: '/fake',
+      permission: 'create',
+      code: 'EACCES',
+      cause: error,
+    })
+    expect(mockFs.writeFile).not.toHaveBeenCalled()
+  })
+
   it('should preserve the errno code and cause on a write failure', async () => {
-    mockFs.mkdir.mockResolvedValueOnce(undefined)
+    mockFs.readFile.mockRejectedValueOnce(fsError('ENOENT', 'manifest does not exist'))
     const noSpaceError = fsError('ENOSPC', 'no space left on device')
     mockFs.writeFile.mockRejectedValueOnce(noSpaceError)
 
@@ -92,5 +132,22 @@ describe('saveManifest (errno propagation)', () => {
       expect(caught.code).toBe('ENOSPC')
       expect(caught.cause).toBe(noSpaceError)
     }
+  })
+
+  it('cleans up the unpublished file and preserves the rename failure', async () => {
+    mockFs.readFile.mockRejectedValueOnce(fsError('ENOENT', 'manifest does not exist'))
+    const renameError = fsError('EACCES', 'permission denied')
+    mockFs.writeFile.mockResolvedValueOnce(undefined)
+    mockFs.rename.mockRejectedValueOnce(renameError)
+
+    await expect(saveManifest('/fake', new Map())).rejects.toMatchObject({
+      path: path.join('/fake', 'trust-manifest.json'),
+      permission: 'write',
+      code: 'EACCES',
+      cause: renameError,
+    })
+    const temporaryPath = mockFs.rename.mock.calls[0]?.[0]
+    expect(temporaryPath).toBeDefined()
+    expect(mockFs.unlink).toHaveBeenCalledWith(temporaryPath)
   })
 })

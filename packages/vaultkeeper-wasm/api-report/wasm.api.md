@@ -451,6 +451,10 @@ export interface WasmHostPlatform {
     legacyFileStoreDir?(): string;
     // (undocumented)
     listDir(path: string): Promise<string[]>;
+    lockTrustManifest?(lockPath: string): Promise<{
+        directory: string;
+        release: () => void;
+    }>;
     // (undocumented)
     platform(): string;
     promptApproval?(context: ApprovalContext): Promise<boolean>;
@@ -458,7 +462,6 @@ export interface WasmHostPlatform {
     readFile(path: string): Promise<Uint8Array>;
     // (undocumented)
     renameFile(from: string, to: string): Promise<void>;
-    // (undocumented)
     writeFile(path: string, content: Uint8Array, mode: number): Promise<void>;
     writeFileIfAbsent?(path: string, content: Uint8Array, mode: number): Promise<boolean>;
 }

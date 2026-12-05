@@ -321,6 +321,11 @@ Before calling `setup()`, the secret must exist in the backend. There are three 
 echo "my-secret-value" | vaultkeeper store --name MY_API_KEY
 ```
 
+`store` accepts UTF-8 text and rejects malformed input. By default, it removes one final LF or CRLF
+from stdin, so line-oriented commands such as `echo` work naturally. All other trailing characters
+are preserved. Use `store --raw` to preserve the final line ending too. Both modes read from stdin
+and reject empty or whitespace-only values.
+
 **TypeScript API:**
 
 ```ts
@@ -610,6 +615,8 @@ await vault.revokeKey()
 ```
 
 Key material is persisted across processes. When `VaultKeeper` loads its configuration from the config directory (the CLI's normal mode — no injected `config` or `backend`), the encryption keys are written there, encrypted at rest with AES-256-GCM under an owner-only (`0600`) wrapping key. This means a token minted by one CLI process stays authorizable by a later process within its validity window, and the rotation grace period is enforced across invocations: `rotate-key` run twice while the previous key is still in its grace period fails the second time with `RotationInProgressError`. Instances created with an injected `config` or `backend` keep keys in memory only, so tests and embedders stay hermetic.
+
+On Unix, the native CLI and Node/WASM SDK create new key files with mode `0600` before writing any key bytes. The file backend's key (`file/.key`) is written to a fresh staging file and published by atomic rename. On macOS that staging file is also created without inheriting ACL grants from the storage directory. The wrapping key (`.keys.wrap`) and signing keys are published without replacing an existing file and rely on their `0600` creation mode only: on macOS they can still inherit an ACL entry from the storage directory. Use storage directories controlled by the vault owner, without inheritable ACLs. Reads preserve existing key files. If `.keys.wrap` or `file/.key` has broader permissions, restrict it to `0600`, check its ACL, and treat the key as potentially exposed.
 
 ## Trust tiers
 
