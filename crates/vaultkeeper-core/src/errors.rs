@@ -320,24 +320,30 @@ pub enum VaultError {
         mode: String,
     },
 
-    // --- Cross-process exclusive locking (issue #322) ---
-    /// [`crate::backend::HostPlatform::try_create_lock_file`] or
-    /// [`crate::backend::HostPlatform::write_file_if_absent`] is not
-    /// implemented by the active host platform.
+    /// The active host cannot provide the requested exclusive lock or
+    /// atomic publication without replacement.
     ///
-    /// Deliberately its own variant rather than [`VaultError::Other`]: this
-    /// is a well-known, expected condition (every `HostPlatform`
-    /// implementation other than `NativeHostPlatform` is currently in this
-    /// state) that `keys::storage::acquire_lock` must be able to detect
-    /// unambiguously to fall back to the pre-existing sequential-ordering-
-    /// only guarantee. Matching on `Other(_)` instead would silently
-    /// downgrade *any* other `Other`-shaped failure from
-    /// `try_create_lock_file` (a bug, a future call site's mistake) into
-    /// "proceed unlocked" as well — the trait method's default impl returns
-    /// this variant specifically so callers can match on it by type instead
-    /// of pattern-matching a string message.
+    /// Trust-manifest updates require a lock and return this error when one
+    /// is unavailable. Revocation-state storage retains its documented
+    /// sequential-ordering guarantee on hosts without lock-file creation.
+    /// Ordinary wrapping-key storage can use its sequential fallback when
+    /// atomic publication is unavailable.
     #[error("{message}")]
     LockingNotSupported { message: String },
+
+    /// A record inventory scanned every candidate but could not identify all
+    /// of them. `ids` holds every record that was identified; `paths` holds
+    /// each candidate that could not be read or whose ID could not be
+    /// recovered. Cleanup driven by `ids` alone would miss the records at
+    /// `paths`, so the scan reports them instead of omitting them.
+    #[error("{message}")]
+    InventoryIncomplete {
+        message: String,
+        /// IDs of the records the scan identified, sorted.
+        ids: Vec<String>,
+        /// Paths of the candidates the scan could not read or identify, sorted.
+        paths: Vec<String>,
+    },
 
     /// Generic vault error for cases that don't fit a specific variant.
     #[error("{0}")]
@@ -473,6 +479,7 @@ pub const ALL_ERROR_CODES: &[&str] = &[
     "config-parse",
     "materialize-mode-unsupported",
     "locking-not-supported",
+    "inventory-incomplete",
     "vault-error",
 ];
 
@@ -520,6 +527,7 @@ pub fn vault_error_code(e: &VaultError) -> &'static str {
         VaultError::ConfigParse { .. } => "config-parse",
         VaultError::MaterializeModeUnsupported { .. } => "materialize-mode-unsupported",
         VaultError::LockingNotSupported { .. } => "locking-not-supported",
+        VaultError::InventoryIncomplete { .. } => "inventory-incomplete",
         VaultError::Other(_) => "vault-error",
     }
 }
@@ -646,6 +654,10 @@ pub fn vault_error_fields(e: &VaultError) -> serde_json::Map<String, serde_json:
         VaultError::Exec { command, .. } => {
             fields.insert("command".into(), command.clone().into());
         }
+        VaultError::InventoryIncomplete { ids, paths, .. } => {
+            fields.insert("ids".into(), ids.clone().into());
+            fields.insert("paths".into(), paths.clone().into());
+        }
         VaultError::Fetch { url, .. } => {
             fields.insert("url".into(), url.clone().into());
         }
@@ -765,7 +777,7 @@ pub fn all_variants_for_parity_test() -> Vec<VaultError> {
         VaultError::InvalidAlgorithm {
             message: "invalid algorithm".into(),
             algorithm: "RS256".into(),
-            allowed: vec!["EdDSA".into()],
+            allowed: vec!["ML-DSA-87".into()],
         },
         VaultError::Setup {
             message: "setup failed".into(),
@@ -845,6 +857,11 @@ pub fn all_variants_for_parity_test() -> Vec<VaultError> {
         },
         VaultError::LockingNotSupported {
             message: "locking not supported".into(),
+        },
+        VaultError::InventoryIncomplete {
+            message: "inventory incomplete".into(),
+            ids: vec!["alpha".into()],
+            paths: vec!["/config/yubikey/62657461.enc".into()],
         },
         VaultError::Other("generic vault error".into()),
     ]

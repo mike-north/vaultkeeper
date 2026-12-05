@@ -60,6 +60,26 @@ function directoryAtByteLength(base: string, targetLength: number): string {
 }
 
 describe('ordinary file stores at the macOS path limit', () => {
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'publishes within a writable store even when its long-path ancestor is read-only',
+    async () => {
+      const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-file-path-limit-'))
+      const dir = directoryAtByteLength(await fs.realpath(root), 1018)
+      let ancestor = path.dirname(dir)
+      while (Buffer.byteLength(ancestor) > 912) ancestor = path.dirname(ancestor)
+      try {
+        await fs.mkdir(dir, { recursive: true, mode: 0o700 })
+        await fs.chmod(ancestor, 0o500)
+        const config = { type: 'file', path: dir }
+        await BackendRegistry.create('file', config).store('', 'fixture')
+        expect(await BackendRegistry.create('file', config).retrieve('')).toBe('fixture')
+      } finally {
+        await fs.chmod(ancestor, 0o700).catch(() => undefined)
+        await fs.rm(root, { recursive: true, force: true })
+      }
+    },
+  )
+
   it.each([
     { length: 1010, id: 'a', state: 'fresh' },
     { length: 1010, id: 'a', state: 'corrupt' },

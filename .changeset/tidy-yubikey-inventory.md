@@ -1,13 +1,14 @@
 ---
-'vaultkeeper': patch
-'@vaultkeeper/wasm': patch
+'vaultkeeper': minor
+'@vaultkeeper/wasm': minor
 ---
 
-Keep YubiKey inventory consistent with encrypted records after concurrent stores or legacy index failures.
-Older versions that share this storage still rely on the legacy index and may not see changes made by upgraded versions.
-Report TypeScript inventory directory failures as typed filesystem errors.
-List YubiKey records by envelope, including legacy records reachable through case aliases or links to regular files. Publish stores as regular files through their canonical paths, even at the macOS path limit. New IDs that previously shared a UTF-8 filename use distinct paths and authenticated version 2 envelopes. Keep IDs listed during upgrades and require matching legacy filenames before using index spellings to retire records. Keep legacy records accessible where their exact filenames would exceed the path limit. Report a typed error when a lossy legacy filename cannot identify the original ID. Older readers need an upgrade to find version 2 records.
+Derive the YubiKey inventory from the record files, so it stays consistent after concurrent stores or a failed `metadata.json` update. The index is still rewritten as a best-effort hint for older readers, but it is never read for membership. A record is recognized by its envelope version marker, so a truncated `2:` or `3:` record is still listed and can be deleted. Retired `1:` records are listed so cleanup can find them, but reads still refuse them.
 
-Allow fresh stores and legacy overwrites at the macOS path limit using compact exact filenames. Keep truncated legacy and compact records in inventory when their version markers survive. Resolve only the requested legacy filename during point operations, and surface unreadable record candidates during inventory.
+IDs whose UTF-8 filename could have several JavaScript spellings (they contain U+FFFD, or in TypeScript an unpaired surrogate) are now stored in a version `3` envelope that authenticates the exact UTF-16LE ID. The file is named `<hex>.vk3`, or `id-<SHA-384 hex>.enc` for long IDs. Older readers must upgrade to read version `3` records. Rust reports a TypeScript-only unpaired-surrogate record instead of dropping it.
 
-Report a typed decryption error with the affected path when a recognized hashed YubiKey record loses its verifiable ID. Rust hosts using the default lookup resolve reachable case aliases and skip confirmed directories.
+When a record cannot be read or identified, `list()` finishes the scan and then throws the new `InventoryIncompleteError` (code `inventory-incomplete`). The error carries the identified `ids` and the unreadable `paths`. Delete can remove a legacy record whose spelling is ambiguous.
+
+Records are staged in owner-only (`0600`) files, flushed, and published by atomic rename.
+
+`@vaultkeeper/wasm`: custom hosts gain an optional `listDirForLowercaseLookup(path, include)`. YubiKey inventory requires it, and a host without it fails closed with a `FilesystemError` of code `ENOTSUP`. The Node host implements it. The native CLI's directory listing now reports per-entry errors instead of skipping them.

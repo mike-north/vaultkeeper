@@ -8,7 +8,7 @@
 //! If the hash changes on a subsequent call a `tofu_conflict` is signalled.
 
 use super::hash::hash_executable;
-use super::manifest::{add_trusted_hash, is_trusted, load_manifest, save_manifest};
+use super::manifest::{LockedManifest, add_trusted_hash, is_trusted, load_manifest};
 use super::types::{IdentityInfo, TrustOptions, TrustVerificationResult};
 use crate::backend::HostPlatform;
 use crate::errors::VaultError;
@@ -61,15 +61,14 @@ impl PendingTrust {
     ///
     /// Verification and commit are not atomic — another process can write to the
     /// manifest in between (e.g. approving a different executable, or the same
-    /// one). To avoid clobbering that concurrent write, this reloads the manifest
-    /// from disk immediately before saving and re-classifies the staged
+    /// one). Under the writer lock, this reloads the manifest in the locked
+    /// directory and re-classifies the staged
     /// `(namespace, hash)` entry against the *current* state, rather than
     /// persisting a snapshot captured back in [`verify_trust_pending`] (issue
     /// #209):
     ///
     /// - Already trusted (e.g. a concurrent commit for the same executable
-    ///   landed first) — a no-op; skipping the redundant `save_manifest` avoids
-    ///   unnecessary I/O and shrinks the window for a last-writer-wins race.
+    ///   landed first) — a no-op that skips publishing an unchanged manifest.
     /// - The namespace has approved hashes that do **not** include the staged
     ///   one — a concurrent process recorded a *different* executable for this
     ///   namespace in the window since verification. Merging anyway would
@@ -81,7 +80,8 @@ impl PendingTrust {
     ///   before.
     pub async fn commit(&self, host: &dyn HostPlatform) -> Result<(), VaultError> {
         if let Some((namespace, hash)) = &self.pending_write {
-            let current = load_manifest(host).await?;
+            let mut locked = LockedManifest::acquire(host).await?;
+            let current = locked.load().await?;
             match current.get(namespace) {
                 Some(existing) if existing.hashes.iter().any(|h| h == hash) => {
                     return Ok(());
@@ -101,7 +101,7 @@ impl PendingTrust {
                 _ => {}
             }
             let merged = add_trusted_hash(&current, namespace, hash);
-            save_manifest(host, &merged).await?;
+            locked.publish(&merged).await?;
         }
         Ok(())
     }
@@ -251,11 +251,13 @@ async fn try_sigstore(_exec_path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::manifest::save_manifest;
     use super::*;
     use crate::backend::{ExecOptions, ExecOutput, Platform};
     use async_trait::async_trait;
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -266,6 +268,7 @@ mod tests {
         /// Number of `write_file` calls observed, for tests asserting a redundant
         /// save was skipped rather than merely idempotent.
         write_count: AtomicUsize,
+        trust_lock: Arc<tokio::sync::Mutex<()>>,
     }
 
     impl MockHost {
@@ -274,6 +277,7 @@ mod tests {
                 files: Mutex::new(HashMap::new()),
                 config_dir: PathBuf::from("/mock/config"),
                 write_count: AtomicUsize::new(0),
+                trust_lock: Arc::new(tokio::sync::Mutex::new(())),
             }
         }
 
@@ -319,6 +323,9 @@ mod tests {
             content: &[u8],
             _mode: u32,
         ) -> Result<(), VaultError> {
+            // Force overlapping commit attempts to yield before publication,
+            // even on a single-threaded runtime with memory-only I/O.
+            tokio::task::yield_now().await;
             self.write_count.fetch_add(1, Ordering::SeqCst);
             self.files
                 .lock()
@@ -337,6 +344,26 @@ mod tests {
                 .unwrap()
                 .remove(path)
                 .ok_or_else(|| VaultError::Other(format!("Not found: {}", path.display())))?;
+            Ok(())
+        }
+
+        async fn lock_trust_manifest(
+            &self,
+            _path: &Path,
+            _nonce: &str,
+        ) -> Result<(PathBuf, Box<dyn Send>), VaultError> {
+            Ok((
+                self.config_dir.clone(),
+                Box::new(self.trust_lock.clone().lock_owned().await),
+            ))
+        }
+
+        async fn rename_file(&self, from: &Path, to: &Path) -> Result<(), VaultError> {
+            let mut files = self.files.lock().unwrap();
+            let content = files
+                .remove(from)
+                .ok_or_else(|| VaultError::Other(format!("Not found: {}", from.display())))?;
+            files.insert(to.to_path_buf(), content);
             Ok(())
         }
 
@@ -361,6 +388,93 @@ mod tests {
         fn config_dir(&self) -> &Path {
             &self.config_dir
         }
+    }
+
+    #[tokio::test]
+    async fn saving_independent_stale_snapshots_keeps_both_approvals() {
+        let host = MockHost::new();
+        // Both callers prepare their approvals before either publishes.
+        let first = load_manifest(&host).await.unwrap();
+        let second = load_manifest(&host).await.unwrap();
+        let first = add_trusted_hash(&first, "/first", "first-hash");
+        let second = add_trusted_hash(&second, "/second", "second-hash");
+
+        save_manifest(&host, &first).await.unwrap();
+        save_manifest(&host, &second).await.unwrap();
+
+        let saved = load_manifest(&host).await.unwrap();
+        assert!(is_trusted(&saved, "/first", "first-hash"));
+        assert!(is_trusted(&saved, "/second", "second-hash"));
+    }
+
+    #[tokio::test]
+    async fn saving_stale_approvals_preserves_existing_tier_and_hash_order() {
+        let host = MockHost::new();
+        let mut first = add_trusted_hash(&load_manifest(&host).await.unwrap(), "/tool", "old");
+        first.get_mut("/tool").unwrap().trust_tier = TrustTier::Tofu;
+        let stale = add_trusted_hash(&load_manifest(&host).await.unwrap(), "/tool", "old");
+        let stale = add_trusted_hash(&stale, "/tool", "new");
+
+        save_manifest(&host, &first).await.unwrap();
+        save_manifest(&host, &stale).await.unwrap();
+        save_manifest(&host, &stale).await.unwrap();
+
+        let saved = load_manifest(&host).await.unwrap();
+        assert_eq!(saved["/tool"].hashes, ["old", "new"]);
+        assert_eq!(saved["/tool"].trust_tier, TrustTier::Tofu);
+    }
+
+    #[tokio::test]
+    async fn saving_approvals_preserves_an_unreadable_manifest() {
+        let host = MockHost::new();
+        let manifest_path = "/mock/config/trust-manifest.json";
+        let invalid = b"invalid manifest JSON";
+        host.add_file(manifest_path, invalid);
+        let approvals = add_trusted_hash(&HashMap::new(), "/tool", "new");
+
+        assert!(save_manifest(&host, &approvals).await.is_err());
+        assert_eq!(
+            host.read_file(Path::new(manifest_path)).await.unwrap(),
+            invalid
+        );
+    }
+
+    #[tokio::test]
+    async fn overlapping_independent_commits_both_survive() {
+        let host = MockHost::new();
+        host.add_file("/first", b"first");
+        host.add_file("/second", b"second");
+        let first = verify_trust_pending(&host, "/first", None).await.unwrap();
+        let second = verify_trust_pending(&host, "/second", None).await.unwrap();
+        assert!(first.pending_write.is_some() && second.pending_write.is_some());
+
+        let (first_commit, second_commit) = tokio::join!(first.commit(&host), second.commit(&host));
+        first_commit.unwrap();
+        second_commit.unwrap();
+
+        let manifest = load_manifest(&host).await.unwrap();
+        assert!(is_trusted(&manifest, "/first", &first.identity.hash));
+        assert!(is_trusted(&manifest, "/second", &second.identity.hash));
+    }
+
+    #[tokio::test]
+    async fn overlapping_conflicting_commits_have_one_winner() {
+        let host = MockHost::new();
+        host.add_file("/same", b"first");
+        let first = verify_trust_pending(&host, "/same", None).await.unwrap();
+        host.add_file("/same", b"second");
+        let second = verify_trust_pending(&host, "/same", None).await.unwrap();
+        assert!(first.pending_write.is_some() && second.pending_write.is_some());
+
+        let (first_commit, second_commit) = tokio::join!(first.commit(&host), second.commit(&host));
+        let winner_hash = match (first_commit, second_commit) {
+            (Ok(()), Err(VaultError::IdentityMismatch { .. })) => first.identity.hash,
+            (Err(VaultError::IdentityMismatch { .. }), Ok(())) => second.identity.hash,
+            results => panic!("Expected one commit and one mismatch, got {results:?}"),
+        };
+
+        let manifest = load_manifest(&host).await.unwrap();
+        assert_eq!(manifest["/same"].hashes, vec![winner_hash]);
     }
 
     #[tokio::test]

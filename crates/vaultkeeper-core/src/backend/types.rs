@@ -2,8 +2,7 @@
 
 use crate::errors::VaultError;
 use crate::types::{SigningAlgorithm, SigningPublicKey};
-use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Output from a subprocess execution.
 #[derive(Debug, Clone)]
@@ -153,17 +152,32 @@ pub trait HostPlatform: Send + Sync {
         })
     }
 
-    /// Check if a file exists.
+    /// Check whether a directory entry exists, including a dangling symlink.
     async fn file_exists(&self, path: &Path) -> Result<bool, VaultError>;
 
-    /// Check whether the directory entry can be addressed without following its final symlink.
-    /// Hosts without a no-follow probe can use their ordinary existence check.
-    async fn directory_entry_exists(&self, path: &Path) -> Result<bool, VaultError> {
-        self.file_exists(path).await
+    /// Resolve a path to its canonical filesystem location if it exists.
+    ///
+    /// Return the input for a missing path and `None` when this host does not
+    /// support alias resolution. Virtual hosts without aliases can return
+    /// their input directly. Explicit file stores require this capability.
+    async fn canonicalize_path(&self, _path: &Path) -> Result<Option<PathBuf>, VaultError> {
+        Ok(None)
     }
 
     /// Delete a file. Returns `Ok(())` if the file was deleted.
     async fn delete_file(&self, path: &Path) -> Result<(), VaultError>;
+
+    /// Publish complete bytes with owner-only permissions at an absent path.
+    /// Return `false` when the destination already exists. Implementations
+    /// must make the complete bytes visible atomically without replacement.
+    /// Hosts that cannot provide this guarantee fail closed on initialization.
+    async fn publish_file_if_absent(
+        &self,
+        path: &Path,
+        content: &[u8],
+    ) -> Result<bool, VaultError> {
+        self.write_file_if_absent(path, content, 0o600).await
+    }
 
     /// Replace `to` with `from`, e.g. for write-to-temp-then-rename
     /// persistence (see `keys::storage`). Real hosts (native, wasm) must
@@ -182,41 +196,40 @@ pub trait HostPlatform: Send + Sync {
         self.delete_file(from).await
     }
 
-    /// List directory entry names without following symlinks.
-    /// A missing directory yields an empty vec. An existing non-directory or
-    /// any other enumeration failure yields an error.
+    /// List filenames in a directory. Returns an empty vec if the dir doesn't exist.
     async fn list_dir(&self, path: &Path) -> Result<Vec<String>, VaultError>;
 
-    /// List ASCII-lowercase names that resolve to regular files, including
-    /// through a symbolic link. This supports backends that derive
-    /// lowercase lookup paths while accepting records from older writers.
-    /// Apply `include` to canonical names before resolving their paths so
-    /// entries outside the caller's inventory cannot affect its lookup.
-    /// The default folds the ordinary listing and checks canonical paths with
-    /// [`HostPlatform::file_exists`]. If the existence check includes directories,
-    /// YubiKey inventory can skip them using `EISDIR` from `read_file` or a
-    /// successful directory listing when the read error has no code.
-    /// Override this method when metadata can distinguish regular files without
-    /// opening entries, especially if the filesystem can contain special files.
+    /// List the names a backend can open as records, for inventories that
+    /// derive membership from the directory rather than from an index.
+    ///
+    /// Apply `include` to each entry name folded to ASCII lowercase, before
+    /// touching the entry, and return the folded names of included entries
+    /// that resolve to regular files, following symbolic links. Omit entries
+    /// that are confirmed absent at the folded spelling (a dangling or
+    /// cyclic link, or an uppercase name on a case-sensitive volume) and
+    /// entries that resolve to anything other than a regular file. Keep an
+    /// entry whose resolution fails for any other reason, so the caller
+    /// reports that failure when it reads the record. A missing directory
+    /// yields an empty vec; every other enumeration failure, including a
+    /// failure reading one entry, is an error.
+    ///
+    /// The default fails closed: a host that cannot make these guarantees
+    /// must not let an unreadable directory look like an empty inventory.
     async fn list_dir_for_lowercase_lookup(
         &self,
         path: &Path,
-        include: Box<dyn for<'name> Fn(&'name str) -> bool + Send + Sync>,
+        _include: Box<dyn for<'name> Fn(&'name str) -> bool + Send + Sync>,
     ) -> Result<Vec<String>, VaultError> {
-        let candidates: BTreeSet<_> = self
-            .list_dir(path)
-            .await?
-            .into_iter()
-            .map(|name| name.to_ascii_lowercase())
-            .filter(|name| include(name))
-            .collect();
-        let mut reachable = Vec::new();
-        for name in candidates {
-            if self.file_exists(&path.join(&name)).await? {
-                reachable.push(name);
-            }
-        }
-        Ok(reachable)
+        Err(VaultError::Filesystem {
+            message: format!(
+                "Cannot list records in {}: this host platform does not support strict \
+                 record listing",
+                path.display()
+            ),
+            path: path.display().to_string(),
+            permission: "read".to_string(),
+            code: Some("ENOTSUP".to_string()),
+        })
     }
 
     /// Atomically create `path` if and only if it does not already exist
@@ -224,9 +237,9 @@ pub trait HostPlatform: Send + Sync {
     /// the sole primitive an advisory cross-process lock is built on (issue
     /// #322): "holding the lock" *is* "having successfully created this
     /// file"; releasing it is an ordinary [`HostPlatform::delete_file`] call
-    /// on the same path. It also reserves private YubiKey record stages
-    /// whose contents are published later by rename. Hosts should create
-    /// the file with owner-only permissions where supported.
+    /// on the same path. [`crate::keys::storage`]'s revocation-state
+    /// read-modify-write (`mutate_revocation_state`/`save_key_state`) is the
+    /// first, and currently only, caller.
     ///
     /// # Contention
     ///
@@ -273,6 +286,29 @@ pub trait HostPlatform: Send + Sync {
                  exclusion.",
                 path.display()
             ),
+        })
+    }
+
+    /// Acquire the exclusive trust-manifest lock for this config directory.
+    ///
+    /// `path` names the lock and `nonce` uniquely identifies this acquisition
+    /// for protocols that store an owner marker.
+    ///
+    /// Return the resolved directory containing the acquired lock and a guard
+    /// that holds it until dropped, including on error or cancellation. The
+    /// caller uses that directory for every manifest operation in the
+    /// transaction, so the host must resolve config aliases before waiting for
+    /// the lock and use the same resolved directory throughout acquisition
+    /// and release. Hosts sharing a config directory must use
+    /// the same interprocess locking protocol and atomic manifest rename.
+    /// Hosts without this capability cannot publish new trust approvals.
+    async fn lock_trust_manifest(
+        &self,
+        _path: &Path,
+        _nonce: &str,
+    ) -> Result<(PathBuf, Box<dyn Send>), VaultError> {
+        Err(VaultError::LockingNotSupported {
+            message: "Trust manifest locking is not supported by this host platform".to_string(),
         })
     }
 

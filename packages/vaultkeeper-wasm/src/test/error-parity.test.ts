@@ -71,6 +71,7 @@ import {
   UnknownBackendTypeError,
   ConfigParseError,
   LockingNotSupportedError,
+  InventoryIncompleteError,
 } from '../errors.js'
 
 /** Loose shape of a value produced by the real `vault_error_to_js` bridge. */
@@ -227,7 +228,7 @@ describe('error-taxonomy parity (issue #236)', () => {
     })
     expect('invalid-algorithm', InvalidAlgorithmError, (err) => {
       assert.equal(err.algorithm, 'RS256')
-      assert.deepEqual(err.allowed, ['EdDSA'])
+      assert.deepEqual(err.allowed, ['ML-DSA-87'])
     })
     expect('setup', SetupError, (err) => {
       assert.equal(err.dependency, 'openssl')
@@ -289,6 +290,10 @@ describe('error-taxonomy parity (issue #236)', () => {
     })
     expect('locking-not-supported', LockingNotSupportedError, (err) => {
       assert.equal(err.message, 'locking not supported')
+    })
+    expect('inventory-incomplete', InventoryIncompleteError, (err) => {
+      assert.deepEqual(err.ids, ['alpha'])
+      assert.deepEqual(err.paths, ['/config/yubikey/62657461.enc'])
     })
 
     // 'vault-error' (VaultError::Other) deliberately stays the base

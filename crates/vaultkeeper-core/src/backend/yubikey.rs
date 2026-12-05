@@ -3,11 +3,28 @@
 //! Ports the TypeScript `YubikeyBackend`
 //! (`packages/vaultkeeper/src/backend/yubikey-backend.ts`) into
 //! `vaultkeeper-core`, preserving its on-disk contract exactly: same
-//! entry-path schemes and versioned AES-256-GCM envelopes with a key
-//! derived via HKDF-SHA-256 from the YubiKey's HMAC-SHA1 challenge-response
-//! (slot 2), binding the derived key to the secret's `id` via the HKDF
-//! `info` field. Entries written by either implementation are mutually
-//! readable.
+//! entry-path schemes and versioned AES-256-GCM envelopes with a key derived
+//! via HKDF-SHA-384 from the YubiKey's HMAC-SHA1 challenge-response (slot 2),
+//! binding the derived key to the secret's `id` via the HKDF `info` field.
+//! Entries written by either implementation are mutually readable.
+//!
+//! # Record layout and inventory
+//!
+//! - An ordinary ID is stored at `<hex(utf8 id)>.enc` as
+//!   `2:<iv>:<authTag>:<ciphertext>`.
+//! - An ID whose UTF-8 filename could have several JavaScript spellings (it
+//!   contains U+FFFD, or in TypeScript a lone surrogate) is stored as
+//!   `3:<iv>:<authTag>:<ciphertext>:<Base64 UTF-16LE id>`, with the ID
+//!   authenticated as GCM AAD, at `<hex(wtf8 id)>.vk3` when that is shorter
+//!   than the hashed name `id-<sha384 hex of the UTF-16LE id>.enc`.
+//! - Version `1:` (HKDF-SHA-256) records are refused on read with re-store
+//!   guidance, but are still listed so cleanup can find and delete them.
+//!
+//! `list()` derives membership from the record files themselves.
+//! `metadata.json` is still updated best-effort after each store and delete
+//! so readers that predate record-derived inventory keep seeing new records,
+//! but it is never read for membership. It is consulted only as spelling
+//! evidence for legacy U+FFFD filenames.
 //!
 //! # argv safety
 //!
@@ -39,8 +56,8 @@ use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use base64ct::{Base64, Encoding};
 use hkdf::Hkdf;
-use serde::{Deserialize, Deserializer, de};
-use sha2::{Digest, Sha256};
+use serde::{Deserialize, Deserializer, Serialize, de};
+use sha2::{Digest, Sha384};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::backend::file::hex_encode;
@@ -52,6 +69,7 @@ use crate::errors::VaultError;
 
 const YKMAN_INSTALL_URL: &str = "https://developers.yubico.com/yubikey-manager/";
 const STORAGE_SUBDIR: &str = "yubikey";
+const METADATA_FILE: &str = "metadata.json";
 const DEVICE_TIMEOUT_MS: u64 = 5000;
 
 /// AES-256-GCM constants.
@@ -59,12 +77,27 @@ const GCM_IV_BYTES: usize = 12;
 const GCM_KEY_BYTES: usize = 32;
 const GCM_TAG_BYTES: usize = 16;
 
-/// Version prefix for records whose filename preserves the exact ID spelling.
-const FORMAT_VERSION: &str = "1";
+/// Version prefix written at the start of every ordinary encrypted file. Must
+/// match the TS backend's `FORMAT_VERSION` exactly. Version 2 derives the key
+/// with HKDF-SHA-384.
+const FORMAT_VERSION: &str = "2";
 
 /// Records whose UTF-8 path can have several JS spellings carry their exact
-/// Base64 UTF-16LE ID as a fifth field and authenticate it as GCM AAD.
-const IDENTITY_FORMAT_VERSION: &str = "2";
+/// Base64 UTF-16LE ID as a fifth field and authenticate it as GCM AAD. The
+/// key derivation is the same HKDF-SHA-384 as [`FORMAT_VERSION`].
+const IDENTITY_FORMAT_VERSION: &str = "3";
+
+/// The previous format, whose key was derived with HKDF-SHA-256. It is
+/// recognised only so it can be refused with re-store guidance (and listed
+/// so cleanup can find it); it is never decrypted.
+const RETIRED_FORMAT_VERSION_HKDF_SHA256: &str = "1";
+
+/// Suffix of a compact exact-spelling record.
+const COMPACT_SUFFIX: &str = ".vk3";
+
+/// The longest UTF-8 (or WTF-8) ID that gets a compact name: `2n + 4` bytes
+/// must stay shorter than the 103-byte `id-<96 hex digits>.enc`.
+const COMPACT_MAX_ID_BYTES: usize = 49;
 
 /// OpenSSL's legacy salted envelope still identifies a record for inventory and cleanup.
 const LEGACY_OPENSSL_MAGIC: &[u8] = b"Salted__";
@@ -101,10 +134,21 @@ impl<'de> Deserialize<'de> for LegacyId {
     }
 }
 
+/// What the legacy index says about which spelling owns a lossy legacy filename.
+#[derive(Debug, PartialEq, Eq)]
+enum LegacySpelling {
+    /// A unique index entry names exactly the requested spelling.
+    Requested,
+    /// A unique index entry names another spelling (in practice a TypeScript
+    /// ID with a lone surrogate, which Rust cannot represent).
+    Other,
+    /// No unique index entry addresses the filename.
+    Ambiguous,
+}
+
 impl LegacyIndex {
     /// Only a unique index entry can establish ownership of a lossy filename.
-    /// A uniquely identified TypeScript surrogate is outside Rust's ID domain.
-    fn addresses(&self, canonical: &str, path: &Path) -> Result<bool, VaultError> {
+    fn spelling(&self, canonical: &str, path: &Path) -> LegacySpelling {
         let mut matches = self.entries.iter().filter_map(|(key, indexed_path)| {
             // Path prefixes can survive a move or come from another platform.
             let filename = indexed_path.rsplit(['/', '\\']).next();
@@ -113,12 +157,9 @@ impl LegacyIndex {
             .then_some(key)
         });
         match (matches.next(), matches.next()) {
-            (Some(key), None) => Ok(key.0 == canonical.as_bytes()),
-            _ => Err(VaultError::Decryption {
-                message: "Ambiguous YubiKey legacy record ID. Restore its original metadata."
-                    .to_string(),
-                path: path.display().to_string(),
-            }),
+            (Some(key), None) if key.0 == canonical.as_bytes() => LegacySpelling::Requested,
+            (Some(_), None) => LegacySpelling::Other,
+            _ => LegacySpelling::Ambiguous,
         }
     }
 }
@@ -148,6 +189,22 @@ impl LegacyId {
     }
 }
 
+/// The `metadata.json` hint written for readers that list from the index.
+#[derive(Default, Deserialize, Serialize)]
+struct IndexHint {
+    entries: BTreeMap<String, String>,
+}
+
+/// The legacy filename's spelling cannot be established from its index.
+fn ambiguous_legacy_record(path: &Path) -> VaultError {
+    VaultError::Decryption {
+        message: "Ambiguous YubiKey legacy record ID. Restore its original metadata, or delete \
+                  the record by its U+FFFD spelling."
+            .to_string(),
+        path: path.display().to_string(),
+    }
+}
+
 /// Expected byte length of a YubiKey HMAC-SHA1 response (20 bytes = 40 hex
 /// chars). Must match the TS backend's `HMAC_RESPONSE_HEX_LENGTH` exactly.
 const HMAC_RESPONSE_HEX_LENGTH: usize = 40;
@@ -157,8 +214,16 @@ const HMAC_RESPONSE_HEX_LENGTH: usize = 40;
 /// Requires `ykman` to be installed and a YubiKey to be connected. Secrets
 /// are stored as individually AES-256-GCM-encrypted files under
 /// `<config_dir>/yubikey/`. The encryption key is derived from the
-/// YubiKey's HMAC-SHA1 challenge-response (slot 2) via HKDF-SHA-256, binding
+/// YubiKey's HMAC-SHA1 challenge-response (slot 2) via HKDF-SHA-384, binding
 /// each secret to its `id`.
+///
+/// [`ListableBackend::list`] derives the inventory from the record files and
+/// needs the host's strict record listing
+/// ([`HostPlatform::list_dir_for_lowercase_lookup`]). When some candidate
+/// cannot be read or identified, it returns
+/// [`VaultError::InventoryIncomplete`] carrying both the identified IDs and
+/// the unidentified paths, rather than failing without the IDs or silently
+/// omitting the paths.
 pub struct YubikeyBackend {
     host: Arc<dyn HostPlatform>,
     /// Whether the configured challenge-response slot enforces a touch for
@@ -197,13 +262,6 @@ impl YubikeyBackend {
         }
     }
 
-    /// Older exact records used the hashed layout even for short IDs.
-    fn older_exact_entry_path(&self, id: &str) -> Option<PathBuf> {
-        let identity = exact_identity(id)?;
-        compact_entry_name(id)?;
-        Some(self.storage_dir().join(hashed_entry_name(&identity)))
-    }
-
     /// Older clients encoded every ID using the same UTF-8 filename scheme.
     fn legacy_entry_path(&self, id: &str) -> PathBuf {
         let safe_id = hex_encode(id.as_bytes());
@@ -221,44 +279,23 @@ impl YubikeyBackend {
         }
     }
 
-    /// Existence-only host listings can include directories. Skip a positive
-    /// directory diagnosis and propagate failures reading actual record candidates.
-    async fn read_inventory_entry(
-        &self,
-        path: &Path,
-    ) -> Result<Option<Zeroizing<Vec<u8>>>, VaultError> {
-        match self.read_entry(path).await {
-            Err(VaultError::Filesystem {
-                code: Some(code), ..
-            }) if code == "EISDIR" => Ok(None),
-            // A host may omit errno. Strict directory enumeration can confirm a
-            // directory without hiding errors on regular files or inspecting children.
-            Err(VaultError::Filesystem { code: None, .. })
-                if self
-                    .host
-                    .list_dir_for_lowercase_lookup(path, Box::new(|_| false))
-                    .await
-                    .is_ok() =>
-            {
-                Ok(None)
-            }
-            result => result,
-        }
-    }
-
-    /// Rust can address only the UTF-8 spelling of legacy names. Exact-format
-    /// records and other backends' records cannot be used as a legacy fallback.
-    async fn read_legacy_entry(
+    /// Find a legacy record for an ID containing U+FFFD and classify its
+    /// spelling. Rust can address only the UTF-8 spelling of legacy names.
+    async fn find_legacy_entry(
         &self,
         id: &str,
-    ) -> Result<Option<(PathBuf, Zeroizing<Vec<u8>>)>, VaultError> {
+    ) -> Result<Option<(PathBuf, Zeroizing<Vec<u8>>, LegacySpelling)>, VaultError> {
         if !id.contains('\u{fffd}') {
             return Ok(None);
         }
         let path = self.legacy_entry_path(id);
         // The UTF-8 legacy name can exceed the filesystem's path limits even
         // when the exact name fits. Resolve only the requested legacy name.
-        let name = path.file_name().unwrap_or_default().to_owned();
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
         if self
             .host
             .list_dir_for_lowercase_lookup(
@@ -271,60 +308,51 @@ impl YubikeyBackend {
             return Ok(None);
         }
         let Some(data) = self
-            .read_inventory_entry(&path)
+            .read_entry(&path)
             .await?
             .filter(|entry| is_legacy_envelope(entry))
         else {
             return Ok(None);
         };
-        Ok(self
-            .read_legacy_index()
-            .await
-            .addresses(id, &path)?
-            .then_some((path, data)))
+        let spelling = self.read_legacy_index().await.spelling(id, &path);
+        Ok(Some((path, data, spelling)))
     }
 
-    /// Read the direct record layouts in preference order. A generated path that cannot fit
-    /// carries no evidence that an older layout is absent.
+    /// A legacy record usable for reads and overwrites must belong to exactly this spelling.
+    async fn read_legacy_entry(
+        &self,
+        id: &str,
+    ) -> Result<Option<(PathBuf, Zeroizing<Vec<u8>>)>, VaultError> {
+        match self.find_legacy_entry(id).await? {
+            Some((path, data, LegacySpelling::Requested)) => Ok(Some((path, data))),
+            Some((path, _, LegacySpelling::Ambiguous)) => Err(ambiguous_legacy_record(&path)),
+            Some((_, _, LegacySpelling::Other)) | None => Ok(None),
+        }
+    }
+
+    /// Read the exact record. A generated path that cannot fit carries no
+    /// evidence that a record is present.
     async fn read_exact_entry(
         &self,
         id: &str,
     ) -> Result<Option<(PathBuf, Zeroizing<Vec<u8>>)>, VaultError> {
-        for path in [Some(self.entry_path(id)), self.older_exact_entry_path(id)]
-            .into_iter()
-            .flatten()
-        {
-            match self.read_entry(&path).await {
-                Ok(Some(data)) => return Ok(Some((path, data))),
-                Err(error)
-                    if !self
-                        .unaddressable_exact_path_is_absent(id, &path, &error)
-                        .await? =>
-                {
-                    return Err(error);
-                }
-                _ => (),
-            }
-        }
-        Ok(None)
-    }
-
-    /// Check for an older hash before modifying any generation of the record.
-    async fn older_path_for_retirement(&self, id: &str) -> Result<Option<PathBuf>, VaultError> {
-        if let Some(path) = self.older_exact_entry_path(id) {
-            if let Err(error) = self.host.directory_entry_exists(&path).await
-                && !self
+        let path = self.entry_path(id);
+        match self.read_entry(&path).await {
+            Ok(entry) => Ok(entry.map(|data| (path, data))),
+            Err(error)
+                if self
                     .unaddressable_exact_path_is_absent(id, &path, &error)
-                    .await?
+                    .await? =>
             {
-                return Err(error);
+                Ok(None)
             }
-            return Ok(Some(path));
+            Err(error) => Err(error),
         }
-        Ok(None)
     }
 
-    /// A record at an overlong path can still have been created through a shorter spelling.
+    /// A record at an overlong path can still have been created through a
+    /// shorter spelling of the directory. Consult the strict record listing,
+    /// which never reports an unreadable directory as empty.
     async fn unaddressable_exact_path_is_absent(
         &self,
         id: &str,
@@ -336,16 +364,22 @@ impl YubikeyBackend {
         {
             return Ok(false);
         }
-        let filename = path.file_name().unwrap_or_default();
-        Ok(!self
+        let filename = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        Ok(self
             .host
-            .list_dir(&self.storage_dir())
+            .list_dir_for_lowercase_lookup(
+                &self.storage_dir(),
+                Box::new(move |name| name == filename),
+            )
             .await?
-            .iter()
-            .any(|name| filename.eq_ignore_ascii_case(name)))
+            .is_empty())
     }
 
-    /// Retire an older generation after publishing its replacement, or before deleting it.
+    /// Delete the exact record, treating an unaddressable, unlisted path as absent.
     async fn retire_exact_entry(&self, id: &str, path: &Path) -> Result<bool, VaultError> {
         match self.delete_entry(path).await {
             Err(error)
@@ -362,14 +396,47 @@ impl YubikeyBackend {
     /// Missing metadata carries no spelling evidence for a lossy legacy filename.
     async fn read_legacy_index(&self) -> LegacyIndex {
         self.host
-            .read_file(&self.storage_dir().join("metadata.json"))
+            .read_file(&self.storage_dir().join(METADATA_FILE))
             .await
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default()
     }
 
-    /// A delete that loses a race to another delete can proceed to an older generation.
+    /// Keep `metadata.json` current as a hint for readers that list from it.
+    /// Membership never depends on it, so every failure leaves it alone: an
+    /// index that cannot be read or parsed (for example one holding a
+    /// TypeScript lone-surrogate ID) is never replaced by a partial one.
+    async fn update_index_hint(&self, id: &str, path: Option<&Path>) {
+        let index_path = self.storage_dir().join(METADATA_FILE);
+        let mut index = match self.host.read_file(&index_path).await {
+            Ok(bytes) => match serde_json::from_slice::<IndexHint>(&bytes) {
+                Ok(index) => index,
+                Err(_) => return,
+            },
+            Err(_) if matches!(self.host.file_exists(&index_path).await, Ok(false)) => {
+                IndexHint::default()
+            }
+            Err(_) => return,
+        };
+        match path {
+            Some(path) => {
+                index
+                    .entries
+                    .insert(id.to_string(), path.display().to_string());
+            }
+            None => {
+                if index.entries.remove(id).is_none() {
+                    return;
+                }
+            }
+        }
+        if let Ok(json) = serde_json::to_vec_pretty(&index) {
+            let _ = self.host.write_file(&index_path, &json, 0o600).await;
+        }
+    }
+
+    /// A delete that loses a race to another delete reports that nothing was deleted.
     async fn delete_entry(&self, path: &Path) -> Result<bool, VaultError> {
         match self.host.delete_file(path).await {
             Ok(()) => Ok(true),
@@ -380,11 +447,20 @@ impl YubikeyBackend {
         }
     }
 
-    /// Stage a complete regular file so replacing a record never writes through its directory entry.
+    /// Publish a complete record by renaming a private stage over its path,
+    /// so a failed or interrupted store never leaves a partial record and a
+    /// replacement never writes through the record's directory entry.
+    ///
+    /// The stage is created by the host's owner-only atomic publication
+    /// ([`HostPlatform::publish_file_if_absent`]), which writes the bytes
+    /// with `0o600` in effect from creation and makes them durable before
+    /// they become visible. Its `.s` name is distinct from the host's own
+    /// `.v`/`.w` stages and `.vkl` lock and from every record name, and it is
+    /// no longer than the record name (at least four bytes, like `.enc`), so
+    /// staging fits wherever the record itself fits.
     async fn publish_entry(&self, path: &Path, encrypted: &[u8]) -> Result<(), VaultError> {
-        // The shortest canonical name is `.enc`. Leave room for the `.s`
-        // prefix within that same path budget and retry exclusive collisions.
-        let suffix_len = path.file_name().unwrap_or_default().len() - 2;
+        let name_len = path.file_name().map_or(0, std::ffi::OsStr::len);
+        let suffix_len = name_len.saturating_sub(2).max(2);
         for _ in 0..16 {
             let mut suffix = [0u8; 12];
             getrandom::fill(&mut suffix).map_err(|e| {
@@ -413,8 +489,9 @@ impl YubikeyBackend {
         })
     }
 
-    /// Short names require exclusive creation. A legacy host without it keeps
-    /// the full random suffix to preserve the private staging namespace.
+    /// Create a private stage. A host without atomic publication keeps the
+    /// full random suffix to preserve the private staging namespace and
+    /// writes through its ordinary owner-only `write_file`.
     async fn stage_entry(
         &self,
         path: &Path,
@@ -423,34 +500,8 @@ impl YubikeyBackend {
         suffix_len: usize,
     ) -> Result<Option<PathBuf>, VaultError> {
         let stage = path.with_file_name(format!(".s{}", &suffix[..suffix_len.min(suffix.len())]));
-        // This exclusive-create primitive can write a private stage directly.
-        // No additional sibling and no hard-link support are needed.
-        match self.host.try_create_lock_file(&stage, encrypted).await {
-            Ok(()) => return Ok(Some(stage)),
-            Err(VaultError::Filesystem {
-                code: Some(code), ..
-            }) if code == "EEXIST" => return Ok(None),
-            Err(VaultError::LockingNotSupported { .. }) => (),
-            Err(VaultError::Filesystem {
-                message,
-                path,
-                code,
-                ..
-            }) => {
-                return Err(VaultError::Filesystem {
-                    message,
-                    path,
-                    permission: "write".to_string(),
-                    code,
-                });
-            }
-            Err(error) => return Err(error),
-        }
-        match self
-            .host
-            .write_file_if_absent(&stage, encrypted, 0o600)
-            .await
-        {
+        match self.host.publish_file_if_absent(&stage, encrypted).await {
+            Ok(created) => Ok(created.then_some(stage)),
             Err(VaultError::LockingNotSupported { .. }) => {
                 let stage = path.with_file_name(format!(".s{suffix}"));
                 if self.host.file_exists(&stage).await? {
@@ -462,7 +513,7 @@ impl YubikeyBackend {
                 }
                 Ok(Some(stage))
             }
-            result => result.map(|created| created.then_some(stage)),
+            Err(error) => Err(error),
         }
     }
 
@@ -545,11 +596,11 @@ impl YubikeyBackend {
 }
 
 // ---------------------------------------------------------------------------
-// Key derivation (HKDF-SHA-256 over the YubiKey HMAC-SHA1 challenge-response)
+// Key derivation (HKDF-SHA-384 over the YubiKey HMAC-SHA1 challenge-response)
 // ---------------------------------------------------------------------------
 
 /// Derive a 256-bit AES key from the YubiKey HMAC-SHA1 response using
-/// HKDF-SHA-256, matching the TS backend's `deriveKey` exactly.
+/// HKDF-SHA-384, matching the TS backend's `deriveKey` exactly.
 ///
 /// The HMAC-SHA1 response is 20 bytes — too short and too biased to use
 /// directly as an AES-256 key. HKDF expands it to exactly 32 bytes while
@@ -584,7 +635,7 @@ fn derive_key(hmac_response: &str, id: &str) -> Result<Zeroizing<Vec<u8>>, Vault
 
     let ikm = Zeroizing::new(hex_decode(trimmed)?);
     let info = format!("vaultkeeper-yubikey:{id}");
-    let hk = Hkdf::<Sha256>::new(None, &ikm);
+    let hk = Hkdf::<Sha384>::new(None, &ikm);
     let mut key = Zeroizing::new(vec![0u8; GCM_KEY_BYTES]);
     // A fixed 32-byte request can never exceed HKDF's 255*HashLen output
     // limit, so this is unreachable in practice but still surfaced as a
@@ -605,14 +656,15 @@ fn exact_identity(id: &str) -> Option<Vec<u8>> {
 
 /// Hash long exact spellings so their filename size stays bounded.
 fn hashed_entry_name(identity: &[u8]) -> String {
-    format!("id-{}.enc", hex_encode(&Sha256::digest(identity)))
+    format!("id-{}.enc", hex_encode(&Sha384::digest(identity)))
 }
 
 /// A compact exact filename uses the same budget as the original hex and `.enc`.
 /// Rust scalar IDs have identical UTF-8 and WTF-8 bytes.
 fn compact_entry_name(id: &str) -> Option<String> {
-    // Only use the compact encoding when it beats `id-<64 hex digits>.enc`.
-    (id.len() <= 33).then(|| format!("{}.vk2", hex_encode(id.as_bytes())))
+    // Only use the compact encoding when it beats `id-<96 hex digits>.enc`.
+    (id.len() <= COMPACT_MAX_ID_BYTES)
+        .then(|| format!("{}{COMPACT_SUFFIX}", hex_encode(id.as_bytes())))
 }
 
 fn hex_decode(hex: &str) -> Result<Vec<u8>, VaultError> {
@@ -629,8 +681,8 @@ fn hex_decode(hex: &str) -> Result<Vec<u8>, VaultError> {
 }
 
 // ---------------------------------------------------------------------------
-// Versioned AES-256-GCM envelope: `1:<iv>:<authTag>:<ciphertext>` or
-// `2:<iv>:<authTag>:<ciphertext>:<id>`, with Base64 binary fields.
+// Versioned AES-256-GCM envelope: `2:<iv>:<authTag>:<ciphertext>` or
+// `3:<iv>:<authTag>:<ciphertext>:<id>`, with Base64 binary fields.
 // ---------------------------------------------------------------------------
 
 fn encrypt_gcm_versioned(
@@ -680,9 +732,12 @@ fn encrypt_gcm_versioned(
 
 /// Decrypt a versioned GCM blob produced by [`encrypt_gcm_versioned`].
 ///
-/// Version detection distinguishes three cases, matching the TS backend's
+/// Version detection distinguishes these cases, matching the TS backend's
 /// `decryptGcm` exactly:
-/// - First segment identifies a supported GCM version → proceed.
+/// - First segment identifies a supported GCM version ([`FORMAT_VERSION`]
+///   or [`IDENTITY_FORMAT_VERSION`]) → proceed.
+/// - First segment is [`RETIRED_FORMAT_VERSION_HKDF_SHA256`] → an entry
+///   written before the move to HKDF-SHA-384; refused with re-store guidance.
 /// - First segment is a different (but well-formed) unsigned integer → an
 ///   unsupported *future* version this build cannot decode.
 /// - First segment is not a plain non-negative integer at all (e.g. OpenSSL's
@@ -729,13 +784,23 @@ fn decrypt_gcm_versioned(
         return Err(legacy_err());
     }
 
+    if version_segment == RETIRED_FORMAT_VERSION_HKDF_SHA256 {
+        return Err(VaultError::Decryption {
+            message: "Encrypted file uses format version 1 (HKDF-SHA-256 key derivation), which \
+                      is no longer supported. Delete the secret and store it again to re-encrypt \
+                      it under version 2 (HKDF-SHA-384)."
+                .to_string(),
+            path: path.to_string(),
+        });
+    }
+
     let has_identity = version_segment == IDENTITY_FORMAT_VERSION;
     if version_segment != FORMAT_VERSION && !has_identity {
         return Err(VaultError::Decryption {
             message: format!(
                 "Unsupported encrypted file version: {version_segment}. This vaultkeeper \
-                 build supports versions {FORMAT_VERSION} and {IDENTITY_FORMAT_VERSION}. Upgrade vaultkeeper to read \
-                 this secret."
+                 build supports versions {FORMAT_VERSION} and {IDENTITY_FORMAT_VERSION}. \
+                 Upgrade vaultkeeper to read this secret."
             ),
             path: path.to_string(),
         });
@@ -864,35 +929,34 @@ impl SecretBackend for YubikeyBackend {
         self.require_device().await?;
 
         let legacy_path = self.read_legacy_entry(id).await?.map(|(path, _)| path);
-        let older_path = self.older_path_for_retirement(id).await?;
         let hmac_response = self.challenge_response(id).await?;
         let key = derive_key(&hmac_response, id)?;
         let identity = exact_identity(id);
-        let encrypted = encrypt_gcm_versioned(&key, secret, identity.as_deref())?;
+        let encrypted = Zeroizing::new(encrypt_gcm_versioned(&key, secret, identity.as_deref())?);
 
-        self.publish_entry(&self.entry_path(id), encrypted.as_bytes())
+        let entry_path = self.entry_path(id);
+        self.publish_entry(&entry_path, encrypted.as_bytes())
             .await?;
         if let Some(path) = legacy_path {
             // Keep the old value until the exact replacement is published.
             self.delete_entry(&path).await?;
         }
-        if let Some(path) = older_path {
-            self.retire_exact_entry(id, &path).await?;
-        }
+        self.update_index_hint(id, Some(&entry_path)).await;
         Ok(())
     }
 
     async fn retrieve(&self, id: &str) -> Result<String, VaultError> {
         self.require_device().await?;
 
-        let (entry_path, data) = match self.read_exact_entry(id).await? {
-            Some(entry) => entry,
+        let (entry_path, data, identity) = match self.read_exact_entry(id).await? {
+            Some((path, data)) => (path, data, exact_identity(id)),
             None => {
-                self.read_legacy_entry(id)
-                    .await?
-                    .ok_or_else(|| VaultError::SecretNotFound {
+                let (path, data) = self.read_legacy_entry(id).await?.ok_or_else(|| {
+                    VaultError::SecretNotFound {
                         message: format!("Secret not found in YubiKey store: {id}"),
-                    })?
+                    }
+                })?;
+                (path, data, None)
             }
         };
         // The stored entry is UTF-8 text by design for the current versioned
@@ -906,11 +970,6 @@ impl SecretBackend for YubikeyBackend {
         let hmac_response = self.challenge_response(id).await?;
         let key = derive_key(&hmac_response, id)?;
 
-        let identity = if entry_path == self.legacy_entry_path(id) {
-            None
-        } else {
-            exact_identity(id)
-        };
         let plaintext = decrypt_gcm_versioned(
             &key,
             &encoded,
@@ -930,49 +989,37 @@ impl SecretBackend for YubikeyBackend {
     async fn delete(&self, id: &str) -> Result<(), VaultError> {
         self.require_device().await?;
 
-        let older_path = self.older_path_for_retirement(id).await?;
-        // Delete the older generation first so it cannot be revealed after
-        // deleting the exact record. A store of another spelling uses its own
-        // exact path and cannot overwrite this confirmed legacy record.
-        let legacy_deleted = match self.read_legacy_entry(id).await? {
-            Some((path, _)) => self.delete_entry(&path).await?,
-            None => false,
+        // Delete the legacy generation first so it cannot be revealed after
+        // deleting the exact record. A legacy file whose spelling the index
+        // cannot establish is deleted too, so cleanup of a record that
+        // inventory reported as unidentified can always succeed; one the
+        // index assigns to another spelling is left alone.
+        let legacy_deleted = match self.find_legacy_entry(id).await? {
+            Some((path, _, LegacySpelling::Requested | LegacySpelling::Ambiguous)) => {
+                self.delete_entry(&path).await?
+            }
+            Some((_, _, LegacySpelling::Other)) | None => false,
         };
-        let older_deleted = match older_path {
-            Some(path) => self.retire_exact_entry(id, &path).await?,
-            None => false,
-        };
-        let current = self.entry_path(id);
-        let exact_deleted = if legacy_deleted || older_deleted {
-            self.retire_exact_entry(id, &current).await?
-        } else {
-            self.delete_entry(&current).await?
-        };
-        if exact_deleted || legacy_deleted || older_deleted {
-            Ok(())
-        } else {
-            Err(VaultError::SecretNotFound {
+        let exact_deleted = self.retire_exact_entry(id, &self.entry_path(id)).await?;
+        if !(exact_deleted || legacy_deleted) {
+            return Err(VaultError::SecretNotFound {
                 message: format!("Secret not found in YubiKey store: {id}"),
-            })
+            });
         }
+        self.update_index_hint(id, None).await;
+        Ok(())
     }
 
     async fn exists(&self, id: &str) -> Result<bool, VaultError> {
-        for path in [Some(self.entry_path(id)), self.older_exact_entry_path(id)]
-            .into_iter()
-            .flatten()
-        {
-            match self.host.file_exists(&path).await {
-                Ok(true) => return Ok(true),
-                Err(error)
-                    if !self
-                        .unaddressable_exact_path_is_absent(id, &path, &error)
-                        .await? =>
-                {
-                    return Err(error);
-                }
-                _ => (),
-            }
+        let path = self.entry_path(id);
+        match self.host.file_exists(&path).await {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(error)
+                if self
+                    .unaddressable_exact_path_is_absent(id, &path, &error)
+                    .await? => {}
+            Err(error) => return Err(error),
         }
         Ok(self.read_legacy_entry(id).await?.is_some())
     }
@@ -985,11 +1032,19 @@ impl SecretBackend for YubikeyBackend {
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 impl ListableBackend for YubikeyBackend {
+    /// List every record, derived from the record files rather than the
+    /// shared index, which can be stale after concurrent writes or an
+    /// interrupted metadata update.
+    ///
+    /// A candidate that cannot be read, or whose ID cannot be recovered (an
+    /// ambiguous legacy spelling, a TypeScript-only lone-surrogate ID, or a
+    /// damaged identity field), does not hide the others: the scan finishes
+    /// and then returns [`VaultError::InventoryIncomplete`] with the
+    /// identified IDs and the unidentified paths.
     async fn list(&self) -> Result<Vec<String>, VaultError> {
-        // The entry files are authoritative; the old shared index can be
-        // stale after concurrent writes or an interrupted metadata update.
         let storage_dir = self.storage_dir();
         let mut ids = Vec::new();
+        let mut unidentified = Vec::new();
         let mut legacy_index = None;
         for filename in self
             .host
@@ -1000,11 +1055,15 @@ impl ListableBackend for YubikeyBackend {
                 continue;
             };
             let path = storage_dir.join(&filename);
-            if !self
-                .read_inventory_entry(&path)
-                .await?
-                .is_some_and(|entry| is_legacy_envelope(&entry))
-            {
+            let entry = match self.read_entry(&path).await {
+                Ok(Some(entry)) => entry,
+                Ok(None) => continue,
+                Err(_) => {
+                    unidentified.push(path.display().to_string());
+                    continue;
+                }
+            };
+            if !is_legacy_envelope(&entry) {
                 continue;
             }
             if id.contains('\u{fffd}') {
@@ -1012,34 +1071,49 @@ impl ListableBackend for YubikeyBackend {
                     Some(index) => index,
                     None => legacy_index.insert(self.read_legacy_index().await),
                 };
-                if !index.addresses(&id, &path)? {
+                if index.spelling(&id, &path) != LegacySpelling::Requested {
+                    unidentified.push(path.display().to_string());
                     continue;
                 }
             }
             ids.push(id);
         }
 
-        // Scan each layout after its predecessors. Publication always precedes retirement.
-        let exact_layouts: [fn(&str) -> bool; 2] = [is_hashed_record_name, is_compact_record_name];
-        for include in exact_layouts {
-            for filename in self
-                .host
-                .list_dir_for_lowercase_lookup(&storage_dir, Box::new(include))
-                .await?
-            {
-                if include(&filename) {
-                    let path = storage_dir.join(&filename);
-                    if let Some(entry) = self.read_inventory_entry(&path).await?
-                        && let Some(id) = exact_envelope_id(&entry, &filename, &path)?
-                    {
-                        ids.push(id);
-                    }
-                }
+        // Scan exact records after legacy ones. Publication always precedes
+        // retirement, so a record upgraded mid-scan is seen in one layout.
+        for filename in self
+            .host
+            .list_dir_for_lowercase_lookup(&storage_dir, Box::new(is_exact_record_name))
+            .await?
+        {
+            let path = storage_dir.join(&filename);
+            match self.read_entry(&path).await {
+                Ok(Some(entry)) => match exact_record_id(&entry, &filename) {
+                    ExactRecord::Foreign => {}
+                    ExactRecord::Identified(id) => ids.push(id),
+                    ExactRecord::Unidentified => unidentified.push(path.display().to_string()),
+                },
+                Ok(None) => {}
+                Err(_) => unidentified.push(path.display().to_string()),
             }
         }
         ids.sort();
         ids.dedup();
-        Ok(ids)
+        if unidentified.is_empty() {
+            return Ok(ids);
+        }
+        unidentified.sort();
+        Err(VaultError::InventoryIncomplete {
+            message: format!(
+                "{} YubiKey record(s) could not be read or identified and are missing from \
+                 the inventory: {}. Inspect or delete them; a legacy record with an ambiguous \
+                 spelling can be deleted by its U+FFFD ID.",
+                unidentified.len(),
+                unidentified.join(", ")
+            ),
+            ids,
+            paths: unidentified,
+        })
     }
 }
 
@@ -1054,22 +1128,28 @@ fn legacy_record_id(name: &str) -> Option<String> {
     String::from_utf8(hex_decode(hex).ok()?).ok()
 }
 
-/// An exact filename encodes the SHA-256 digest of the original spelling.
+/// An exact filename is either hashed or compact. Compact names written by
+/// TypeScript can encode lone surrogates, which Rust lists as unidentified.
+fn is_exact_record_name(name: &str) -> bool {
+    is_hashed_record_name(name) || compact_record_hex(name).is_some()
+}
+
+/// A hashed filename encodes the SHA-384 digest of the original spelling.
 fn is_hashed_record_name(name: &str) -> bool {
     name.strip_prefix("id-")
         .and_then(|name| name.strip_suffix(".enc"))
-        .is_some_and(|hex| hex.len() == 64 && is_record_hex(hex))
+        .is_some_and(|hex| hex.len() == 96 && is_record_hex(hex))
 }
 
-/// Rust's compact records are named by a short, valid UTF-8 spelling containing U+FFFD.
-fn is_compact_record_name(name: &str) -> bool {
-    compact_record_id(name).is_some()
+/// The hexadecimal WTF-8 spelling of a compact-shaped filename.
+fn compact_record_hex(name: &str) -> Option<&str> {
+    name.strip_suffix(COMPACT_SUFFIX)
+        .filter(|hex| hex.len() >= 6 && hex.len() <= 2 * COMPACT_MAX_ID_BYTES && is_record_hex(hex))
 }
 
 /// The compact filename can recover its exact scalar ID independently of the ciphertext.
 fn compact_record_id(name: &str) -> Option<String> {
-    name.strip_suffix(".vk2")
-        .filter(|hex| hex.len() <= 66 && is_record_hex(hex))
+    compact_record_hex(name)
         .and_then(|hex| String::from_utf8(hex_decode(hex).ok()?).ok())
         .filter(|id| id.contains('\u{fffd}'))
 }
@@ -1085,8 +1165,13 @@ fn is_record_hex(hex: &str) -> bool {
 /// The version or legacy magic identifies ownership without a device touch or
 /// successful decryption. Other backends can use the same filename scheme.
 fn is_legacy_envelope(entry: &[u8]) -> bool {
-    // A v1 marker survives truncation and cannot be a FileBackend's 12-byte IV.
-    if entry.starts_with(LEGACY_OPENSSL_MAGIC) || entry.starts_with(b"1:") {
+    // A v1 or v2 marker survives truncation and cannot begin a FileBackend's
+    // 16-character Base64 IV. Retired v1 records stay listed for cleanup.
+    if entry.starts_with(LEGACY_OPENSSL_MAGIC)
+        || [RETIRED_FORMAT_VERSION_HKDF_SHA256, FORMAT_VERSION]
+            .iter()
+            .any(|version| entry.starts_with(format!("{version}:").as_bytes()))
+    {
         return true;
     }
     let mut fields = entry.splitn(5, |&byte| byte == b':');
@@ -1100,40 +1185,46 @@ fn is_legacy_envelope(entry: &[u8]) -> bool {
         && fields.count() == 3
 }
 
-/// Recover the ID of a recognized exact record. A hash needs a verifiable
-/// spelling before inventory can distinguish corruption from a TypeScript-only ID.
-fn exact_envelope_id(
-    entry: &[u8],
-    filename: &str,
-    path: &Path,
-) -> Result<Option<String>, VaultError> {
-    if !entry.starts_with(b"2:") {
-        return Ok(None);
+/// How inventory classifies a file with an exact-record name.
+enum ExactRecord {
+    /// Not a YubiKey identity envelope.
+    Foreign,
+    /// A YubiKey record with a recoverable Rust ID.
+    Identified(String),
+    /// A YubiKey record whose ID cannot be recovered or represented in Rust.
+    Unidentified,
+}
+
+/// Recover the ID of a recognized exact record. A surviving `3:` marker
+/// identifies a YubiKey record even when truncation removed its ID field.
+fn exact_record_id(entry: &[u8], filename: &str) -> ExactRecord {
+    if !entry.starts_with(format!("{IDENTITY_FORMAT_VERSION}:").as_bytes()) {
+        return ExactRecord::Foreign;
     }
-    // A surviving version marker identifies a compact record even if it lost its AAD field.
-    if let Some(id) = compact_record_id(filename) {
-        return Ok(Some(id));
+    if compact_record_hex(filename).is_some() {
+        // A compact name that is not valid UTF-8 encodes a TypeScript-only
+        // lone surrogate, which no Rust `String` can represent.
+        return compact_record_id(filename)
+            .map_or(ExactRecord::Unidentified, ExactRecord::Identified);
     }
-    let unidentifiable = || VaultError::Decryption {
-        message: "Cannot identify the YubiKey hashed record.".to_string(),
-        path: path.display().to_string(),
-    };
-    let identity = entry
+    let Some(identity) = entry
         .splitn(5, |&byte| byte == b':')
         .nth(4)
         .and_then(|encoded| std::str::from_utf8(encoded).ok())
         .and_then(|encoded| Base64::decode_vec(encoded).ok())
-        .ok_or_else(unidentifiable)?;
+    else {
+        return ExactRecord::Unidentified;
+    };
     let (units, remainder) = identity.as_chunks::<2>();
     if units.is_empty() || !remainder.is_empty() || hashed_entry_name(&identity) != filename {
-        return Err(unidentifiable());
+        return ExactRecord::Unidentified;
     }
     let units: Vec<_> = units.iter().copied().map(u16::from_le_bytes).collect();
-    // A hash-confirmed spelling with an unpaired surrogate is outside Rust's ID domain.
+    // A hash-confirmed spelling with an unpaired surrogate is outside Rust's
+    // ID domain; report it instead of dropping it.
     match String::from_utf16(&units) {
-        Ok(id) if id.contains('\u{fffd}') => Ok(Some(id)),
-        Ok(_) => Err(unidentifiable()),
-        Err(_) => Ok(None),
+        Ok(id) if id.contains('\u{fffd}') => ExactRecord::Identified(id),
+        _ => ExactRecord::Unidentified,
     }
 }
 
@@ -1454,12 +1545,105 @@ mod tests {
             }
             Ok(filenames)
         }
+        /// Model the native strict listing: fold names, filter them, and keep
+        /// regular files reachable at the folded spelling, including ones
+        /// whose reads fail so inventory reports them.
+        async fn list_dir_for_lowercase_lookup(
+            &self,
+            path: &Path,
+            include: Box<dyn for<'name> Fn(&'name str) -> bool + Send + Sync>,
+        ) -> Result<Vec<String>, VaultError> {
+            let mut names = std::collections::BTreeSet::new();
+            for name in self.list_dir(path).await? {
+                let canonical = name.to_ascii_lowercase();
+                if include(&canonical)
+                    && self
+                        .files
+                        .lock()
+                        .unwrap()
+                        .contains_key(&self.resolved_path(&path.join(&canonical)))
+                {
+                    names.insert(canonical);
+                }
+            }
+            Ok(names.into_iter().collect())
+        }
         fn platform(&self) -> Platform {
             Platform::Darwin
         }
         fn config_dir(&self) -> &Path {
             &self.config_dir
         }
+    }
+
+    /// A host written before strict record listing, inheriting the trait default.
+    struct PreStrictListingHost(Arc<TestHost>);
+
+    #[async_trait::async_trait]
+    impl HostPlatform for PreStrictListingHost {
+        async fn exec(
+            &self,
+            cmd: &str,
+            args: &[&str],
+            options: ExecOptions<'_>,
+        ) -> Result<ExecOutput, VaultError> {
+            self.0.exec(cmd, args, options).await
+        }
+        async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
+            self.0.read_file(path).await
+        }
+        async fn write_file(
+            &self,
+            path: &Path,
+            content: &[u8],
+            mode: u32,
+        ) -> Result<(), VaultError> {
+            self.0.write_file(path, content, mode).await
+        }
+        async fn file_exists(&self, path: &Path) -> Result<bool, VaultError> {
+            self.0.file_exists(path).await
+        }
+        async fn delete_file(&self, path: &Path) -> Result<(), VaultError> {
+            self.0.delete_file(path).await
+        }
+        async fn list_dir(&self, path: &Path) -> Result<Vec<String>, VaultError> {
+            self.0.list_dir(path).await
+        }
+        fn platform(&self) -> Platform {
+            self.0.platform()
+        }
+        fn config_dir(&self) -> &Path {
+            self.0.config_dir()
+        }
+    }
+
+    /// Without strict listing an unreadable directory could pass for an
+    /// empty inventory, so a host that lacks it fails closed.
+    #[tokio::test]
+    async fn inventory_fails_closed_on_a_host_without_strict_listing() {
+        let host = TestHost::new();
+        YubikeyBackend::new(host.clone(), false)
+            .store("alpha", "value")
+            .await
+            .unwrap();
+        let backend = YubikeyBackend::new(Arc::new(PreStrictListingHost(host)), false);
+        assert!(matches!(
+            backend.list().await,
+            Err(VaultError::Filesystem { code: Some(code), .. }) if code == "ENOTSUP"
+        ));
+        assert_eq!(backend.retrieve("alpha").await.unwrap(), "value");
+    }
+
+    /// Unwrap the aggregated inventory error into its identified IDs and unidentified paths.
+    fn incomplete_inventory(result: Result<Vec<String>, VaultError>) -> (Vec<String>, Vec<String>) {
+        match result {
+            Err(VaultError::InventoryIncomplete { ids, paths, .. }) => (ids, paths),
+            other => panic!("expected VaultError::InventoryIncomplete, got {other:?}"),
+        }
+    }
+
+    fn display(path: &Path) -> String {
+        path.display().to_string()
     }
 
     // ── AC1: argv-sentinel — the secret never reaches ykman argv ──────────
@@ -1537,7 +1721,7 @@ mod tests {
         let encoded = encrypt_gcm_versioned(&key, "hello yubikey", None).unwrap();
         let parts: Vec<&str> = encoded.split(':').collect();
         assert_eq!(parts.len(), 4);
-        assert_eq!(parts[0], "1");
+        assert_eq!(parts[0], "2");
         let decoded = decrypt_gcm_versioned(&key, &encoded, None, "/fake/path").unwrap();
         assert_eq!(*decoded, "hello yubikey");
     }
@@ -1559,7 +1743,54 @@ mod tests {
         let text = String::from_utf8(raw).unwrap();
         let parts: Vec<&str> = text.split(':').collect();
         assert_eq!(parts.len(), 4);
-        assert_eq!(parts[0], "1");
+        assert_eq!(parts[0], "2");
+    }
+
+    #[test]
+    fn retired_hkdf_sha256_version_is_refused_with_restore_guidance() {
+        let key = vec![0u8; GCM_KEY_BYTES];
+        let err =
+            decrypt_gcm_versioned(&key, "1:aXY=:dGFn:Y2lwaGVydGV4dA==", None, "/p").unwrap_err();
+        match err {
+            VaultError::Decryption { message, path } => {
+                assert!(
+                    message.contains("version 1")
+                        && message.contains("no longer supported")
+                        && message.contains("store it again"),
+                    "expected re-store guidance, got: {message}"
+                );
+                assert_eq!(path, "/p");
+            }
+            other => panic!("expected VaultError::Decryption, got {other:?}"),
+        }
+    }
+
+    /// A retired version 1 record cannot be read but stays listed, even when
+    /// truncated, so inventory-driven cleanup can find and delete it.
+    #[tokio::test]
+    async fn retired_version_records_stay_listed_for_cleanup() {
+        let host = TestHost::new();
+        let backend = YubikeyBackend::new(host.clone(), false);
+        backend.store("current", "value").await.unwrap();
+        let retired = backend.entry_path("retired");
+        let truncated = backend.entry_path("truncated");
+        host.files.lock().unwrap().extend([
+            (retired.clone(), b"1:aXY=:dGFn:Y2lwaGVydGV4dA==".to_vec()),
+            (truncated, b"1:aX".to_vec()),
+        ]);
+
+        assert_eq!(
+            backend.list().await.unwrap(),
+            ["current", "retired", "truncated"]
+        );
+        assert!(matches!(
+            backend.retrieve("retired").await,
+            Err(VaultError::Decryption { message, .. }) if message.contains("version 1")
+        ));
+        backend.delete("retired").await.unwrap();
+        backend.delete("truncated").await.unwrap();
+        assert_eq!(backend.list().await.unwrap(), ["current"]);
+        assert!(!host.file_exists(&retired).await.unwrap());
     }
 
     /// A real legacy AES-256-CBC blob, produced by the pre-GCM TS backend's
@@ -1655,7 +1886,7 @@ mod tests {
 
     /// A raw uppercase name belongs in inventory only when canonical lookup reaches it.
     #[tokio::test]
-    async fn default_host_inventory_resolves_reachable_case_aliases() {
+    async fn strict_inventory_resolves_reachable_case_aliases() {
         let host = TestHost::new();
         let backend = YubikeyBackend::new(host.clone(), false);
         backend.store("alpha", "first value").await.unwrap();
@@ -1674,9 +1905,9 @@ mod tests {
         assert_eq!(backend.list().await.unwrap(), ["alpha", "beta"]);
     }
 
-    /// A directory read can fail with or without errno while genuine file read errors propagate.
+    /// Directories are not records. An unreadable record is reported with the others listed.
     #[tokio::test]
-    async fn default_host_inventory_ignores_directories_named_like_records() {
+    async fn inventory_ignores_directories_and_reports_unreadable_records() {
         let host = TestHost::new();
         let backend = YubikeyBackend::new(host.clone(), false);
         backend.store("alpha", "first value").await.unwrap();
@@ -1691,10 +1922,9 @@ mod tests {
         assert_eq!(backend.list().await.unwrap(), ["alpha", "beta"]);
         let unreadable = backend.entry_path("beta");
         host.deny_read.lock().unwrap().insert(unreadable.clone());
-        assert!(matches!(
-            backend.list().await,
-            Err(VaultError::Filesystem { path, .. }) if path == unreadable.to_string_lossy()
-        ));
+        let (ids, paths) = incomplete_inventory(backend.list().await);
+        assert_eq!(ids, ["alpha"]);
+        assert_eq!(paths, [display(&unreadable)]);
     }
 
     /// A recognized hashed record can require operator cleanup after its spelling is damaged.
@@ -1702,7 +1932,7 @@ mod tests {
     async fn inventory_reports_an_unidentifiable_hashed_record() {
         let host = TestHost::new();
         let backend = YubikeyBackend::new(host.clone(), false);
-        let id = format!("{}\u{fffd}", "a".repeat(31));
+        let id = format!("{}\u{fffd}", "a".repeat(47));
         backend.store("alpha", "first value").await.unwrap();
         backend.store(&id, "second value").await.unwrap();
         let record = backend.entry_path(&id);
@@ -1724,33 +1954,43 @@ mod tests {
                 reopened.retrieve(&id).await,
                 Err(VaultError::Decryption { .. })
             ));
-            let result = reopened.list().await;
-            assert!(
-                matches!(
-                    result,
-                    Err(VaultError::Decryption { ref path, .. }) if path == &record.to_string_lossy()
-                ),
-                "expected a typed error for the hashed path, got {result:?}"
-            );
+            // One damaged record must not hide the healthy one.
+            let (ids, paths) = incomplete_inventory(reopened.list().await);
+            assert_eq!(ids, ["alpha"]);
+            assert_eq!(paths, [display(&record)]);
         }
         reopened.delete(&id).await.unwrap();
         assert_eq!(reopened.list().await.unwrap(), ["alpha"]);
     }
 
-    /// A hash-verified TypeScript ID with an unpaired surrogate is outside Rust's ID domain.
+    /// A TypeScript ID with an unpaired surrogate is outside Rust's ID domain.
+    /// Inventory reports such records instead of silently dropping them.
     #[tokio::test]
-    async fn rust_inventory_skips_identified_typescript_only_hashes() {
+    async fn rust_inventory_reports_typescript_only_lone_surrogate_records() {
         let host = TestHost::new();
         let backend = YubikeyBackend::new(host.clone(), false);
         backend.store("alpha", "value").await.unwrap();
         let identity = 0xd800_u16.to_le_bytes();
-        let record = backend.storage_dir().join(hashed_entry_name(&identity));
-        let envelope = format!("2:iv:tag:ciphertext:{}", Base64::encode_string(&identity));
-        host.write_file(&record, envelope.as_bytes(), 0o600)
-            .await
-            .unwrap();
+        let hashed = backend.storage_dir().join(hashed_entry_name(&identity));
+        let envelope = format!("3:iv:tag:ciphertext:{}", Base64::encode_string(&identity));
+        // TypeScript names the compact form of `\ud800` by its WTF-8 bytes.
+        let compact = backend.storage_dir().join("eda080.vk3");
+        host.files.lock().unwrap().extend([
+            (hashed.clone(), envelope.as_bytes().to_vec()),
+            (compact.clone(), envelope.as_bytes().to_vec()),
+            // Another backend's file under an exact-looking name is not ours.
+            (
+                backend.storage_dir().join("efbfbd.vk3"),
+                b"1234567890123456:AA==:AA==".to_vec(),
+            ),
+        ]);
 
-        assert_eq!(backend.list().await.unwrap(), ["alpha"]);
+        let (ids, mut paths) = incomplete_inventory(backend.list().await);
+        paths.sort();
+        let mut expected = vec![display(&hashed), display(&compact)];
+        expected.sort();
+        assert_eq!(ids, ["alpha"]);
+        assert_eq!(paths, expected);
     }
 
     #[tokio::test]
@@ -1762,33 +2002,11 @@ mod tests {
         let bytes = host.read_file(&backend.entry_path(id)).await.unwrap();
         let encoded = String::from_utf8(bytes).unwrap();
 
-        assert!(encoded.starts_with("2:"));
+        assert!(encoded.starts_with("3:"));
         assert_eq!(encoded.split(':').next_back(), Some("/f8="));
-        assert_eq!(backend.entry_path(id).file_name().unwrap(), "efbfbd.vk2");
+        assert_eq!(backend.entry_path(id).file_name().unwrap(), "efbfbd.vk3");
         assert_eq!(backend.list().await.unwrap(), [id]);
         assert_eq!(backend.retrieve(id).await.unwrap(), "value");
-    }
-
-    /// A compact record can replace an older hashed record without reviving its value on delete.
-    #[tokio::test]
-    async fn compact_entries_read_and_retire_older_hashed_records() {
-        let host = TestHost::new();
-        let backend = YubikeyBackend::new(host.clone(), false);
-        let id = "\u{fffd}";
-        let current_path = backend.entry_path(id);
-        let older_path = backend.older_exact_entry_path(id).unwrap();
-        backend.store(id, "old value").await.unwrap();
-        host.rename_file(&current_path, &older_path).await.unwrap();
-
-        let reopened = YubikeyBackend::new(host.clone(), false);
-        assert_eq!(reopened.list().await.unwrap(), [id]);
-        assert!(reopened.exists(id).await.unwrap());
-        assert_eq!(reopened.retrieve(id).await.unwrap(), "old value");
-        reopened.store(id, "new value").await.unwrap();
-        assert!(!host.file_exists(&older_path).await.unwrap());
-        assert_eq!(reopened.retrieve(id).await.unwrap(), "new value");
-        reopened.delete(id).await.unwrap();
-        assert!(!reopened.exists(id).await.unwrap());
     }
 
     #[tokio::test]
@@ -1808,7 +2026,10 @@ mod tests {
         ]);
 
         assert!(!backend.exists(id).await.unwrap());
-        assert!(backend.list().await.unwrap().is_empty());
+        // The record belongs to a TypeScript-only spelling: report, never drop.
+        let (ids, paths) = incomplete_inventory(backend.list().await);
+        assert!(ids.is_empty());
+        assert_eq!(paths, [display(&legacy_path)]);
         backend.store(id, "canonical value").await.unwrap();
         assert_eq!(backend.retrieve(id).await.unwrap(), "canonical value");
         backend.delete(id).await.unwrap();
@@ -1818,9 +2039,10 @@ mod tests {
         );
     }
 
-    /// A lossy filename cannot establish ownership when the legacy index is damaged.
+    /// A lossy filename cannot establish ownership when the legacy index is
+    /// damaged. Inventory reports it, reads refuse it, and delete removes it.
     #[tokio::test]
-    async fn corrupt_legacy_index_does_not_reassign_a_typescript_alias() {
+    async fn ambiguous_legacy_record_is_reported_refused_and_deletable() {
         let host = TestHost::new();
         let backend = YubikeyBackend::new(host.clone(), false);
         let id = "\u{fffd}";
@@ -1835,16 +2057,15 @@ mod tests {
                 br#"{"entries":{"\ud800":"efbfbd.enc"}}"#.to_vec(),
             ),
         ]);
-        assert!(backend.list().await.unwrap().is_empty());
+        backend.store("alpha", "first value").await.unwrap();
         host.write_file(&metadata_path, b"{broken", 0o600)
             .await
             .unwrap();
 
         let reopened = YubikeyBackend::new(host.clone(), false);
-        assert!(matches!(
-            reopened.list().await,
-            Err(VaultError::Decryption { .. })
-        ));
+        let (ids, paths) = incomplete_inventory(reopened.list().await);
+        assert_eq!(ids, ["alpha"]);
+        assert_eq!(paths, [display(&legacy_path)]);
         assert!(matches!(
             reopened.exists(id).await,
             Err(VaultError::Decryption { .. })
@@ -1853,14 +2074,9 @@ mod tests {
             reopened.retrieve(id).await,
             Err(VaultError::Decryption { .. })
         ));
-        assert!(matches!(
-            reopened.delete(id).await,
-            Err(VaultError::Decryption { .. })
-        ));
-        assert_eq!(
-            host.read_file(&legacy_path).await.unwrap(),
-            legacy.as_bytes()
-        );
+        reopened.delete(id).await.unwrap();
+        assert!(!host.file_exists(&legacy_path).await.unwrap());
+        assert_eq!(reopened.list().await.unwrap(), ["alpha"]);
     }
 
     /// Replacing a confirmed legacy scalar record retires it before the index can be lost.
@@ -1910,10 +2126,9 @@ mod tests {
             ),
         ]);
 
-        assert!(matches!(
-            backend.list().await,
-            Err(VaultError::Decryption { .. })
-        ));
+        let (ids, paths) = incomplete_inventory(backend.list().await);
+        assert!(ids.is_empty());
+        assert_eq!(paths, [display(&legacy_path)]);
         assert!(matches!(
             backend.store(id, "value").await,
             Err(VaultError::Decryption { .. })
@@ -2014,6 +2229,46 @@ mod tests {
 
         let secret = backend.retrieve(TS_FIXTURE_ID).await.unwrap();
         assert_eq!(secret, TS_FIXTURE_PLAINTEXT);
+    }
+
+    /// `metadata.json` stays a best-effort hint for readers that list from it.
+    #[tokio::test]
+    async fn store_and_delete_keep_the_index_hint_current() {
+        let host = TestHost::new();
+        let backend = YubikeyBackend::new(host.clone(), false);
+        let metadata_path = backend.storage_dir().join(METADATA_FILE);
+        let index = |host: &TestHost| -> serde_json::Value {
+            serde_json::from_slice(host.files.lock().unwrap().get(&metadata_path).unwrap()).unwrap()
+        };
+        backend.store("alpha", "a").await.unwrap();
+        backend.store("\u{fffd}", "b").await.unwrap();
+        let entries = index(&host)["entries"].clone();
+        assert_eq!(
+            entries["alpha"],
+            display(&backend.entry_path("alpha")).as_str()
+        );
+        assert_eq!(
+            entries["\u{fffd}"],
+            display(&backend.entry_path("\u{fffd}")).as_str()
+        );
+        backend.delete("alpha").await.unwrap();
+        assert!(index(&host)["entries"].get("alpha").is_none());
+
+        // An index Rust cannot parse is never replaced by a partial one, and
+        // an unreadable index never fails a store.
+        let lone_surrogate = br#"{"entries":{"\ud800":"efbfbd.enc"}}"#.to_vec();
+        host.files
+            .lock()
+            .unwrap()
+            .insert(metadata_path.clone(), lone_surrogate.clone());
+        backend.store("beta", "c").await.unwrap();
+        assert_eq!(
+            host.files.lock().unwrap().get(&metadata_path).unwrap(),
+            &lone_surrogate
+        );
+        host.deny_read.lock().unwrap().insert(metadata_path.clone());
+        backend.store("gamma", "d").await.unwrap();
+        assert_eq!(backend.list().await.unwrap(), ["beta", "gamma", "\u{fffd}"]);
     }
 
     #[tokio::test]

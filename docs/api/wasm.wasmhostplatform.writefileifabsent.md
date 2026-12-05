@@ -4,7 +4,7 @@
 
 ## WasmHostPlatform.writeFileIfAbsent() method
 
-Atomically publish a complete file. Resolves to false if the destination already exists. The caller retains ownership of the input bytes. Reject with `LockingNotSupportedError` when atomic publication is unavailable, so ordinary key-state storage can use its sequential fallback.
+Atomically publish a complete file. Resolves to false if the destination already exists. The content is borrowed until the returned promise settles. Reject with `LockingNotSupportedError` when this guarantee is unavailable.
 
 **Signature:**
 

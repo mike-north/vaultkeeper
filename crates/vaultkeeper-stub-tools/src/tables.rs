@@ -201,8 +201,9 @@ pub fn secret_tool() -> BehaviorTable {
                 ],
                 mutation: None,
                 emit: Emit {
+                    // The captured stream has no terminal presentation newline.
                     stdout: EmitBody::Template {
-                        template: "{item.secret}\n".to_string(),
+                        template: "{item.secret}".to_string(),
                         id_capture: Some("id".to_string()),
                     },
                     stderr: EmitBody::Empty,
@@ -370,7 +371,7 @@ pub fn op() -> BehaviorTable {
 }
 
 /// `security` (macOS Keychain) — a minimal probe/version table. The real
-/// `KeychainBackend` drives `security -i` with a multi-command stdin script
+/// `KeychainBackend` creates items through `security -i` with a credential on stdin
 /// (see `crates/vaultkeeper-core/src/backend/keychain.rs`); modeling that
 /// interactive-script mode is out of scope for this table (`secret-tool` and
 /// `ykman`/`op` above already exercise every StubTool axis end to end).

@@ -33,6 +33,17 @@ Description
 </th></tr></thead>
 <tbody><tr><td>
 
+[canonicalizePath(path)?](./wasm.wasmhostplatform.canonicalizepath.md)
+
+
+</td><td>
+
+_(Optional)_ Resolve an existing path through filesystem aliases. Return the input for a missing path and reject other lookup failures. Custom hosts need this method to use an explicit file storage path.
+
+
+</td></tr>
+<tr><td>
+
 [configDir()](./wasm.wasmhostplatform.configdir.md)
 
 
@@ -60,12 +71,12 @@ Description
 </td></tr>
 <tr><td>
 
-[fileExists(path, followSymlinks)](./wasm.wasmhostplatform.fileexists.md)
+[fileExists(path)](./wasm.wasmhostplatform.fileexists.md)
 
 
 </td><td>
 
-Probe the path, following its final symlink by default. Pass `false` to probe the entry itself.
+Whether the directory entry exists, including a dangling symlink.
 
 
 </td></tr>
@@ -82,12 +93,32 @@ Perform an HTTP request through the host's networking stack (issue \#239). [crea
 </td></tr>
 <tr><td>
 
-[listDir(path, lowercaseLookup, include)](./wasm.wasmhostplatform.listdir.md)
+[listDir(path)](./wasm.wasmhostplatform.listdir.md)
 
 
 </td><td>
 
-List directory entry names. A missing directory yields an empty list. With `lowercaseLookup`<!-- -->, return ASCII-lowercase names that resolve to regular files, including through symbolic links, and report directory enumeration failures. In this mode, apply `include` to canonical names before resolving their paths. The callback is valid until the listing settles. The Node host's ordinary listing returns an empty list when enumeration fails.
+
+</td></tr>
+<tr><td>
+
+[listDirForLowercaseLookup(path, include)?](./wasm.wasmhostplatform.listdirforlowercaselookup.md)
+
+
+</td><td>
+
+_(Optional)_ List the names a backend can open as records, for inventories derived from the directory rather than from an index. Apply `include` to each entry name folded to ASCII lowercase before touching the entry, and resolve to the folded names of included entries that resolve to regular files, following symbolic links. Omit entries confirmed absent at the folded spelling and entries that are not regular files. Keep an entry whose resolution fails for another reason, so the reader reports that failure. Resolve to an empty list only for a missing directory and reject every other enumeration failure. The callback is valid until the returned promise settles.
+
+
+</td></tr>
+<tr><td>
+
+[lockTrustManifest(lockPath)?](./wasm.wasmhostplatform.locktrustmanifest.md)
+
+
+</td><td>
+
+_(Optional)_ Acquire exclusive access to the trust manifest at the supplied lock path. Return the resolved directory containing the acquired lock and a synchronous release function. Resolve aliases before waiting and use that directory for lock acquisition and release. The caller uses it for all manifest I/O in the transaction.
 
 
 </td></tr>
@@ -108,6 +139,17 @@ List directory entry names. A missing directory yields an empty list. With `lowe
 </td><td>
 
 _(Optional)_ Optional interactive human-approval capability (issue \#239). Absent means "no interactive approval available" — the Rust core treats that as an automatic refusal (fail closed), never an automatic allow. No consumer wires this up yet.
+
+
+</td></tr>
+<tr><td>
+
+[publishFileIfAbsent(path, content)?](./wasm.wasmhostplatform.publishfileifabsent.md)
+
+
+</td><td>
+
+_(Optional)_ Atomically publish complete owner-only file contents. Resolve to false when the destination exists. Persistent initialization uses this method when supplied and otherwise calls [WasmHostPlatform.writeFileIfAbsent()](./wasm.wasmhostplatform.writefileifabsent.md)<!-- -->. The content is borrowed until the returned promise settles and may be cleared afterward. Copy it before retaining it beyond settlement.
 
 
 </td></tr>
@@ -136,6 +178,8 @@ _(Optional)_ Optional interactive human-approval capability (issue \#239). Absen
 
 </td><td>
 
+Persist bytes with the given Unix mode, which may protect raw key material such as the file backend's `.key`<!-- -->. Apply and verify that mode before writing any bytes. ACLs must preserve the requested access restrictions from file creation. On Unix the Node host stages a fresh file beside the destination and publishes it by atomic rename; a destination symlink is followed and the file is replaced at the link's target, leaving the link in place, unless another user's link sits in a sticky, world-writable directory, which is refused. On macOS the Node host stages inside a directory whose inherited ACL it has cleared. Hosts on platforms without Unix mode bits may ignore the mode hint.
+
 
 </td></tr>
 <tr><td>
@@ -145,7 +189,7 @@ _(Optional)_ Optional interactive human-approval capability (issue \#239). Absen
 
 </td><td>
 
-_(Optional)_ Atomically publish a complete file. Resolves to false if the destination already exists. The caller retains ownership of the input bytes. Reject with `LockingNotSupportedError` when atomic publication is unavailable, so ordinary key-state storage can use its sequential fallback.
+_(Optional)_ Atomically publish a complete file. Resolves to false if the destination already exists. The content is borrowed until the returned promise settles. Reject with `LockingNotSupportedError` when this guarantee is unavailable.
 
 
 </td></tr>

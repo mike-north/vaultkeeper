@@ -288,8 +288,7 @@ class WasmVaultKeeper {
     /**
      * Store a secret via the file backend.
      *
-     * FileBackend is stateless (holds only a host reference), so creating it
-     * per-call avoids lifetime complexity without performance cost.
+     * The resolved configuration selects the file store for every operation.
      * @param {string} id
      * @param {string} secret
      * @returns {Promise<void>}
@@ -560,6 +559,20 @@ function __testValidateClaims(claims_json, used_count) {
 exports.__testValidateClaims = __testValidateClaims;
 
 /**
+ * Diagnostic-only export listing a YubiKey record directory through the real
+ * `JsHostPlatform` bridge, so tests can confirm the strict-listing feature
+ * probe fails closed for hosts without `listDirForLowercaseLookup`. Not part
+ * of the SDK's public TypeScript API.
+ * @param {any} host
+ * @returns {Promise<string[]>}
+ */
+function __testYubikeyList(host) {
+    const ret = wasm.__testYubikeyList(host);
+    return ret;
+}
+exports.__testYubikeyList = __testYubikeyList;
+
+/**
  * The canonical list of every machine-readable `vaultErrorCode` this WASM
  * binary can throw — the single source of truth for the error taxonomy (see
  * `ALL_ERROR_CODES` in `crates/vaultkeeper-core/src/errors.rs`).
@@ -689,6 +702,14 @@ function __wbg_get_imports() {
             const ret = Array.from(arg0);
             return ret;
         },
+        __wbg_getOwnPropertyDescriptor_afeb931addada534: function(arg0, arg1) {
+            const ret = Object.getOwnPropertyDescriptor(arg0, arg1);
+            return ret;
+        },
+        __wbg_getPrototypeOf_adf5ea1c7561d551: function(arg0) {
+            const ret = Object.getPrototypeOf(arg0);
+            return ret;
+        },
         __wbg_getRandomValues_3f44b700395062e5: function() { return handleError(function (arg0, arg1) {
             globalThis.crypto.getRandomValues(getArrayU8FromWasm0(arg0, arg1));
         }, arguments); },
@@ -756,7 +777,7 @@ function __wbg_get_imports() {
                     const a = state0.a;
                     state0.a = 0;
                     try {
-                        return wasm_bindgen__convert__closures_____invoke__h1d09f6aac4bd3d03(a, state0.b, arg0, arg1);
+                        return wasm_bindgen__convert__closures_____invoke__h271ed91ec25ed0d5(a, state0.b, arg0, arg1);
                     } finally {
                         state0.a = a;
                     }
@@ -835,18 +856,22 @@ function __wbg_get_imports() {
             const ret = arg0.then(arg1, arg2);
             return ret;
         },
+        __wbg_toStringTag_6e42f72e87e9d9ab: function() {
+            const ret = Symbol.toStringTag;
+            return ret;
+        },
         __wbg_wasmvaultkeeper_new: function(arg0) {
             const ret = WasmVaultKeeper.__wrap(arg0);
             return ret;
         },
         __wbindgen_cast_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { dtor_idx: 11, function: Function { arguments: [Externref], shim_idx: 12, ret: Boolean, inner_ret: Some(Boolean) }, mutable: false }) -> Externref`.
-            const ret = makeClosure(arg0, arg1, wasm.wasm_bindgen__closure__destroy__h00b5ec7388480f5a, wasm_bindgen__convert__closures_____invoke__hd8497d6d24319e9b);
+            // Cast intrinsic for `Closure(Closure { dtor_idx: 285, function: Function { arguments: [Externref], shim_idx: 286, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            const ret = makeMutClosure(arg0, arg1, wasm.wasm_bindgen__closure__destroy__hde7db3f37276f53c, wasm_bindgen__convert__closures_____invoke__h7f0932f474648314);
             return ret;
         },
         __wbindgen_cast_0000000000000002: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { dtor_idx: 255, function: Function { arguments: [Externref], shim_idx: 256, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm.wasm_bindgen__closure__destroy__h1722208547e491cb, wasm_bindgen__convert__closures_____invoke__h8760ba3086f56474);
+            // Cast intrinsic for `Closure(Closure { dtor_idx: 9, function: Function { arguments: [Externref], shim_idx: 10, ret: Boolean, inner_ret: Some(Boolean) }, mutable: false }) -> Externref`.
+            const ret = makeClosure(arg0, arg1, wasm.wasm_bindgen__closure__destroy__h709a98ff76633be7, wasm_bindgen__convert__closures_____invoke__h0266c98dca965406);
             return ret;
         },
         __wbindgen_cast_0000000000000003: function(arg0) {
@@ -882,20 +907,20 @@ function __wbg_get_imports() {
     };
 }
 
-function wasm_bindgen__convert__closures_____invoke__hd8497d6d24319e9b(arg0, arg1, arg2) {
-    const ret = wasm.wasm_bindgen__convert__closures_____invoke__hd8497d6d24319e9b(arg0, arg1, arg2);
+function wasm_bindgen__convert__closures_____invoke__h0266c98dca965406(arg0, arg1, arg2) {
+    const ret = wasm.wasm_bindgen__convert__closures_____invoke__h0266c98dca965406(arg0, arg1, arg2);
     return ret !== 0;
 }
 
-function wasm_bindgen__convert__closures_____invoke__h8760ba3086f56474(arg0, arg1, arg2) {
-    const ret = wasm.wasm_bindgen__convert__closures_____invoke__h8760ba3086f56474(arg0, arg1, arg2);
+function wasm_bindgen__convert__closures_____invoke__h7f0932f474648314(arg0, arg1, arg2) {
+    const ret = wasm.wasm_bindgen__convert__closures_____invoke__h7f0932f474648314(arg0, arg1, arg2);
     if (ret[1]) {
         throw takeFromExternrefTable0(ret[0]);
     }
 }
 
-function wasm_bindgen__convert__closures_____invoke__h1d09f6aac4bd3d03(arg0, arg1, arg2, arg3) {
-    wasm.wasm_bindgen__convert__closures_____invoke__h1d09f6aac4bd3d03(arg0, arg1, arg2, arg3);
+function wasm_bindgen__convert__closures_____invoke__h271ed91ec25ed0d5(arg0, arg1, arg2, arg3) {
+    wasm.wasm_bindgen__convert__closures_____invoke__h271ed91ec25ed0d5(arg0, arg1, arg2, arg3);
 }
 
 const WasmAuthorizationFinalization = (typeof FinalizationRegistry === 'undefined')

@@ -781,22 +781,39 @@ export class MaterializeModeUnsupportedError extends VaultError {
 }
 
 /**
- * Thrown when the active host platform does not implement exclusive
- * lock-file creation (`HostPlatform::try_create_lock_file` on the Rust
- * side). This is the WASM/JS host bridge's own state as of issue #322 — it
- * has no locking primitive of its own to wire in yet — so any operation that
- * depends on cross-process mutual exclusion instead falls back to the
- * pre-existing sequential-ordering-only guarantee rather than actually
- * blocking a concurrent writer.
+ * Signals that the active host cannot provide exclusive locking or atomic
+ * publication without replacement.
  *
- * Hosts also use this error when they cannot atomically publish a file
- * without replacement. Ordinary wrapping-key storage can continue under
- * its sequential contract when it receives this capability signal.
+ * Publishing a new trust approval requires `WasmHostPlatform.lockTrustManifest`.
+ * Ordinary wrapping-key storage can fall back to sequential initialization
+ * when `WasmHostPlatform.writeFileIfAbsent` is unavailable. Revocation-state
+ * updates on WASM retain their sequential-ordering guarantee.
  */
 export class LockingNotSupportedError extends VaultError {
   constructor(message: string) {
     super(message)
     this.name = 'LockingNotSupportedError'
+  }
+}
+
+/**
+ * A record inventory scanned every candidate but could not identify all of
+ * them. `ids` holds every record the scan identified; `paths` holds each
+ * candidate that could not be read or whose ID could not be recovered.
+ * Cleanup driven by `ids` alone would miss the records at `paths`.
+ */
+export class InventoryIncompleteError extends VaultError {
+  /** IDs of the records the scan identified, sorted. */
+  readonly ids: readonly string[]
+
+  /** Paths of the candidates the scan could not read or identify, sorted. */
+  readonly paths: readonly string[]
+
+  constructor(message: string, ids: readonly string[], paths: readonly string[]) {
+    super(message)
+    this.name = 'InventoryIncompleteError'
+    this.ids = ids
+    this.paths = paths
   }
 }
 
@@ -848,6 +865,7 @@ export const ALL_VAULT_ERROR_CODES = [
   'config-parse',
   'materialize-mode-unsupported',
   'locking-not-supported',
+  'inventory-incomplete',
   'vault-error',
 ] as const
 
@@ -886,6 +904,8 @@ interface WasmErrorShape {
   column?: unknown
   dependency?: unknown
   mode?: unknown
+  ids?: unknown
+  paths?: unknown
 }
 
 /**
@@ -1115,6 +1135,12 @@ export function mapWasmError(thrown: unknown): VaultError {
         return new MaterializeModeUnsupportedError(message, optionalString(thrown.mode))
       case 'locking-not-supported':
         return new LockingNotSupportedError(message)
+      case 'inventory-incomplete':
+        return new InventoryIncompleteError(
+          message,
+          optionalStringArray(thrown.ids) ?? [],
+          optionalStringArray(thrown.paths) ?? [],
+        )
       case 'vault-error':
         // The generic fallback code deliberately stays the base VaultError —
         // it represents a malformed/validation failure the core hasn't given

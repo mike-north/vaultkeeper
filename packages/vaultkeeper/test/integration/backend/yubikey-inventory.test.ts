@@ -6,6 +6,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  readdir,
   realpath,
   rename,
   rm,
@@ -98,14 +99,14 @@ async function writeLegacyAlias(dir: string, id = '\ud800'): Promise<string> {
   const entryPath = join(dir, 'efbfbd.enc')
   const key = Buffer.from(
     hkdfSync(
-      'sha256',
+      'sha384',
       Buffer.from('deadbeefcafe01234567deadbeefcafe01234567', 'hex'),
       Buffer.alloc(0),
       Buffer.from(`vaultkeeper-yubikey:${id}`),
       32,
     ),
   )
-  await writeFile(entryPath, `1:${encryptFixture(key, Buffer.alloc(12, 0x42))}`)
+  await writeFile(entryPath, `2:${encryptFixture(key, Buffer.alloc(12, 0x42))}`)
   await writeFile(join(dir, 'metadata.json'), JSON.stringify({ entries: { [id]: entryPath } }))
   return id
 }
@@ -239,7 +240,7 @@ describe('YubiKey inventory', () => {
     const dir = await mkdtemp(join(tmpdir(), 'vk-yubikey-inventory-'))
     try {
       const id = 'a\ud800\ufffdb'
-      const record = join(dir, '61eda080efbfbd62.vk2')
+      const record = join(dir, '61eda080efbfbd62.vk3')
       await new YubikeyBackend(dir).store(id, 'value')
       await writeFile(record, (await readFile(record)).subarray(0, 12))
       const reopened = new YubikeyBackend(dir)
@@ -255,8 +256,8 @@ describe('YubiKey inventory', () => {
   it('reports a recognized hash whose exact spelling can no longer be verified', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'vk-yubikey-inventory-'))
     try {
-      const id = `${'a'.repeat(31)}\ufffd`
-      const digest = createHash('sha256').update(Buffer.from(id, 'utf16le')).digest('hex')
+      const id = `${'a'.repeat(47)}\ufffd`
+      const digest = createHash('sha384').update(Buffer.from(id, 'utf16le')).digest('hex')
       const record = join(dir, `id-${digest}.enc`)
       const backend = new YubikeyBackend(dir)
       await backend.store('alpha', 'first value')
@@ -274,8 +275,12 @@ describe('YubiKey inventory', () => {
         await writeFile(record, corrupted)
         expect(await reopened.exists(id)).toBe(true)
         await expect(reopened.retrieve(id)).rejects.toBeInstanceOf(DecryptionError)
-        await expect(reopened.list()).rejects.toBeInstanceOf(DecryptionError)
-        await expect(reopened.list()).rejects.toMatchObject({ path: record })
+        // One damaged record must not hide the healthy one.
+        await expect(reopened.list()).rejects.toMatchObject({
+          name: 'InventoryIncompleteError',
+          ids: ['alpha'],
+          paths: [record],
+        })
       }
       await reopened.delete(id)
       expect(await reopened.list()).toEqual(['alpha'])
@@ -292,15 +297,16 @@ describe('YubiKey inventory', () => {
         const backend = new YubikeyBackend(dir)
         await backend.store('alpha', 'value')
         const overlong = 'a'.repeat(300)
-        await symlink(overlong, join(dir, '61.vk2'))
-        await symlink(overlong, join(dir, 'ffefbfbd.vk2'))
+        await symlink(overlong, join(dir, '61.vk3'))
+        await symlink(overlong, join(dir, 'ffefbfbd.vk3'))
         expect(await backend.list()).toEqual(['alpha'])
 
-        const candidate = join(dir, 'eda080.vk2')
+        const candidate = join(dir, 'eda080.vk3')
         await symlink(overlong, candidate)
         await expect(backend.list()).rejects.toMatchObject({
-          code: 'ENAMETOOLONG',
-          path: candidate,
+          name: 'InventoryIncompleteError',
+          ids: ['alpha'],
+          paths: [candidate],
         })
       } finally {
         await rm(dir, { recursive: true, force: true })
@@ -330,18 +336,23 @@ describe('YubiKey inventory', () => {
       await writeFile(join(dir, 'metadata.json'), '{broken')
 
       const reopened = new YubikeyBackend(dir)
-      for (const operation of [
-        () => reopened.list(),
-        () => reopened.exists(id),
-        () => reopened.retrieve('\ufffd'),
-        () => reopened.delete(id),
-      ]) {
+      await reopened.store('alpha', 'first value')
+      await expect(reopened.list()).rejects.toMatchObject({
+        name: 'InventoryIncompleteError',
+        ids: ['alpha'],
+        paths: [join(dir, 'efbfbd.enc')],
+      })
+      for (const operation of [() => reopened.exists(id), () => reopened.retrieve('\ufffd')]) {
         const result = operation()
         await expect(result).rejects.toBeInstanceOf(DecryptionError)
         await expect(result).rejects.toThrow(/ambiguous.*legacy/i)
         await expect(result).rejects.toHaveProperty('path', join(dir, 'efbfbd.enc'))
       }
       expect((await lstat(join(dir, 'efbfbd.enc'))).isFile()).toBe(true)
+      // Cleanup can still remove the reported record by its U+FFFD spelling.
+      await reopened.delete('\ufffd')
+      await expect(lstat(join(dir, 'efbfbd.enc'))).rejects.toMatchObject({ code: 'ENOENT' })
+      expect(await reopened.list()).toEqual(['alpha'])
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
@@ -357,7 +368,11 @@ describe('YubiKey inventory', () => {
         JSON.stringify({ entries: { [id]: entry, '\ufffd': entry } }),
       )
       const reopened = new YubikeyBackend(dir)
-      await expect(reopened.list()).rejects.toBeInstanceOf(DecryptionError)
+      await expect(reopened.list()).rejects.toMatchObject({
+        name: 'InventoryIncompleteError',
+        ids: [],
+        paths: [entry],
+      })
       await expect(reopened.retrieve('\ufffd')).rejects.toBeInstanceOf(DecryptionError)
     } finally {
       await rm(dir, { recursive: true, force: true })
@@ -375,7 +390,10 @@ describe('YubiKey inventory', () => {
         JSON.stringify({ entries: { '\ufffd': 'unrelated.enc' } }),
       )
       const backend = new YubikeyBackend(dir)
-      await expect(backend.list()).rejects.toBeInstanceOf(DecryptionError)
+      await expect(backend.list()).rejects.toMatchObject({
+        name: 'InventoryIncompleteError',
+        paths: [record],
+      })
       await expect(backend.store('\ufffd', 'new value')).rejects.toBeInstanceOf(DecryptionError)
       expect(await readFile(record)).toEqual(original)
     } finally {
@@ -530,69 +548,6 @@ describe('YubiKey inventory', () => {
     }
   })
 
-  it('reads and retires an older hashed record after publishing its compact replacement', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'vk-yubikey-inventory-'))
-    try {
-      const id = '\ufffd'
-      const digest = createHash('sha256').update(Buffer.from(id, 'utf16le')).digest('hex')
-      const olderPath = join(dir, `id-${digest}.enc`)
-      await new YubikeyBackend(dir).store(id, 'old value')
-      await rename(join(dir, 'efbfbd.vk2'), olderPath)
-
-      const reopened = new YubikeyBackend(dir)
-      expect(await reopened.list()).toEqual([id])
-      expect(await reopened.exists(id)).toBe(true)
-      expect(await reopened.retrieve(id)).toBe('old value')
-      await reopened.store(id, 'new value')
-      await expect(lstat(olderPath)).rejects.toMatchObject({ code: 'ENOENT' })
-      expect(await reopened.retrieve(id)).toBe('new value')
-      await reopened.delete(id)
-      expect(await reopened.exists(id)).toBe(false)
-    } finally {
-      await rm(dir, { recursive: true, force: true })
-    }
-  })
-
-  it.skipIf(process.platform !== 'darwin')(
-    'refuses to overwrite or delete an older record that is present beyond the path limit',
-    async () => {
-      const temp = await mkdtemp(join(tmpdir(), 'vk-yubikey-inventory-'))
-      try {
-        const dir = await realpath(temp)
-        const short = join(dir, 'short')
-        const id = '\ufffd'
-        const digest = createHash('sha256').update(Buffer.from(id, 'utf16le')).digest('hex')
-        const oldName = `id-${digest}.enc`
-        await new YubikeyBackend(short).store(id, 'old value')
-        await rename(join(short, 'efbfbd.vk2'), join(short, oldName))
-        let parent = dir
-        while (Buffer.byteLength(parent) < 990) {
-          const remaining = 989 - Buffer.byteLength(parent)
-          parent = join(parent, 'a'.repeat(remaining === 201 ? 199 : Math.min(remaining, 200)))
-        }
-        await mkdir(parent, { recursive: true })
-        const long = join(parent, 'long')
-        await rename(short, long)
-        try {
-          const cramped = new YubikeyBackend(long)
-          const failure = { code: 'ENAMETOOLONG', path: join(long, oldName) }
-          await expect(cramped.exists(id)).rejects.toMatchObject(failure)
-          await expect(cramped.retrieve(id)).rejects.toMatchObject(failure)
-          await expect(cramped.store(id, 'new value')).rejects.toMatchObject(failure)
-          await expect(cramped.delete(id)).rejects.toMatchObject(failure)
-          await expect(lstat(join(long, 'efbfbd.vk2'))).rejects.toMatchObject({ code: 'ENOENT' })
-        } finally {
-          await rename(long, short)
-        }
-        const reopened = new YubikeyBackend(short)
-        expect(await reopened.list()).toEqual([id])
-        expect(await reopened.retrieve(id)).toBe('old value')
-      } finally {
-        await rm(temp, { recursive: true, force: true })
-      }
-    },
-  )
-
   it('keeps a newly stored U+FFFD ID when stale legacy metadata maps its filename to an alias', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'vk-yubikey-inventory-'))
     try {
@@ -720,4 +675,87 @@ describe('YubiKey inventory', () => {
       await rm(dir, { recursive: true, force: true })
     }
   })
+  it('keeps the index hint current for readers that list from metadata.json', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'vk-yubikey-inventory-'))
+    try {
+      const backend = new YubikeyBackend(dir)
+      await backend.store('alpha', 'a')
+      await backend.store('\ufffd', 'b')
+      const olderReaderIds = async (): Promise<string[]> => {
+        const parsed: unknown = JSON.parse(await readFile(join(dir, 'metadata.json'), 'utf8'))
+        if (typeof parsed !== 'object' || parsed === null || !('entries' in parsed)) return []
+        const { entries } = parsed
+        return typeof entries === 'object' && entries !== null ? Object.keys(entries).sort() : []
+      }
+      expect(await olderReaderIds()).toEqual(['alpha', '\ufffd'])
+      if (process.platform !== 'win32') {
+        expect((await lstat(join(dir, 'metadata.json'))).mode & 0o777).toBe(0o600)
+        expect((await lstat(join(dir, '616c706861.enc'))).mode & 0o777).toBe(0o600)
+      }
+      await backend.delete('alpha')
+      expect(await olderReaderIds()).toEqual(['\ufffd'])
+      // Only the record and its hint remain: no private stage survives a store.
+      expect((await readdir(dir)).sort()).toEqual(['efbfbd.vk3', 'metadata.json'])
+      // A broken hint never blocks a store and is never read for membership.
+      await writeFile(join(dir, 'metadata.json'), '{broken')
+      await backend.store('beta', 'c')
+      expect(await readFile(join(dir, 'metadata.json'), 'utf8')).toBe('{broken')
+      expect((await backend.list()).sort()).toEqual(['beta', '\ufffd'])
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('lists a retired version 1 record so cleanup can delete it', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'vk-yubikey-inventory-'))
+    try {
+      const backend = new YubikeyBackend(dir)
+      await backend.store('alpha', 'a')
+      await writeFile(join(dir, '62657461.enc'), '1:aXY=:dGFn:Y2lwaGVydGV4dA==')
+      await writeFile(join(dir, '63.enc'), '1:aX')
+      expect((await backend.list()).sort()).toEqual(['alpha', 'beta', 'c'])
+      await expect(backend.retrieve('beta')).rejects.toThrow(/version 1/)
+      await backend.delete('beta')
+      await backend.delete('c')
+      expect(await backend.list()).toEqual(['alpha'])
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it.skipIf(process.platform === 'win32')(
+    'never falls back to an older generation when the current record cannot be probed',
+    async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'vk-yubikey-inventory-'))
+      try {
+        const id = '\ufffd'
+        const legacy = join(dir, 'efbfbd.enc')
+        const key = Buffer.from(
+          hkdfSync(
+            'sha384',
+            Buffer.from('deadbeefcafe01234567deadbeefcafe01234567', 'hex'),
+            Buffer.alloc(0),
+            Buffer.from(`vaultkeeper-yubikey:${id}`),
+            32,
+          ),
+        )
+        await writeFile(legacy, `2:${encryptFixture(key, Buffer.alloc(12, 0x42))}`)
+        await writeFile(join(dir, 'metadata.json'), JSON.stringify({ entries: { [id]: legacy } }))
+        const backend = new YubikeyBackend(dir)
+        expect(await backend.retrieve(id)).toBe('value')
+
+        // A cyclic link at the current record path is not evidence of absence.
+        const current = join(dir, 'efbfbd.vk3')
+        await symlink('efbfbd.vk3', current)
+        await expect(backend.retrieve(id)).rejects.toMatchObject({
+          name: 'FilesystemError',
+          code: 'ELOOP',
+          path: current,
+        })
+        await expect(backend.exists(id)).rejects.toMatchObject({ code: 'ELOOP' })
+      } finally {
+        await rm(dir, { recursive: true, force: true })
+      }
+    },
+  )
 })

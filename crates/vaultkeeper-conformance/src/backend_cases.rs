@@ -43,9 +43,9 @@ pub enum BackendStep {
     ExpectListContains { ids: Vec<String> },
     /// `list()` must NOT include any id in `ids`.
     ExpectListDoesNotContain { ids: Vec<String> },
-    /// `generateSigningKey(id, 'EdDSA')` must succeed.
+    /// `generateSigningKey(id, 'ML-DSA-87')` must succeed.
     GenerateSigningKey { id: String },
-    /// `generateSigningKey(id, 'EdDSA')` must fail because `id` already has
+    /// `generateSigningKey(id, 'ML-DSA-87')` must fail because `id` already has
     /// a signing key enrolled.
     ExpectGenerateSigningKeyAlreadyExists { id: String },
     /// `signWithKey(id, message)` must succeed and the resulting signature

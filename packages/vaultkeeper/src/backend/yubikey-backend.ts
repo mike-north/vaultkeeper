@@ -4,14 +4,21 @@
  * @remarks
  * Stores secrets protected by a YubiKey using the `ykman` CLI tool.
  * Secrets are encrypted using AES-256-GCM with a key derived from the
- * YubiKey's HMAC-SHA1 challenge-response (slot 2) via HKDF-SHA-256.
+ * YubiKey's HMAC-SHA1 challenge-response (slot 2) via HKDF-SHA-384.
  *
- * Encrypted file format (version 1, all parts base64-encoded, colon-separated):
- *   1:<iv>:<authTag>:<ciphertext>
+ * Encrypted file format (version 2, all parts base64-encoded, colon-separated):
+ *   2:<iv>:<authTag>:<ciphertext>
  *
- * Version 2 adds a Base64 UTF-16LE ID as the fifth field for IDs whose UTF-8
+ * Version 3 adds a Base64 UTF-16LE ID as the fifth field for IDs whose UTF-8
  * path can have more than one spelling. The field is authenticated as GCM AAD.
- * Legacy OpenSSL CBC files have no version prefix.
+ * Version 1 files (HKDF-SHA-256 key derivation) are refused with guidance to
+ * re-store the secret, but remain listed so cleanup can find them. Legacy
+ * OpenSSL CBC files have no version prefix.
+ *
+ * `list()` derives membership from the record files. `metadata.json` is still
+ * updated best-effort so readers that list from it keep seeing new records,
+ * but it is never read for membership, only as spelling evidence for legacy
+ * U+FFFD filenames.
  */
 
 import * as fs from 'node:fs/promises'
@@ -20,12 +27,14 @@ import * as path from 'node:path'
 import * as os from 'node:os'
 import * as crypto from 'node:crypto'
 import { execCommandFull } from '../util/exec.js'
+import { replaceFile } from '../util/at-rest.js'
 import {
   SecretNotFoundError,
   PluginNotFoundError,
   DeviceNotPresentError,
   DecryptionError,
   FilesystemError,
+  InventoryIncompleteError,
   SetupError,
   ExecError,
   toFilesystemError,
@@ -34,6 +43,7 @@ import type { ListableBackend, PresenceCapableBackend, BackendCapabilities } fro
 
 const YKMAN_INSTALL_URL = 'https://developers.yubico.com/yubikey-manager/'
 const STORAGE_DIR_NAME = path.join('.vaultkeeper', 'yubikey')
+const METADATA_FILE = 'metadata.json'
 const DEVICE_TIMEOUT_MS = 5000
 
 /** AES-256-GCM constants */
@@ -41,9 +51,21 @@ const GCM_IV_BYTES = 12
 const GCM_KEY_BYTES = 32
 const GCM_TAG_LENGTH_BITS = 128
 
-/** Ordinary and spelling-bearing GCM records retain the same canonical entry path. */
-const FORMAT_VERSION = '1'
-const IDENTITY_FORMAT_VERSION = '2'
+/** Version prefix written at the start of every ordinary encrypted file. Version 2 derives the key with HKDF-SHA-384. */
+const FORMAT_VERSION = '2'
+
+/** Spelling-bearing records: version 2's key derivation plus an authenticated ID field. */
+const IDENTITY_FORMAT_VERSION = '3'
+
+/**
+ * The previous format, whose key was derived with HKDF-SHA-256. Recognised
+ * only so it can be refused with re-store guidance (and listed so cleanup
+ * can find it); never decrypted.
+ */
+const RETIRED_FORMAT_VERSION_HKDF_SHA256 = '1'
+
+/** Suffix of a compact exact-spelling record. */
+const COMPACT_SUFFIX = '.vk3'
 
 /** OpenSSL's legacy salted envelope still identifies a record for inventory and cleanup. */
 const LEGACY_OPENSSL_MAGIC = Buffer.from('Salted__')
@@ -79,7 +101,7 @@ function exactIdentity(id: string): Buffer | undefined {
 
 /** The hashed spelling bounds filename length for IDs whose encoded bytes are long. */
 function hashedEntryName(identity: Buffer): string {
-  return `id-${crypto.createHash('sha256').update(identity).digest('hex')}.enc`
+  return `id-${crypto.createHash('sha384').update(identity).digest('hex')}.enc`
 }
 
 /**
@@ -95,12 +117,15 @@ function compactEntryName(id: string): string {
     }
     return Buffer.from(character, 'utf8').toString('hex')
   }).join('')
-  return `${hex}.vk2`
+  return `${hex}${COMPACT_SUFFIX}`
 }
+
+/** A compact name holds 3 to 49 WTF-8 bytes: beyond that the hashed name is shorter. */
+const COMPACT_RECORD_NAME_RE = /^(?:[0-9a-f]{2}){3,49}\.vk3$/
 
 /** Validate the canonical WTF-8 spelling before resolving a compact filename. */
 function compactRecordId(name: string): string | undefined {
-  if (!/^(?:[0-9a-f]{2}){3,33}\.vk2$/.test(name)) {
+  if (!COMPACT_RECORD_NAME_RE.test(name)) {
     return undefined
   }
   const encoded = Buffer.from(name.slice(0, -4), 'hex').toString('latin1')
@@ -130,15 +155,6 @@ function getEntryPath(storageDir: string, id: string): string {
   return path.join(storageDir, compact.length < hashed.length ? compact : hashed)
 }
 
-/** Earlier exact records always used a hash, even for short spellings. */
-function olderExactEntryPath(storageDir: string, id: string): string | undefined {
-  const identity = exactIdentity(id)
-  if (identity !== undefined && getEntryPath(storageDir, id).endsWith('.vk2')) {
-    return path.join(storageDir, hashedEntryName(identity))
-  }
-  return undefined
-}
-
 /** Decode the byte-preserving ID field without letting permissive Base64 rewrite its value. */
 function decodeIdentity(encoded: string): Buffer | undefined {
   const identity = Buffer.from(encoded, 'base64')
@@ -147,9 +163,14 @@ function decodeIdentity(encoded: string): Buffer | undefined {
     : undefined
 }
 
+/** Whether `entry` begins with `<version>:`, which survives truncation. */
+function hasVersionMarker(entry: Buffer, version: string): boolean {
+  return entry[0] === version.charCodeAt(0) && entry[1] === 0x3a
+}
+
 /** Preserve ownership evidence even when the exact envelope is truncated. */
 function hasExactEnvelope(entry: Buffer): boolean {
-  return entry[0] === IDENTITY_FORMAT_VERSION.charCodeAt(0) && entry[1] === 0x3a
+  return hasVersionMarker(entry, IDENTITY_FORMAT_VERSION)
 }
 
 /** Identify legacy YubiKey envelopes even when another backend uses the same filenames. */
@@ -157,8 +178,12 @@ function isLegacyEnvelope(entry: Buffer): boolean {
   if (entry.subarray(0, LEGACY_OPENSSL_MAGIC.length).equals(LEGACY_OPENSSL_MAGIC)) {
     return true
   }
-  // A v1 marker survives truncation and cannot be a FileBackend's 12-byte IV.
-  if (entry[0] === FORMAT_VERSION.charCodeAt(0) && entry[1] === 0x3a) {
+  // A v1 or v2 marker survives truncation and cannot begin a FileBackend's
+  // 16-character Base64 IV. Retired v1 records stay listed for cleanup.
+  if (
+    hasVersionMarker(entry, RETIRED_FORMAT_VERSION_HKDF_SHA256) ||
+    hasVersionMarker(entry, FORMAT_VERSION)
+  ) {
     return true
   }
   const separator = 0x3a
@@ -242,71 +267,74 @@ async function legacyInventoryAliases(
   return aliases
 }
 
-/** A replacement character in a legacy filename is evidence of a record, not its spelling. */
+/**
+ * A replacement character in a legacy filename is evidence of a record, not
+ * its spelling. Returns `undefined` when no unique index entry establishes it.
+ */
 function legacySpelling(
   canonical: string,
   aliases: ReadonlyMap<string, string | null>,
-  entryPath: string,
-): string {
+): string | undefined {
   if (!canonical.includes('\ufffd')) {
     return canonical
   }
-  const id = aliases.get(canonical)
-  if (id == null) {
-    throw new DecryptionError(
-      'Ambiguous YubiKey legacy record ID. Restore its original metadata.',
-      entryPath,
-    )
-  }
-  return id
+  return aliases.get(canonical) ?? undefined
 }
 
-/** Reserve a private sibling within the canonical record's path budget, even for `.enc`. */
-async function stageRecord(entryPath: string, encrypted: string): Promise<string> {
-  const suffixLength = path.basename(entryPath).length - 2
-  for (let attempt = 0; attempt < 16; attempt++) {
-    const suffix = crypto.randomBytes(12).toString('base64url').slice(0, suffixLength)
-    const stage = path.join(path.dirname(entryPath), `.s${suffix}`)
-    let file: fs.FileHandle
-    try {
-      file = await fs.open(stage, 'wx', 0o600)
-    } catch (err) {
-      if (err instanceof Error && 'code' in err && err.code === 'EEXIST') {
-        continue
-      }
-      throw toFilesystemError(err, 'YubiKey staged entry', stage, 'write')
-    }
-    try {
-      try {
-        await file.writeFile(encrypted)
-      } finally {
-        await file.close()
-      }
-      return stage
-    } catch (err) {
-      // Exclusive open succeeded, so only this writer owns the stage.
-      await fs.unlink(stage).catch(() => undefined)
-      throw toFilesystemError(err, 'YubiKey staged entry', stage, 'write')
-    }
-  }
-  throw new FilesystemError(
-    'Could not reserve a YubiKey staging path',
+function ambiguousLegacyRecord(entryPath: string): DecryptionError {
+  return new DecryptionError(
+    'Ambiguous YubiKey legacy record ID. Restore its original metadata, or delete the record ' +
+      'by any spelling of its U+FFFD ID.',
     entryPath,
-    'write',
-    'EEXIST',
   )
 }
 
-/** Publish a complete regular file without opening or mutating the existing directory entry. */
-async function publishRecord(entryPath: string, encrypted: string): Promise<void> {
-  const stage = await stageRecord(entryPath, encrypted)
+/**
+ * Keep `metadata.json` current as a hint for readers that list from it.
+ * Membership never depends on it, so every failure leaves it alone: an index
+ * that cannot be read or parsed is never replaced by a partial one.
+ */
+async function updateIndexHint(
+  storageDir: string,
+  id: string,
+  entryPath: string | undefined,
+): Promise<void> {
+  const indexPath = path.join(storageDir, METADATA_FILE)
   try {
-    // The filesystem may retain an older case spelling. Inventory uses the
-    // same path as this rename and therefore recognizes that alias.
-    await fs.rename(stage, entryPath)
-  } catch (err) {
-    await fs.unlink(stage).catch(() => undefined)
-    throw toFilesystemError(err, 'YubiKey inventory entry', entryPath, 'write')
+    let entries: Map<string, unknown>
+    try {
+      const parsed: unknown = JSON.parse(await fs.readFile(indexPath, 'utf8'))
+      if (
+        typeof parsed !== 'object' ||
+        parsed === null ||
+        !('entries' in parsed) ||
+        typeof parsed.entries !== 'object' ||
+        parsed.entries === null ||
+        Array.isArray(parsed.entries)
+      ) {
+        return
+      }
+      entries = new Map(Object.entries(parsed.entries))
+    } catch (err) {
+      if (!(err instanceof Error && 'code' in err && err.code === 'ENOENT')) {
+        return
+      }
+      entries = new Map()
+    }
+    if (entryPath === undefined) {
+      if (!entries.delete(id)) {
+        return
+      }
+    } else {
+      entries.set(id, entryPath)
+    }
+    await replaceFile(
+      indexPath,
+      JSON.stringify({ entries: Object.fromEntries(entries) }, null, 2),
+      'YubiKey index hint',
+    )
+  } catch {
+    // The index is only a hint for older readers.
   }
 }
 
@@ -317,7 +345,7 @@ const HMAC_RESPONSE_HEX_LENGTH = 40
 const HMAC_RESPONSE_RE = /^[0-9a-fA-F]{40}$/
 
 /**
- * Derive a 256-bit AES key from the YubiKey HMAC-SHA1 response using HKDF-SHA-256.
+ * Derive a 256-bit AES key from the YubiKey HMAC-SHA1 response using HKDF-SHA-384.
  *
  * The HMAC-SHA1 response is 20 bytes — too short and too biased to use
  * directly as an AES-256 key. HKDF expands it to exactly 32 bytes while
@@ -338,13 +366,13 @@ function deriveKey(hmacResponse: string, id: string): Buffer {
   const ikm = Buffer.from(trimmed, 'hex')
   const info = Buffer.from(`vaultkeeper-yubikey:${id}`, 'utf8')
   // Node's hkdfSync returns an ArrayBuffer; wrap without copying.
-  const keyMaterial = crypto.hkdfSync('sha256', ikm, Buffer.alloc(0), info, GCM_KEY_BYTES)
+  const keyMaterial = crypto.hkdfSync('sha384', ikm, Buffer.alloc(0), info, GCM_KEY_BYTES)
   return Buffer.from(keyMaterial)
 }
 
 /**
  * Encrypt `plaintext` with AES-256-GCM using `key`.
- * Returns a versioned, colon-separated string: `1:<iv>:<authTag>:<ciphertext>`
+ * Returns a versioned, colon-separated string: `2:<iv>:<authTag>:<ciphertext>`
  * (all binary fields base64-encoded). An explicit spelling is stored and
  * authenticated only when the canonical filename alone is ambiguous.
  *
@@ -384,8 +412,10 @@ function encryptGcm(key: Buffer, plaintext: string, identity?: Buffer): string {
 /**
  * Decrypt a versioned GCM blob produced by `encryptGcm`.
  *
- * Version detection distinguishes three cases:
+ * Version detection distinguishes these cases:
  * - First segment matches a supported GCM version → proceed.
+ * - First segment is `RETIRED_FORMAT_VERSION_HKDF_SHA256` → an entry written
+ *   before the move to HKDF-SHA-384; throw a re-store error.
  * - First segment is a different number → unsupported future version, throw a
  *   clear "unsupported version N" error.
  * - First segment is not a number at all → legacy/corrupt format (e.g. an
@@ -417,6 +447,16 @@ function decryptGcm(
     throw new DecryptionError(
       'Encrypted file uses a legacy format (AES-256-CBC). ' +
         'Delete the secret and re-store it to migrate to AES-256-GCM.',
+      path,
+    )
+  }
+
+  if (versionSegment === RETIRED_FORMAT_VERSION_HKDF_SHA256) {
+    key.fill(0)
+    throw new DecryptionError(
+      'Encrypted file uses format version 1 (HKDF-SHA-256 key derivation), which is no longer ' +
+        'supported. Delete the secret and store it again to re-encrypt it under version 2 ' +
+        '(HKDF-SHA-384).',
       path,
     )
   }
@@ -497,7 +537,7 @@ function decryptGcm(
  * Requires ykman to be installed and a YubiKey to be connected.
  * Secrets are stored in files encrypted using AES-256-GCM. The encryption
  * key is derived from the YubiKey's HMAC-SHA1 challenge-response (slot 2)
- * via HKDF-SHA-256, binding each secret to its `id`.
+ * via HKDF-SHA-384, binding each secret to its `id`.
  *
  * @internal
  */
@@ -619,19 +659,20 @@ export class YubikeyBackend implements ListableBackend, PresenceCapableBackend {
       throw toFilesystemError(err, 'YubiKey inventory directory', storageDir, 'write')
     }
     const legacyPath = await this.#legacyEntryPath(id)
-    const olderPath = await this.#olderPathForRetirement(id)
 
     const hmacResponse = await this.challengeResponse(id)
     const encrypted = encryptGcm(deriveKey(hmacResponse, id), secret, exactIdentity(id))
 
-    await publishRecord(getEntryPath(storageDir, id), encrypted)
+    // Publish a complete owner-only file by renaming a private, fsynced stage
+    // over the record path, so a failed store never leaves a partial record
+    // and a replacement never writes through the record's directory entry.
+    const entryPath = getEntryPath(storageDir, id)
+    await replaceFile(entryPath, encrypted, 'YubiKey inventory entry')
     if (legacyPath !== undefined) {
       // Retire the superseded value only after its replacement has been published.
       await this.#deleteEntry(legacyPath)
     }
-    if (olderPath !== undefined) {
-      await this.#deleteEntry(olderPath, true)
-    }
+    await updateIndexHint(storageDir, id, entryPath)
   }
 
   async retrieve(id: string): Promise<string> {
@@ -659,38 +700,17 @@ export class YubikeyBackend implements ListableBackend, PresenceCapableBackend {
     await this.requireDevice()
 
     const entryPath = getEntryPath(this.#storageDir, id)
-    const legacyPath = await this.#legacyEntryPath(id)
-    const olderPath = await this.#olderPathForRetirement(id)
     // Retire both generations of the same ID so deleting an upgraded record
-    // cannot restore an older credential. A store of another spelling uses
-    // its own exact path and cannot overwrite this confirmed legacy record.
+    // cannot restore an older credential. A legacy file whose spelling the
+    // index cannot establish is deleted too, so cleanup of a record that
+    // inventory reported as unidentified can always succeed; one the index
+    // assigns to another spelling is left alone.
+    const legacyPath = await this.#legacyEntryPath(id, true)
     const deletedLegacy = legacyPath !== undefined && (await this.#deleteEntry(legacyPath))
-    const deletedOlder = olderPath !== undefined && (await this.#deleteEntry(olderPath, true))
-    if (!(await this.#deleteEntry(entryPath, deletedLegacy)) && !deletedLegacy && !deletedOlder) {
+    if (!(await this.#deleteEntry(entryPath, true)) && !deletedLegacy) {
       throw new SecretNotFoundError(`Secret not found in YubiKey store: ${id}`)
     }
-  }
-
-  /** Check for an older hash before modifying any generation of the record. */
-  async #olderPathForRetirement(id: string): Promise<string | undefined> {
-    const olderPath = olderExactEntryPath(this.#storageDir, id)
-    if (olderPath !== undefined) {
-      try {
-        await fs.lstat(olderPath)
-      } catch (err) {
-        if (
-          !(
-            err instanceof Error &&
-            'code' in err &&
-            (err.code === 'ENOENT' ||
-              (err.code === 'ENAMETOOLONG' && !(await this.#hasEntryName(olderPath))))
-          )
-        ) {
-          throw toFilesystemError(err, 'older YubiKey record', olderPath, 'write')
-        }
-      }
-    }
-    return olderPath
+    await updateIndexHint(this.#storageDir, id, undefined)
   }
 
   /** An overlong path confirms absence only when the filename is also absent from the directory. */
@@ -714,29 +734,29 @@ export class YubikeyBackend implements ListableBackend, PresenceCapableBackend {
   /** Prefer the exact path. Legacy records fall back to their recoverable spelling. */
   async #existingEntryPath(id: string): Promise<string | undefined> {
     const entryPath = getEntryPath(this.#storageDir, id)
-    const olderPath = olderExactEntryPath(this.#storageDir, id)
-    return (
-      (await this.#accessibleEntryPath(entryPath)) ??
-      (olderPath === undefined ? undefined : await this.#accessibleEntryPath(olderPath)) ??
-      (await this.#legacyEntryPath(id))
-    )
+    return (await this.#accessibleEntryPath(entryPath)) ?? (await this.#legacyEntryPath(id))
   }
 
-  /** An exact entry can be used only if its path is reachable. */
+  /**
+   * An exact entry is absent only when the lookup confirms it (`ENOENT` or
+   * `ENOTDIR`), or when an overlong path names no listed entry. Any other
+   * failure is a failed read, never permission to fall back to an older
+   * generation, matching the Rust core's typed error.
+   */
   async #accessibleEntryPath(entryPath: string): Promise<string | undefined> {
     try {
       await fs.access(entryPath)
       return entryPath
     } catch (err) {
-      if (
-        err instanceof Error &&
-        'code' in err &&
-        err.code === 'ENAMETOOLONG' &&
-        (await this.#hasEntryName(entryPath))
-      ) {
-        throw toFilesystemError(err, 'YubiKey record', entryPath, 'read')
+      if (err instanceof Error && 'code' in err) {
+        if (err.code === 'ENOENT' || err.code === 'ENOTDIR') {
+          return undefined
+        }
+        if (err.code === 'ENAMETOOLONG' && !(await this.#hasEntryName(entryPath))) {
+          return undefined
+        }
       }
-      return undefined
+      throw toFilesystemError(err, 'YubiKey record', entryPath, 'read')
     }
   }
 
@@ -746,8 +766,11 @@ export class YubikeyBackend implements ListableBackend, PresenceCapableBackend {
     return (await this.#listStorageEntries()).some((entry) => entry.name.toLowerCase() === filename)
   }
 
-  /** A legacy path may be used only for the spelling recovered by inventory. */
-  async #legacyEntryPath(id: string): Promise<string | undefined> {
+  /**
+   * A legacy path may be used only for the spelling recovered by inventory.
+   * An ambiguous spelling is refused, except to `delete` (`allowAmbiguous`).
+   */
+  async #legacyEntryPath(id: string, allowAmbiguous = false): Promise<string | undefined> {
     const canonical = Buffer.from(id, 'utf8').toString('utf8')
     if (!canonical.includes('\ufffd')) {
       return undefined
@@ -761,7 +784,14 @@ export class YubikeyBackend implements ListableBackend, PresenceCapableBackend {
       return undefined
     }
     const aliases = await legacyInventoryAliases(this.#storageDir, new Set([canonical]))
-    return legacySpelling(canonical, aliases, legacyPath) === id ? legacyPath : undefined
+    const spelling = legacySpelling(canonical, aliases)
+    if (spelling === undefined) {
+      if (allowAmbiguous) {
+        return legacyPath
+      }
+      throw ambiguousLegacyRecord(legacyPath)
+    }
+    return spelling === id ? legacyPath : undefined
   }
 
   /** Inspect only reachable regular files and keep format errors distinct from I/O errors. */
@@ -808,9 +838,35 @@ export class YubikeyBackend implements ListableBackend, PresenceCapableBackend {
     }
   }
 
+  /**
+   * List every record, derived from the record files rather than the shared
+   * index, which can be stale after concurrent writes or an interrupted update.
+   *
+   * @remarks
+   * A candidate that cannot be read, or whose ID cannot be recovered (an
+   * ambiguous legacy spelling or a damaged identity field), does not hide the
+   * others: the scan finishes and then throws {@link InventoryIncompleteError}
+   * with the identified IDs and the unidentified paths.
+   */
   async list(): Promise<string[]> {
-    // Entry files are authoritative: the legacy shared index may be stale.
     const ids = new Set<string>()
+    const unidentified: string[] = []
+    /** Read one candidate, recording an unreadable one instead of aborting the scan. */
+    const inspect = async <T>(
+      entryPath: string,
+      read: (entry: Buffer) => T,
+    ): Promise<T | undefined> => {
+      try {
+        return await this.#readInventoryRecord(entryPath, read)
+      } catch (err) {
+        if (!(err instanceof FilesystemError || err instanceof DecryptionError)) {
+          throw err
+        }
+        unidentified.push(entryPath)
+        return undefined
+      }
+    }
+
     const legacyIds = new Set<string>()
     for (const name of await this.#inventoryNames()) {
       if (!/^(?:[0-9a-f]{2})*\.enc$/.test(name)) {
@@ -820,7 +876,7 @@ export class YubikeyBackend implements ListableBackend, PresenceCapableBackend {
       const id = Buffer.from(hex, 'hex').toString('utf8')
       if (
         Buffer.from(id, 'utf8').toString('hex') === hex &&
-        (await this.#readInventoryRecord(path.join(this.#storageDir, name), isLegacyEnvelope))
+        (await inspect(path.join(this.#storageDir, name), isLegacyEnvelope)) === true
       ) {
         legacyIds.add(id)
       }
@@ -828,30 +884,42 @@ export class YubikeyBackend implements ListableBackend, PresenceCapableBackend {
     const aliasCandidates = new Set([...legacyIds].filter((id) => id.includes('\ufffd')))
     const aliases = await legacyInventoryAliases(this.#storageDir, aliasCandidates)
     for (const id of legacyIds) {
-      ids.add(legacySpelling(id, aliases, getLegacyEntryPath(this.#storageDir, id)))
-    }
-
-    // Scan each layout after its predecessors. Publication always precedes retirement.
-    for (const name of await this.#inventoryNames()) {
-      if (!/^id-[0-9a-f]{64}\.enc$/.test(name)) {
-        continue
-      }
-      const entryPath = path.join(this.#storageDir, name)
-      const spelling = await this.#readInventoryRecord(entryPath, (entry) =>
-        hashedInventoryRecordId(entry, entryPath),
-      )
-      if (spelling !== undefined) {
+      const spelling = legacySpelling(id, aliases)
+      if (spelling === undefined) {
+        unidentified.push(getLegacyEntryPath(this.#storageDir, id))
+      } else {
         ids.add(spelling)
       }
     }
+
+    // Scan exact records after legacy ones. Publication always precedes
+    // retirement, so a record upgraded mid-scan is seen in one layout.
     for (const name of await this.#inventoryNames()) {
+      const entryPath = path.join(this.#storageDir, name)
+      if (/^id-[0-9a-f]{96}\.enc$/.test(name)) {
+        const spelling = await inspect(entryPath, (entry) =>
+          hashedInventoryRecordId(entry, entryPath),
+        )
+        if (spelling !== undefined) {
+          ids.add(spelling)
+        }
+        continue
+      }
       const compactId = compactRecordId(name)
-      if (
-        compactId !== undefined &&
-        (await this.#readInventoryRecord(path.join(this.#storageDir, name), hasExactEnvelope))
-      ) {
+      if (compactId !== undefined && (await inspect(entryPath, hasExactEnvelope)) === true) {
         ids.add(compactId)
       }
+    }
+
+    if (unidentified.length > 0) {
+      unidentified.sort()
+      throw new InventoryIncompleteError(
+        `${String(unidentified.length)} YubiKey record(s) could not be read or identified and ` +
+          `are missing from the inventory: ${unidentified.join(', ')}. Inspect or delete them; ` +
+          'a legacy record with an ambiguous spelling can be deleted by its U+FFFD ID.',
+        [...ids].sort(),
+        unidentified,
+      )
     }
     return [...ids]
   }
