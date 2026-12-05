@@ -544,10 +544,9 @@ describe('FileBackend', () => {
       vi.spyOn(legacyEntry, 'isFile').mockReturnValue(true)
       mockFs.lstat.mockResolvedValueOnce(legacyEntry)
       const permError = Object.assign(new Error('EPERM'), { code: 'EPERM' })
-      mockFs.unlink.mockImplementation(async (entryPath) => {
-        if (path.dirname(String(entryPath)) === legacyDir) throw permError
-        throw missing
-      })
+      mockFs.unlink.mockImplementation((entryPath) =>
+        Promise.reject(path.dirname(String(entryPath)) === legacyDir ? permError : missing),
+      )
 
       let caught: unknown
       try {
