@@ -38,7 +38,7 @@ Description
 
 </td><td>
 
-_(Optional)_ Resolve an existing path through filesystem aliases. Return the input for a missing path and reject other lookup failures. Custom hosts need this method to use an explicit file storage path.
+_(Optional)_ Resolve an existing path through filesystem aliases. Return the input for a missing path and reject other lookup failures. Custom hosts need this method to use an explicit file storage path or a legacy file store.
 
 
 </td></tr>
@@ -104,10 +104,32 @@ Perform an HTTP request through the host's networking stack (issue \#239). [crea
 </td></tr>
 <tr><td>
 
+[legacyFileStoreDir()?](./wasm.wasmhostplatform.legacyfilestoredir.md)
+
+
+</td><td>
+
+_(Optional)_ Pre-\#99 file store shared with TypeScript clients, when one exists. Hosts that provide it must also provide [WasmHostPlatform.canonicalizePath()](./wasm.wasmhostplatform.canonicalizepath.md)<!-- -->.
+
+
+</td></tr>
+<tr><td>
+
 [listDir(path)](./wasm.wasmhostplatform.listdir.md)
 
 
 </td><td>
+
+
+</td></tr>
+<tr><td>
+
+[listDirForLowercaseLookup(path, include)?](./wasm.wasmhostplatform.listdirforlowercaselookup.md)
+
+
+</td><td>
+
+_(Optional)_ List the names a backend can open as records, for inventories derived from the directory rather than from an index. Apply `include` to each entry name folded to ASCII lowercase before touching the entry, and resolve to the folded names of included entries that resolve to regular files, following symbolic links. Omit entries confirmed absent at the folded spelling and entries that are not regular files. Keep an entry whose resolution fails for another reason, so the reader reports that failure. Resolve to an empty list only for a missing directory and reject every other enumeration failure. The callback is valid until the returned promise settles.
 
 
 </td></tr>

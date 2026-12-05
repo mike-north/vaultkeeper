@@ -14,6 +14,7 @@ import * as assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import {
+  mkdir,
   mkdtemp,
   readdir,
   readFile,
@@ -26,8 +27,8 @@ import {
   utimes,
   writeFile,
 } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { homedir, tmpdir } from 'node:os'
+import { join, sep } from 'node:path'
 import { runInNewContext } from 'node:vm'
 import { types } from 'node:util'
 import { createNodeHost } from '../node-host.js'
@@ -137,6 +138,7 @@ interface DiagnosticBindings {
   __testJsSecretBackendDelete: (host: unknown, id: string) => Promise<void>
   __testJsSecretBackendExists: (host: unknown, id: string) => Promise<boolean>
   __testJsSecretBackendList: (host: unknown) => Promise<string[]>
+  __testYubikeyList: (host: unknown) => Promise<string[]>
 }
 
 async function loadDiagnosticBindings(): Promise<DiagnosticBindings> {
@@ -145,6 +147,225 @@ async function loadDiagnosticBindings(): Promise<DiagnosticBindings> {
   // error-parity.test.ts.
   return import('../../wasm/vaultkeeper_wasm.js')
 }
+
+/**
+ * Run `fn` with the machine-default config directory derived from `home`
+ * (and no config override), restoring the environment and removing a
+ * non-empty `home` afterwards.
+ */
+async function withHomeEnv(home: string, fn: (home: string) => Promise<void>): Promise<void> {
+  const names = ['HOME', 'USERPROFILE', 'APPDATA', 'VAULTKEEPER_CONFIG_DIR'] as const
+  const previous = names.map((name) => [name, process.env[name]] as const)
+  process.env.HOME = home
+  process.env.USERPROFILE = home
+  if (home === '') delete process.env.APPDATA
+  else process.env.APPDATA = join(home, '.config')
+  delete process.env.VAULTKEEPER_CONFIG_DIR
+  try {
+    await fn(home)
+  } finally {
+    for (const [name, value] of previous) {
+      if (value === undefined) Reflect.deleteProperty(process.env, name)
+      else process.env[name] = value
+    }
+    if (home !== '') await rm(home, { recursive: true, force: true })
+  }
+}
+
+describe('JsHostPlatform legacy file-store capability contract', () => {
+  it('omits the real-home legacy store for an isolated config directory', () => {
+    const host = createNodeHost('/tmp/vk-isolated-config')
+
+    assert.ok(host.legacyFileStoreDir === undefined)
+  })
+
+  it('does not grant legacy access when lexical normalization only looks like the default', () => {
+    const deceptiveOverride = `${join(homedir(), 'outside-link')}${sep}..${sep}.config${sep}vaultkeeper`
+    const host = createNodeHost(deceptiveOverride)
+
+    assert.ok(host.legacyFileStoreDir === undefined)
+  })
+
+  it('rejects a legacy store without filesystem alias resolution', async () => {
+    const bindings = await loadDiagnosticBindings()
+    const host = {
+      ...baseHost(),
+      legacyFileStoreDir: () => '/tmp/vk-legacy-file-store',
+      httpFetch: () => Promise.resolve({ status: 200, headers: {}, body: new Uint8Array() }),
+    }
+
+    await assert.rejects(
+      () =>
+        bindings.__testHttpFetch(host, {
+          method: 'GET',
+          url: 'https://example.test/',
+          headers: {},
+        }),
+      /legacyFileStoreDir requires canonicalizePath/,
+    )
+  })
+
+  it('defines the default host legacy store non-enumerably, still visible to the bridge', async () => {
+    await withHomeEnv(await mkdtemp(join(tmpdir(), 'vk-bridge-home-')), async (home) => {
+      const host = createNodeHost()
+      const stubFetch = () => Promise.resolve({ status: 200, headers: {}, body: new Uint8Array() })
+      Object.assign(host, { httpFetch: stubFetch })
+
+      assert.equal(host.legacyFileStoreDir?.(), join(home, '.vaultkeeper', 'file'))
+      assert.ok(!Object.keys(host).includes('legacyFileStoreDir'))
+      // A spread with a custom directory does not inherit the capability.
+      const spread = { ...host, configDir: () => join(home, 'custom') }
+      assert.ok(!('legacyFileStoreDir' in spread))
+
+      // wasm-bindgen's property lookup still sees the non-enumerable method:
+      // without canonicalizePath the capability pair is rejected.
+      const bindings = await loadDiagnosticBindings()
+      Reflect.deleteProperty(host, 'canonicalizePath')
+      const request = { method: 'GET', url: 'https://example.test/', headers: {} }
+      await assert.rejects(
+        () => bindings.__testHttpFetch(host, request),
+        /legacyFileStoreDir requires canonicalizePath/,
+      )
+      await bindings.__testHttpFetch({ ...host }, request)
+    })
+  })
+
+  // Windows `os.homedir()` falls back to the profile when USERPROFILE is empty.
+  it(
+    'grants no legacy store when the home directory is empty',
+    { skip: process.platform === 'win32' },
+    async () => {
+      await withHomeEnv('', async () => {
+        const host = createNodeHost()
+        assert.ok(host.legacyFileStoreDir === undefined)
+        // Constructing the bridge over the default host must not fail.
+        const bindings = await loadDiagnosticBindings()
+        Object.assign(host, {
+          httpFetch: () => Promise.resolve({ status: 200, headers: {}, body: new Uint8Array() }),
+        })
+        await bindings.__testHttpFetch(host, {
+          method: 'GET',
+          url: 'https://example.test/',
+          headers: {},
+        })
+      })
+    },
+  )
+
+  it(
+    'treats a missing config dir under a symlinked parent of the default as the default',
+    { skip: process.platform === 'win32' },
+    async () => {
+      await withHomeEnv(await mkdtemp(join(tmpdir(), 'vk-bridge-home-')), async (home) => {
+        // `~/.config` -> `~/cfg`; the config directory itself does not exist yet.
+        await mkdir(join(home, 'cfg'))
+        await symlink(join(home, 'cfg'), join(home, '.config'))
+
+        const viaAlias = createNodeHost(join(home, 'cfg', 'vaultkeeper'))
+        assert.equal(viaAlias.legacyFileStoreDir?.(), join(home, '.vaultkeeper', 'file'))
+        const dotted = `${join(home, 'cfg', 'missing')}${sep}..${sep}vaultkeeper`
+        assert.ok(createNodeHost(dotted).legacyFileStoreDir === undefined)
+      })
+    },
+  )
+
+  for (const legacyDir of ['', 'relative/vk-legacy-file-store']) {
+    it(`fails closed when legacyFileStoreDir() returns ${JSON.stringify(legacyDir)}`, async () => {
+      const bindings = await loadDiagnosticBindings()
+      const host = {
+        ...baseHost(),
+        legacyFileStoreDir: () => legacyDir,
+        canonicalizePath: (path: string) => Promise.resolve(path),
+        httpFetch: () => Promise.resolve({ status: 200, headers: {}, body: new Uint8Array() }),
+      }
+
+      await assert.rejects(
+        () =>
+          bindings.__testHttpFetch(host, {
+            method: 'GET',
+            url: 'https://example.test/',
+            headers: {},
+          }),
+        /legacyFileStoreDir\(\) must return a non-empty absolute path/,
+      )
+    })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Strict record listing: Node host semantics and the bridge's feature probe
+// ---------------------------------------------------------------------------
+
+describe('createNodeHost().listDirForLowercaseLookup', () => {
+  it(
+    'keeps regular files and unresolvable candidates, never directories or dangling links',
+    { skip: process.platform === 'win32' },
+    async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'vk-list-'))
+      try {
+        await mkdir(join(dir, '616c706861.enc'))
+        await writeFile(join(dir, '62657461.enc'), 'entry')
+        await symlink('missing', join(dir, '63.enc'))
+        await symlink('a'.repeat(300), join(dir, '64.enc'))
+        await symlink('a'.repeat(300), join(dir, 'metadata.json'))
+        const host = createNodeHost(dir)
+        const listed = await host.listDirForLowercaseLookup?.(dir, (name) => name.endsWith('.enc'))
+        assert.deepEqual(listed?.sort(), ['62657461.enc', '64.enc'])
+      } finally {
+        await rm(dir, { recursive: true, force: true })
+      }
+    },
+  )
+
+  it('distinguishes a missing directory from an unreadable inventory', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'vk-list-'))
+    try {
+      const host = createNodeHost(dir)
+      assert.deepEqual(await host.listDirForLowercaseLookup?.(join(dir, 'missing'), () => true), [])
+      const file = join(dir, 'file')
+      await writeFile(file, 'not a directory')
+      await assert.rejects(
+        host.listDirForLowercaseLookup?.(file, () => true) ?? Promise.resolve(),
+        { code: 'ENOTDIR' },
+      )
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('__testYubikeyList — strict listing feature probe', () => {
+  it('lists records through a host that implements strict listing', async () => {
+    const bindings = await loadDiagnosticBindings()
+    const dir = await mkdtemp(join(tmpdir(), 'vk-list-'))
+    try {
+      await mkdir(join(dir, 'yubikey'))
+      await writeFile(join(dir, 'yubikey', '616c706861.enc'), '2:aXY=:dGFn:Y2lwaGVydGV4dA==')
+      assert.deepEqual(await bindings.__testYubikeyList(createNodeHost(dir)), ['alpha'])
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('fails closed for a host without listDirForLowercaseLookup', async () => {
+    const bindings = await loadDiagnosticBindings()
+    let ordinaryListings = 0
+    const host = {
+      ...baseHost(),
+      // An older host that reports an unreadable directory as empty.
+      listDir: () => {
+        ordinaryListings++
+        return Promise.resolve([])
+      },
+    }
+    const error: unknown = await bindings.__testYubikeyList(host).catch((e: unknown) => e)
+    assert.ok(isBridgeErrorShape(error))
+    const mapped = mapWasmError(error)
+    assert.ok(mapped instanceof FilesystemError)
+    assert.equal(mapped.code, 'ENOTSUP')
+    assert.equal(ordinaryListings, 0)
+  })
+})
 
 // ---------------------------------------------------------------------------
 // AC1: exec gains { stdin?, env?, cwd? } options

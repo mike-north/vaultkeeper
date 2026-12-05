@@ -47,7 +47,8 @@ fn is_uint8_array(value: &JsValue) -> bool {
 /// - `writeFile(path, content, mode)` → `Promise<void>`
 /// - `writeFileIfAbsent?(path, content, mode)` → `Promise<boolean>`
 /// - `fileExists(path)` → `Promise<boolean>`
-/// - `canonicalizePath?(path)` → `Promise<string>` (required for explicit file paths)
+/// - `canonicalizePath?(path)` → `Promise<string>` (required for explicit file
+///   paths and with `legacyFileStoreDir`)
 /// - `deleteFile(path)` → `Promise<void>`
 /// - `tryCreateLockFile?(path, content)` → `Promise<void>` (see below)
 /// - `fileModifiedMs?(path)` → `Promise<number | undefined>` (see below)
@@ -57,8 +58,11 @@ fn is_uint8_array(value: &JsValue) -> bool {
 ///   manifest I/O) and `release` is a synchronous `() => void` (issue #389)
 /// - `renameFile(from, to)` → `Promise<void>`
 /// - `listDir(path)` → `Promise<string[]>`
+/// - `listDirForLowercaseLookup?(path, include)` → `Promise<string[]>` (strict
+///   record listing; inventories fail closed without it)
 /// - `platform()` → `string` ("darwin"|"linux"|"win32")
 /// - `configDir()` → `string`
+/// - `legacyFileStoreDir?()` → `string` (pre-#99 shared file store)
 /// - `httpFetch(request)` → `Promise<{status, headers, body}>` (issue #239)
 /// - `promptApproval?(context)` → `Promise<boolean>` (issue #239, optional —
 ///   absent means fail closed, never an automatic allow)
@@ -94,6 +98,7 @@ fn is_uint8_array(value: &JsValue) -> bool {
 struct JsHostPlatform {
     host: JsValue,
     config_dir: PathBuf,
+    legacy_file_store_dir: Option<PathBuf>,
     platform: Platform,
 }
 
@@ -125,9 +130,52 @@ impl JsHostPlatform {
             .as_string()
             .ok_or_else(|| JsError::new("configDir() must return a string"))?;
 
+        let legacy_file_store_dir = Reflect::get(&host, &JsValue::from_str("legacyFileStoreDir"))
+            .map_err(|error| {
+            JsError::new(&format!("legacyFileStoreDir lookup failed: {error:?}"))
+        })?;
+        let legacy_file_store_dir = if legacy_file_store_dir.is_undefined() {
+            None
+        } else {
+            let callback = legacy_file_store_dir
+                .dyn_into::<Function>()
+                .map_err(|_| JsError::new("legacyFileStoreDir is not a function"))?;
+            let value = callback.call0(&host).map_err(|error| {
+                JsError::new(&format!("legacyFileStoreDir() failed: {error:?}"))
+            })?;
+            let value = value
+                .as_string()
+                .ok_or_else(|| JsError::new("legacyFileStoreDir() must return a string"))?;
+            // Deletion unlinks inside this directory. A relative or empty
+            // spelling would resolve against the process cwd, so fail closed.
+            if !is_host_absolute_path(&value, platform) {
+                return Err(JsError::new(
+                    "legacyFileStoreDir() must return a non-empty absolute path",
+                ));
+            }
+            Some(PathBuf::from(value))
+        };
+
+        // A host that opts into legacy lookup also opts into alias-safe
+        // deletion. Reject the capability pair at construction instead of
+        // silently treating lexical paths as distinct physical stores.
+        if legacy_file_store_dir.is_some() {
+            let canonicalize_path = Reflect::get(&host, &JsValue::from_str("canonicalizePath"))
+                .map_err(|error| {
+                    JsError::new(&format!("canonicalizePath lookup failed: {error:?}"))
+                })?;
+            if canonicalize_path.is_undefined() {
+                return Err(JsError::new("legacyFileStoreDir requires canonicalizePath"));
+            }
+            if !canonicalize_path.is_function() {
+                return Err(JsError::new("canonicalizePath is not a function"));
+            }
+        }
+
         Ok(Self {
             host,
             config_dir: PathBuf::from(config_dir_str),
+            legacy_file_store_dir,
             platform,
         })
     }
@@ -138,6 +186,22 @@ fn get_method(obj: &JsValue, name: &str) -> Result<Function, JsError> {
         .map_err(|_| JsError::new(&format!("Missing method: {name}")))?;
     val.dyn_into::<Function>()
         .map_err(|_| JsError::new(&format!("{name} is not a function")))
+}
+
+/// Whether a host-supplied path string is absolute under the host's own path
+/// rules. wasm32 `Path::is_absolute` follows Unix rules, so Windows drive
+/// (`C:\` or `C:/`) and UNC (`\\server`) spellings are checked lexically.
+fn is_host_absolute_path(value: &str, platform: Platform) -> bool {
+    if platform != Platform::Windows {
+        return value.starts_with('/');
+    }
+    let bytes = value.as_bytes();
+    let drive_absolute = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    let unc = value.starts_with("\\\\") || value.starts_with("//");
+    drive_absolute || unc
 }
 
 fn js_err(msg: &str) -> VaultError {
@@ -728,12 +792,65 @@ impl HostPlatform for JsHostPlatform {
         Ok(names)
     }
 
+    /// Probe for the host's optional strict record listing. A host without
+    /// it cannot distinguish an unreadable directory from an empty one, so
+    /// the bridge fails closed instead of using the ordinary `listDir`.
+    async fn list_dir_for_lowercase_lookup(
+        &self,
+        path: &Path,
+        include: Box<dyn for<'name> Fn(&'name str) -> bool + Send + Sync>,
+    ) -> Result<Vec<String>, VaultError> {
+        let list_fn = Reflect::get(&self.host, &JsValue::from_str("listDirForLowercaseLookup"))
+            .map_err(|e| fs_rejection_to_vault_error(&e, path, "read"))?;
+        if list_fn.is_undefined() {
+            return Err(VaultError::Filesystem {
+                message: format!(
+                    "Cannot list records in {}: the host does not implement \
+                     listDirForLowercaseLookup",
+                    path.display()
+                ),
+                path: path.display().to_string(),
+                permission: "read".to_string(),
+                code: Some("ENOTSUP".to_string()),
+            });
+        }
+        let list_fn = list_fn
+            .dyn_into::<Function>()
+            .map_err(|_| js_err("listDirForLowercaseLookup is not a function"))?;
+        let js_path = JsValue::from_str(&path.to_string_lossy());
+        // Keep the filter callable until the async host has finished enumerating names.
+        let include = Closure::<dyn Fn(JsValue) -> bool>::new(move |name: JsValue| {
+            name.as_string().is_some_and(|name| include(&name))
+        });
+        let promise = list_fn
+            .call2(&self.host, &js_path, include.as_ref())
+            .map_err(|e| fs_rejection_to_vault_error(&e, path, "read"))?;
+        let result = JsFuture::from(Promise::from(promise))
+            .await
+            .map_err(|e| fs_rejection_to_vault_error(&e, path, "read"))?;
+        if !js_sys::Array::is_array(&result) {
+            return Err(js_err("listDirForLowercaseLookup must resolve to an array"));
+        }
+        let entries = js_sys::Array::from(&result);
+        (0..entries.length())
+            .map(|index| {
+                entries.get(index).as_string().ok_or_else(|| {
+                    js_err("listDirForLowercaseLookup must resolve to an array of strings")
+                })
+            })
+            .collect()
+    }
+
     fn platform(&self) -> Platform {
         self.platform
     }
 
     fn config_dir(&self) -> &Path {
         &self.config_dir
+    }
+
+    fn legacy_file_store_dir(&self) -> Option<&Path> {
+        self.legacy_file_store_dir.as_deref()
     }
 
     /// Bridges to the JS host's required `httpFetch(request)` method over
@@ -1376,6 +1493,21 @@ pub async fn __test_http_fetch(host: JsValue, request: JsValue) -> Result<JsValu
         .await
         .map_err(|e| vault_error_to_js(&e))?;
     http_response_to_js(&response).map_err(JsValue::from)
+}
+
+/// Diagnostic-only export listing a YubiKey record directory through the real
+/// `JsHostPlatform` bridge, so tests can confirm the strict-listing feature
+/// probe fails closed for hosts without `listDirForLowercaseLookup`. Not part
+/// of the SDK's public TypeScript API.
+#[wasm_bindgen(js_name = "__testYubikeyList")]
+pub async fn __test_yubikey_list(host: JsValue) -> Result<Vec<String>, JsValue> {
+    use vaultkeeper_core::backend::YubikeyBackend;
+
+    let js_host: Arc<dyn HostPlatform> = Arc::new(JsHostPlatform::new(host)?);
+    YubikeyBackend::new(js_host, false)
+        .list()
+        .await
+        .map_err(|e| vault_error_to_js(&e))
 }
 
 /// Diagnostic-only export exercising `HostPlatform::prompt_approval`

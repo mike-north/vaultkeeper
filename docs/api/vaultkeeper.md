@@ -229,6 +229,17 @@ Thrown when a JWE string is invalid or cannot be processed — for example, it i
 </td></tr>
 <tr><td>
 
+[InventoryIncompleteError](./vaultkeeper.inventoryincompleteerror.md)
+
+
+</td><td>
+
+Thrown by a record inventory (such as the YubiKey backend's `list()`<!-- -->) that scanned every candidate but could not identify all of them.
+
+
+</td></tr>
+<tr><td>
+
 [KeyRevokedError](./vaultkeeper.keyrevokederror.md)
 
 

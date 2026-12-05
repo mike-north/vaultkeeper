@@ -11,12 +11,25 @@ use crate::publication_lock::PublicationLock;
 /// Native host platform implementation for the CLI.
 pub struct NativeHostPlatform {
     config_dir: PathBuf,
+    /// Pre-#99 store still consulted by the TypeScript SDK.
+    legacy_file_store_dir: Option<PathBuf>,
 }
 
 impl NativeHostPlatform {
     /// Create a new native host platform.
     pub fn new(config_dir: PathBuf) -> Self {
-        Self { config_dir }
+        let legacy_file_store_dir = if same_dir(&config_dir, &Self::platform_default_config_dir()) {
+            // A relative home would resolve the store against the cwd.
+            resolve_home_dir()
+                .filter(|home| home.is_absolute())
+                .map(|home| home.join(".vaultkeeper").join("file"))
+        } else {
+            None
+        };
+        Self {
+            config_dir,
+            legacy_file_store_dir,
+        }
     }
 
     /// Get the platform-appropriate default config directory.
@@ -27,6 +40,13 @@ impl NativeHostPlatform {
             return PathBuf::from(dir);
         }
 
+        Self::platform_default_config_dir()
+    }
+
+    /// Return the machine-default config directory without honoring an
+    /// override. Legacy migration is confined to this location so an
+    /// isolated invocation can never mutate the account's retired store.
+    fn platform_default_config_dir() -> PathBuf {
         if cfg!(target_os = "windows") {
             if let Ok(appdata) = std::env::var("APPDATA") {
                 return PathBuf::from(appdata).join("vaultkeeper");
@@ -40,10 +60,137 @@ impl NativeHostPlatform {
     }
 }
 
+/// Compare directories by identity: a trailing slash, `.` segments or a
+/// symlink to the same directory match. A directory that doesn't exist yet
+/// resolves its nearest existing ancestor and re-appends the missing tail, so
+/// a symlinked parent (for example `~/.config` -> `~/cfg`) is followed even
+/// before the config directory is created. A missing tail containing `..`
+/// never matches: collapsing it lexically could disagree with the kernel once
+/// a parent is created as a symlink (mirroring the TypeScript `sameConfigDir`).
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match canonical_dir(a) {
+        Some(left) => canonical_dir(b).is_some_and(|right| left == right),
+        None => false,
+    }
+}
+
+/// Resolve `dir` through the filesystem as far as it exists. `None` when no
+/// ancestor resolves, a lookup fails other than by absence, or the missing
+/// tail contains `..`.
+fn canonical_dir(dir: &Path) -> Option<PathBuf> {
+    // Not `std::path::absolute`: on Windows it collapses `..` lexically.
+    let absolute = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(dir)
+    };
+    let components: Vec<_> = absolute.components().collect();
+    for split in (1..=components.len()).rev() {
+        let prefix: PathBuf = components[..split].iter().collect();
+        match std::fs::canonicalize(&prefix) {
+            Ok(resolved) => {
+                let mut resolved = resolved;
+                for component in &components[split..] {
+                    match component {
+                        std::path::Component::Normal(name) => resolved.push(name),
+                        std::path::Component::CurDir => {}
+                        _ => return None,
+                    }
+                }
+                return Some(resolved);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 fn dirs_fallback() -> PathBuf {
-    std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/tmp"))
+    resolve_home_dir().unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+/// Resolve the same account home boundary used by Node's `os.homedir()`.
+/// Returning `None` is safer than consulting a shared temporary directory for
+/// legacy deletion when the operating system cannot identify an account home.
+fn resolve_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(profile) = non_empty_env_path("USERPROFILE") {
+            return Some(profile);
+        }
+        let drive = std::env::var_os("HOMEDRIVE")?;
+        let path = std::env::var_os("HOMEPATH")?;
+        if drive.is_empty() || path.is_empty() {
+            return None;
+        }
+        let mut home = drive;
+        home.push(path);
+        return Some(PathBuf::from(home));
+    }
+
+    #[cfg(unix)]
+    {
+        if let Some(home) = non_empty_env_path("HOME") {
+            return Some(home);
+        }
+        unix_account_home_dir()
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    non_empty_env_path("HOME")
+}
+
+/// Read a non-empty filesystem path from the process environment.
+fn non_empty_env_path(name: &str) -> Option<PathBuf> {
+    let value = std::env::var_os(name)?;
+    if value.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(value))
+}
+
+/// Resolve the effective Unix account's home through the password database.
+#[cfg(unix)]
+fn unix_account_home_dir() -> Option<PathBuf> {
+    use std::ffi::CStr;
+    use std::mem::MaybeUninit;
+    use std::os::unix::ffi::OsStrExt;
+    use std::ptr;
+
+    // A negative sysconf result means the platform has no fixed suggestion;
+    // 16 KiB is the customary getpwuid_r fallback and is ample for passwd rows.
+    let suggested = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
+    let capacity = if suggested > 0 {
+        usize::try_from(suggested).ok()?
+    } else {
+        16 * 1024
+    };
+    let mut buffer = vec![0_u8; capacity];
+    let mut passwd = MaybeUninit::<libc::passwd>::uninit();
+    let mut result = ptr::null_mut();
+    // SAFETY: every pointer refers to live, writable storage for this call;
+    // getpwuid_r initializes `passwd` only when it returns success and a
+    // non-null result, which is checked before either field is read.
+    let status = unsafe {
+        libc::getpwuid_r(
+            libc::geteuid(),
+            passwd.as_mut_ptr(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut result,
+        )
+    };
+    if status != 0 || result.is_null() {
+        return None;
+    }
+    // SAFETY: `result` points at the initialized `passwd` above and pw_dir is
+    // a NUL-terminated string backed by `buffer` for the remainder of scope.
+    let directory = unsafe { CStr::from_ptr((*result).pw_dir) };
+    if directory.to_bytes().is_empty() {
+        return None;
+    }
+    Some(std::ffi::OsStr::from_bytes(directory.to_bytes()).into())
 }
 
 /// Classify errors from linking an owned sibling. Linux filesystems can
@@ -66,6 +213,47 @@ fn hard_link_unavailable(error: &std::io::Error) -> bool {
     }
     #[cfg(not(any(unix, windows)))]
     false
+}
+
+/// A failed enumeration is different from an empty inventory.
+fn list_directory_error(path: &Path, error: &std::io::Error) -> VaultError {
+    VaultError::Filesystem {
+        message: format!("Failed to list {}: {error}", path.display()),
+        path: path.display().to_string(),
+        permission: "read".to_string(),
+        code: io_error_code(error),
+    }
+}
+
+/// An unresolved or cyclic alias cannot be opened through a canonical lookup path.
+fn unreachable_file_alias(error: &std::io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    return error.raw_os_error() == Some(libc::ELOOP);
+    #[cfg(windows)]
+    return error.raw_os_error() == Some(1921); // ERROR_CANT_RESOLVE_FILENAME
+    #[cfg(not(any(unix, windows)))]
+    false
+}
+
+/// Report the symbolic codes callers use to tell absence and impossible
+/// generated filenames apart from other I/O failures.
+fn io_error_code(error: &std::io::Error) -> Option<String> {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        return Some("ENOENT".to_string());
+    }
+    #[cfg(unix)]
+    let too_long = error.raw_os_error() == Some(libc::ENAMETOOLONG);
+    #[cfg(windows)]
+    let too_long = error.raw_os_error() == Some(206); // ERROR_FILENAME_EXCED_RANGE
+    #[cfg(not(any(unix, windows)))]
+    let too_long = false;
+    too_long.then(|| "ENAMETOOLONG".to_string())
 }
 
 /// Number of distinct four-byte names reserved for native publication stages.
@@ -292,7 +480,9 @@ fn publish_local_file(
     let written = apply_staging_mode(&file, mode);
     #[cfg(not(unix))]
     let written = Ok(());
-    let written = written.and_then(|()| write_staged(&mut file, content));
+    let written = written
+        .and_then(|()| write_staged(&mut file, content))
+        .and_then(|()| sync_stage(&file));
     drop(file);
 
     let mut stage_consumed = false;
@@ -553,6 +743,29 @@ fn fsync_unsupported(error: &std::io::Error) -> bool {
     })
 }
 
+/// On Windows, `sync_all` is `FlushFileBuffers`. Volumes whose driver does not
+/// implement flushing (some network redirectors and virtual filesystems)
+/// reject it with `ERROR_INVALID_FUNCTION` (1) or `ERROR_NOT_SUPPORTED` (50).
+/// As on unix, the rename stays atomic; it just is not durable there.
+#[cfg(windows)]
+fn fsync_unsupported(error: &std::io::Error) -> bool {
+    const ERROR_INVALID_FUNCTION: i32 = 1;
+    const ERROR_NOT_SUPPORTED: i32 = 50;
+    error
+        .raw_os_error()
+        .is_some_and(|code| [ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED].contains(&code))
+}
+
+/// Make staged bytes durable before a link or rename can publish them, so a
+/// crash cannot leave the destination naming an empty or short file.
+fn sync_stage(file: &std::fs::File) -> std::io::Result<()> {
+    match file.sync_all() {
+        #[cfg(any(unix, windows))]
+        Err(err) if fsync_unsupported(&err) => Ok(()),
+        result => result,
+    }
+}
+
 /// Write staged content. In tests, the interrupt fixture pauses the process
 /// after a partial write so a parent can inspect and kill it.
 fn write_staged(file: &mut std::fs::File, content: &[u8]) -> std::io::Result<()> {
@@ -747,7 +960,7 @@ impl HostPlatform for NativeHostPlatform {
             message: format!("Failed to read {}: {e}", path.display()),
             path: path.display().to_string(),
             permission: "read".to_string(),
-            code: (e.kind() == std::io::ErrorKind::NotFound).then(|| "ENOENT".to_string()),
+            code: io_error_code(&e),
         })
     }
 
@@ -809,7 +1022,7 @@ impl HostPlatform for NativeHostPlatform {
                 message: format!("Failed to check existence of {}: {e}", path.display()),
                 path: path.display().to_string(),
                 permission: "read".to_string(),
-                code: None,
+                code: io_error_code(&e),
             }),
         }
     }
@@ -832,7 +1045,7 @@ impl HostPlatform for NativeHostPlatform {
             message: format!("Failed to delete {}: {e}", path.display()),
             path: path.display().to_string(),
             permission: "write".to_string(),
-            code: None,
+            code: io_error_code(&e),
         })
     }
 
@@ -859,26 +1072,54 @@ impl HostPlatform for NativeHostPlatform {
     }
 
     async fn list_dir(&self, path: &Path) -> Result<Vec<String>, VaultError> {
-        match std::fs::read_dir(path) {
-            Ok(entries) => {
-                let mut names = Vec::new();
-                for entry in entries {
-                    if let Ok(e) = entry
-                        && let Some(name) = e.file_name().to_str()
-                    {
-                        names.push(name.to_string());
-                    }
-                }
-                Ok(names)
+        let entries = match std::fs::read_dir(path) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(list_directory_error(path, &e)),
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            // A failed entry read means the enumeration is incomplete. Callers
+            // that derive inventories from names must not mistake it for absence.
+            let entry = entry.map_err(|e| list_directory_error(path, &e))?;
+            // Names that are not UTF-8 cannot be addressed through this API.
+            if let Ok(name) = entry.file_name().into_string() {
+                names.push(name);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(e) => Err(VaultError::Filesystem {
-                message: format!("Failed to list {}: {e}", path.display()),
-                path: path.display().to_string(),
-                permission: "read".to_string(),
-                code: None,
-            }),
         }
+        Ok(names)
+    }
+
+    /// Fold names to ASCII lowercase and keep regular files, following links.
+    /// A candidate whose resolution fails for any reason other than absence
+    /// is kept, so the caller observes and reports that failure when it
+    /// opens the record instead of losing the entry from its inventory.
+    async fn list_dir_for_lowercase_lookup(
+        &self,
+        path: &Path,
+        include: Box<dyn for<'name> Fn(&'name str) -> bool + Send + Sync>,
+    ) -> Result<Vec<String>, VaultError> {
+        let mut names = std::collections::BTreeSet::new();
+        for name in self.list_dir(path).await? {
+            let canonical = name.to_ascii_lowercase();
+            // Unrelated links must not participate in record lookup or its failure modes.
+            if !include(&canonical) {
+                continue;
+            }
+            // Probe the spelling the backend opens. An uppercase name on a
+            // case-sensitive volume and a dangling link are unreachable.
+            match std::fs::metadata(path.join(&canonical)) {
+                Ok(metadata) if metadata.is_file() => {
+                    names.insert(canonical);
+                }
+                Ok(_) => (),
+                Err(error) if unreachable_file_alias(&error) => (),
+                Err(_) => {
+                    names.insert(canonical);
+                }
+            }
+        }
+        Ok(names.into_iter().collect())
     }
 
     /// Acquire the trust-manifest lock shared with the TypeScript and WASM
@@ -985,6 +1226,10 @@ impl HostPlatform for NativeHostPlatform {
     fn config_dir(&self) -> &Path {
         &self.config_dir
     }
+
+    fn legacy_file_store_dir(&self) -> Option<&Path> {
+        self.legacy_file_store_dir.as_deref()
+    }
 }
 
 /// `OpenOptions` that create a new file exclusively, owner-only (`0600`) on
@@ -1085,6 +1330,101 @@ fn write_lock_file_contents(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn same_dir_matches_alternate_spellings_of_one_directory() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("vaultkeeper");
+        std::fs::create_dir(&real).unwrap();
+        let mut trailing = real.clone().into_os_string();
+        trailing.push("/");
+        assert!(same_dir(&real, Path::new(&trailing)));
+        assert!(same_dir(&real, &dir.path().join(".").join("vaultkeeper")));
+        #[cfg(unix)]
+        {
+            let alias = dir.path().join("alias");
+            std::os::unix::fs::symlink(&real, &alias).unwrap();
+            assert!(same_dir(&real, &alias));
+        }
+        assert!(!same_dir(&real, dir.path()));
+        // A directory that doesn't exist yet still compares by its path.
+        let missing = dir.path().join("missing");
+        assert!(same_dir(&missing, &dir.path().join(".").join("missing")));
+        // ...unless its spelling contains `..`, which is never collapsed
+        // lexically (Windows `absolute` would), in either argument position.
+        let dotted = dir.path().join("other").join("..").join("missing");
+        assert!(!same_dir(&missing, &dotted));
+        assert!(!same_dir(&dotted, &missing));
+        assert!(!same_dir(&dotted, &dotted));
+        // An existing `..` spelling is resolved by the kernel and still matches.
+        let existing_dotted = real.join("..").join("vaultkeeper");
+        assert!(same_dir(&real, &existing_dotted));
+    }
+
+    /// A config directory that doesn't exist yet is still matched through a
+    /// symlinked parent: `~/.config` -> `~/cfg` makes `~/cfg/vaultkeeper` the
+    /// machine default, while a `..` in the missing tail never matches.
+    #[cfg(unix)]
+    #[test]
+    fn same_dir_follows_symlinked_parent_of_missing_config_dir() {
+        let home = tempfile::TempDir::new().unwrap();
+        let cfg = home.path().join("cfg");
+        std::fs::create_dir(&cfg).unwrap();
+        std::os::unix::fs::symlink(&cfg, home.path().join(".config")).unwrap();
+        let default = home.path().join(".config").join("vaultkeeper");
+
+        assert!(same_dir(&cfg.join("vaultkeeper"), &default));
+        assert!(same_dir(&default, &cfg.join("vaultkeeper")));
+        assert!(!same_dir(
+            &cfg.join("missing").join("..").join("vaultkeeper"),
+            &default
+        ));
+        assert!(!same_dir(
+            &home.path().join("other").join("vaultkeeper"),
+            &default
+        ));
+    }
+
+    /// The machine-default config dir is the only location that keeps the
+    /// legacy fallback, so a host built for it must offer the legacy store.
+    #[test]
+    fn platform_default_config_dir_has_legacy_home_store() {
+        let host = NativeHostPlatform::new(NativeHostPlatform::platform_default_config_dir());
+
+        assert_eq!(
+            host.legacy_file_store_dir(),
+            resolve_home_dir()
+                .map(|home| home.join(".vaultkeeper").join("file"))
+                .as_deref()
+        );
+        if resolve_home_dir().is_some() {
+            assert!(host.legacy_file_store_dir().is_some());
+        }
+    }
+
+    /// A caller-selected config directory is an isolation boundary and must
+    /// never enroll the account's retired home store for deletion.
+    #[test]
+    fn isolated_config_dir_has_no_legacy_home_store() {
+        let config_dir = tempfile::tempdir().unwrap();
+        let host = NativeHostPlatform::new(config_dir.path().to_path_buf());
+
+        assert!(host.legacy_file_store_dir().is_none());
+    }
+
+    /// The Unix account fallback must identify a real home, never the shared
+    /// temporary directory formerly used when HOME was absent.
+    #[cfg(unix)]
+    #[test]
+    fn unix_account_home_is_not_the_shared_tmp_fallback() {
+        // A uid without a passwd entry (common in minimal containers) yields
+        // `None`, which is itself the safe outcome; only `/tmp` is forbidden.
+        let legacy_dir = unix_account_home_dir().map(|home| home.join(".vaultkeeper").join("file"));
+        assert_ne!(
+            legacy_dir,
+            Some(PathBuf::from("/tmp").join(".vaultkeeper").join("file"))
+        );
+    }
 
     /// Overlapping first-use commits must keep the target selected by their
     /// locks even if the original config alias changes while one is queued.
@@ -1835,6 +2175,20 @@ mod tests {
             assert!(fsync_unsupported(&std::io::Error::from_raw_os_error(code)));
         }
         for code in [libc::EIO, libc::ENOSPC, libc::EDQUOT, libc::EBADF] {
+            assert!(!fsync_unsupported(&std::io::Error::from_raw_os_error(code)));
+        }
+        assert!(!fsync_unsupported(&std::io::Error::other("no errno")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn flush_rejections_from_unsupporting_volumes_are_tolerated() {
+        // ERROR_INVALID_FUNCTION and ERROR_NOT_SUPPORTED.
+        for code in [1, 50] {
+            assert!(fsync_unsupported(&std::io::Error::from_raw_os_error(code)));
+        }
+        // ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_DISK_FULL.
+        for code in [5, 6, 112] {
             assert!(!fsync_unsupported(&std::io::Error::from_raw_os_error(code)));
         }
         assert!(!fsync_unsupported(&std::io::Error::other("no errno")));
@@ -3150,21 +3504,65 @@ mod tests {
         assert_eq!(names, vec!["keys.enc.lock".to_string()]);
     }
 
-    // ── StubTool through a real HostPlatform::exec (issue #313 AC2) ────────
-    //
-    // Spawns the real `vk-stub-secret-tool` binary — not an in-process
-    // double — through `NativeHostPlatform::exec`, driven by the real
-    // `SecretToolBackend`. This exercises `SecretToolBackend`'s actual
-    // argv-build (`store --label <label> -- vaultkeeper-id <id>`),
-    // stdin-routing (the secret goes over stdin, never argv), stdout-parse
-    // (exact preservation of piped output), and error-classify (`SecretNotFound`
-    // via exit code) path against a real subprocess end to end.
+    /// Record inventories consume filenames, so a matching directory must
+    /// never be opened, while a candidate that cannot be resolved for a
+    /// reason other than absence is kept for the reader to report.
     #[cfg(unix)]
-    mod stub_tool_secret_tool_ac2 {
+    #[tokio::test]
+    async fn strict_listing_keeps_regular_files_and_unresolvable_candidates() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = NativeHostPlatform::new(dir.path().to_path_buf());
+        fs::create_dir(dir.path().join("616c706861.enc")).unwrap();
+        fs::write(dir.path().join("62657461.enc"), b"entry").unwrap();
+        symlink("missing", dir.path().join("63.enc")).unwrap();
+        symlink("a".repeat(300), dir.path().join("64.enc")).unwrap();
+        symlink("a".repeat(300), dir.path().join("metadata.json")).unwrap();
+
+        let mut names = host.list_dir(dir.path()).await.unwrap();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "616c706861.enc",
+                "62657461.enc",
+                "63.enc",
+                "64.enc",
+                "metadata.json"
+            ]
+        );
+        assert_eq!(
+            host.list_dir_for_lowercase_lookup(dir.path(), Box::new(|name| name.ends_with(".enc")))
+                .await
+                .unwrap(),
+            ["62657461.enc", "64.enc"]
+        );
+        assert!(
+            host.list_dir_for_lowercase_lookup(&dir.path().join("absent"), Box::new(|_| true))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let file = dir.path().join("62657461.enc");
+        assert!(matches!(
+            host.list_dir_for_lowercase_lookup(&file, Box::new(|_| true)).await,
+            Err(VaultError::Filesystem { path, .. }) if path == file.to_string_lossy()
+        ));
+    }
+
+    // Exercise file and subprocess behavior through the native host. The paired
+    // secret-tool double covers argv, stdin, and error classification. The
+    // YubiKey fixture isolates pathname behavior from device availability.
+    #[cfg(unix)]
+    mod stub_tool_backends {
         use super::*;
         use serial_test::serial;
-        use std::os::unix::fs::symlink;
-        use vaultkeeper_core::backend::{SecretBackend, SecretToolBackend};
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::sync::Arc;
+        use vaultkeeper_core::backend::{
+            ListableBackend, SecretBackend, SecretToolBackend, YubikeyBackend,
+        };
         use vaultkeeper_stub_tools::{SENTINEL_ENV_VAR, WORLD_PATH_ENV_VAR};
 
         /// Locates the compiled `vk-stub-secret-tool` binary the same way
@@ -3184,27 +3582,21 @@ mod tests {
             candidate.exists().then_some(candidate)
         }
 
-        /// Builds a `SecretToolBackend` whose `secret-tool` resolves (via
-        /// `PATH`) to the real `vk-stub-secret-tool` binary, and mutates
-        /// this test process's environment to make that so — hence
+        /// Exposes test tools on the test process's `PATH` and isolates the
+        /// paired double's persisted world. This mutates the environment, hence
         /// `#[serial]`: `NativeHostPlatform::exec` inherits the process
         /// environment wholesale (it has no per-call `PATH` override), so
         /// two of these tests running concurrently would race each other's
         /// `PATH`/sentinel mutation.
         struct Fixture {
-            _path_dir: tempfile::TempDir,
+            path_dir: tempfile::TempDir,
             _world_dir: tempfile::TempDir,
             previous_path: Option<String>,
         }
 
         impl Fixture {
-            fn new(stub_binary: &std::path::Path) -> Self {
+            fn new() -> Self {
                 let path_dir = tempfile::tempdir().unwrap();
-                // Guardrail 2 (issue #313): the binary is named
-                // `vk-stub-secret-tool`; only a symlink named `secret-tool`,
-                // scoped to this test-only PATH directory, ever resolves as
-                // the real tool name.
-                symlink(stub_binary, path_dir.path().join("secret-tool")).unwrap();
 
                 // The stub is a fresh process per `exec` call, so its
                 // `World` (the store `secret-tool store` writes into) must
@@ -3231,10 +3623,35 @@ mod tests {
                 }
 
                 Self {
-                    _path_dir: path_dir,
+                    path_dir,
                     _world_dir: world_dir,
                     previous_path,
                 }
+            }
+
+            /// Expose the paired double only under this fixture's test command name.
+            fn with_secret_tool(stub_binary: &Path) -> Self {
+                let fixture = Self::new();
+                symlink(stub_binary, fixture.path_dir.path().join("secret-tool")).unwrap();
+                fixture
+            }
+
+            /// Supply device responses so the inventory tests exercise the real filesystem.
+            fn with_yubikey() -> Self {
+                let fixture = Self::new();
+                let tool = fixture.path_dir.path().join("ykman");
+                fs::write(
+                    &tool,
+                    b"#!/bin/sh\n\
+                      case \"$1\" in\n\
+                      --version|list) echo test-device ;;\n\
+                      otp) echo deadbeefcafe01234567deadbeefcafe01234567 ;;\n\
+                      *) exit 1 ;;\n\
+                      esac\n",
+                )
+                .unwrap();
+                fs::set_permissions(tool, fs::Permissions::from_mode(0o700)).unwrap();
+                fixture
             }
         }
 
@@ -3263,7 +3680,7 @@ mod tests {
                 );
                 return;
             };
-            let _fixture = Fixture::new(&stub_binary);
+            let _fixture = Fixture::with_secret_tool(&stub_binary);
 
             let config_dir = tempfile::tempdir().unwrap();
             let host =
@@ -3293,7 +3710,7 @@ mod tests {
                 );
                 return;
             };
-            let _fixture = Fixture::new(&stub_binary);
+            let _fixture = Fixture::with_secret_tool(&stub_binary);
 
             let config_dir = tempfile::tempdir().unwrap();
             let host =
@@ -3308,6 +3725,417 @@ mod tests {
                 ),
                 "expected SecretNotFound, got {err:?}"
             );
+        }
+
+        /// Stores must publish the directory entry itself, leaving symlink targets alone.
+        #[tokio::test]
+        #[serial(stub_tool_path_env)]
+        async fn yubikey_overwrites_a_symlink_with_a_listed_regular_record() {
+            let _fixture = Fixture::with_yubikey();
+            let dir = tempfile::tempdir().unwrap();
+            let host = Arc::new(NativeHostPlatform::new(dir.path().to_path_buf()));
+            let storage = dir.path().join("yubikey");
+            fs::create_dir(&storage).unwrap();
+            let target = dir.path().join("unrelated");
+            fs::write(&target, b"keep this file").unwrap();
+            let record = storage.join("7a.enc");
+            symlink(&target, &record).unwrap();
+
+            YubikeyBackend::new(host.clone(), false)
+                .store("z", "value")
+                .await
+                .unwrap();
+
+            let reopened = YubikeyBackend::new(host, false);
+            assert_eq!(reopened.list().await.unwrap(), ["z"]);
+            assert_eq!(reopened.retrieve("z").await.unwrap(), "value");
+            assert!(fs::symlink_metadata(record).unwrap().is_file());
+            assert_eq!(fs::read(target).unwrap(), b"keep this file");
+        }
+
+        /// Reopening a legacy symlink keeps the credential visible and cleanup removes only the link.
+        #[tokio::test]
+        #[serial(stub_tool_path_env)]
+        async fn yubikey_lists_a_legacy_record_stored_through_a_symlink() {
+            let _fixture = Fixture::with_yubikey();
+            let dir = tempfile::tempdir().unwrap();
+            let host = Arc::new(NativeHostPlatform::new(dir.path().to_path_buf()));
+            let storage = dir.path().join("yubikey");
+            let record = storage.join("7a.enc");
+            let target = storage.join("legacy-target");
+            YubikeyBackend::new(host.clone(), false)
+                .store("z", "value")
+                .await
+                .unwrap();
+            fs::rename(&record, &target).unwrap();
+            symlink(&target, &record).unwrap();
+            symlink(&storage, storage.join("61.enc")).unwrap();
+            symlink(storage.join("missing"), storage.join("62.enc")).unwrap();
+            symlink("63.enc", storage.join("63.enc")).unwrap();
+            symlink(target.join("child"), storage.join("64.enc")).unwrap();
+
+            assert!(
+                host.list_dir(&storage)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|name| name == "7a.enc")
+            );
+            let reopened = YubikeyBackend::new(host, false);
+            assert_eq!(reopened.retrieve("z").await.unwrap(), "value");
+            assert_eq!(reopened.list().await.unwrap(), ["z"]);
+            reopened.delete("z").await.unwrap();
+            assert!(reopened.list().await.unwrap().is_empty());
+            assert!(target.is_file());
+        }
+
+        /// On a folding filesystem a case-only rename still aliases the canonical store path.
+        #[tokio::test]
+        #[serial(stub_tool_path_env)]
+        async fn yubikey_lists_a_successful_store_over_an_uppercase_record_name() {
+            let _fixture = Fixture::with_yubikey();
+            let dir = tempfile::tempdir().unwrap();
+            let host = Arc::new(NativeHostPlatform::new(dir.path().to_path_buf()));
+            let backend = YubikeyBackend::new(host.clone(), false);
+            backend.store("z", "old value").await.unwrap();
+            let storage = dir.path().join("yubikey");
+            let canonical = storage.join("7a.enc");
+            let uppercase = storage.join("7A.ENC");
+            fs::rename(&canonical, &uppercase).unwrap();
+            let case_sensitive = !canonical.exists();
+            let old_record = fs::read(&uppercase).unwrap();
+
+            let reopened = YubikeyBackend::new(host.clone(), false);
+            if case_sensitive {
+                assert!(reopened.list().await.unwrap().is_empty());
+            } else {
+                assert_eq!(reopened.retrieve("z").await.unwrap(), "old value");
+                assert_eq!(reopened.list().await.unwrap(), ["z"]);
+            }
+            backend.store("z", "new value").await.unwrap();
+
+            let reopened = YubikeyBackend::new(host, false);
+            assert_eq!(reopened.list().await.unwrap(), ["z"]);
+            assert_eq!(reopened.retrieve("z").await.unwrap(), "new value");
+            reopened.delete("z").await.unwrap();
+            assert!(reopened.list().await.unwrap().is_empty());
+            if case_sensitive {
+                assert_eq!(fs::read(uppercase).unwrap(), old_record);
+            }
+        }
+
+        /// Records are published owner-only through a private stage that never
+        /// survives the store, and the index stays a best-effort hint.
+        #[tokio::test]
+        #[serial(stub_tool_path_env)]
+        async fn yubikey_publishes_owner_only_records_without_leftover_stages() {
+            let _fixture = Fixture::with_yubikey();
+            let dir = tempfile::tempdir().unwrap();
+            let host = Arc::new(NativeHostPlatform::new(dir.path().to_path_buf()));
+            let backend = YubikeyBackend::new(host.clone(), false);
+            backend.store("z", "first").await.unwrap();
+            backend.store("z", "second").await.unwrap();
+            backend.store("\u{fffd}", "third").await.unwrap();
+
+            let storage = dir.path().join("yubikey");
+            let mut names: Vec<_> = fs::read_dir(&storage)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            assert_eq!(names, ["7a.enc", "efbfbd.vk3", "metadata.json"]);
+            for name in ["7a.enc", "efbfbd.vk3", "metadata.json"] {
+                let mode = fs::metadata(storage.join(name))
+                    .unwrap()
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o777, 0o600, "{name}");
+            }
+            let index: serde_json::Value =
+                serde_json::from_slice(&fs::read(storage.join("metadata.json")).unwrap()).unwrap();
+            assert!(index["entries"]["z"].is_string());
+            assert!(index["entries"]["\u{fffd}"].is_string());
+            assert_eq!(backend.retrieve("z").await.unwrap(), "second");
+        }
+
+        /// Ordinary inventory is independent of an index link whose target cannot be resolved.
+        #[tokio::test]
+        #[serial(stub_tool_path_env)]
+        async fn yubikey_lists_records_when_a_legacy_index_symlink_cannot_be_resolved() {
+            let _fixture = Fixture::with_yubikey();
+            let dir = tempfile::tempdir().unwrap();
+            let host = Arc::new(NativeHostPlatform::new(dir.path().to_path_buf()));
+            let backend = YubikeyBackend::new(host.clone(), false);
+            backend.store("alpha", "first value").await.unwrap();
+            backend.store("beta", "second value").await.unwrap();
+            let storage = dir.path().join("yubikey");
+            let overlong_target = "a".repeat(300);
+            let index = storage.join("metadata.json");
+            fs::remove_file(&index).unwrap();
+            symlink(&overlong_target, &index).unwrap();
+            assert_eq!(
+                fs::metadata(index).unwrap_err().raw_os_error(),
+                Some(libc::ENAMETOOLONG)
+            );
+            symlink(&overlong_target, storage.join("unrelated.enc")).unwrap();
+            // Hexadecimal bytes that cannot represent an ID are unrelated too.
+            symlink(overlong_target, storage.join("ff.enc")).unwrap();
+
+            let reopened = YubikeyBackend::new(host, false);
+            assert_eq!(reopened.retrieve("alpha").await.unwrap(), "first value");
+            assert_eq!(reopened.retrieve("beta").await.unwrap(), "second value");
+            assert_eq!(reopened.list().await.unwrap(), ["alpha", "beta"]);
+
+            // An unreadable record is reported without hiding the others.
+            let unreadable_record = storage.join("63.enc");
+            symlink("a".repeat(300), &unreadable_record).unwrap();
+            assert!(matches!(
+                reopened.list().await,
+                Err(VaultError::InventoryIncomplete { ids, paths, .. })
+                    if ids == ["alpha", "beta"]
+                        && paths == [unreadable_record.to_string_lossy()]
+            ));
+        }
+
+        /// An index entry remains actionable when its file keeps the version marker but is truncated.
+        #[tokio::test]
+        #[serial(stub_tool_path_env)]
+        async fn yubikey_inventory_lists_truncated_indexed_records_for_cleanup() {
+            let _fixture = Fixture::with_yubikey();
+            let dir = tempfile::tempdir().unwrap();
+            let host = Arc::new(NativeHostPlatform::new(dir.path().to_path_buf()));
+            let backend = YubikeyBackend::new(host.clone(), false);
+            backend.store("alpha", "first value").await.unwrap();
+            backend.store("beta", "second value").await.unwrap();
+            let storage = dir.path().join("yubikey");
+            let beta = storage.join("62657461.enc");
+            fs::write(
+                storage.join("metadata.json"),
+                br#"{"entries":{"alpha":"616c706861.enc","beta":"62657461.enc"}}"#,
+            )
+            .unwrap();
+            fs::write(&beta, &fs::read(&beta).unwrap()[..12]).unwrap();
+
+            let reopened = YubikeyBackend::new(host, false);
+            assert!(reopened.exists("beta").await.unwrap());
+            assert!(matches!(
+                reopened.retrieve("beta").await,
+                Err(VaultError::Decryption { .. })
+            ));
+            assert_eq!(reopened.list().await.unwrap(), ["alpha", "beta"]);
+            reopened.delete("beta").await.unwrap();
+            assert_eq!(reopened.list().await.unwrap(), ["alpha"]);
+            assert!(!beta.exists());
+        }
+
+        /// A point operation resolves only the requested legacy name, while inventory audits all names.
+        #[tokio::test]
+        #[serial(stub_tool_path_env)]
+        async fn yubikey_legacy_point_operations_ignore_unrelated_unreadable_records() {
+            let _fixture = Fixture::with_yubikey();
+            let dir = tempfile::tempdir().unwrap();
+            let host = Arc::new(NativeHostPlatform::new(dir.path().to_path_buf()));
+            let storage = dir.path().join("yubikey");
+            fs::create_dir(&storage).unwrap();
+            let legacy = storage.join("efbfbd.enc");
+            // A v2 GCM record of "legacy value" under U+FFFD and the stub response.
+            fs::write(
+                &legacy,
+                b"2:QkJCQkJCQkJCQkJC:tnIN+c9ZWn2Ju5v5ygVR8g==:xS9WW2ez20Tq9IIK",
+            )
+            .unwrap();
+            fs::write(
+                storage.join("metadata.json"),
+                br#"{"entries":{"\ufffd":"efbfbd.enc"}}"#,
+            )
+            .unwrap();
+
+            let id = "\u{fffd}";
+            let unrelated = storage.join("63.enc");
+            symlink("a".repeat(300), &unrelated).unwrap();
+            let reopened = YubikeyBackend::new(host, false);
+            assert!(reopened.exists(id).await.unwrap());
+            assert_eq!(reopened.retrieve(id).await.unwrap(), "legacy value");
+            reopened.store(id, "new value").await.unwrap();
+            assert_eq!(reopened.retrieve(id).await.unwrap(), "new value");
+            reopened.delete(id).await.unwrap();
+            assert!(!reopened.exists(id).await.unwrap());
+            assert!(matches!(
+                reopened.list().await,
+                Err(VaultError::InventoryIncomplete { ids, paths, .. })
+                    if ids.is_empty() && paths == [unrelated.to_string_lossy()]
+            ));
+        }
+
+        /// The compact filename preserves the exact ID when ciphertext truncation removes its AAD.
+        #[tokio::test]
+        #[serial(stub_tool_path_env)]
+        async fn yubikey_inventory_lists_truncated_compact_records_for_cleanup() {
+            let _fixture = Fixture::with_yubikey();
+            let dir = tempfile::tempdir().unwrap();
+            let host = Arc::new(NativeHostPlatform::new(dir.path().to_path_buf()));
+            let id = "a\u{fffd}b";
+            YubikeyBackend::new(host.clone(), false)
+                .store(id, "value")
+                .await
+                .unwrap();
+            let record = dir.path().join("yubikey/61efbfbd62.vk3");
+            fs::write(&record, &fs::read(&record).unwrap()[..12]).unwrap();
+
+            let reopened = YubikeyBackend::new(host, false);
+            assert!(matches!(
+                reopened.retrieve(id).await,
+                Err(VaultError::Decryption { .. })
+            ));
+            assert_eq!(reopened.list().await.unwrap(), [id]);
+            reopened.delete(id).await.unwrap();
+            assert!(reopened.list().await.unwrap().is_empty());
+        }
+
+        /// A fresh ambiguous ID fits wherever its original UTF-8 filename fit.
+        #[cfg(target_os = "macos")]
+        #[tokio::test]
+        #[serial(stub_tool_path_env)]
+        async fn yubikey_provisions_a_fresh_id_when_the_hashed_path_cannot_fit() {
+            let _fixture = Fixture::with_yubikey();
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = dir.path().canonicalize().unwrap();
+            while config.as_os_str().len() < 995 {
+                let remaining = 994 - config.as_os_str().len();
+                let component = if remaining == 201 {
+                    199
+                } else {
+                    remaining.min(200)
+                };
+                config.push("a".repeat(component));
+            }
+            let host = Arc::new(NativeHostPlatform::new(config));
+            let backend = YubikeyBackend::new(host.clone(), false);
+            let id = "\u{fffd}";
+            backend.store("alpha", "first value").await.unwrap();
+            backend.store(id, "replacement").await.unwrap();
+
+            let reopened = YubikeyBackend::new(host, false);
+            assert_eq!(reopened.list().await.unwrap(), ["alpha", id]);
+            assert!(reopened.exists(id).await.unwrap());
+            assert_eq!(reopened.retrieve("alpha").await.unwrap(), "first value");
+            assert_eq!(reopened.retrieve(id).await.unwrap(), "replacement");
+            reopened.delete(id).await.unwrap();
+            assert!(!reopened.exists(id).await.unwrap());
+            assert_eq!(reopened.list().await.unwrap(), ["alpha"]);
+        }
+
+        /// A store can replace a confirmed legacy record when only that filename fits.
+        #[cfg(target_os = "macos")]
+        #[tokio::test]
+        #[serial(stub_tool_path_env)]
+        async fn yubikey_overwrites_legacy_record_when_the_exact_path_cannot_fit() {
+            let _fixture = Fixture::with_yubikey();
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = dir.path().canonicalize().unwrap();
+            while config.as_os_str().len() < 995 {
+                let remaining = 994 - config.as_os_str().len();
+                let component = if remaining == 201 {
+                    199
+                } else {
+                    remaining.min(200)
+                };
+                config.push("a".repeat(component));
+            }
+            let storage = config.join("yubikey");
+            fs::create_dir_all(&storage).unwrap();
+            fs::write(storage.join("efbfbd.enc"), b"Salted__older cipher fixture").unwrap();
+            fs::write(
+                storage.join("metadata.json"),
+                br#"{"entries":{"\ufffd":"efbfbd.enc"}}"#,
+            )
+            .unwrap();
+
+            let host = Arc::new(NativeHostPlatform::new(config));
+            let backend = YubikeyBackend::new(host.clone(), false);
+            let id = "\u{fffd}";
+            assert_eq!(backend.list().await.unwrap(), [id]);
+            assert!(backend.exists(id).await.unwrap());
+            backend.store(id, "new value").await.unwrap();
+
+            let reopened = YubikeyBackend::new(host, false);
+            assert_eq!(reopened.list().await.unwrap(), [id]);
+            assert_eq!(reopened.retrieve(id).await.unwrap(), "new value");
+            reopened.delete(id).await.unwrap();
+            assert!(reopened.list().await.unwrap().is_empty());
+            reopened.store(id, "new credential").await.unwrap();
+            assert_eq!(reopened.list().await.unwrap(), [id]);
+            assert_eq!(reopened.retrieve(id).await.unwrap(), "new credential");
+        }
+
+        /// A legacy credential is addressable when the exact filename would exceed PATH_MAX.
+        #[cfg(target_os = "macos")]
+        #[tokio::test]
+        #[serial(stub_tool_path_env)]
+        async fn yubikey_keeps_legacy_lookup_and_delete_when_the_exact_path_cannot_fit() {
+            let _fixture = Fixture::with_yubikey();
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = dir.path().canonicalize().unwrap();
+            while config.as_os_str().len() < 1000 {
+                let remaining = 999 - config.as_os_str().len();
+                let component = if remaining == 201 {
+                    199
+                } else {
+                    remaining.min(200)
+                };
+                config.push("a".repeat(component));
+            }
+            let storage = config.join("yubikey");
+            fs::create_dir_all(&storage).unwrap();
+            fs::write(storage.join("efbfbd.enc"), b"Salted__older cipher fixture").unwrap();
+            fs::write(
+                storage.join("metadata.json"),
+                br#"{"entries":{"\ufffd":"efbfbd.enc"}}"#,
+            )
+            .unwrap();
+
+            let host = Arc::new(NativeHostPlatform::new(config));
+            let backend = YubikeyBackend::new(host, false);
+            let id = "\u{fffd}";
+            assert_eq!(backend.list().await.unwrap(), [id]);
+            assert!(backend.exists(id).await.unwrap());
+            assert!(
+                matches!(backend.retrieve(id).await, Err(VaultError::Decryption { message, .. }) if message.contains("AES-256-CBC"))
+            );
+            backend.delete(id).await.unwrap();
+            assert!(backend.list().await.unwrap().is_empty());
+        }
+
+        /// Same-directory staging must fit wherever the canonical short record fits.
+        #[cfg(target_os = "macos")]
+        #[tokio::test]
+        #[serial(stub_tool_path_env)]
+        async fn yubikey_stores_short_ids_at_the_macos_path_boundary() {
+            let _fixture = Fixture::with_yubikey();
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = dir.path().canonicalize().unwrap();
+            // /yubikey/7a.enc uses 15 of the 1023 path bytes.
+            while config.as_os_str().len() < 1008 {
+                let remaining = 1007 - config.as_os_str().len();
+                let component = if remaining == 201 {
+                    199
+                } else {
+                    remaining.min(200)
+                };
+                config.push("a".repeat(component));
+            }
+            let storage = config.join("yubikey");
+            fs::create_dir_all(&storage).unwrap();
+            fs::write(storage.join("7a.enc"), b"existing record path").unwrap();
+
+            let host = Arc::new(NativeHostPlatform::new(config));
+            YubikeyBackend::new(host.clone(), false)
+                .store("z", "value")
+                .await
+                .unwrap();
+            let reopened = YubikeyBackend::new(host, false);
+            assert_eq!(reopened.list().await.unwrap(), ["z"]);
+            assert_eq!(reopened.retrieve("z").await.unwrap(), "value");
         }
     }
 }

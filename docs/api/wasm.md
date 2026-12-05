@@ -222,6 +222,17 @@ Thrown when a JWE string is invalid or cannot be processed — structurally malf
 </td></tr>
 <tr><td>
 
+[InventoryIncompleteError](./wasm.inventoryincompleteerror.md)
+
+
+</td><td>
+
+A record inventory scanned every candidate but could not identify all of them. `ids` holds every record the scan identified; `paths` holds each candidate that could not be read or whose ID could not be recovered. Cleanup driven by `ids` alone would miss the records at `paths`<!-- -->.
+
+
+</td></tr>
+<tr><td>
+
 [KeyRevokedError](./wasm.keyrevokederror.md)
 
 

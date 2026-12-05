@@ -332,6 +332,20 @@ pub enum VaultError {
     #[error("{message}")]
     LockingNotSupported { message: String },
 
+    /// A record inventory scanned every candidate but could not identify all
+    /// of them. `ids` holds every record that was identified; `paths` holds
+    /// each candidate that could not be read or whose ID could not be
+    /// recovered. Cleanup driven by `ids` alone would miss the records at
+    /// `paths`, so the scan reports them instead of omitting them.
+    #[error("{message}")]
+    InventoryIncomplete {
+        message: String,
+        /// IDs of the records the scan identified, sorted.
+        ids: Vec<String>,
+        /// Paths of the candidates the scan could not read or identify, sorted.
+        paths: Vec<String>,
+    },
+
     /// Generic vault error for cases that don't fit a specific variant.
     #[error("{0}")]
     Other(String),
@@ -466,6 +480,7 @@ pub const ALL_ERROR_CODES: &[&str] = &[
     "config-parse",
     "materialize-mode-unsupported",
     "locking-not-supported",
+    "inventory-incomplete",
     "vault-error",
 ];
 
@@ -513,6 +528,7 @@ pub fn vault_error_code(e: &VaultError) -> &'static str {
         VaultError::ConfigParse { .. } => "config-parse",
         VaultError::MaterializeModeUnsupported { .. } => "materialize-mode-unsupported",
         VaultError::LockingNotSupported { .. } => "locking-not-supported",
+        VaultError::InventoryIncomplete { .. } => "inventory-incomplete",
         VaultError::Other(_) => "vault-error",
     }
 }
@@ -638,6 +654,10 @@ pub fn vault_error_fields(e: &VaultError) -> serde_json::Map<String, serde_json:
         }
         VaultError::Exec { command, .. } => {
             fields.insert("command".into(), command.clone().into());
+        }
+        VaultError::InventoryIncomplete { ids, paths, .. } => {
+            fields.insert("ids".into(), ids.clone().into());
+            fields.insert("paths".into(), paths.clone().into());
         }
         VaultError::Fetch { url, .. } => {
             fields.insert("url".into(), url.clone().into());
@@ -838,6 +858,11 @@ pub fn all_variants_for_parity_test() -> Vec<VaultError> {
         },
         VaultError::LockingNotSupported {
             message: "locking not supported".into(),
+        },
+        VaultError::InventoryIncomplete {
+            message: "inventory incomplete".into(),
+            ids: vec!["alpha".into()],
+            paths: vec!["/config/yubikey/62657461.enc".into()],
         },
         VaultError::Other("generic vault error".into()),
     ]

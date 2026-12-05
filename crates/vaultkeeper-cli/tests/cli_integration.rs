@@ -31,6 +31,10 @@ fn cli_test_env() -> (Command, TempDir) {
 
     let mut cmd = Command::cargo_bin("vaultkeeper").expect("binary not found");
     cmd.env("VAULTKEEPER_CONFIG_DIR", dir.path());
+    // File deletion also covers the pre-#99 account-home store; keep both
+    // Unix and Windows home resolution inside this disposable boundary.
+    cmd.env("HOME", dir.path());
+    cmd.env("USERPROFILE", dir.path());
     (cmd, dir)
 }
 
@@ -39,6 +43,8 @@ fn cli_test_env_no_config() -> (Command, TempDir) {
     let dir = TempDir::new().expect("failed to create temp dir");
     let mut cmd = Command::cargo_bin("vaultkeeper").expect("binary not found");
     cmd.env("VAULTKEEPER_CONFIG_DIR", dir.path());
+    cmd.env("HOME", dir.path());
+    cmd.env("USERPROFILE", dir.path());
     (cmd, dir)
 }
 
@@ -982,6 +988,22 @@ mod profile {
             .assert()
             .success()
             .stdout(predicate::eq("github-mcp\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_retains_symlinked_profile_names() {
+        let (mut cmd, dir) = cli_test_env();
+        let profiles = dir.path().join("profiles");
+        fs::create_dir(&profiles).unwrap();
+        fs::write(dir.path().join("shared.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("shared.json"), profiles.join("linked.json"))
+            .unwrap();
+
+        cmd.args(["profile", "list"])
+            .assert()
+            .success()
+            .stdout(predicate::eq("linked\n"));
     }
 
     #[test]

@@ -195,6 +195,13 @@ export class InvalidTokenError extends VaultError {
 }
 
 // @public
+export class InventoryIncompleteError extends VaultError {
+    constructor(message: string, ids: readonly string[], paths: readonly string[]);
+    readonly ids: readonly string[];
+    readonly paths: readonly string[];
+}
+
+// @public
 export function isListableBackend(backend: SecretBackend): backend is ListableBackend;
 
 // @public

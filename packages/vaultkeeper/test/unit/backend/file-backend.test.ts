@@ -37,6 +37,7 @@ vi.mock('node:fs/promises', async () => {
           return Promise.resolve(undefined)
         }),
         chmod: vi.fn(() => Promise.resolve(undefined)),
+        sync: vi.fn(() => Promise.resolve(undefined)),
         close: vi.fn(() => Promise.resolve(undefined)),
       })
     }),
@@ -637,7 +638,7 @@ describe('FileBackend', () => {
     })
 
     it('should return an empty array when storage directory does not exist', async () => {
-      mockFs.readdir.mockRejectedValue(new Error('ENOENT'))
+      mockFs.readdir.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }))
 
       const result = await backend.list()
       expect(result).toEqual([])

@@ -199,6 +199,39 @@ pub trait HostPlatform: Send + Sync {
     /// List filenames in a directory. Returns an empty vec if the dir doesn't exist.
     async fn list_dir(&self, path: &Path) -> Result<Vec<String>, VaultError>;
 
+    /// List the names a backend can open as records, for inventories that
+    /// derive membership from the directory rather than from an index.
+    ///
+    /// Apply `include` to each entry name folded to ASCII lowercase, before
+    /// touching the entry, and return the folded names of included entries
+    /// that resolve to regular files, following symbolic links. Omit entries
+    /// that are confirmed absent at the folded spelling (a dangling or
+    /// cyclic link, or an uppercase name on a case-sensitive volume) and
+    /// entries that resolve to anything other than a regular file. Keep an
+    /// entry whose resolution fails for any other reason, so the caller
+    /// reports that failure when it reads the record. A missing directory
+    /// yields an empty vec; every other enumeration failure, including a
+    /// failure reading one entry, is an error.
+    ///
+    /// The default fails closed: a host that cannot make these guarantees
+    /// must not let an unreadable directory look like an empty inventory.
+    async fn list_dir_for_lowercase_lookup(
+        &self,
+        path: &Path,
+        _include: Box<dyn for<'name> Fn(&'name str) -> bool + Send + Sync>,
+    ) -> Result<Vec<String>, VaultError> {
+        Err(VaultError::Filesystem {
+            message: format!(
+                "Cannot list records in {}: this host platform does not support strict \
+                 record listing",
+                path.display()
+            ),
+            path: path.display().to_string(),
+            permission: "read".to_string(),
+            code: Some("ENOTSUP".to_string()),
+        })
+    }
+
     /// Atomically create `path` if and only if it does not already exist
     /// (POSIX `O_EXCL` semantics), writing `content` as its bytes. This is
     /// the sole primitive an advisory cross-process lock is built on (issue
@@ -297,6 +330,19 @@ pub trait HostPlatform: Send + Sync {
 
     /// Get config directory.
     fn config_dir(&self) -> &Path;
+
+    /// Return the pre-#99 file-store directory when this host shares storage
+    /// with clients that still consult `$HOME/.vaultkeeper/file`.
+    ///
+    /// Hosts return `None` when no legacy lookup location exists. A host that
+    /// returns `Some` must also override [`HostPlatform::canonicalize_path`]
+    /// with genuine filesystem alias resolution. File-backed deletion uses
+    /// both capabilities to retire every location that can expose a credential
+    /// with the requested id without unlinking one store twice. A file
+    /// backend with a configured storage path never consults this location.
+    fn legacy_file_store_dir(&self) -> Option<&Path> {
+        None
+    }
 }
 
 /// Abstraction interface for all secret storage backends.

@@ -536,6 +536,34 @@ export class DecryptionError extends VaultError {
 }
 
 /**
+ * Thrown by a record inventory (such as the YubiKey backend's `list()`) that
+ * scanned every candidate but could not identify all of them.
+ *
+ * @remarks
+ * `ids` holds every record the scan identified, so callers keep the usable
+ * part of the inventory. `paths` holds each candidate that could not be read
+ * or whose ID could not be recovered. Cleanup driven by `ids` alone would
+ * miss the records at `paths`, which is why the scan reports them instead of
+ * omitting them.
+ *
+ * @public
+ */
+export class InventoryIncompleteError extends VaultError {
+  /** IDs of the records the scan identified, sorted. */
+  readonly ids: readonly string[]
+
+  /** Paths of the candidates the scan could not read or identify, sorted. */
+  readonly paths: readonly string[]
+
+  constructor(message: string, ids: readonly string[], paths: readonly string[]) {
+    super(message)
+    this.name = 'InventoryIncompleteError'
+    this.ids = ids
+    this.paths = paths
+  }
+}
+
+/**
  * Thrown when delegated `fetch()` rejects without returning a `Response`.
  * This includes malformed URLs, Fetch redirects, and transport failures.
  *

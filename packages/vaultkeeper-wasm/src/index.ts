@@ -87,6 +87,7 @@ export {
   SetupError,
   MaterializeModeUnsupportedError,
   LockingNotSupportedError,
+  InventoryIncompleteError,
 } from './errors.js'
 export type { ExecutableTrustRequiredReason } from './errors.js'
 
