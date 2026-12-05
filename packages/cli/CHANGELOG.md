@@ -1,5 +1,35 @@
 # @vaultkeeper/cli
 
+## 0.4.0
+
+### Minor Changes
+
+- [#419](https://github.com/mike-north/vaultkeeper/pull/419) [`a154b98`](https://github.com/mike-north/vaultkeeper/commit/a154b98d1cfc6a214306420e0c808004be2e8dc1) Thanks [@mike-north](https://github.com/mike-north)! - Serialize trust-manifest updates across processes so independent approvals survive and conflicting first-use approvals require explicit reapproval.
+  Resolve WASM manifest locks and wrapping-key publication through filesystem aliases, and create native approval directories with owner-only permissions.
+  Use the same trust manifest and lock from TypeScript when the config path traverses a symlink.
+  Merge batches of explicit trust approvals with the latest manifest so stale snapshots preserve existing hashes and trust tiers.
+  Keep each trust update in the resolved directory protected by its lock, even if the config symlink is retargeted. Custom WASM hosts return that directory with their lock release callback.
+  The native CLI creates owner-only trust locks on Unix and recovers locks held by exited Windows processes even when their process handles are still open.
+
+  **Behaviour changes for custom hosts and mixed versions:**
+  - A custom Rust `HostPlatform`, or a custom `WasmHostPlatform` without `lockTrustManifest`, now fails first-use trust approval with `LockingNotSupported` instead of writing the manifest without a lock.
+  - `save_manifest` (Rust) now merges approvals into the latest manifest rather than replacing it, so it can no longer remove trusted hashes or change an existing trust tier.
+  - Older SDKs and CLIs that share the same config directory still write the manifest without the lock.
+
+- [#431](https://github.com/mike-north/vaultkeeper/pull/431) [`c5257af`](https://github.com/mike-north/vaultkeeper/commit/c5257af350baf7d40abe9155c5d8e298c6ee9202) Thanks [@mike-north](https://github.com/mike-north)! - **Behaviour change:** `vaultkeeper store` (both the npm CLI and the native CLI) now stores stdin exactly as given, except that one final line ending (`\n` or `\r\n`) is removed. Use the new `--raw` flag to keep that final line ending too. Input that is empty or whitespace-only is rejected without overwriting an existing value, and the npm CLI rejects stdin that is not valid UTF-8.
+
+  Earlier versions trimmed all trailing whitespace (leading whitespace was already kept). The same input can therefore now store a different value. Check scripts that re-provision secrets after upgrading, in particular when:
+  - the input has trailing spaces or tabs;
+  - a file ends in a blank line (`store < token.txt` with `tok\n\n` now stores `tok\n`);
+  - on Windows `cmd.exe`, `echo tok | vaultkeeper store` keeps the space before the pipe (`tok `). Use `echo tok| vaultkeeper store` instead.
+
+  **Secret Service (Linux):** retrieving a credential no longer drops a final newline from the stored value. Items whose stored value ends in `\n` (for example written through the library with `vault.store(id, "x\n")`, or by hand with `echo x | secret-tool store …`) are now returned with that newline. Items stored through either CLI before this release were trimmed when stored and are unaffected.
+
+### Patch Changes
+
+- Updated dependencies [[`2abfe54`](https://github.com/mike-north/vaultkeeper/commit/2abfe5403e2998113d51fb8331a29e0b733eeb41), [`94e980c`](https://github.com/mike-north/vaultkeeper/commit/94e980cb17c1e4933a1c3ff985d88d64e3389633), [`2abfe54`](https://github.com/mike-north/vaultkeeper/commit/2abfe5403e2998113d51fb8331a29e0b733eeb41), [`35970d4`](https://github.com/mike-north/vaultkeeper/commit/35970d409d8261528ee5dbed4f9b3a94551f4744), [`6e93461`](https://github.com/mike-north/vaultkeeper/commit/6e93461947d1ed0033b172ee59efcf5a1c8d5c87), [`6e93461`](https://github.com/mike-north/vaultkeeper/commit/6e93461947d1ed0033b172ee59efcf5a1c8d5c87), [`a154b98`](https://github.com/mike-north/vaultkeeper/commit/a154b98d1cfc6a214306420e0c808004be2e8dc1), [`35970d4`](https://github.com/mike-north/vaultkeeper/commit/35970d409d8261528ee5dbed4f9b3a94551f4744), [`3e1f3f5`](https://github.com/mike-north/vaultkeeper/commit/3e1f3f53293eb6aaa6cb5b15ce28cb4670a604a8), [`6e93461`](https://github.com/mike-north/vaultkeeper/commit/6e93461947d1ed0033b172ee59efcf5a1c8d5c87), [`6e93461`](https://github.com/mike-north/vaultkeeper/commit/6e93461947d1ed0033b172ee59efcf5a1c8d5c87), [`c5257af`](https://github.com/mike-north/vaultkeeper/commit/c5257af350baf7d40abe9155c5d8e298c6ee9202), [`9db19d5`](https://github.com/mike-north/vaultkeeper/commit/9db19d5de8ae2a4d9fc156959d60a2bed42cc2ce), [`6e93461`](https://github.com/mike-north/vaultkeeper/commit/6e93461947d1ed0033b172ee59efcf5a1c8d5c87), [`9319867`](https://github.com/mike-north/vaultkeeper/commit/93198677309b36f4417ead2ae1183d7ba8b75ae4)]:
+  - vaultkeeper@0.10.0
+
 ## 0.3.0
 
 ### Minor Changes
