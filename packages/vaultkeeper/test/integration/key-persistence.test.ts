@@ -45,9 +45,11 @@ async function overlapMissingReads(paths: string[]): Promise<void> {
       return [file, { promise, release, seen: 0 }]
     }),
   )
-  vi.spyOn(fs, 'readFile').mockImplementation(async (file, options) => {
+  // Key files are read through one handle (see readFileThroughHandle), so
+  // absence surfaces from `open`.
+  vi.spyOn(fs, 'open').mockImplementation(async (file, flags, mode) => {
     try {
-      return await real.readFile(file, options)
+      return await real.open(file, flags, mode)
     } catch (err) {
       const gate = typeof file === 'string' ? gates.get(file) : undefined
       if (gate !== undefined && err instanceof Error && 'code' in err && err.code === 'ENOENT') {
@@ -310,14 +312,14 @@ describe('overlapping first use', () => {
     const state = path.join(configDir, 'keys.enc')
     const real = await vi.importActual<typeof fs>('node:fs/promises')
     let missed = false
-    vi.spyOn(fs, 'readFile').mockImplementation(async (file, options) => {
+    vi.spyOn(fs, 'open').mockImplementation(async (file, flags, mode) => {
       if (file === state && !missed) {
         missed = true
         const error = new Error('simulated missing read')
         Object.assign(error, { code: 'ENOENT' })
         throw error
       }
-      return real.readFile(file, options)
+      return real.open(file, flags, mode)
     })
     await expect(newProcess()).resolves.toBeInstanceOf(VaultKeeper)
     expect(missed).toBe(true)

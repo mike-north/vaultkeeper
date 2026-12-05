@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest'
 import { KeyManager } from '../../../src/keys/manager.js'
-import { RotationInProgressError, SetupError } from '../../../src/errors.js'
+import { ConfigValidationError, RotationInProgressError, SetupError } from '../../../src/errors.js'
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -199,6 +199,43 @@ describe('KeyManager.rotateKey — persisted grace expiry', () => {
     const expiresAt = mgr.snapshot().gracePeriodExpiresAt
     expect(Number.isInteger(expiresAt)).toBe(true)
     expect(expiresAt).toBeGreaterThanOrEqual(before + 1001)
+  })
+
+  it.each([Number.NaN, Number.POSITIVE_INFINITY, 0, -1, Number.MAX_SAFE_INTEGER, Number.MAX_VALUE])(
+    'rejects a grace period of %s ms and leaves the keys unchanged',
+    async (gracePeriodMs) => {
+      const mgr = await makeInitializedManager()
+      const current = mgr.getCurrentKey()
+      expect(() => {
+        mgr.rotateKey(gracePeriodMs)
+      }).toThrow(ConfigValidationError)
+      expect(mgr.getCurrentKey()).toBe(current)
+      expect(mgr.isInGracePeriod()).toBe(false)
+    },
+  )
+})
+
+describe('KeyManager.rotateKey — grace periods past the timer limit', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  // Node fires a timer longer than 2^31 - 1 ms after 1 ms; a 30-day grace
+  // period must still last 30 days in memory.
+  it('keeps the previous key for a 30-day grace period', async () => {
+    const mgr = await makeInitializedManager()
+    const thirtyDays = 30 * 24 * 60 * 60 * 1000
+    mgr.rotateKey(thirtyDays)
+
+    vi.advanceTimersByTime(2 ** 31)
+    expect(mgr.getPreviousKey()).toBeDefined()
+
+    vi.advanceTimersByTime(thirtyDays - 2 ** 31 + 1)
+    expect(mgr.getPreviousKey()).toBeUndefined()
   })
 })
 

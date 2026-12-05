@@ -347,3 +347,23 @@ describe('mutateKeyManager', () => {
     expect(await decryptToken(previous?.key ?? new Uint8Array(32), await token)).toEqual(claims)
   })
 })
+
+// Issue #383: the fencing re-read under the lock uses the same non-blocking,
+// regular-file-only read as the load, so a FIFO swapped in for keys.enc
+// cannot hang a writer that holds the key-state lock.
+describe.skipIf(process.platform === 'win32')('fencing re-read of keys.enc', () => {
+  it('refuses to publish over a FIFO swapped in during the update', async () => {
+    const { execFileSync } = await import('node:child_process')
+    const live = await openManager()
+    const statePath = path.join(dir, 'keys.enc')
+    const error: unknown = await mutateKeyManager(dir, live, (manager) => {
+      writeFileSync(`${statePath}.moved`, '')
+      execFileSync('mv', [statePath, `${statePath}.moved`])
+      execFileSync('mkfifo', [statePath])
+      manager.revokeKey()
+    }).catch((err: unknown) => err)
+    expect(error).toBeInstanceOf(FilesystemError)
+    expect(error instanceof Error ? error.message : '').toMatch(/changed while this update/)
+    expect((await fs.lstat(statePath)).isFIFO()).toBe(true)
+  })
+})

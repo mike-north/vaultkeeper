@@ -27,9 +27,8 @@ const GCM_IV_BYTES = 12
 const GCM_KEY_BYTES = 32
 const GCM_TAG_LENGTH_BITS = 128
 
-/** Follows links, but a FIFO cannot block `open`. */
-const NONBLOCKING_READ_FLAGS =
-  process.platform === 'win32' ? 'r' : fsConstants.O_RDONLY | fsConstants.O_NONBLOCK
+/** A key file is 32 bytes; anything past this is refused without being read. */
+const MAX_KEY_FILE_BYTES = 1024
 
 /**
  * Encrypt `plaintext` with AES-256-GCM under `key`, returning the
@@ -196,20 +195,26 @@ async function readKeyIfPresent(
   keyPath: string,
   options: KeyReadOptions = {},
 ): Promise<Buffer | undefined> {
-  let key: Buffer | undefined
-  if (options.noFollow === true) {
-    key = await readRegularFile(keyPath, 'wrapping key file')
-  } else {
-    try {
-      // Non-blocking, so a FIFO in place of the key reads as malformed key
-      // material instead of blocking on `open` (issue #383).
-      key = await fs.readFile(keyPath, { flag: NONBLOCKING_READ_FLAGS })
-    } catch (err) {
-      if (hasErrorCode(err, 'ENOENT')) return undefined
-      throw toFilesystemError(err, 'wrapping key file', keyPath, 'read')
-    }
+  // One non-blocking open, checked with fstat, so a FIFO or device in place
+  // of the key is neither read nor blocked on (issue #383); the size cap keeps
+  // an oversized file from being read into memory.
+  const result = await readFileThroughHandle(keyPath, 'wrapping key file', {
+    follow: options.noFollow !== true,
+    maxBytes: MAX_KEY_FILE_BYTES,
+  })
+  switch (result.kind) {
+    case 'absent':
+      return undefined
+    case 'not-regular':
+      // Not malformed key material that a writer may repair: something else
+      // occupies the key's path, so neither read nor replace it.
+      throw notRegularKeyFile(keyPath)
+    case 'too-large':
+      throw new DecryptionError('Invalid key material: expected 32 bytes', keyPath)
+    case 'file':
+      break
   }
-  if (key === undefined) return undefined
+  const key = result.data
   if (key.byteLength === GCM_KEY_BYTES) return key
   key.fill(0)
   throw new DecryptionError('Invalid key material: expected 32 bytes', keyPath)
@@ -396,16 +401,144 @@ function notRegularFile(filePath: string, resource: string): FilesystemError {
   )
 }
 
+/** Open flags for {@link readFileThroughHandle} with `follow`: links are followed, FIFOs never block. */
+const FOLLOW_READ_FLAGS =
+  process.platform === 'win32'
+    ? fsConstants.O_RDONLY
+    : fsConstants.O_RDONLY | fsConstants.O_NONBLOCK
+
+/** How {@link readFileThroughHandle} opens and bounds a read. @internal */
+export interface HandleReadOptions {
+  /**
+   * Follow a link at the final path component (as the Rust core does for
+   * `keys.enc` and the config directory's `.keys.wrap`). Default `false`.
+   */
+  readonly follow?: boolean
+  /** Refuse a file larger than this many bytes without reading all of it. */
+  readonly maxBytes?: number
+}
+
+/**
+ * What {@link readFileThroughHandle} found at a path. `not-regular` and
+ * `too-large` are reported before any content is read.
+ * @internal
+ */
+export type HandleReadResult =
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'file'; readonly data: Buffer }
+  | { readonly kind: 'not-regular' }
+  | { readonly kind: 'too-large' }
+
+/** Read at most `maxBytes + 1` bytes, so a file that grew past the cap is still refused. */
+async function readBounded(
+  handle: Awaited<ReturnType<typeof fs.open>>,
+  maxBytes: number,
+): Promise<Buffer | undefined> {
+  const chunks: Buffer[] = []
+  let total = 0
+  try {
+    for (;;) {
+      const chunk = Buffer.alloc(Math.min(64 * 1024, maxBytes + 1 - total))
+      chunks.push(chunk)
+      const { bytesRead } = await handle.read(chunk, 0, chunk.byteLength, null)
+      if (bytesRead === 0) break
+      total += bytesRead
+      if (total > maxBytes) return undefined
+      if (bytesRead < chunk.byteLength) chunks[chunks.length - 1] = chunk.subarray(0, bytesRead)
+    }
+    return Buffer.concat(chunks, total)
+  } finally {
+    for (const chunk of chunks) chunk.fill(0)
+  }
+}
+
+/**
+ * Open `filePath` once, check the opened handle with `fstat`, and read it
+ * only when it is a regular file within `maxBytes`.
+ *
+ * @remarks
+ * The open never blocks on a FIFO (`O_NONBLOCK`), and unless `follow` is set
+ * it never follows a link at the final path component (`O_NOFOLLOW`; on
+ * Windows, which lacks it, the opened handle must have the identity `lstat`
+ * saw before opening). Because the type and size checks apply to the handle
+ * that is then read, a directory, FIFO, device or oversized file swapped in
+ * at `filePath` is reported rather than read.
+ *
+ * @throws {FilesystemError} When the path cannot be opened or read for any
+ *   reason other than being absent.
+ * @internal
+ */
+export async function readFileThroughHandle(
+  filePath: string,
+  resource: string,
+  options: HandleReadOptions = {},
+): Promise<HandleReadResult> {
+  const follow = options.follow === true
+  let handle: Awaited<ReturnType<typeof fs.open>>
+  // Windows cannot open without following a link, so the regular file that
+  // `lstat` inspected is pinned by identity and the opened handle must match.
+  let inspected: { readonly dev: bigint; readonly ino: bigint } | undefined
+  try {
+    if (!follow && process.platform === 'win32') {
+      const linkStat = await fs.lstat(filePath, { bigint: true })
+      if (!linkStat.isFile()) return { kind: 'not-regular' }
+      inspected = { dev: linkStat.dev, ino: linkStat.ino }
+    }
+    handle = await fs.open(filePath, follow ? FOLLOW_READ_FLAGS : NO_FOLLOW_READ_FLAGS)
+  } catch (err) {
+    if (hasErrorCode(err, 'ENOENT')) return { kind: 'absent' }
+    // O_NOFOLLOW reports a link at the final component as ELOOP.
+    if (!follow && hasErrorCode(err, 'ELOOP')) return { kind: 'not-regular' }
+    throw toFilesystemError(err, resource, filePath, 'read')
+  }
+  try {
+    const opened = await handle.stat({ bigint: true })
+    if (!opened.isFile()) return { kind: 'not-regular' }
+    // A link swapped in after `lstat` opens its target, which has another
+    // identity. Without a file identity the swap cannot be ruled out: refuse.
+    if (
+      inspected !== undefined &&
+      (inspected.ino === 0n || opened.ino !== inspected.ino || opened.dev !== inspected.dev)
+    ) {
+      return { kind: 'not-regular' }
+    }
+    const maxBytes = options.maxBytes
+    if (maxBytes === undefined) return { kind: 'file', data: await handle.readFile() }
+    if (opened.size > BigInt(maxBytes)) return { kind: 'too-large' }
+    const data = await readBounded(handle, maxBytes)
+    return data === undefined ? { kind: 'too-large' } : { kind: 'file', data }
+  } catch (err) {
+    throw toFilesystemError(err, resource, filePath, 'read')
+  } finally {
+    await handle.close().catch(() => undefined)
+  }
+}
+
+/**
+ * A wrapping key path occupied by a directory, FIFO, device, or (when read
+ * without following links) a link. Typed as a {@link FilesystemError}, not a
+ * {@link DecryptionError}, so {@link openWrapKeyUnlessSealed} refuses it
+ * instead of repairing it as malformed key material.
+ * @internal
+ */
+export function notRegularKeyFile(keyPath: string): FilesystemError {
+  return new FilesystemError(
+    `Refusing to use wrapping key file at ${keyPath}: it is not a regular file, so ` +
+      'vaultkeeper will not read or replace it. Move it aside and restore the original 32-byte ' +
+      'key file from a backup; the records sealed under it cannot be decrypted without it',
+    keyPath,
+    'read',
+    Object.assign(new Error('Not a regular file'), { code: 'ELOOP' }),
+  )
+}
+
 /**
  * Read a regular file through one handle, without following a link.
  *
  * @remarks
- * The file is opened with `O_NOFOLLOW` (on Windows, which lacks it, the
- * opened handle must have the identity `lstat` saw before opening) and the
- * opened handle itself is checked to be a regular file before it is read, so
- * a link or special file swapped in at `filePath` is refused (as a
- * {@link FilesystemError} with code `ELOOP`) rather than followed to another
- * file, such as a wrapping key.
+ * See {@link readFileThroughHandle}: a link or special file swapped in at
+ * `filePath` is refused (as a {@link FilesystemError} with code `ELOOP`)
+ * rather than followed to another file, such as a wrapping key.
  *
  * @returns The file contents, or `undefined` when the file does not exist.
  * @internal
@@ -414,39 +547,15 @@ export async function readRegularFile(
   filePath: string,
   resource: string,
 ): Promise<Buffer | undefined> {
-  let handle: Awaited<ReturnType<typeof fs.open>>
-  // Windows cannot open without following a link, so the regular file that
-  // `lstat` inspected is pinned by identity and the opened handle must match.
-  let inspected: { readonly dev: bigint; readonly ino: bigint } | undefined
-  try {
-    if (process.platform === 'win32') {
-      const linkStat = await fs.lstat(filePath, { bigint: true })
-      if (!linkStat.isFile()) throw notRegularFile(filePath, resource)
-      inspected = { dev: linkStat.dev, ino: linkStat.ino }
-    }
-    handle = await fs.open(filePath, NO_FOLLOW_READ_FLAGS)
-  } catch (err) {
-    if (err instanceof FilesystemError) throw err
-    if (err instanceof Error && 'code' in err && err.code === 'ENOENT') return undefined
-    throw toFilesystemError(err, resource, filePath, 'read')
-  }
-  try {
-    const opened = await handle.stat({ bigint: true })
-    if (!opened.isFile()) throw notRegularFile(filePath, resource)
-    // A link swapped in after `lstat` opens its target, which has another
-    // identity. Without a file identity the swap cannot be ruled out: refuse.
-    if (
-      inspected !== undefined &&
-      (inspected.ino === 0n || opened.ino !== inspected.ino || opened.dev !== inspected.dev)
-    ) {
+  const result = await readFileThroughHandle(filePath, resource)
+  switch (result.kind) {
+    case 'absent':
+      return undefined
+    case 'file':
+      return result.data
+    case 'not-regular':
+    case 'too-large':
       throw notRegularFile(filePath, resource)
-    }
-    return await handle.readFile()
-  } catch (err) {
-    if (err instanceof FilesystemError) throw err
-    throw toFilesystemError(err, resource, filePath, 'read')
-  } finally {
-    await handle.close().catch(() => undefined)
   }
 }
 

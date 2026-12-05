@@ -14,6 +14,7 @@ import {
   UnknownBackendTypeError,
 } from '../../src/errors.js'
 import { BackendRegistry } from '../../src/backend/registry.js'
+import { MAX_GRACE_PERIOD_DAYS } from '../../src/keys/manager.js'
 import { registerBuiltinBackends } from '../../src/backend/register-builtins.js'
 
 // Importing `register-builtins` runs its module side effect (it registers all
@@ -182,7 +183,32 @@ describe('validateConfig', () => {
   it('should reject invalid gracePeriodDays', () => {
     expect(() =>
       validateConfig({ ...validConfigJson(), keyRotation: { gracePeriodDays: -1 } }),
-    ).toThrow('gracePeriodDays must be a positive number')
+    ).toThrow('gracePeriodDays must be a positive, finite number')
+  })
+
+  // The persisted grace expiry must stay a JSON-safe integer, which the Rust
+  // core reads as a u64 (issue #383).
+  it.each([Number.NaN, Number.POSITIVE_INFINITY, MAX_GRACE_PERIOD_DAYS + 1, Number.MAX_VALUE])(
+    'should reject a non-finite or over-long gracePeriodDays (%s)',
+    (gracePeriodDays) => {
+      let error: unknown
+      try {
+        validateConfig({ ...validConfigJson(), keyRotation: { gracePeriodDays } })
+      } catch (err) {
+        error = err
+      }
+      expect(error).toBeInstanceOf(ConfigValidationError)
+      expect(error).toMatchObject({ field: 'keyRotation.gracePeriodDays' })
+    },
+  )
+
+  it('should accept the largest gracePeriodDays and a fractional one', () => {
+    for (const gracePeriodDays of [MAX_GRACE_PERIOD_DAYS, 0.5]) {
+      expect(
+        validateConfig({ ...validConfigJson(), keyRotation: { gracePeriodDays } }).keyRotation
+          .gracePeriodDays,
+      ).toBe(gracePeriodDays)
+    }
   })
 
   it('should reject invalid ttlMinutes', () => {
@@ -611,7 +637,10 @@ describe('loadConfig backend-type validation', () => {
   })
 
   it('rejects a config file with an unknown backend type, preserving the subclass', async () => {
-    const onDisk = { ...validConfigJson(), backends: [{ type: 'not-a-real-backend', enabled: true }] }
+    const onDisk = {
+      ...validConfigJson(),
+      backends: [{ type: 'not-a-real-backend', enabled: true }],
+    }
     vi.mocked(readFile).mockResolvedValue(JSON.stringify(onDisk))
     try {
       await loadConfig('/fake')

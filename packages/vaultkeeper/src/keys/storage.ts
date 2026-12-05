@@ -20,13 +20,13 @@
  */
 
 import * as fs from 'node:fs/promises'
-import { constants as fsConstants } from 'node:fs'
 import * as path from 'node:path'
 import {
   authenticatesUnderKeyFile,
   encryptGcm,
   decryptGcm,
   openWrapKeyUnlessSealed,
+  readFileThroughHandle,
   readRegularFile,
   readWrapKey,
 } from '../util/at-rest.js'
@@ -129,34 +129,45 @@ function unusableKeyState(reason: string, statePath: string): DecryptionError {
 }
 
 /**
- * Read flags for `keys.enc`. `O_NONBLOCK` makes a FIFO that replaced the file
- * fail the envelope check instead of blocking bootstrap on `open`; links are
- * still followed, as the Rust core follows them.
+ * Largest `keys.enc` read. Far above any real store (two keys plus the Rust
+ * core's revocation metadata), so only a file that is not a key store is
+ * refused, without being read into memory.
  */
-const STATE_READ_FLAGS =
-  process.platform === 'win32' ? 'r' : fsConstants.O_RDONLY | fsConstants.O_NONBLOCK
+const MAX_STATE_FILE_BYTES = 16 * 1024 * 1024
 
 /**
- * Read `keys.enc`, refusing anything but a regular file (issue #383): a
- * directory, FIFO or device there is not a key store, but it is not an
- * absent one either, so it must neither be read as one nor replaced.
+ * Read `keys.enc` through one non-blocking handle, refusing anything but a
+ * regular file (issue #383): a directory, FIFO or device there is not a key
+ * store, but it is not an absent one either, so it must neither be read as
+ * one nor replaced. Links are followed, as the Rust core follows them.
+ *
+ * @returns The envelope, or `undefined` when nothing exists at the path (or
+ *   a link there names a missing file).
  */
-async function readStateFile(statePath: string): Promise<string> {
-  let isRegular = true
-  try {
-    isRegular = (await fs.stat(statePath)).isFile()
-  } catch {
-    // Absent or unreadable: the read below reports it.
+async function readStateFile(statePath: string): Promise<string | undefined> {
+  const result = await readFileThroughHandle(statePath, 'key state file', {
+    follow: true,
+    maxBytes: MAX_STATE_FILE_BYTES,
+  })
+  switch (result.kind) {
+    case 'absent':
+      return undefined
+    case 'not-regular':
+      throw new DecryptionError(
+        `${statePath} is not a regular file, so vaultkeeper will not read or replace it. ` +
+          'Move it aside and restore keys.enc and .keys.wrap, together with the signing/ ' +
+          'identities sealed under .keys.wrap, from the same backup, or remove it to start a ' +
+          'fresh key state; every token issued so far then stops working',
+        statePath,
+      )
+    case 'too-large':
+      throw unusableKeyState(
+        `Key state file is larger than ${String(MAX_STATE_FILE_BYTES)} bytes`,
+        statePath,
+      )
+    case 'file':
+      return result.data.toString('utf8')
   }
-  if (!isRegular) {
-    throw new DecryptionError(
-      `${statePath} is not a regular file, so vaultkeeper will not read or replace it. ` +
-        'Restore keys.enc and .keys.wrap from the same backup, or remove it to start a fresh ' +
-        'key state; every token issued so far then stops working',
-      statePath,
-    )
-  }
-  return fs.readFile(statePath, { encoding: 'utf8', flag: STATE_READ_FLAGS })
 }
 
 /**
@@ -181,29 +192,25 @@ interface LoadedKeyState {
 async function readKeyState(configDir: string): Promise<LoadedKeyState | undefined> {
   const statePath = path.join(configDir, KEY_STATE_FILE)
 
-  let envelope: string
-  try {
+  let envelope = await readStateFile(statePath)
+  if (envelope === undefined) {
+    try {
+      // A dangling symlink occupies the destination even though reading it
+      // reports it absent; it must not trigger creation of a wrapping key.
+      await fs.lstat(statePath)
+    } catch (probeError) {
+      if (hasErrorCode(probeError, 'ENOENT')) return undefined
+      throw toFilesystemError(probeError, 'key state file', statePath, 'read')
+    }
+    // A concurrent publisher may have filled the path after the first read.
     envelope = await readStateFile(statePath)
-  } catch (err) {
-    if (err instanceof DecryptionError) throw err
-    if (hasErrorCode(err, 'ENOENT')) {
-      try {
-        // A dangling symlink occupies the destination even though reading it
-        // reports ENOENT; it must not trigger creation of a wrapping key.
-        await fs.lstat(statePath)
-      } catch (probeError) {
-        if (hasErrorCode(probeError, 'ENOENT')) return undefined
-        throw toFilesystemError(probeError, 'key state file', statePath, 'read')
-      }
-      // A concurrent publisher may have filled the path after the first read.
-      try {
-        envelope = await readStateFile(statePath)
-      } catch (retryError) {
-        if (retryError instanceof DecryptionError) throw retryError
-        throw toFilesystemError(retryError, 'key state file', statePath, 'read')
-      }
-    } else {
-      throw toFilesystemError(err, 'key state file', statePath, 'read')
+    if (envelope === undefined) {
+      throw new FilesystemError(
+        `Failed to read key state file at ${statePath}: it is a link to a missing file`,
+        statePath,
+        'read',
+        Object.assign(new Error('Link target is missing'), { code: 'ENOENT' }),
+      )
     }
   }
 
@@ -216,12 +223,16 @@ async function readKeyState(configDir: string): Promise<LoadedKeyState | undefin
     statePath,
     envelope,
     async () => {
-      try {
-        return await readStateFile(statePath)
-      } catch (err) {
-        if (err instanceof DecryptionError) throw err
-        throw toFilesystemError(err, 'key state file', statePath, 'read')
+      const reread = await readStateFile(statePath)
+      if (reread === undefined) {
+        throw new FilesystemError(
+          `Failed to read key state file at ${statePath}: it disappeared while being read`,
+          statePath,
+          'read',
+          Object.assign(new Error('Key state file disappeared'), { code: 'ENOENT' }),
+        )
       }
+      return reread
     },
     () => undefined,
   )
@@ -235,6 +246,11 @@ async function readKeyState(configDir: string): Promise<LoadedKeyState | undefin
   } catch (err) {
     if (err instanceof DecryptionError) {
       throw unusableKeyState(`${err.message} at ${err.path}`, statePath)
+    }
+    // A directory, FIFO or device in place of `.keys.wrap` (see
+    // notRegularKeyFile) is the same unusable state.
+    if (err instanceof FilesystemError && err.code === 'ELOOP') {
+      throw unusableKeyState(err.message, statePath)
     }
     throw err
   }
@@ -264,22 +280,33 @@ async function readKeyState(configDir: string): Promise<LoadedKeyState | undefin
 
   const snapshot: KeyStateSnapshot = { current }
 
-  if (parsed.previous !== undefined && parsed.gracePeriodExpiresAt !== undefined) {
-    // An authenticated but invalid previous key is invalid state, not an
-    // absent one: dropping it would let the next update erase it (issue #383).
+  // The previous key and its grace expiry are written together or not at all;
+  // one without the other is invalid state (issue #383).
+  if ((parsed.previous === undefined) !== (parsed.gracePeriodExpiresAt === undefined)) {
+    current.key.fill(0)
+    throw unusableKeyState(
+      'Invalid key state: previous and gracePeriodExpiresAt must appear together',
+      statePath,
+    )
+  }
+  // Only surface the previous key while its grace period is still active. An
+  // expired one can no longer verify anything, so it is dropped unparsed, as
+  // the Rust core drops it; the next update then omits it.
+  if (
+    parsed.previous !== undefined &&
+    parsed.gracePeriodExpiresAt !== undefined &&
+    Date.now() < parsed.gracePeriodExpiresAt
+  ) {
+    // An authenticated but invalid previous key still in its grace period is
+    // invalid state, not an absent one: dropping it would let the next update
+    // erase a key that tokens may still need (issue #383).
     const previous = deserializeKey(parsed.previous)
     if (previous === undefined) {
       current.key.fill(0)
       throw unusableKeyState('Invalid previous token key', statePath)
     }
-    // Only surface the previous key while its grace period is still active; an
-    // expired grace period is equivalent to no previous key at all.
-    if (Date.now() < parsed.gracePeriodExpiresAt) {
-      snapshot.previous = previous
-      snapshot.gracePeriodExpiresAt = parsed.gracePeriodExpiresAt
-    } else {
-      previous.key.fill(0)
-    }
+    snapshot.previous = previous
+    snapshot.gracePeriodExpiresAt = parsed.gracePeriodExpiresAt
   }
 
   return { snapshot, json, sealed }
@@ -527,7 +554,9 @@ export async function mutateKeyManager(
 async function confirmUnchanged(statePath: string, sealed: string): Promise<void> {
   let current: string | undefined
   try {
-    current = await fs.readFile(statePath, 'utf8')
+    // Through the same non-blocking, regular-file-only read as the load, so
+    // a FIFO swapped in cannot block the writer while it holds the lock.
+    current = await readStateFile(statePath)
   } catch {
     current = undefined
   }
