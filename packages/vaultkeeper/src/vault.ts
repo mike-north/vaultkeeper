@@ -788,12 +788,26 @@ export class VaultKeeper {
    * (301, 302, 303, 307, and 308) reject with {@link FetchError}, including
    * same-origin redirects and requests without placeholders.
    *
+   * The response and its clones expose the server's body stream, `status`,
+   * `ok`, `redirected`, response headers, and reason phrase. Redaction of
+   * injected secrets from header values and `statusText` is best-effort.
+   * These whole-secret forms are replaced with `[REDACTED]`: the raw value, its
+   * Latin-1 decoding, URL/percent encodings, base64 and base64url (including
+   * Basic credentials), hex, JSON string escapes, and the value with
+   * surrounding HTTP whitespace trimmed. A base64 token whose decoded bytes
+   * contain the secret, and an IDNA (punycode) hostname label whose Unicode
+   * form contains it, are replaced whole. A server that transforms or
+   * truncates the secret, or splits it across headers, is not covered. A
+   * header whose name contains a secret is dropped. `url` is the request URL
+   * template with each placeholder shown as `[REDACTED]`, for diagnostics
+   * only. The response has type `default`. The body is streamed as received
+   * and is not redacted: it may contain data the server echoes.
+   *
    * @param token - A single `CapabilityToken` or a `SecretTokenMap` mapping
    *   names to tokens obtained from `authorize()`.
    * @param request - The fetch request template with placeholders.
-   * @returns The `Response` from the underlying `fetch()` call, together with
-   *   the vault metadata (`vaultResponse`). `Response.url` can include
-   * substitutions made in the request URL.
+   * @returns A detached `Response` with best-effort redacted metadata and
+   *   the vault metadata (`vaultResponse`).
    * @throws {AuthorizationDeniedError} If any token is invalid or was not
    *   created by this vault instance.
    * @throws {TokenExpiredError} If any token reaches its JWE deadline before

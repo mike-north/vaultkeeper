@@ -30,7 +30,7 @@ const jwe = await vault.setup('MY_API_KEY', { skipTrust: true })
 const { token } = await vault.authorize(jwe)
 await vault.fetch(token, {
   url: 'https://api.example.com/data',
-  headers: { Authorization: 'Bearer {{secret}}' }, // secret injected, never returned
+  headers: { Authorization: 'Bearer {{secret}}' },
 })
 ```
 
@@ -289,7 +289,7 @@ const jwe = await vault.setup('MY_API_KEY', { skipTrust: true })
 // 4. Authorize: decrypt and validate the token
 const { token, vaultResponse } = await vault.authorize(jwe)
 
-// 5a. Delegated fetch — VaultKeeper fills the Authorization header
+// 5a. Delegated fetch — inject the secret and redact it from response metadata
 const { response: httpResponse } = await vault.fetch(token, {
   url: 'https://api.example.com/data',
   headers: { Authorization: 'Bearer {{secret}}' },
@@ -453,7 +453,7 @@ To use the native Linux credential store instead, install `secret-tool` (`sudo a
 
 ### Delegated fetch
 
-The secret is substituted for every `{{secret}}` placeholder in `url`, `headers`, and `body` before the request is sent. `VaultKeeper.fetch()` rejects HTTP redirects with `FetchError`, including same-origin redirects and requests without placeholders. For other responses, `Response.url` can include substitutions made in the request URL.
+The secret is substituted for every `{{secret}}` placeholder in `url`, `headers`, and `body` before the request is sent. `VaultKeeper.fetch()` rejects HTTP redirects with `FetchError`, including same-origin redirects and requests without placeholders. The returned response and its clones preserve `status`, `ok`, `redirected`, response headers, `statusText`, and the body stream. Redaction of substituted secrets from header values and `statusText` is best-effort. These whole-secret forms are replaced with `[REDACTED]`: the raw value, Latin-1, URL/percent encodings, base64/base64url (including Basic credentials), hex, JSON-escaped, and the value with surrounding whitespace trimmed. A base64 token whose decoded bytes contain the secret, and an IDNA (punycode) hostname label whose Unicode form contains it, are replaced whole. A header whose name contains a secret is dropped. A server that transforms or truncates the secret, or splits it across headers, is not covered. `url` is the request URL template with each placeholder shown as `[REDACTED]`, meant for diagnostics. The body is streamed as received and is not redacted: it may contain data the server echoes.
 
 ```ts
 const { response } = await vault.fetch(token, {

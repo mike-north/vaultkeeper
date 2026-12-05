@@ -335,7 +335,7 @@ Tokens are compact JWE strings. The TS library uses the `jose` npm package; the 
 
 ### Access patterns
 
-- Delegated fetch/exec: substitute `{{secret}}` placeholders; the raw secret must never appear in a return value
+- Delegated fetch/exec: substitute `{{secret}}` placeholders; the raw secret must never appear in a return value. Exception: delegated fetch streams the server-controlled response body unredacted, so a server can echo the secret there; its headers and reason phrase are redacted best-effort and its `url` shows placeholders as `[REDACTED]`.
 - Controlled direct: use `createSecretAccessor` — wraps the secret in an auto-zeroing `Buffer` accessible only through a one-time `read()` callback
 
 ### Security rules

@@ -118,6 +118,39 @@ describe('VaultKeeper.fetch redirects', () => {
     }
   })
 
+  it('rejects a redirect whose Location reflects the secret and redacts it on a non-redirect 3xx', async () => {
+    const { vault, token } = await createDelegation()
+    const origin = createServer((request, response) => {
+      const reflected = request.url ?? ''
+      if (reflected.startsWith('/redirect/')) {
+        response.writeHead(302, { Location: `${reflected}/next` })
+      } else {
+        // 304 is not a Fetch redirect status, so its Location is returned as metadata.
+        response.writeHead(304, { Location: `${reflected}/next`, ETag: '"v1"' })
+      }
+      response.end()
+    })
+
+    try {
+      const baseUrl = await listen(origin)
+      const redirectUrl = `${baseUrl}/redirect/{{secret}}`
+      const outcome = await vault
+        .fetch(token, { url: redirectUrl })
+        .catch((error: unknown) => error)
+      expect(outcome).toBeInstanceOf(FetchError)
+      expect(String(outcome)).not.toContain(syntheticSecret)
+
+      const { response } = await vault.fetch(token, { url: `${baseUrl}/cached/{{secret}}` })
+      expect(response.status).toBe(304)
+      expect(response.redirected).toBe(false)
+      expect(response.url).toBe(`${baseUrl}/cached/[REDACTED]`)
+      expect(response.headers.get('location')).toBe('/cached/[REDACTED]/next')
+      expect(response.headers.get('etag')).toBe('"v1"')
+    } finally {
+      await close(origin)
+    }
+  })
+
   it('reports the dispatched URL template if the caller reuses the request before a redirect fails', async () => {
     const { vault, token } = await createDelegation()
     const paths: (string | undefined)[] = []
