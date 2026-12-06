@@ -782,7 +782,8 @@ export class VaultKeeper {
    * `request.headers`, and `request.body` is replaced with the secret value.
    *
    * **Token map ({@link SecretTokenMap}):** every `{{secret:name}}` placeholder
-   * is replaced with the secret from the corresponding named token.
+   * is replaced with the secret from the corresponding named token. The map
+   * must contain at least one token.
    *
    * The delegation covers only the requested URL. Fetch redirect statuses
    * (301, 302, 303, 307, and 308) reject with {@link FetchError}, including
@@ -808,8 +809,8 @@ export class VaultKeeper {
    * @param request - The fetch request template with placeholders.
    * @returns A detached `Response` with best-effort redacted metadata and
    *   the vault metadata (`vaultResponse`).
-   * @throws {AuthorizationDeniedError} If any token is invalid or was not
-   *   created by this vault instance.
+   * @throws {AuthorizationDeniedError} If the token map is empty, or any token
+   *   is invalid or was not created by this vault instance.
    * @throws {TokenExpiredError} If any token reaches its JWE deadline before
    *   dispatch.
    * @throws {VaultError} If a named placeholder references an unknown
@@ -836,7 +837,8 @@ export class VaultKeeper {
    * is replaced with the secret value.
    *
    * **Token map ({@link SecretTokenMap}):** every `{{secret:name}}` placeholder
-   * is replaced with the secret from the corresponding named token.
+   * is replaced with the secret from the corresponding named token. The map
+   * must contain at least one token.
    *
    * Secret placeholders are not supported in `request.command` or
    * `request.args` — process arguments are visible to other processes via
@@ -855,8 +857,8 @@ export class VaultKeeper {
    *   `redact: false` to opt out of output redaction.
    * @returns The command result (`stdout`, `stderr`, `exitCode`) together with
    *   the vault metadata (`vaultResponse`).
-   * @throws {AuthorizationDeniedError} If any token is invalid or was not
-   *   created by this vault instance.
+   * @throws {AuthorizationDeniedError} If the token map is empty, or any token
+   *   is invalid or was not created by this vault instance.
    * @throws {TokenExpiredError} If any token reaches its JWE deadline before
    *   dispatch.
    * @throws {ExecError} If the command cannot be started (e.g. ENOENT),
@@ -1327,7 +1329,7 @@ export class VaultKeeper {
   // Private helpers
   // ---------------------------------------------------------------------------
 
-  /** Snapshot this vault's authorized secrets and recheck their leases at dispatch. */
+  /** Snapshot at least one of this vault's authorized secrets and recheck their leases at dispatch. */
   #resolveSecrets(token: CapabilityToken | SecretTokenMap): {
     secrets: string | Record<string, string>
     beforeDispatch: () => void
@@ -1353,17 +1355,32 @@ export class VaultKeeper {
       capabilities.push(token)
       return { secrets: this.#requireSecretValue(token), beforeDispatch }
     }
-    const result: Record<string, string> = {}
-    for (const [name, t] of Object.entries(token)) {
+    let entries: [string, unknown][]
+    try {
+      entries = Object.entries(token)
+    } catch {
+      // Untyped callers can pass null or undefined, which Object.entries rejects.
+      throw new AuthorizationDeniedError('Expected a CapabilityToken or a map of CapabilityTokens')
+    }
+    if (entries.length === 0) {
+      throw new AuthorizationDeniedError(
+        'At least one capability token is required for delegated access',
+      )
+    }
+
+    const resolved: [string, string][] = []
+    for (const [name, t] of entries) {
       if (!(t instanceof CapabilityToken)) {
         throw new AuthorizationDeniedError(
           `Invalid capability token for secret "${name}" — expected a CapabilityToken from authorize()`,
         )
       }
-      result[name] = this.#requireSecretValue(t)
+      resolved.push([name, this.#requireSecretValue(t)])
       capabilities.push(t)
     }
-    return { secrets: result, beforeDispatch }
+    // Object.fromEntries defines own properties, so a "__proto__" name is kept
+    // as a real entry instead of being swallowed by the prototype setter.
+    return { secrets: Object.fromEntries(resolved), beforeDispatch }
   }
 
   /**

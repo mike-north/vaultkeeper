@@ -57,6 +57,13 @@ describe('resolvePlaceholders', () => {
       )
     })
 
+    it('does not resolve names through Object.prototype', () => {
+      const secrets = { apiKey: 'key123' }
+      for (const name of ['toString', 'constructor', '__proto__', 'hasOwnProperty']) {
+        expect(() => resolvePlaceholders(`{{secret:${name}}}`, secrets)).toThrow(VaultError)
+      }
+    })
+
     it('includes available names in error message', () => {
       const secrets = { apiKey: 'key', dbPass: 'pass' }
       expect(() => resolvePlaceholders('{{secret:missing}}', secrets)).toThrow(/apiKey, dbPass/)

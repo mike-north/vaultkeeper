@@ -40,7 +40,9 @@ export function resolvePlaceholders(
     return value.replaceAll(PLACEHOLDER, secrets)
   }
   return value.replace(NAMED_PLACEHOLDER_RE, (_match, name: string) => {
-    const secret = secrets[name]
+    // Own properties only: a name such as "toString" must not resolve through
+    // Object.prototype.
+    const secret = Object.hasOwn(secrets, name) ? secrets[name] : undefined
     if (secret === undefined) {
       const available = Object.keys(secrets).join(', ')
       throw new VaultError(
