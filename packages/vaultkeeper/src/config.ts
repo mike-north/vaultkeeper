@@ -13,6 +13,7 @@ import {
   UnknownBackendTypeError,
 } from './errors.js'
 import { BackendRegistry } from './backend/registry.js'
+import { MAX_GRACE_PERIOD_DAYS } from './keys/manager.js'
 
 /**
  * Remediation hint appended to every config-loading error message so a user
@@ -316,10 +317,14 @@ export function validateConfig(config: unknown): VaultConfig {
   }
   if (
     typeof config.keyRotation.gracePeriodDays !== 'number' ||
-    config.keyRotation.gracePeriodDays <= 0
+    !Number.isFinite(config.keyRotation.gracePeriodDays) ||
+    config.keyRotation.gracePeriodDays <= 0 ||
+    config.keyRotation.gracePeriodDays > MAX_GRACE_PERIOD_DAYS
   ) {
+    // The bound keeps the persisted grace expiry a JSON-safe integer, which
+    // the Rust core reads as a `u64` (issue #383).
     throw new ConfigValidationError(
-      'Config keyRotation.gracePeriodDays must be a positive number',
+      `Config keyRotation.gracePeriodDays must be a positive, finite number no greater than ${String(MAX_GRACE_PERIOD_DAYS)}`,
       'keyRotation.gracePeriodDays',
     )
   }
