@@ -25,11 +25,23 @@ vi.mock('node:fs/promises', async () => {
       if (flags !== 'wx') {
         // A no-follow read: absence surfaces from the open, other failures
         // from the read, matching the modeled `readFile`.
-        return Promise.resolve(readFileMock(target)).then(() => ({
-          stat: vi.fn(() => Promise.resolve(regular)),
-          readFile: vi.fn(() => readFileMock(target)),
-          close: vi.fn(() => Promise.resolve(undefined)),
-        }))
+        return Promise.resolve(readFileMock(target)).then((content) => {
+          // A bounded read (wrapping keys) checks the handle's size, then reads it.
+          const bytes = Buffer.from(content)
+          let offset = 0
+          return {
+            stat: vi.fn(() =>
+              Promise.resolve(Object.assign(Object.create(regular), { size: bytes.byteLength })),
+            ),
+            readFile: vi.fn(() => readFileMock(target)),
+            read: vi.fn((buffer: Buffer, at: number, length: number) => {
+              const bytesRead = bytes.copy(buffer, at, offset, offset + length)
+              offset += bytesRead
+              return Promise.resolve({ bytesRead, buffer })
+            }),
+            close: vi.fn(() => Promise.resolve(undefined)),
+          }
+        })
       }
       return Promise.resolve({
         writeFile: vi.fn((content: unknown) => {

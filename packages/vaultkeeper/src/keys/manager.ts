@@ -4,8 +4,19 @@
  */
 
 import * as crypto from 'node:crypto'
-import { RotationInProgressError, SetupError } from '../errors.js'
+import { ConfigValidationError, RotationInProgressError, SetupError } from '../errors.js'
 import type { KeyMaterial, KeyState, KeyStateSnapshot } from './types.js'
+
+/**
+ * Largest accepted `keyRotation.gracePeriodDays` (about 274,000 years). It
+ * keeps `Date.now()` plus the grace period a JSON-safe integer, and so within
+ * the Rust core's `u64` `gracePeriodExpiresAt`, for millennia to come.
+ * @internal
+ */
+export const MAX_GRACE_PERIOD_DAYS = 100_000_000
+
+/** Node's largest timer delay; a longer one fires after 1 ms. */
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1
 
 /**
  * Manage cryptographic keys with rotation and grace-period semantics.
@@ -161,6 +172,20 @@ export class KeyManager {
   rotateKey(gracePeriodMs: number): void {
     const state = this.#requireState()
 
+    // The expiry is persisted as integral milliseconds that both runtimes
+    // must read back exactly: a JSON-safe integer, and so a Rust `u64`.
+    if (
+      !Number.isFinite(gracePeriodMs) ||
+      gracePeriodMs <= 0 ||
+      Math.ceil(Date.now() + gracePeriodMs) > Number.MAX_SAFE_INTEGER
+    ) {
+      throw new ConfigValidationError(
+        `Key rotation grace period must be a positive, finite number of milliseconds that ` +
+          `keeps the expiry within ${String(Number.MAX_SAFE_INTEGER)} ms; got ${String(gracePeriodMs)}`,
+        'keyRotation.gracePeriodDays',
+      )
+    }
+
     if (this.isInGracePeriod()) {
       throw new RotationInProgressError('A key rotation is already in progress')
     }
@@ -171,7 +196,9 @@ export class KeyManager {
 
     const newKey = this.generateKey()
     this.#state = { current: newKey, previous: state.current }
-    this.#gracePeriodExpiresAt = Date.now() + gracePeriodMs
+    // Integral milliseconds, rounded up: the Rust core reads this as a `u64`,
+    // and rounding up never shortens the configured grace period.
+    this.#gracePeriodExpiresAt = Math.ceil(Date.now() + gracePeriodMs)
     this.#armGracePeriodTimer(gracePeriodMs)
   }
 
@@ -211,14 +238,24 @@ export class KeyManager {
 
   #armGracePeriodTimer(delayMs: number): void {
     if (!this.#scheduleGracePeriod) return
-    this.#gracePeriodTimer = setTimeout(() => {
-      if (this.#state !== undefined) {
-        // Remove the previous key once the grace period elapses.
-        this.#state = { current: this.#state.current }
-      }
-      this.#gracePeriodExpiresAt = undefined
-      this.#gracePeriodTimer = undefined
-    }, delayMs)
+    // Longer delays are reached in steps: Node fires an over-long timer after
+    // 1 ms, which would end a grace period of 25 days or more immediately.
+    this.#gracePeriodTimer = setTimeout(
+      () => {
+        this.#gracePeriodTimer = undefined
+        const expiresAt = this.#gracePeriodExpiresAt
+        if (expiresAt !== undefined && Date.now() < expiresAt) {
+          this.#armGracePeriodTimer(expiresAt - Date.now())
+          return
+        }
+        if (this.#state !== undefined) {
+          // Remove the previous key once the grace period elapses.
+          this.#state = { current: this.#state.current }
+        }
+        this.#gracePeriodExpiresAt = undefined
+      },
+      Math.min(Math.max(delayMs, 0), MAX_TIMER_DELAY_MS),
+    )
 
     // Allow the timer to be GC'd without keeping the process alive.
     if (typeof this.#gracePeriodTimer.unref === 'function') {

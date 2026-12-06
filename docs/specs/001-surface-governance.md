@@ -274,7 +274,19 @@ SHA-384 hex digest (96 characters); Dev-tier leases retain the `dev` sentinel.
   methods can also supply it. Custom hosts must implement one of these methods to initialize new
   persistent state. Initialization fails when neither method can provide this guarantee.
   Existence checks recognize directory entries including dangling symlinks, so an unreadable occupied
-  state path does not create key material. WASM publishers borrow the content until their promise settles;
+  state path does not create key material. In the TypeScript library, only a confirmed-absent
+  `keys.enc` initializes (issue #383): a `keys.enc` that is not a regular file (read through one
+  non-blocking handle, so a FIFO never blocks), a missing, malformed or non-regular `.keys.wrap`
+  beside it, a failed authentication, or invalid authenticated content (a previous key without a
+  grace expiry or the reverse, or an invalid previous key whose grace period has not expired) fails
+  with a decryption error that names the recovery steps and leaves both files byte-for-byte
+  unchanged; a previous key whose grace period has expired is dropped unparsed. With no `keys.enc`,
+  a `.keys.wrap` that is not a regular file is refused rather than replaced. The TypeScript library
+  persists `gracePeriodExpiresAt` as integral milliseconds, rounded up, and bounds
+  `keyRotation.gracePeriodDays` so the expiry stays a JSON-safe integer the Rust core can read as a
+  `u64`. The Rust core and WASM SDK do not yet match (#476): they still drop an invalid
+  previous key, report a `keys.enc` directory as a filesystem error, and can block on a FIFO at
+  `keys.enc` or `.keys.wrap`. WASM publishers borrow the content until their promise settles;
   hosts that retain it must copy it before settlement.
 - **L9 — Persistent key-state updates (issue #382).** Token-key rotation and emergency revocation
   (Rust `VaultKeeper::rotate_key`/`revoke_key`, TypeScript and WASM `rotateKey`/`revokeKey`) and
