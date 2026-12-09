@@ -543,6 +543,28 @@ describe('FileBackend', () => {
       expect(mockFs.unlink).not.toHaveBeenCalled()
     })
 
+    // Unlink failures must identify the blocked cleanup and leave the delete retryable.
+    it('preserves the shared-layout replacement when unlinking the older copy fails', async () => {
+      const configDir = path.join(path.sep, 'custom', 'shared-delete')
+      const signingDir = path.join(configDir, 'signing')
+      const customBackend = new FileBackend(signingDir, configDir)
+      const established = path.join(signingDir, '736861726564.enc')
+      const permError = Object.assign(new Error('Permission denied'), { code: 'EACCES' })
+      mockFiles((filePath) => {
+        if (filePath === established) return 'damaged envelope'
+        return filePath === path.join(signingDir, '736861726564.sec') ? 'current' : undefined
+      })
+      mockFs.unlink.mockRejectedValueOnce(permError)
+
+      await expect(customBackend.delete('shared')).rejects.toMatchObject({
+        name: 'FilesystemError',
+        path: established,
+        code: 'EACCES',
+        message: `Failed to delete older secret file at ${established}: Permission denied. Check the file and directory permissions and retry deletion.`,
+      })
+      expect(mockFs.unlink.mock.calls).toEqual([[established]])
+    })
+
     // Regression: issue #115 — a non-ENOENT unlink error (e.g. EPERM/EACCES)
     // previously propagated as the raw Node error instead of a typed
     // VaultError subclass.

@@ -305,13 +305,19 @@ async function readRegularEntry(entryPath: string, resource: string): Promise<Bu
 }
 
 /** Remove a directory entry, reporting whether this call removed it. */
-async function unlinkIfPresent(entryPath: string): Promise<boolean> {
+async function unlinkIfPresent(entryPath: string, resource = 'secret file'): Promise<boolean> {
   try {
     await fs.unlink(entryPath)
     return true
   } catch (err) {
     if (isMissing(err)) return false
-    throw toFilesystemError(err, 'secret file', entryPath, 'delete')
+    const detail = err instanceof Error ? err.message : String(err)
+    throw new FilesystemError(
+      `Failed to delete ${resource} at ${entryPath}: ${detail}. Check the file and directory permissions and retry deletion.`,
+      entryPath,
+      'delete',
+      err,
+    )
   }
 }
 
@@ -679,20 +685,21 @@ export class FileBackend implements ListableBackend, SigningBackend {
     let deleted = false
     if (established !== undefined) {
       const encoded = established.toString('utf8')
-      if ((await this.#classifyEstablished(storageDir, encoded, establishedPath)) !== 'reserved') {
+      if (secretOnlyExists && (await this.#sharesSigningDirectory(storageDir))) {
+        // An old store key could revive unknown ciphertext after the `.sec`
+        // is gone. Only positive signing ownership keeps the `.enc` here.
+        if (!(await this.#isProvenNativeSigningEnvelope(encoded))) {
+          deleted = await unlinkIfPresent(establishedPath, 'older secret file')
+        }
+      } else if (
+        (await this.#classifyEstablished(storageDir, encoded, establishedPath)) !== 'reserved'
+      ) {
         // An authenticated secret, or a damaged one with no possible signing
         // owner. A write under the previous layout could leave two versions:
         // delete the older copy first so a failed delete preserves the current
         // value and a successful one cannot expose a stale value.
         deleted = await unlinkIfPresent(establishedPath)
-      } else if (
-        secretOnlyExists &&
-        // The shared layout already reserves `.enc` for signing, so check it
-        // first: there, an unreadable wrapping key must not block deleting
-        // the `.sec` secret.
-        !(await this.#sharesSigningDirectory(storageDir)) &&
-        !(await this.#isNativeSigningEnvelope(encoded))
-      ) {
+      } else if (secretOnlyExists && !(await this.#isNativeSigningEnvelope(encoded))) {
         // A pending `.keys.wrap.r` repair may own the older ciphertext, or it
         // may be a secret that becomes readable again once repair completes.
         // Preserve the current `.sec` value and fail closed rather than
@@ -969,8 +976,11 @@ export class FileBackend implements ListableBackend, SigningBackend {
   async #isProvenSigningEntry(entryPath: string): Promise<boolean> {
     if (!entryPath.endsWith(SECRET_SUFFIX)) return false
     const data = await readRegularEntry(entryPath, 'secret file')
-    if (data === undefined) return false
-    const encoded = data.toString('utf8')
+    return data !== undefined && (await this.#isProvenNativeSigningEnvelope(data.toString('utf8')))
+  }
+
+  /** Check for positive signing ownership even when one wrapping key is unreadable. */
+  async #isProvenNativeSigningEnvelope(encoded: string): Promise<boolean> {
     for (const name of [NATIVE_WRAP_FILE, NATIVE_WRAP_REPAIR_FILE]) {
       const proven = await this.#authenticatesNativeSigning(
         path.join(this.#configDir, name),
