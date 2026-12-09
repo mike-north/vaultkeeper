@@ -1,5 +1,14 @@
 # @vaultkeeper/cli
 
+## 0.4.1
+
+### Patch Changes
+
+- [#478](https://github.com/mike-north/vaultkeeper/pull/478) [`339f8a3`](https://github.com/mike-north/vaultkeeper/commit/339f8a3ca4c3f6d174a55228c24f379aa99d6c06) Thanks [@mike-north](https://github.com/mike-north)! - Redact whitespace-trimmed forms of secrets. `delegatedFetch`/`VaultKeeper.fetch()` and `delegatedExec`/`VaultKeeper.exec()` (and `redactSecrets`) now also mask each secret's `trim()`, `trimStart()`, and `trimEnd()` forms, longest first, so a secret with leading or trailing whitespace or newlines no longer leaks through a `FetchError` message, response metadata, or exec output in its trimmed form. A request header that Fetch rejects is now reported by name with a fixed message instead of the native error, which quoted the normalized header value. Each trimmed form is also built with a wider strip class (adding NUL, U+001C–U+001F, and U+0085, which ECMAScript's `trim()` keeps; this is a deliberate superset, since Python's `str.strip()` strips U+001C–U+001F and U+0085, Rust's `trim()` and Go's `strings.TrimSpace` strip U+0085, and NUL is added defensively); a secret whose stripped core is very short over-redacts broadly, which fails safe. `redactSecrets` now redacts in a single pass, so replacement text is never rescanned, and overlapping matches are replaced as one range. Because the URL parser removes tab, CR, and LF from a URL and strips C0 controls and spaces at its ends, `delegatedFetch`/`VaultKeeper.fetch()` also redact the secret with those characters removed, so a URL-borne secret (for example one stored with a trailing newline in `?key={{secret}}`) is still sent as before and its wire form is masked if a server or transport error reflects it. The form with each `\` replaced by `/` is redacted too, because an http(s) URL path sends a backslash as `/`. Other URL-parser rewrites, such as `.`/`..` path-segment resolution and host lowercasing, are not covered. `vaultkeeper exec` in `@vaultkeeper/cli` masks the same forms in streamed output with one multi-pattern redacting stream, whose chunked output now matches whole-text redaction even when self-overlapping occurrences cross chunk boundaries.
+
+- Updated dependencies [[`a185992`](https://github.com/mike-north/vaultkeeper/commit/a185992068206f192901effa3ef237dad5d7dc5c), [`339f8a3`](https://github.com/mike-north/vaultkeeper/commit/339f8a3ca4c3f6d174a55228c24f379aa99d6c06)]:
+  - vaultkeeper@0.10.1
+
 ## 0.4.0
 
 ### Minor Changes
