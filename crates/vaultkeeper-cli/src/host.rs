@@ -870,6 +870,18 @@ fn publish_local_file(
         permission: "write".to_string(),
         code: None,
     };
+    // Failures to create the stage or to link it to `path` carry their code,
+    // so callers can tell a name the platform cannot hold (`ENAMETOOLONG`)
+    // from other failures and choose a shorter one. Only these failures do:
+    // they leave nothing at `path`. Once `path` is linked, a later failure
+    // must never invite a retry under another name that would leave this
+    // published file behind.
+    let unpublished_error = |err: std::io::Error| VaultError::Filesystem {
+        message: format!("Failed to publish {}: {err}", path.display()),
+        path: path.display().to_string(),
+        permission: "write".to_string(),
+        code: io_error_code(&err),
+    };
     let parent = path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
@@ -913,7 +925,7 @@ fn publish_local_file(
             match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
                 Ok(()) => {}
                 Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
-                Err(err) => return Err(error(err)),
+                Err(err) => return Err(unpublished_error(err)),
             }
             if let Err(err) = make_staging_dir_private(&dir) {
                 let _ = std::fs::remove_dir(&dir);
@@ -931,7 +943,7 @@ fn publish_local_file(
                 if let Some(dir) = stage_dir {
                     let _ = std::fs::remove_dir(dir);
                 }
-                return Err(error(err));
+                return Err(unpublished_error(err));
             }
         }
     };
@@ -965,7 +977,7 @@ fn publish_local_file(
                     });
                 }
             }
-            Err(err) => return Err(error(err)),
+            Err(err) => return Err(unpublished_error(err)),
         }
 
         // Without hard links, check-then-rename is only safe under the lock.
@@ -3541,6 +3553,159 @@ mod tests {
         assert_eq!(winner.kid, persisted.kid);
         assert_eq!(winner.algorithm, persisted.algorithm);
         assert_eq!(fs::read_dir(root.join("signing")).unwrap().count(), 1);
+    }
+
+    /// Create `root/<components>` so that the directory's path is exactly
+    /// `len` bytes. Each `mkdir` names a path no longer than `len`.
+    #[cfg(target_os = "linux")]
+    fn deep_dir(root: &Path, len: usize) -> PathBuf {
+        let mut dir = root.to_path_buf();
+        loop {
+            let used = dir.as_os_str().len();
+            let remaining = len - used - 1; // one byte for the separator
+            if remaining == 0 {
+                break;
+            }
+            // Leave at least two bytes for a final separator and name.
+            let take = if remaining > 200 {
+                (remaining - 2).min(200)
+            } else {
+                remaining
+            };
+            dir.push("d".repeat(take));
+            fs::create_dir(&dir).unwrap();
+            if take == remaining {
+                break;
+            }
+        }
+        assert_eq!(dir.as_os_str().len(), len);
+        dir
+    }
+
+    /// A store whose directory leaves room only for its shortest entry name
+    /// (`61.enc`, the entry for ID `a`, at `PATH_MAX - 1` bytes) still stores,
+    /// reads, and deletes. Its ordinary 19-byte stage name does not fit there,
+    /// so publication falls back to a compact stage name (#468).
+    ///
+    /// The store is created at a short path and then moved into place: a
+    /// fresh store's first write also scans `signing-keys/` beside its
+    /// entries for records sealed under its key, and that longer path cannot
+    /// be listed at this depth, so key creation there fails closed.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn file_store_at_the_path_limit_publishes_through_a_compact_stage() {
+        use std::sync::Arc;
+        use vaultkeeper_core::backend::{FileBackend, SecretBackend};
+
+        // Linux PATH_MAX counts the terminating NUL.
+        const PATH_MAX: usize = libc::PATH_MAX as usize;
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("config");
+        let open = |store: &Path| {
+            let mut config = vaultkeeper_core::config::default_config();
+            config.backends[0].path = Some(store.display().to_string());
+            FileBackend::from_config(
+                Arc::new(NativeHostPlatform::new(config_dir.clone())),
+                &config,
+            )
+            .unwrap()
+        };
+        let shallow = dir.path().join("s");
+        open(&shallow).store("b", "other").await.unwrap();
+        let parent = deep_dir(dir.path(), PATH_MAX - 1 - "/s/61.enc".len());
+        let custom = parent.join("s");
+        fs::rename(&shallow, &custom).unwrap();
+        let entry = custom.join("61.enc");
+        assert_eq!(entry.as_os_str().len(), PATH_MAX - 1);
+        // The ordinary stage name cannot be created beside the entry.
+        assert_eq!(
+            fs::File::create(custom.join(".0123456789abcdef.t"))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ENAMETOOLONG)
+        );
+
+        let backend = open(&custom);
+        backend.store("a", "first").await.unwrap();
+        backend.store("a", "second").await.unwrap();
+        assert!(entry.exists());
+        assert_eq!(open(&custom).retrieve("a").await.unwrap(), "second");
+        assert_eq!(open(&custom).retrieve("b").await.unwrap(), "other");
+        backend.delete("a").await.unwrap();
+        assert!(!open(&custom).exists("a").await.unwrap());
+
+        // No stage, compact or ordinary, is left behind.
+        let names: Vec<_> = fs::read_dir(&custom)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| !matches!(name.as_str(), ".key" | ".keep"))
+            .filter(|name| !name.starts_with("61.") && !name.starts_with("62."))
+            .collect();
+        assert!(names.is_empty(), "leftover stages: {names:?}");
+    }
+
+    /// Publication reports `ENAMETOOLONG` only where nothing was published:
+    /// a destination name the platform cannot hold is refused with that
+    /// code, but other failures in the publication (here, creating the
+    /// parent directory) carry no code, so a caller never answers them by
+    /// retrying under a shorter name (#468).
+    #[cfg(unix)]
+    #[test]
+    fn publication_tags_only_unpublished_name_failures_as_too_long() {
+        let dir = tempfile::tempdir().unwrap();
+        let too_long = "n".repeat(300);
+
+        let refused = publish_local_file(&dir.path().join(&too_long), b"x", 0o600, false);
+        assert!(matches!(
+            refused,
+            Err(VaultError::Filesystem { code: Some(ref code), .. }) if code == "ENAMETOOLONG"
+        ));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        let in_overlong_dir =
+            publish_local_file(&dir.path().join(&too_long).join("e"), b"x", 0o600, false);
+        assert!(
+            matches!(
+                in_overlong_dir,
+                Err(VaultError::Filesystem { code: None, .. })
+            ),
+            "{in_overlong_dir:?}"
+        );
+    }
+
+    /// An entry whose name is at the platform's `NAME_MAX` (a 125-byte ID,
+    /// hex-encoded to 250 bytes plus a four-byte suffix) still round-trips:
+    /// the stage name is independent of the entry name's length.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_store_entry_name_near_name_max_round_trips() {
+        use std::sync::Arc;
+        use vaultkeeper_core::backend::{FileBackend, SecretBackend};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("config");
+        let custom = dir.path().join("custom");
+        let open = || {
+            let mut config = vaultkeeper_core::config::default_config();
+            config.backends[0].path = Some(custom.display().to_string());
+            FileBackend::from_config(
+                Arc::new(NativeHostPlatform::new(config_dir.clone())),
+                &config,
+            )
+            .unwrap()
+        };
+        let id = "i".repeat(125);
+        let backend = open();
+        backend.store(&id, "value").await.unwrap();
+        let longest = fs::read_dir(&custom)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().len())
+            .max()
+            .unwrap();
+        assert_eq!(longest, 254);
+        assert_eq!(open().retrieve(&id).await.unwrap(), "value");
+        backend.delete(&id).await.unwrap();
+        assert!(!open().exists(&id).await.unwrap());
     }
 
     /// The master key of a configured file store lives beside its entries.
