@@ -38,7 +38,7 @@ import {
 } from 'vaultkeeper'
 import { promptApproval, NonInteractiveApprovalError } from '../approval.js'
 import { readCachedToken, writeCachedToken, invalidateCache } from '../cache.js'
-import { RedactingStream } from '../redact.js'
+import { pipeRedacted } from '../redact.js'
 import { shouldSkipDoctor } from '../skip-doctor.js'
 import { shouldAutoApprove } from '../auto-approve.js'
 import { shellQuote } from '../shell-quote.js'
@@ -440,10 +440,9 @@ export async function execCommand(args: string[], configDir: string): Promise<nu
       child.stdout.pipe(process.stdout)
       child.stderr.pipe(process.stderr)
     } else {
-      const stdoutRedactor = new RedactingStream(secretValue)
-      const stderrRedactor = new RedactingStream(secretValue)
-      child.stdout.pipe(stdoutRedactor).pipe(process.stdout)
-      child.stderr.pipe(stderrRedactor).pipe(process.stderr)
+      // Masks the secret and its whitespace-trimmed forms (issue #460).
+      pipeRedacted(child.stdout, process.stdout, secretValue)
+      pipeRedacted(child.stderr, process.stderr, secretValue)
     }
 
     // [W7 fix] Wait for child to exit, handling both 'close' and 'error' events

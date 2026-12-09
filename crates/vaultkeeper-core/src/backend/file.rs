@@ -1309,6 +1309,10 @@ mod tests {
         replacement_after_delete: Mutex<HashMap<PathBuf, Vec<u8>>>,
         insertion_after_delete: Mutex<HashMap<PathBuf, (PathBuf, Vec<u8>)>>,
         insertion_after_exists: Mutex<HashMap<PathBuf, (PathBuf, Vec<u8>)>>,
+        /// One-shot actions run when `file_exists` probes a path, before it
+        /// answers: other clients' operations interleaved at that point.
+        #[allow(clippy::type_complexity)]
+        before_exists: Mutex<HashMap<PathBuf, Box<dyn FnOnce(&TestHost) + Send>>>,
         /// Number of upcoming stage reservations that find another writer's
         /// stage already occupying the chosen name.
         stage_collisions: Mutex<usize>,
@@ -1427,6 +1431,10 @@ mod tests {
             }
         }
         async fn file_exists(&self, path: &Path) -> Result<bool, VaultError> {
+            let interleaved = self.before_exists.lock().unwrap().remove(path);
+            if let Some(interleaved) = interleaved {
+                interleaved(self);
+            }
             if self.deny_exists.lock().unwrap().contains(path) {
                 // `permission` stays within VaultError::Filesystem's
                 // documented "read"/"write" contract; the message text (not
@@ -1589,6 +1597,7 @@ mod tests {
             replacement_after_delete: Mutex::new(HashMap::new()),
             insertion_after_delete: Mutex::new(HashMap::new()),
             insertion_after_exists: Mutex::new(HashMap::new()),
+            before_exists: Mutex::new(HashMap::new()),
             stage_collisions: Mutex::new(0),
             exclusive_unsupported: Mutex::new(false),
             fail_stage_write: Mutex::new(false),
@@ -2361,6 +2370,70 @@ mod tests {
         assert!(files.contains_key(&legacy_entry));
         assert!(files.contains_key(&backend.deletion_path("rotated")));
         assert!(host.dangling.lock().unwrap().contains(&current_entry));
+    }
+
+    /// Issue #470: two deletes classify the same linked current entry. One
+    /// finishes, the user removes the link and stores a replacement, and only
+    /// then does the other resume. The stale delete must neither move nor
+    /// unlink the replacement: a linked entry is refused, never relocated.
+    #[tokio::test]
+    async fn file_backend_stale_linked_entry_delete_preserves_later_replacement() {
+        let host = make_test_host_with_legacy_store();
+        let backend = FileBackend::new(host.clone());
+        let current_entry = backend
+            .storage_dir()
+            .join(format!("{}.sec", hex_encode(b"rotated")));
+        let legacy_entry = legacy_path(&host, "rotated", SECRET_SUFFIX);
+        let marker = backend.deletion_path("rotated");
+        host.files
+            .lock()
+            .unwrap()
+            .insert(legacy_entry.clone(), b"retired".to_vec());
+        host.dangling.lock().unwrap().insert(current_entry.clone());
+        host.aliases
+            .lock()
+            .unwrap()
+            .insert(current_entry.clone(), PathBuf::from("/elsewhere"));
+
+        // This delete has already classified the link when it probes the
+        // marker. There, the other delete completes (marker published, legacy
+        // copy retired), the link is removed and a replacement is stored.
+        {
+            let (current_entry, legacy_entry, marker) =
+                (current_entry.clone(), legacy_entry.clone(), marker.clone());
+            host.before_exists.lock().unwrap().insert(
+                marker.clone(),
+                Box::new(move |host: &TestHost| {
+                    let mut files = host.files.lock().unwrap();
+                    files.insert(marker, DELETED_ENTRY_MARKER.to_vec());
+                    files.remove(&legacy_entry);
+                    host.dangling.lock().unwrap().remove(&current_entry);
+                    host.aliases.lock().unwrap().remove(&current_entry);
+                    files.insert(current_entry, b"replacement".to_vec());
+                }),
+            );
+        }
+        let renames = *host.rename_count.lock().unwrap();
+
+        assert!(matches!(
+            backend.delete("rotated").await,
+            Err(VaultError::Filesystem { code: Some(ref code), ref path, .. })
+                if code == "ELOOP" && *path == current_entry.display().to_string()
+        ));
+
+        assert!(host.before_exists.lock().unwrap().is_empty());
+        // The marker already existed, so nothing was renamed at all.
+        assert_eq!(*host.rename_count.lock().unwrap(), renames);
+        let files = host.files.lock().unwrap();
+        assert_eq!(
+            files.get(&current_entry).map(Vec::as_slice),
+            Some(&b"replacement"[..])
+        );
+        assert_eq!(
+            files.get(&marker).map(Vec::as_slice),
+            Some(DELETED_ENTRY_MARKER)
+        );
+        assert!(!files.contains_key(&legacy_entry));
     }
 
     /// Readers test only that the marker name is occupied, so a non-file

@@ -68,3 +68,5 @@ Promise&lt;void&gt;
 
 The core uses this as the cross-process lock (`keys.enc.lock`<!-- -->) for every update to existing key state: token-key rotation and revocation and lease revocations. It must exclude the native CLI and the TypeScript library, which create the same file the same way. Without this method those updates fail with `LockingNotSupportedError`<!-- -->; opening a vault and reading key state do not need it. [createNodeHost()](./wasm.createnodehost.md) implements it.
 
+It must never replace an existing file: the core also uses it to put back a lock it moved aside by mistake (see [WasmHostPlatform.renameFile()](./wasm.wasmhostplatform.renamefile.md)<!-- -->), and that restore must lose to any lock created in the meantime.
+

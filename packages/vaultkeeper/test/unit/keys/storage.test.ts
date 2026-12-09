@@ -82,7 +82,10 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     },
     rename: async (...args: Parameters<typeof actual.rename>): Promise<void> => {
       checkPathLimit(...args)
-      if (renameBarrier.enabled) {
+      // Hold only key-state publications. The lock's own release renames
+      // `keys.enc.lock` aside before removing it, and must not be held.
+      const isLockRename = path.basename(String(args[0])).startsWith('keys.enc.lock')
+      if (renameBarrier.enabled && !isLockRename) {
         const fail = await new Promise<boolean>((resolve) => {
           renameBarrier.pending.push({
             source: String(args[0]),

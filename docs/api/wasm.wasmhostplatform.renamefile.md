@@ -4,6 +4,8 @@
 
 ## WasmHostPlatform.renameFile() method
 
+Rename `from` to `to`<!-- -->, replacing `to` if it exists, as one atomic filesystem operation (POSIX `rename(2)`<!-- -->, Node's `fs.rename`<!-- -->). Reject when `from` does not exist.
+
 **Signature:**
 
 ```typescript
@@ -61,4 +63,8 @@ string
 **Returns:**
 
 Promise&lt;void&gt;
+
+## Remarks
+
+Key-state writes publish `keys.enc` with this method, so a reader never sees a half-written file. The `keys.enc.lock` protocol also depends on it: a stale lock is taken over, and a holder's own lock is released, by renaming it to a unique name, so that only one writer ever acts on a given lock file. A copy-then-delete implementation would let two writers both "move" the same lock and admit two holders. [createNodeHost()](./wasm.createnodehost.md) implements it with `fs.rename`<!-- -->.
 

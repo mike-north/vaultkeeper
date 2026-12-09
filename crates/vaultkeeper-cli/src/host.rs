@@ -1204,11 +1204,20 @@ impl HostPlatform for NativeHostPlatform {
         write_lock_file_contents(path, file, content)
     }
 
-    /// The modification time of `path` from its metadata, in milliseconds
-    /// since the Unix epoch.
+    /// The modification time of `path` from its own metadata (never
+    /// following a symbolic link), in milliseconds since the Unix epoch.
+    /// `Ok(None)` for anything other than a regular file, so the key-state
+    /// lock's sweep never reads through a link or blocks on a FIFO.
     async fn file_modified_ms(&self, path: &Path) -> Result<Option<u64>, VaultError> {
-        let modified = match std::fs::metadata(path).and_then(|meta| meta.modified()) {
-            Ok(modified) => modified,
+        let modified = match std::fs::symlink_metadata(path).and_then(|meta| {
+            if meta.is_file() {
+                meta.modified().map(Some)
+            } else {
+                Ok(None)
+            }
+        }) {
+            Ok(Some(modified)) => modified,
+            Ok(None) => return Ok(None),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => {
                 return Err(VaultError::Filesystem {
@@ -1228,6 +1237,76 @@ impl HostPlatform for NativeHostPlatform {
             .and_then(|since| u64::try_from(since.as_millis()).ok()))
     }
 
+    /// `std::fs::rename` is atomic and fails when `from` is missing.
+    fn supports_atomic_rename(&self) -> bool {
+        true
+    }
+
+    /// Take a non-blocking OS exclusive lock on `path` with std's
+    /// `File::try_lock` (`flock` on Unix, `LockFileEx` on Windows), the same
+    /// primitive the native `.token-admission.lock` uses. Each call opens
+    /// its own file handle, so two calls in one process exclude each other
+    /// as two processes do, and the OS releases the lock when the returned
+    /// guard (the open file) is dropped or the process exits.
+    ///
+    /// The lock file is created owner-only (`0600`, restored on the open
+    /// handle when the umask strips it) beside its parent, which is created
+    /// owner-only if missing, is never deleted, and is never opened through
+    /// a symbolic link (on Windows, through any reparse point). A filesystem
+    /// without this kind of lock reports `LockingNotSupported`, so the
+    /// caller falls back to the `keys.enc.lock` marker protocol alone, as
+    /// before this lock existed; any other failure, `ENOLCK` included, is
+    /// returned and fails the write closed.
+    async fn try_lock_exclusive(&self, path: &Path) -> Result<Option<Box<dyn Send>>, VaultError> {
+        let failure = |action: &str, e: &std::io::Error| VaultError::Filesystem {
+            message: format!("Failed to {action} the lock file {}: {e}", path.display()),
+            path: path.display().to_string(),
+            permission: "lock".to_string(),
+            code: None,
+        };
+        if let Some(parent) = path.parent() {
+            create_dir_all_secure(parent).map_err(|e| VaultError::Filesystem {
+                message: format!("Failed to create directory {}: {e}", parent.display()),
+                path: parent.display().to_string(),
+                permission: "lock".to_string(),
+                code: None,
+            })?;
+        }
+        let file = open_os_lock_file(path).map_err(|e| failure("open", &e))?;
+        let metadata = file.metadata().map_err(|e| failure("inspect", &e))?;
+        if !metadata.is_file() {
+            return Err(VaultError::Filesystem {
+                message: format!("The lock file {} is not a regular file", path.display()),
+                path: path.display().to_string(),
+                permission: "lock".to_string(),
+                code: None,
+            });
+        }
+        // `open` applies the process umask to the requested `0600`: under a
+        // umask such as `0277` the file would be created `0400` and every
+        // later read-write open of it would fail, wedging every native
+        // key-state write. Restore owner read-write on the open handle.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o777 != 0o600 {
+                apply_staging_mode(&file, 0o600).map_err(|e| failure("set permissions on", &e))?;
+            }
+        }
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Box::new(file))),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) if os_lock_unsupported(&e) => {
+                Err(VaultError::LockingNotSupported {
+                    message: format!(
+                        "The filesystem holding {} does not support OS file locks: {e}",
+                        path.display()
+                    ),
+                })
+            }
+            Err(std::fs::TryLockError::Error(e)) => Err(failure("lock", &e)),
+        }
+    }
     fn platform(&self) -> Platform {
         if cfg!(target_os = "macos") {
             Platform::Darwin
@@ -1244,6 +1323,73 @@ impl HostPlatform for NativeHostPlatform {
 
     fn legacy_file_store_dir(&self) -> Option<&Path> {
         self.legacy_file_store_dir.as_deref()
+    }
+}
+
+/// Open (creating if missing) the OS lock file for
+/// [`NativeHostPlatform::try_lock_exclusive`], never through a symbolic link
+/// (or, on Windows, any reparse point).
+///
+/// On Unix a file that exists without owner read-write access (created
+/// under a restrictive umask, or by another writer that has not yet
+/// restored its mode) cannot be opened read-write. It is then opened
+/// read-only, or write-only, which `flock` accepts as well, and the caller
+/// restores `0600` on that handle.
+fn open_os_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: open a symbolic link or junction
+        // itself, which the caller's regular-file check then refuses.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    match options.open(path) {
+        #[cfg(unix)]
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            use std::os::unix::fs::OpenOptionsExt;
+            let reopen = |read: bool| {
+                std::fs::OpenOptions::new()
+                    .read(read)
+                    .write(!read)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(path)
+            };
+            reopen(true).or_else(|_| reopen(false)).map_err(|_| error)
+        }
+        result => result,
+    }
+}
+
+/// Whether a failed OS file lock means the filesystem or platform has no
+/// such lock (some network and FUSE filesystems), rather than a genuine
+/// failure.
+///
+/// `ENOLCK` is deliberately not included: it also reports a transient
+/// shortage (a full kernel lock table, an unreachable NFS lock manager), and
+/// silently dropping a native writer to the marker protocol alone then would
+/// lose the OS lock's guarantee. It fails the write instead.
+fn os_lock_unsupported(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        matches!(
+            error.raw_os_error(),
+            Some(code) if code == libc::EOPNOTSUPP || code == libc::ENOTSUP || code == libc::ENOSYS
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        false
     }
 }
 
@@ -3165,6 +3311,241 @@ mod tests {
         assert_eq!(fs::read(path).unwrap(), b"complete candidate");
     }
 
+    // ---------------------------------------------------------------------
+    // `try_lock_exclusive`: the OS-level lock around the key-state lock
+    // protocol (issue #459).
+    // ---------------------------------------------------------------------
+
+    /// A second handle, in the same process, cannot take the lock while
+    /// the first guard is alive, and can once it is dropped. The lock file
+    /// and a missing parent are created owner-only and the file is never
+    /// deleted.
+    #[tokio::test]
+    async fn try_lock_exclusive_excludes_a_second_handle_until_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let host = NativeHostPlatform::new(config.clone());
+        let path = config.join("keys.enc.oslock");
+
+        let first = host.try_lock_exclusive(&path).await.unwrap();
+        assert!(first.is_some());
+        assert!(host.try_lock_exclusive(&path).await.unwrap().is_none());
+        let other_host = NativeHostPlatform::new(config.clone());
+        assert!(
+            other_host
+                .try_lock_exclusive(&path)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        drop(first);
+        assert!(path.is_file(), "the OS lock file must never be deleted");
+        let again = host.try_lock_exclusive(&path).await.unwrap();
+        assert!(again.is_some());
+        drop(again);
+        assert!(path.is_file());
+        assert_eq!(fs::read(&path).unwrap(), b"");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(&config).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+    }
+
+    /// Under a restrictive umask (`0277`) the OS lock file must still be
+    /// left `0600`, so every later read-write open of it succeeds and the
+    /// lock can be taken again. Before the mode was restored, the file was
+    /// created `0400` and every later open failed with `EACCES` (as a
+    /// non-root user), so every native key-state write failed.
+    #[cfg(unix)]
+    #[test]
+    fn try_lock_exclusive_restores_owner_read_write_under_a_restrictive_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+
+        let dir = tempfile::tempdir().unwrap();
+        let status = Command::new("/bin/sh")
+            .args(["-c", "umask 0277; exec \"$@\"", "vaultkeeper-test"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "host::tests::try_lock_exclusive_under_umask_child",
+            ])
+            .env("VAULTKEEPER_TEST_OSLOCK_DIR", dir.path())
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "child failed: {status}");
+        let path = dir.path().join("keys.enc.oslock");
+        assert!(dir.path().join("taken-twice").exists(), "child did not run");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    /// Child half of the test above: takes the lock, releases it and takes
+    /// it again, from a fresh host each time, under the parent's umask.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn try_lock_exclusive_under_umask_child() {
+        let Some(dir) = std::env::var_os("VAULTKEEPER_TEST_OSLOCK_DIR").map(PathBuf::from) else {
+            return;
+        };
+        let path = dir.join("keys.enc.oslock");
+        let first = NativeHostPlatform::new(dir.clone())
+            .try_lock_exclusive(&path)
+            .await
+            .unwrap();
+        assert!(first.is_some());
+        drop(first);
+        let second = NativeHostPlatform::new(dir.clone())
+            .try_lock_exclusive(&path)
+            .await
+            .unwrap();
+        assert!(second.is_some());
+        drop(second);
+        fs::write(dir.join("taken-twice"), b"").unwrap();
+    }
+
+    /// An existing OS lock file this user owns but cannot open read-write
+    /// (`0400` or `0200`, as an earlier build left it under a restrictive
+    /// umask) is still locked, and its mode is restored to `0600`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn try_lock_exclusive_repairs_an_existing_file_without_read_write_access() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for mode in [0o400, 0o200] {
+            let dir = tempfile::tempdir().unwrap();
+            let host = NativeHostPlatform::new(dir.path().to_path_buf());
+            let path = dir.path().join("keys.enc.oslock");
+            fs::write(&path, b"").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+
+            let first = host.try_lock_exclusive(&path).await.unwrap();
+            assert!(first.is_some(), "mode {mode:o}");
+            assert!(host.try_lock_exclusive(&path).await.unwrap().is_none());
+            drop(first);
+            assert!(host.try_lock_exclusive(&path).await.unwrap().is_some());
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "mode {mode:o}"
+            );
+        }
+    }
+
+    /// Only a filesystem without OS file locks falls back to the marker
+    /// protocol alone. `ENOLCK` can be transient (a full lock table, an
+    /// unreachable NFS lock manager), so it fails the write instead of
+    /// silently dropping the OS lock's guarantee.
+    #[cfg(unix)]
+    #[test]
+    fn os_lock_unsupported_excludes_enolck() {
+        let error = |code| std::io::Error::from_raw_os_error(code);
+        assert!(!os_lock_unsupported(&error(libc::ENOLCK)));
+        assert!(!os_lock_unsupported(&error(libc::EIO)));
+        assert!(os_lock_unsupported(&error(libc::EOPNOTSUPP)));
+        assert!(os_lock_unsupported(&error(libc::ENOSYS)));
+        assert!(os_lock_unsupported(&std::io::Error::from(
+            std::io::ErrorKind::Unsupported
+        )));
+    }
+
+    /// The OS lock is never taken through a symbolic link: the link could
+    /// point every writer at different files, or at a file the attacker
+    /// controls.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn try_lock_exclusive_never_follows_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = NativeHostPlatform::new(dir.path().to_path_buf());
+        let target = dir.path().join("elsewhere");
+        fs::write(&target, b"untouched").unwrap();
+        let path = dir.path().join("keys.enc.oslock");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        let result = host.try_lock_exclusive(&path).await;
+        assert!(
+            matches!(&result, Err(VaultError::Filesystem { permission, .. }) if permission == "lock"),
+            "{:?}",
+            result.as_ref().map(Option::is_some)
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"untouched");
+    }
+
+    /// Issue #459 residual, closed among native writers: a writer that holds
+    /// the OS lock but whose `keys.enc.lock` is gone (a mistaken taker moved
+    /// it aside while it was between its fence and its publication) still
+    /// excludes every other native writer. The waiter neither creates the
+    /// marker lock nor touches `keys.enc` until the OS lock is released.
+    /// Without the OS lock the waiter would acquire at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_writer_waits_for_the_os_lock_even_without_a_marker_lock() {
+        use std::sync::Arc;
+        use vaultkeeper_core::keys::{
+            KeyMaterial, KeyStateSnapshot, load_revocation_for_validation, mutate_revocation_state,
+            save_key_state,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(NativeHostPlatform::new(dir.path().to_path_buf()));
+        save_key_state(
+            host.as_ref(),
+            &KeyStateSnapshot {
+                current: KeyMaterial {
+                    id: "k-seed".to_string(),
+                    key: vec![0x06; 32],
+                    created_at: 1_705_314_600,
+                },
+                previous: None,
+                grace_period_expires_at_ms: None,
+            },
+        )
+        .await
+        .unwrap();
+        let state_path = dir.path().join("keys.enc");
+        let before = fs::read(&state_path).unwrap();
+
+        // Another native writer, as a separate handle on the same file.
+        let holder = NativeHostPlatform::new(dir.path().to_path_buf())
+            .try_lock_exclusive(&dir.path().join("keys.enc.oslock"))
+            .await
+            .unwrap()
+            .expect("the OS lock is free");
+
+        let task_host = Arc::clone(&host);
+        let writer = tokio::spawn(async move {
+            mutate_revocation_state(task_host.as_ref(), |state| {
+                state.revoke_jti("queued-jti", 9_999_999_999);
+            })
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !writer.is_finished(),
+            "a native writer ran under another's OS lock"
+        );
+        assert!(!dir.path().join("keys.enc.lock").exists());
+        assert_eq!(fs::read(&state_path).unwrap(), before);
+
+        drop(holder);
+        writer.await.unwrap().unwrap();
+        let revocation = load_revocation_for_validation(host.as_ref(), 0)
+            .await
+            .unwrap();
+        assert!(revocation.is_jti_revoked("queued-jti"));
+    }
+
     // `try_create_lock_file` (issue #322) — real `O_EXCL` semantics, and
     // the genuinely-concurrent revocation-state guarantee it's built to
     // support.
@@ -3441,6 +3822,300 @@ mod tests {
         }
     }
 
+    /// [`NativeHostPlatform`] with a short random pause before each lock-file
+    /// delete or rename, like a slow or loaded filesystem. It widens the
+    /// windows between a waiter's decision that the lock is stale and its
+    /// action on the lock, which is where the issue #459 race lives, so the
+    /// stress test below exercises it in tens of iterations rather than
+    /// thousands.
+    ///
+    /// The second field says whether it forwards the native OS-level lock
+    /// ([`HostPlatform::try_lock_exclusive`]). Without it the host runs the
+    /// `keys.enc.lock` marker protocol alone, as the TypeScript library and
+    /// the WASM SDK do.
+    struct SlowLockIo(NativeHostPlatform, bool);
+
+    impl SlowLockIo {
+        async fn pause_if_lock(path: &Path) {
+            let is_lock = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("keys.enc.lock"));
+            if is_lock {
+                let mut byte = [0u8; 1];
+                getrandom::fill(&mut byte).unwrap();
+                tokio::time::sleep(std::time::Duration::from_micros(u64::from(byte[0]) * 8)).await;
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl HostPlatform for SlowLockIo {
+        async fn exec(
+            &self,
+            cmd: &str,
+            args: &[&str],
+            options: vaultkeeper_core::backend::ExecOptions<'_>,
+        ) -> Result<vaultkeeper_core::backend::ExecOutput, VaultError> {
+            self.0.exec(cmd, args, options).await
+        }
+        async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
+            self.0.read_file(path).await
+        }
+        async fn write_file(
+            &self,
+            path: &Path,
+            content: &[u8],
+            mode: u32,
+        ) -> Result<(), VaultError> {
+            self.0.write_file(path, content, mode).await
+        }
+        async fn write_file_if_absent(
+            &self,
+            path: &Path,
+            content: &[u8],
+            mode: u32,
+        ) -> Result<bool, VaultError> {
+            self.0.write_file_if_absent(path, content, mode).await
+        }
+        async fn publish_file_if_absent(
+            &self,
+            path: &Path,
+            content: &[u8],
+        ) -> Result<bool, VaultError> {
+            self.0.publish_file_if_absent(path, content).await
+        }
+        async fn file_exists(&self, path: &Path) -> Result<bool, VaultError> {
+            self.0.file_exists(path).await
+        }
+        async fn canonicalize_path(&self, path: &Path) -> Result<Option<PathBuf>, VaultError> {
+            self.0.canonicalize_path(path).await
+        }
+        async fn delete_file(&self, path: &Path) -> Result<(), VaultError> {
+            Self::pause_if_lock(path).await;
+            self.0.delete_file(path).await
+        }
+        async fn rename_file(&self, from: &Path, to: &Path) -> Result<(), VaultError> {
+            Self::pause_if_lock(from).await;
+            self.0.rename_file(from, to).await
+        }
+        async fn list_dir(&self, path: &Path) -> Result<Vec<String>, VaultError> {
+            self.0.list_dir(path).await
+        }
+        async fn list_dir_for_lowercase_lookup(
+            &self,
+            path: &Path,
+            include: Box<dyn for<'name> Fn(&'name str) -> bool + Send + Sync>,
+        ) -> Result<Vec<String>, VaultError> {
+            self.0.list_dir_for_lowercase_lookup(path, include).await
+        }
+        async fn try_create_lock_file(
+            &self,
+            path: &Path,
+            content: &[u8],
+        ) -> Result<(), VaultError> {
+            self.0.try_create_lock_file(path, content).await
+        }
+        async fn file_modified_ms(&self, path: &Path) -> Result<Option<u64>, VaultError> {
+            self.0.file_modified_ms(path).await
+        }
+        async fn try_lock_exclusive(
+            &self,
+            path: &Path,
+        ) -> Result<Option<Box<dyn Send>>, VaultError> {
+            if self.1 {
+                self.0.try_lock_exclusive(path).await
+            } else {
+                Err(VaultError::LockingNotSupported {
+                    message: "this test host runs the marker protocol alone".to_string(),
+                })
+            }
+        }
+        fn supports_atomic_rename(&self) -> bool {
+            self.0.supports_atomic_rename()
+        }
+        fn platform(&self) -> Platform {
+            self.0.platform()
+        }
+        fn config_dir(&self) -> &Path {
+            self.0.config_dir()
+        }
+    }
+
+    /// Issue #459 regression: a lock left by a crashed holder turns stale
+    /// while many writers are queued on it. Every waiter observes the same
+    /// stale marker at about the same time, so several of them try to take
+    /// it over at once. Before takeover was made atomic, one taker could
+    /// delete the fresh lock another writer had just created, admitting two
+    /// holders, and a revocation whose call returned `Ok` was lost (about 1
+    /// in 250 iterations of this shape on the native host). Every revocation
+    /// that reports success must be on disk afterwards. The native host runs
+    /// behind [`SlowLockIo`], which widens the race windows.
+    ///
+    /// The native host holds its OS-level lock (`keys.enc.oslock`) around
+    /// the marker protocol, so these 48 writers never run the protocol at
+    /// the same time and no revocation can be lost, not even in the residual
+    /// fence-to-rename window documented on `LockFence` (before the OS lock,
+    /// this shape lost one revocation in about 1,540 iterations). The default
+    /// 25 iterations therefore cannot fail on that window. Set
+    /// `VAULTKEEPER_LOCK_STRESS_ITERATIONS` to run it longer.
+    ///
+    /// It also checks that every iteration lets at least one writer through
+    /// and leaves no lock and no `.stale`/`.rel` aside file behind (a phantom
+    /// lock put back after its holder left would block writers until it went
+    /// stale; tombstones, `.gone`, are expected and swept later).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn stale_lock_takeover_under_many_writers_never_loses_a_revocation() {
+        let iterations = stress_iterations().unwrap_or(25);
+        stale_lock_stress(48, iterations, true).await;
+    }
+
+    /// The same shape with the OS-level lock hidden, so the writers run the
+    /// `keys.enc.lock` marker protocol alone, as TypeScript and WASM SDK
+    /// writers do. The deterministic interleaving tests in `keys::storage`
+    /// are its regression guarantee; this is a smoke test of the protocol
+    /// against the real filesystem.
+    ///
+    /// By default it runs two writers, which cannot hit the residual
+    /// window: a second holder needs the holder's lock to be moved aside by
+    /// a mistaken taker and a third writer to create the lock before the
+    /// taker puts it back, and with two writers the taker is the only other
+    /// writer, busy putting it back. So the default run cannot flake on the
+    /// documented residual. It still runs concurrent stale-lock takeover
+    /// against the real filesystem and checks for lost revocations and
+    /// leftover lock files, but two writers rarely provoke a race, so it is
+    /// a smoke test, not a regression guarantee.
+    ///
+    /// With `VAULTKEEPER_LOCK_STRESS_ITERATIONS` set it runs 48 writers for
+    /// that many iterations. There a lost revocation is possible (about once
+    /// in 1,500 iterations of this widened-window shape), which is the
+    /// residual for writers without an OS lock, documented on `LockFence`;
+    /// a failure in that mode reports it rather than a regression.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn marker_protocol_alone_never_loses_a_revocation_with_two_writers() {
+        match stress_iterations() {
+            Some(iterations) => stale_lock_stress(48, iterations, false).await,
+            None => stale_lock_stress(2, 50, false).await,
+        }
+    }
+
+    /// `VAULTKEEPER_LOCK_STRESS_ITERATIONS`, when set to a number.
+    fn stress_iterations() -> Option<usize> {
+        std::env::var("VAULTKEEPER_LOCK_STRESS_ITERATIONS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+    }
+
+    /// Run `iterations` rounds of `writers` concurrent revokers queued on a
+    /// lock left by a crashed holder that turns stale while they wait (see
+    /// the tests above), on a [`SlowLockIo`] native host with or without
+    /// its OS-level lock.
+    async fn stale_lock_stress(writers: usize, iterations: usize, os_lock: bool) {
+        use std::sync::Arc;
+        use vaultkeeper_core::keys::{
+            KeyMaterial, KeyStateSnapshot, load_revocation_for_validation, mutate_revocation_state,
+            save_key_state,
+        };
+
+        for iteration in 0..iterations {
+            let dir = tempfile::tempdir().unwrap();
+            let host = Arc::new(SlowLockIo(
+                NativeHostPlatform::new(dir.path().to_path_buf()),
+                os_lock,
+            ));
+            save_key_state(
+                host.as_ref(),
+                &KeyStateSnapshot {
+                    current: KeyMaterial {
+                        id: "k-seed".to_string(),
+                        key: vec![0x05; 32],
+                        created_at: 1_705_314_600,
+                    },
+                    previous: None,
+                    grace_period_expires_at_ms: None,
+                },
+            )
+            .await
+            .unwrap();
+
+            // A crashed holder's marker that turns stale a few milliseconds
+            // from now, while every writer below is already waiting on it.
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis();
+            let marker = (now_ms - 30_000 + 5).to_string();
+            fs::write(dir.path().join("keys.enc.lock"), marker).unwrap();
+
+            let start = Arc::new(tokio::sync::Barrier::new(writers));
+            let mut tasks = Vec::with_capacity(writers);
+            for writer in 0..writers {
+                let task_host = Arc::clone(&host);
+                let start = Arc::clone(&start);
+                tasks.push(tokio::spawn(async move {
+                    start.wait().await;
+                    let jti = format!("jti-{writer}");
+                    let outcome = mutate_revocation_state(task_host.as_ref(), {
+                        let jti = jti.clone();
+                        move |state| state.revoke_jti(jti, 9_999_999_999)
+                    })
+                    .await;
+                    (jti, outcome)
+                }));
+            }
+            let mut succeeded = Vec::new();
+            for task in tasks {
+                let (jti, outcome) = task.await.unwrap();
+                match outcome {
+                    Ok(_) => succeeded.push(jti),
+                    // Fencing may refuse a writer that lost its lock; that is
+                    // reported, so it is not a lost revocation.
+                    Err(VaultError::Filesystem { permission, .. }) if permission == "lock" => {}
+                    Err(other) => panic!("iteration {iteration}: unexpected error {other:?}"),
+                }
+            }
+
+            let revocation = load_revocation_for_validation(host.as_ref(), 0)
+                .await
+                .unwrap();
+            for jti in &succeeded {
+                assert!(
+                    revocation.is_jti_revoked(jti),
+                    "iteration {iteration}: {jti} was reported revoked but is not on disk \
+                     ({} of {writers} writers succeeded)",
+                    succeeded.len()
+                );
+            }
+            assert!(
+                !succeeded.is_empty(),
+                "iteration {iteration}: no writer got past the stale lock"
+            );
+            if os_lock {
+                // Under the OS lock no writer can lose its marker to a
+                // mistaken taker, so fencing never has to refuse one.
+                assert_eq!(
+                    succeeded.len(),
+                    writers,
+                    "iteration {iteration}: a writer failed under the OS lock"
+                );
+            }
+            // Every writer has finished: no lock, and no aside file a taker
+            // or releaser moved it to, may be left behind (a phantom lock
+            // would block the next writer until it went stale).
+            let leftovers: Vec<String> = fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
+                .filter(|name| name == "keys.enc.lock" || name.starts_with("keys.enc.lock."))
+                // Tombstones for abandoned markers stay until they are stale.
+                .filter(|name| !name.ends_with(".gone"))
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "iteration {iteration}: lock files left behind: {leftovers:?}"
+            );
+        }
+    }
+
     /// Stale-lock takeover, exercised against the real filesystem primitive:
     /// a lock file left behind with a timestamp far in the past (simulating
     /// a holder that crashed or panicked before releasing) does not
@@ -3517,6 +4192,139 @@ mod tests {
             host.file_modified_ms(&path).await.unwrap(),
             Some(1_700_000_000_123)
         );
+    }
+
+    /// `file_modified_ms` judges the entry itself: a symbolic link or a FIFO
+    /// reports `None`, so the key-state lock never reads through one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_modified_ms_reports_none_for_links_and_fifos() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = NativeHostPlatform::new(dir.path().to_path_buf());
+        let target = dir.path().join("target");
+        fs::write(&target, b"x").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let fifo = dir.path().join("fifo");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+        assert!(host.file_modified_ms(&target).await.unwrap().is_some());
+        assert_eq!(host.file_modified_ms(&link).await.unwrap(), None);
+        assert_eq!(host.file_modified_ms(&fifo).await.unwrap(), None);
+    }
+
+    /// Set the modification time of `path` itself (not a link's target)
+    /// without opening it, which would block on a FIFO.
+    #[cfg(unix)]
+    fn backdate_entry(path: &Path, seconds_ago: i64) {
+        let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let then = libc::timespec {
+            tv_sec: libc::time_t::try_from(now).unwrap() - seconds_ago,
+            tv_nsec: 0,
+        };
+        let times = [then, then];
+        let result = unsafe {
+            libc::utimensat(
+                libc::AT_FDCWD,
+                c_path.as_ptr(),
+                times.as_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+    }
+
+    /// Review of #480 (second round): the key-state lock's sweep of stale
+    /// aside files never follows a symbolic link or reads a FIFO named like
+    /// an aside file. Both are left in place and the write completes; before,
+    /// the sweep read through the link (deleting it when its target looked
+    /// stale) and blocked forever opening the FIFO.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn key_state_sweep_never_follows_links_or_opens_fifos() {
+        use vaultkeeper_core::keys::{
+            KeyMaterial, KeyStateSnapshot, load_revocation_for_validation, mutate_revocation_state,
+            save_key_state,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let host = NativeHostPlatform::new(config.clone());
+        save_key_state(
+            &host,
+            &KeyStateSnapshot {
+                current: KeyMaterial {
+                    id: "k-seed".to_string(),
+                    key: vec![0x07; 32],
+                    created_at: 1_705_314_600,
+                },
+                previous: None,
+                grace_period_expires_at_ms: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // A stale-looking target outside the config directory.
+        let target = dir.path().join("elsewhere");
+        fs::write(&target, b"0").unwrap();
+        backdate_entry(&target, 120);
+        let link = config.join("keys.enc.lock.0123456789abcdef.stale");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        backdate_entry(&link, 120);
+        let fifo = config.join("keys.enc.lock.fedcba9876543210.rel");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        backdate_entry(&fifo, 120);
+
+        // Unblocks a reader of the FIFO (and records that one was there):
+        // opening it for writing only succeeds while a reader has it open.
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let unblocker = {
+            let (done, fifo) = (std::sync::Arc::clone(&done), fifo.clone());
+            std::thread::spawn(move || {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    if let Ok(mut writer) = fs::OpenOptions::new()
+                        .write(true)
+                        .custom_flags(libc::O_NONBLOCK)
+                        .open(&fifo)
+                    {
+                        let _ = writer.write_all(b"0");
+                        return true;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                false
+            })
+        };
+        let outcome = mutate_revocation_state(&host, |state| {
+            state.revoke_jti("swept-jti", 9_999_999_999);
+        })
+        .await;
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            !unblocker.join().unwrap(),
+            "the sweep opened the FIFO for reading"
+        );
+        outcome.unwrap();
+
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(fs::symlink_metadata(&fifo).is_ok());
+        assert_eq!(fs::read(&target).unwrap(), b"0");
+        let revocation = load_revocation_for_validation(&host, 0).await.unwrap();
+        assert!(revocation.is_jti_revoked("swept-jti"));
     }
 
     /// The lock is created owner-only from the start, in an owner-only

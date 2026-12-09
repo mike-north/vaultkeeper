@@ -313,20 +313,49 @@ SHA-384 hex digest (96 characters); Dev-tier leases retain the `dev` sentinel.
   `save_key_state` and the TypeScript `saveKeyState` only create an absent store; an existing store
   fails with a filesystem error (`code: EEXIST`). A corrupt store fails closed with a decryption error
   and is left untouched.
-  The lock holds an epoch-millisecond marker. It is published by writing the marker to a temporary
-  sibling and hard-linking it into place where the filesystem supports links (so it never exists
-  without its marker), and otherwise created exclusively (`O_CREAT | O_EXCL`, mode `0600`, in an
-  owner-only directory). Waiters retry with jittered back-off within a 10-second elapsed-time budget
+  The lock holds a marker `<epoch ms>-<32 lowercase hex digits>`: a timestamp plus a random
+  per-holder nonce, so no two holders' markers are equal (issue #472). Readers also accept the bare
+  decimal timestamp written by earlier releases; any other content is malformed. It is published by
+  writing the marker to a temporary sibling and hard-linking it into place where the filesystem
+  supports links (so it never exists without its marker), and otherwise created exclusively
+  (`O_CREAT | O_EXCL`, mode `0600`, in an owner-only directory). Holding the lock means the lock
+  file holds the holder's own marker: after creating it, a writer reads it back and treats another
+  writer's marker as contention, re-creates it with the same marker if it is missing, and reads
+  again (within the wait budget) while it is empty, since an empty lock is one being written right
+  now. A writer that finds the lock holding a marker it wrote earlier in the same acquisition (put
+  back by a mistaken taker after the writer gave that attempt up) adopts it, and tombstones (see
+  below) the marker it had just created in its place, which a taker may still put back. Waiters retry with
+  jittered back-off within a 10-second elapsed-time budget
   in every runtime (wasm32 measures it with the JS clock and backs off on the JS event loop's
   `setTimeout`). A lock is abandoned, and the next waiter takes it over with no manual cleanup, when
-  its marker is more than 30 seconds from now in either direction (the future bound caps a backward
-  clock step), or when its marker is empty or not a decimal timestamp (a writer killed between
-  creating the file and writing its marker, or power loss) and the file's modification time is more
-  than 30 seconds from now. The taker re-reads the marker and modification time and deletes only if
-  both are unchanged. Immediately before publishing `keys.enc`, the holder re-reads the lock and
-  `keys.enc` and writes nothing if the lock no longer holds its marker or `keys.enc` no longer holds
-  the envelope it read (a filesystem error, `permission: "lock"`); the temp file of a failed
-  publication is removed. Release deletes the lock only while it still holds the releaser's marker. A
+  its marker's timestamp is more than 30 seconds from now in either direction (the future bound caps a
+  backward clock step), when its marker is empty or malformed (a writer killed between creating
+  the file and writing its marker, or power loss) and the file's modification time is more than 30
+  seconds from now, or when its holder left a tombstone `keys.enc.lock.<nonce>.gone` for it. A
+  holder leaves a tombstone for every marker it gave up or whose lock was interfered with (seen
+  missing or empty, or not removed by its own release), because a mistaken taker may still put such
+  a lock back after its holder has gone; markers are never reused, so a tombstone only ever matches
+  an abandoned lock. Takeover is atomic (issue #459): the taker re-reads the marker and modification
+  time and stops if either changed, then renames the lock to `keys.enc.lock.<random>.stale` (only one
+  renamer can move a given file), deletes what it moved only if that file is itself abandoned by the
+  same rules, and otherwise puts it back with an exclusive create that never replaces a lock created
+  meanwhile. If the moved file cannot be read, or putting it back fails for a reason other than
+  contention, the aside file is left in place (never renamed back, never deleted) and the error is
+  returned. After acquiring, a writer deletes aside files and tombstones (only names matching
+  `keys.enc.lock.<16 or 32 hex>.<stale|rel|gone>`, and lock-creation staging files
+  `keys.enc.lock.<16 hex>.tmp` left by a creator killed before linking; only regular files, never
+  following a link or opening a FIFO: `HostPlatform::file_modified_ms` judges the entry itself and
+  reports `None` for anything but a regular file, and the entry is read only after it reports a time) whose
+  modification time is more than 30 seconds old and whose content, when readable, is stale. Immediately before publishing `keys.enc`, the holder re-reads the lock and `keys.enc`
+  and writes nothing if the lock no longer holds its marker or `keys.enc` no longer holds the
+  envelope it read (a filesystem error, `permission: "lock"`); the temp file of a failed publication
+  is removed. Release reads the lock first and leaves it untouched unless it holds the releaser's
+  marker, so a holder that was taken over never moves its successor's lock; its own lock it renames
+  to `keys.enc.lock.<nonce>.rel` and deletes only if what it moved holds its marker, putting anything
+  else back the same way (issue #473). The protocol needs a genuine atomic rename that fails when the
+  source is gone: Rust hosts declare one with `HostPlatform::supports_atomic_rename` (default
+  `false`, so a host inheriting the default copy-then-delete `rename_file` fails key-state writes
+  with `LockingNotSupported`); WASM hosts provide it as `renameFile`. A
   failed release after a saved update is reported as a filesystem error (`permission: "lock"`) that
   says the update was saved, and the instance has already adopted the saved keys. Rust hosts implement
   `HostPlatform::try_create_lock_file` and, to reclaim empty markers, `HostPlatform::file_modified_ms`
@@ -337,12 +366,38 @@ SHA-384 hex digest (96 characters); Dev-tier leases retain the `dev` sentinel.
   (`LockingNotSupportedError`). The native CLI host and `createNodeHost()` implement both.
   Limits: an instance that is already open keeps honouring a key another process revoked until it
   mutates key state itself or is reopened. TypeScript and WASM key changes do not take the native
-  CLI's `.token-admission.lock`, so they are not ordered against native token admissions. Residual
-  races, each in the gap between two consecutive host calls: two waiters taking over the same stale
-  lock can both hold it if one recreates the lock between the other's confirmation read and delete
-  (the pre-publication check then stops the later writer unless both pass it before either renames);
-  a holder stalled past 30 seconds between its pre-publication check and its rename, or between
-  release's read and delete, can overwrite or remove a new holder's work.
+  CLI's `.token-admission.lock`, so they are not ordered against native token admissions.
+  OS-level lock (issue #459): a Rust host that implements `HostPlatform::try_lock_exclusive(path)`
+  (non-blocking; `Ok(Some(guard))` holds the lock until the guard is dropped, `Ok(None)` means
+  another holder has it, and the default `Err(LockingNotSupported)` means the host has none) holds
+  an OS exclusive lock on `keys.enc.oslock`, beside `keys.enc`, from before it creates
+  `keys.enc.lock` until after it has released it, waiting within the same 10-second budget. The
+  file is created owner-only (`0600`, restored on the open handle when a restrictive umask strips
+  it, including on an existing file this user owns), never through a symbolic link (on Windows,
+  never through a reparse point), and is never deleted; the OS releases the lock when its holder
+  exits or crashes. Any other `try_lock_exclusive` error fails the write closed. A holder that is
+  stalled but alive is never taken over: other native writers wait for it within their budget and
+  then fail with a lock timeout. `NativeHostPlatform` implements it with `File::try_lock` (`flock`
+  on Unix, `LockFileEx` on Windows) and reports `LockingNotSupported` only when the filesystem has
+  no such locks (`EOPNOTSUPP`/`ENOTSUP`, `ENOSYS`), falling back to the marker protocol alone;
+  `ENOLCK` (a full lock table, an unreachable NFS lock manager) fails the write instead. The WASM bridge and
+  the TypeScript library have no OS lock and run the marker protocol alone; they still exclude, and
+  are excluded by, native writers through `keys.enc.lock`. Issue #459 is closed among writers that
+  hold the OS lock (on one machine, on a filesystem that honours `flock`/`LockFileEx` across
+  processes: not, for example, NFS mounted with `local_lock` or CIFS mounted with `nobrl`, where the
+  lock is local to each client, and across machines the 30-second marker staleness also assumes
+  clocks within 30 seconds of each other) and narrowed for the rest: the pre-publication check and the `keys.enc` rename
+  are two host calls. A lost update does not need a long stall, only ordinary preemption in that
+  gap coinciding with a mistaken move-aside of the holder's lock that lets a second writer acquire,
+  for example when a lock is recreated between a taker's confirmation read and its rename (a crashed
+  holder and three or more waiters) and the taker's put-back loses to a new creator, or lands after
+  its holder lost the lock. Writers holding the OS lock never overlap, so this cannot happen between
+  two of them; it remains possible when a TypeScript or WASM writer is involved (between two such
+  writers, or between one and a native writer). Closing it there needs an OS lock in those runtimes
+  or a compare-and-publish primitive, which the WASM host contract cannot offer today. Availability residual: a put-back that lands
+  after its holder has gone, when the tombstone write failed, blocks writers until the lock is 30
+  seconds old. The guarantees hold only once every writer sharing the config directory runs this
+  protocol; an earlier release still deletes by path.
 
 ### 2.2 The surface by concept (IS)
 
@@ -458,7 +513,13 @@ whether membership is intentional.
   `redirected` as false because delegated redirects are rejected. In the response and its clones,
   known whole-secret encodings of an injected secret (raw, Latin-1, URL/percent-encoded,
   base64/base64url including Basic credentials, hex, JSON-escaped, and the value with surrounding HTTP
-  whitespace trimmed) in a header value or `statusText` are replaced with `[REDACTED]` on a best-effort
+  whitespace trimmed; each also built from the value's `trim()`, `trimStart()`, and `trimEnd()` forms
+  and from the same forms stripped with a wider class adding NUL, U+001C–U+001F, and U+0085, a
+  deliberate superset of what Python, Rust, and Go strip; plus the secret with tab/CR/LF removed and
+  with C0 controls and spaces stripped from its ends, and those forms with each `\` replaced by `/`,
+  the forms the URL parser sends; other URL-parser rewrites such as `.`/`..` path-segment
+  resolution and host lowercasing are not covered)
+  in a header value or `statusText` are replaced with `[REDACTED]` on a best-effort
   basis, as is the whole of any base64 token whose decoded bytes contain the secret and any IDNA
   (punycode) hostname label whose Unicode form contains it, and a header whose name contains a secret is dropped. A server that transforms or truncates
   the secret, or splits it across headers, is not covered. `url` is the request URL template with each

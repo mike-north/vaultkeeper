@@ -269,6 +269,70 @@ function sanitizeResponse(
   )
 }
 
+/** Characters the URL parser removes wherever they appear in a URL. */
+const URL_REMOVED = /[\t\n\r]/g
+
+/**
+ * `text` without the leading and trailing C0 controls and spaces (U+0000 to
+ * U+0020) that the URL parser strips from both ends of a URL. A secret at the
+ * start or end of the URL loses them on the wire.
+ */
+function stripUrlEdges(text: string): string {
+  let from = 0
+  let to = text.length
+  while (from < to && text.charCodeAt(from) <= 0x20) from++
+  while (to > from && text.charCodeAt(to - 1) <= 0x20) to--
+  return text.slice(from, to)
+}
+
+/**
+ * The forms a secret takes after URL parsing, when they differ from the
+ * secret: the secret with every tab, CR, and LF removed; that form with every
+ * `\` replaced by `/` (in an http, https, ws, wss, ftp, or file URL the
+ * parser treats a backslash in the path as a path separator and sends `/`);
+ * and each of those with leading and trailing C0 controls and spaces stripped.
+ * The URL parser applies these before the request is sent, so a server that
+ * reflects a secret placed in the URL, or a transport error that quotes the
+ * URL, sees these forms. The backslash form is added for every scheme and
+ * URL component: over-matching only redacts more, which fails safe. They are
+ * added to the redaction set, which also adds their trimmed forms.
+ *
+ * Not covered: other rewrites the URL parser makes, such as resolving `.` and
+ * `..` path segments (a secret that is, or contains, such a segment is
+ * rewritten or dropped) and lowercasing (and IDNA-encoding) the host.
+ */
+function urlWireForms(secret: string): string[] {
+  const removed = secret.replace(URL_REMOVED, '')
+  const slashed = removed.replaceAll('\\', '/')
+  return [removed, stripUrlEdges(removed), slashed, stripUrlEdges(slashed)].filter(
+    (form) => form !== secret,
+  )
+}
+
+/**
+ * Validate the request headers before dispatch so an invalid header fails with
+ * a fixed message. Fetch builds its headers the same way, so headers that pass
+ * here cannot fail header construction inside `fetch`. Fetch normalizes a header value (trimming surrounding
+ * whitespace) before rejecting it and quotes the normalized value in its
+ * error, so that text can hold a form of the secret that differs from the
+ * injected value. The native error is therefore never surfaced or attached as
+ * `cause`; only the header name, which comes from the caller's template and
+ * never holds a resolved placeholder, is reported.
+ */
+function validateRequestHeaders(resolved: Record<string, string>, urlTemplate: string): void {
+  const probe = new Headers()
+  for (const [name, value] of Object.entries(resolved)) {
+    try {
+      probe.append(name, value)
+    } catch {
+      throw new FetchError(
+        `Fetch failed for ${urlTemplate}: request header "${name}" has an invalid name or value`,
+        urlTemplate,
+      )
+    }
+  }
+}
+
 /**
  * Execute a delegated HTTP fetch with secrets injected into the request.
  *
@@ -278,8 +342,8 @@ function sanitizeResponse(
  * @param beforeDispatch - Lease check before handing the prepared request to fetch
  * @returns A detached response carrying the body stream, status, redirect flag,
  *   and response headers, with secrets redacted from its metadata.
- * @throws {FetchError} If the URL is malformed, the server sends a Fetch
- *   redirect, or the underlying network request fails.
+ * @throws {FetchError} If the URL or a request header is malformed, the
+ *   server sends a Fetch redirect, or the underlying network request fails.
  * @internal
  */
 export async function delegatedFetch(
@@ -298,7 +362,9 @@ export async function delegatedFetch(
     init.method = method
   }
   if (headers !== undefined) {
-    init.headers = resolvePlaceholdersInRecord(headers, secrets)
+    const resolvedHeaders = resolvePlaceholdersInRecord(headers, secrets)
+    validateRequestHeaders(resolvedHeaders, urlTemplate)
+    init.headers = resolvedHeaders
   }
   if (body !== undefined) {
     init.body = resolvePlaceholders(body, secrets)
@@ -307,7 +373,10 @@ export async function delegatedFetch(
   const secretValues = typeof secrets === 'string' ? [secrets] : Object.values(secrets)
   // Prepare everything that sanitizes the response before the request is
   // sent, so a failure here cannot happen after the secret has left.
-  const redactor = createMetadataRedactor(secretValues)
+  // The URL parser removes tab/CR/LF and strips C0 controls and spaces at the
+  // URL's ends, so a secret in the URL can go on the wire in a normalized
+  // form. Those forms are redacted too.
+  const redactor = createMetadataRedactor([...secretValues, ...secretValues.flatMap(urlWireForms)])
   const responseUrl = redactedResponseUrl(urlTemplate, secrets)
 
   /** Keep fetch lookup and transport failures on the same redacted error path. */
