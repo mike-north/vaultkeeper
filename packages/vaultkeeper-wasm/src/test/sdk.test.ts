@@ -1281,6 +1281,60 @@ describe('@vaultkeeper/wasm SDK', () => {
     })
   })
 
+  it(
+    'publishes entries in a store directory at the path limit through a compact stage (#468)',
+    { skip: process.platform !== 'linux' },
+    async () => {
+      await withTempDir(async (dir) => {
+        const openVault = async (storage: string): Promise<VaultKeeper> => {
+          const config = {
+            version: 1,
+            backends: [{ type: 'file', enabled: true, path: storage }],
+            keyRotation: { gracePeriodDays: 7 },
+            defaults: { ttlMinutes: 60, trustTier: 3 },
+          }
+          await writeFile(join(dir, 'config.json'), JSON.stringify(config))
+          return VaultKeeper.create({ skipDoctor: true }, dir)
+        }
+        // A fresh store's first write also lists `signing-keys/` beside its
+        // entries, which cannot be addressed at this depth, so create the
+        // store at a short path and move it into place.
+        const shallow = join(dir, 's')
+        const first = await openVault(shallow)
+        await first.store('b', 'other')
+        first.dispose()
+        // Linux PATH_MAX counts the terminating NUL; `61.enc` (ID `a`) then
+        // ends exactly at the limit, where a 19-byte stage name cannot.
+        const budget = 4096 - 1 - '/s/61.enc'.length
+        let parent = dir
+        while (parent.length < budget) {
+          const remaining = budget - parent.length - 1
+          parent = join(
+            parent,
+            'd'.repeat(remaining > 200 ? Math.min(200, remaining - 2) : remaining),
+          )
+          await mkdir(parent)
+        }
+        assert.equal(parent.length, budget)
+        const storage = join(parent, 's')
+        await rename(shallow, storage)
+
+        const vault = await openVault(storage)
+        await vault.store('a', 'first')
+        await vault.store('a', 'second')
+        assert.equal(await vault.retrieve('a'), 'second')
+        assert.equal(await vault.retrieve('b'), 'other')
+        await vault.delete('a')
+        await assert.rejects(() => vault.retrieve('a'), SecretNotFoundError)
+        vault.dispose()
+        const leftovers = (await readdir(storage)).filter(
+          (name) => !['.key', '.keep'].includes(name) && !/^6[12]\./.test(name),
+        )
+        assert.deepEqual(leftovers, [])
+      })
+    },
+  )
+
   it('uses the configured file directory for storage, retrieval, and deletion', async () => {
     await withTempDir(async (dir) => {
       const storage = join(dir, 'isolated')

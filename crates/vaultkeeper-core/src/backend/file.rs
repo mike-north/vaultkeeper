@@ -599,34 +599,21 @@ impl FileBackend {
     /// The stage is reserved with the host's no-replace creation, so a name
     /// collision with another publication retries instead of truncating that
     /// writer's stage, and cleanup only ever removes a stage this call owns.
+    ///
+    /// The stage is first given a dotted name, which directory listings hide.
+    /// Where the host reports that name too long, as in a directory near the
+    /// platform path limit, it falls back to a compact undotted name no longer
+    /// than any destination published here, mirroring the TypeScript
+    /// library's `openStage`.
     async fn publish_file(&self, path: &Path, content: &[u8]) -> Result<(), VaultError> {
+        let mut compact = false;
         for _ in 0..STAGE_ATTEMPTS {
-            let mut nonce = [0u8; 8];
-            getrandom::fill(&mut nonce)
-                .map_err(|e| VaultError::Other(format!("Failed to generate file name: {e}")))?;
-            // A short dotted name stays within the entry's path budget and can
-            // never be mistaken for a key, entry, marker, or sentinel.
-            let temp = path.with_file_name(format!(".{}.t", hex_encode(&nonce)));
-            match self.host.write_file_if_absent(&temp, content, 0o600).await {
-                // The host leaves the destination untouched on failure, so
-                // only a published stage needs cleanup.
-                Ok(true) => return self.rename_owned_stage(&temp, path).await,
-                Ok(false) => {}
-                Err(VaultError::LockingNotSupported { .. }) => {
-                    // Hosts without no-replace creation get a best-effort
-                    // reservation: never overwrite a stage seen as occupied.
-                    if self.host.file_exists(&temp).await? {
-                        continue;
-                    }
-                    if let Err(error) = self.host.write_file(&temp, content, 0o600).await {
-                        // A failed write can still create or partially fill
-                        // the stage (e.g. ENOSPC); never leave it behind.
-                        let _ = self.host.delete_file(&temp).await;
-                        return Err(error);
-                    }
-                    return self.rename_owned_stage(&temp, path).await;
-                }
-                Err(error) => return Err(error),
+            let temp = path.with_file_name(stage_name(compact)?);
+            match self.publish_stage(&temp, path, content).await {
+                Ok(StageOutcome::Published) => return Ok(()),
+                Ok(StageOutcome::Occupied) => {}
+                Ok(StageOutcome::NameTooLong(_)) if !compact => compact = true,
+                Ok(StageOutcome::NameTooLong(error)) | Err(error) => return Err(error),
             }
         }
         Err(VaultError::Filesystem {
@@ -635,6 +622,50 @@ impl FileBackend {
             permission: "write".to_string(),
             code: Some("EEXIST".to_string()),
         })
+    }
+
+    /// Reserve `temp`, write `content` to it, and rename it over `path`.
+    /// An error before the reservation succeeds leaves nothing behind.
+    async fn publish_stage(
+        &self,
+        temp: &Path,
+        path: &Path,
+        content: &[u8],
+    ) -> Result<StageOutcome, VaultError> {
+        match self.reserve_stage(temp, content).await {
+            Ok(true) => {
+                self.rename_owned_stage(temp, path).await?;
+                Ok(StageOutcome::Published)
+            }
+            Ok(false) => Ok(StageOutcome::Occupied),
+            Err(error) if is_name_too_long(&error) => Ok(StageOutcome::NameTooLong(error)),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Create `temp` holding `content` unless it already exists, reporting
+    /// whether this call created it.
+    async fn reserve_stage(&self, temp: &Path, content: &[u8]) -> Result<bool, VaultError> {
+        match self.host.write_file_if_absent(temp, content, 0o600).await {
+            // The host leaves the destination untouched on failure, so
+            // only a reserved stage needs cleanup.
+            Ok(reserved) => Ok(reserved),
+            Err(VaultError::LockingNotSupported { .. }) => {
+                // Hosts without no-replace creation get a best-effort
+                // reservation: never overwrite a stage seen as occupied.
+                if self.host.file_exists(temp).await? {
+                    return Ok(false);
+                }
+                if let Err(error) = self.host.write_file(temp, content, 0o600).await {
+                    // A failed write can still create or partially fill
+                    // the stage (e.g. ENOSPC); never leave it behind.
+                    let _ = self.host.delete_file(temp).await;
+                    return Err(error);
+                }
+                Ok(true)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Publish a stage this operation created, removing it if the rename fails.
@@ -667,6 +698,40 @@ impl FileBackend {
 
 /// Collision retries for a stage name.
 const STAGE_ATTEMPTS: usize = 8;
+
+/// Result of one attempt to publish through a candidate stage name.
+enum StageOutcome {
+    Published,
+    /// Another writer holds the candidate; try a different name.
+    Occupied,
+    /// The host refused the candidate name as too long; nothing was created.
+    NameTooLong(VaultError),
+}
+
+/// A fresh candidate stage name.
+///
+/// The ordinary name is short and dotted, so it stays within an entry's path
+/// budget and can never be mistaken for a key, entry, marker, or sentinel.
+/// The compact name is four lowercase hex digits with no dot: no longer than
+/// `.key`, the shortest destination in a store directory, so it fits wherever
+/// any destination fits. Having no dot, it cannot alias `.key`, `.k.r`, the
+/// `.vkl` publication lock, the `.keep` sentinel, or a suffixed entry.
+fn stage_name(compact: bool) -> Result<String, VaultError> {
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce)
+        .map_err(|e| VaultError::Other(format!("Failed to generate file name: {e}")))?;
+    Ok(if compact {
+        hex_encode(&nonce[..2])
+    } else {
+        format!(".{}.t", hex_encode(&nonce))
+    })
+}
+
+/// Whether the host refused a path because it, or one of its components, is
+/// longer than the platform allows.
+fn is_name_too_long(error: &VaultError) -> bool {
+    matches!(error, VaultError::Filesystem { code: Some(code), .. } if code == "ENAMETOOLONG")
+}
 
 /// Refuse an entry whose final component resolves somewhere else. See
 /// [`FileBackend::ensure_unaliased`]; shared with ownership probes that run
@@ -1316,13 +1381,38 @@ mod tests {
         exclusive_unsupported: Mutex<bool>,
         /// Make a plain stage write fail after partially creating the file.
         fail_stage_write: Mutex<bool>,
+        /// Refuse to create or probe names longer than this, as a directory
+        /// near the platform path limit does.
+        max_name_len: Mutex<Option<usize>>,
+        /// Every stage name a reservation was attempted with, in order.
+        stage_attempts: Mutex<Vec<String>>,
     }
 
-    /// Publication stages are `.<hex>.t` siblings of their target.
+    /// Publication stages are `.<hex>.t` siblings of their target, or the
+    /// compact four-hex-digit form.
     fn is_stage(path: &Path) -> bool {
         path.file_name()
             .and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with('.') && name.ends_with(".t"))
+            .is_some_and(|name| {
+                (name.starts_with('.') && name.ends_with(".t"))
+                    || (name.len() == 4 && name.bytes().all(|b| b.is_ascii_hexdigit()))
+            })
+    }
+
+    impl TestHost {
+        /// The error a real host reports for a name the platform cannot hold.
+        fn refuse_overlong(&self, path: &Path, permission: &str) -> Result<(), VaultError> {
+            let limit = *self.max_name_len.lock().unwrap();
+            match (limit, path.file_name()) {
+                (Some(limit), Some(name)) if name.len() > limit => Err(VaultError::Filesystem {
+                    message: format!("File name too long: {}", path.display()),
+                    path: path.display().to_string(),
+                    permission: permission.to_string(),
+                    code: Some("ENAMETOOLONG".to_string()),
+                }),
+                _ => Ok(()),
+            }
+        }
     }
 
     #[async_trait::async_trait]
@@ -1376,6 +1466,7 @@ mod tests {
             content: &[u8],
             _mode: u32,
         ) -> Result<(), VaultError> {
+            self.refuse_overlong(path, "write")?;
             if is_stage(path) && *self.fail_stage_write.lock().unwrap() {
                 self.files
                     .lock()
@@ -1408,6 +1499,13 @@ mod tests {
                 });
             }
             if is_stage(path) {
+                self.stage_attempts
+                    .lock()
+                    .unwrap()
+                    .push(path.file_name().unwrap().to_string_lossy().into_owned());
+            }
+            self.refuse_overlong(path, "write")?;
+            if is_stage(path) {
                 let mut collisions = self.stage_collisions.lock().unwrap();
                 if *collisions > 0 {
                     *collisions -= 1;
@@ -1427,6 +1525,7 @@ mod tests {
             }
         }
         async fn file_exists(&self, path: &Path) -> Result<bool, VaultError> {
+            self.refuse_overlong(path, "read")?;
             if self.deny_exists.lock().unwrap().contains(path) {
                 // `permission` stays within VaultError::Filesystem's
                 // documented "read"/"write" contract; the message text (not
@@ -1592,6 +1691,8 @@ mod tests {
             stage_collisions: Mutex::new(0),
             exclusive_unsupported: Mutex::new(false),
             fail_stage_write: Mutex::new(false),
+            max_name_len: Mutex::new(None),
+            stage_attempts: Mutex::new(Vec::new()),
         }
     }
 
@@ -2440,6 +2541,76 @@ mod tests {
                 Some(&b"other writer"[..])
             );
         }
+    }
+
+    /// In a directory that can hold only the shortest entry name (`61.enc`),
+    /// the ordinary stage name is too long; publication falls back to a
+    /// compact stage name that fits, and still retries its collisions (#468).
+    #[tokio::test]
+    async fn file_backend_store_falls_back_to_a_compact_stage_name_at_the_path_limit() {
+        let host = make_test_host();
+        let backend = FileBackend::new(host.clone());
+        backend.store("warm-up", "value").await.unwrap();
+        *host.max_name_len.lock().unwrap() = Some("61.enc".len());
+        host.stage_attempts.lock().unwrap().clear();
+        *host.stage_collisions.lock().unwrap() = 2;
+
+        backend.store("a", "value").await.unwrap();
+
+        assert_eq!(backend.retrieve("a").await.unwrap(), "value");
+        let attempts = host.stage_attempts.lock().unwrap().clone();
+        assert_eq!(attempts.len(), 4, "{attempts:?}");
+        assert!(attempts[0].starts_with('.') && attempts[0].ends_with(".t"));
+        for compact in &attempts[1..] {
+            assert_eq!(compact.len(), 4, "{attempts:?}");
+            assert!(!compact.contains('.'), "{attempts:?}");
+        }
+        // Only the two stages another writer held remain.
+        let files = host.files.lock().unwrap();
+        let stages: Vec<_> = files.keys().filter(|path| is_stage(path)).collect();
+        assert_eq!(stages.len(), 2);
+        for stage in stages {
+            assert_eq!(
+                files.get(stage).map(Vec::as_slice),
+                Some(&b"other writer"[..])
+            );
+        }
+    }
+
+    /// A host without no-replace creation reports the overlong name from its
+    /// occupancy probe; that also selects the compact stage name.
+    #[tokio::test]
+    async fn file_backend_store_uses_a_compact_stage_without_exclusive_creation() {
+        let host = make_test_host();
+        let backend = FileBackend::new(host.clone());
+        backend.store("warm-up", "value").await.unwrap();
+        *host.max_name_len.lock().unwrap() = Some("61.enc".len());
+        *host.exclusive_unsupported.lock().unwrap() = true;
+
+        backend.store("a", "value").await.unwrap();
+
+        assert_eq!(backend.retrieve("a").await.unwrap(), "value");
+        assert!(!host.files.lock().unwrap().keys().any(|path| is_stage(path)));
+    }
+
+    /// When even the compact stage name is too long, the host's error is
+    /// reported after one fallback instead of retrying indefinitely.
+    #[tokio::test]
+    async fn file_backend_store_reports_a_directory_too_deep_for_any_stage() {
+        let host = make_test_host();
+        let backend = FileBackend::new(host.clone());
+        backend.store("warm-up", "value").await.unwrap();
+        *host.max_name_len.lock().unwrap() = Some(3);
+        host.stage_attempts.lock().unwrap().clear();
+
+        let error = backend.store("a", "value").await.unwrap_err();
+
+        assert!(matches!(
+            error,
+            VaultError::Filesystem { code: Some(ref code), .. } if code == "ENAMETOOLONG"
+        ));
+        assert_eq!(host.stage_attempts.lock().unwrap().len(), 2);
+        assert!(!host.files.lock().unwrap().keys().any(|path| is_stage(path)));
     }
 
     /// On a host without no-replace creation, a failed stage write must not
