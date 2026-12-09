@@ -92,4 +92,68 @@ describe('redactSecrets', () => {
     expect(redactSecrets('key=hunter2', ['hunter2'], '$$ paid')).toBe('key=$$ paid')
     expect(redactSecrets('key=hunter2', ['hunter2'], "$'")).toBe("key=$'")
   })
+
+  // Issue #460: a program that echoes a secret often strips its surrounding
+  // whitespace first, so the trimmed forms must be masked too.
+  describe('whitespace-trimmed forms (issue #460)', () => {
+    const secret = '  line1\nline2 \n'
+
+    it.each([
+      ['trim()', secret.trim()],
+      ['trimStart()', secret.trimStart()],
+      ['trimEnd()', secret.trimEnd()],
+    ])('redacts the %s form', (_label, form) => {
+      const out = redactSecrets(`value=<${form}>`, [secret])
+      expect(out).toBe(`value=<${REDACTED}>`)
+      expect(out).not.toContain('line1')
+      expect(out).not.toContain('line2')
+    })
+
+    it('redacts the exact secret whole before any shorter trimmed form', () => {
+      expect(redactSecrets(`[${secret}]`, [secret])).toBe(`[${REDACTED}]`)
+    })
+
+    it('redacts a trailing-newline secret printed without its newline', () => {
+      expect(redactSecrets('token: sk_synthetic.', ['sk_synthetic\n'])).toBe(`token: ${REDACTED}.`)
+    })
+
+    it('still skips whitespace-only secrets, whose trimmed forms are empty', () => {
+      expect(redactSecrets('a \n b', [' \n '])).toBe('a \n b')
+    })
+
+    // Review follow-up: Python's str.strip() (U+001C-U+001F, U+0085) and
+    // Rust's trim()/Go's TrimSpace (U+0085) strip characters that ECMAScript's
+    // trim() keeps; NUL is added defensively.
+    it.each([
+      ['U+0085', 'tok-abc123\u0085'],
+      ['U+001C', '\u001ctok-abc123'],
+      ['U+001D', 'tok-abc123\u001d'],
+      ['U+001E', '\u001etok-abc123'],
+      ['U+001F', 'tok-abc123\u001f'],
+      ['NUL', '\u0000tok-abc123\u0000'],
+      ['mixed', ' \u0085\ntok-abc123\u001f\t'],
+    ])('redacts the core of a secret edged with %s', (_label, secret) => {
+      expect(redactSecrets('printed tok-abc123 here', [secret])).toBe(`printed ${REDACTED} here`)
+    })
+  })
+
+  // Review follow-up: sequential replacement rescanned inserted replacement
+  // text, so a short trimmed core matching part of "[REDACTED]" garbled it.
+  describe('single pass', () => {
+    it('never rescans replacement text', () => {
+      expect(redactSecrets('x E\n and RED', [' E\n'])).toBe(`x${REDACTED} and R${REDACTED}D`)
+    })
+
+    it('never matches a secret inside a literal replacement', () => {
+      expect(redactSecrets('a hunter2 b', ['hunter2', 'MASK'], '<MASK>')).toBe('a <MASK> b')
+    })
+
+    it('replaces overlapping matches of different secrets as one range', () => {
+      expect(redactSecrets('xabcdefy', ['abcd', 'cdef'])).toBe(`x${REDACTED}y`)
+    })
+
+    it('keeps adjacent occurrences as separate replacements', () => {
+      expect(redactSecrets('abcabc', ['abc'])).toBe(`${REDACTED}${REDACTED}`)
+    })
+  })
 })

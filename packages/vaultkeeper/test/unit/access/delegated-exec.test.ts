@@ -298,6 +298,45 @@ describe('delegatedExec', () => {
       expect(result.stdout.trim()).toBe('[REDACTED] and [REDACTED]')
     })
 
+    it.each<['stdout' | 'stderr', string]>([
+      ['stdout', 'trim'],
+      ['stdout', 'trimStart'],
+      ['stdout', 'trimEnd'],
+      ['stderr', 'trim'],
+    ])(
+      'redacts a whitespace-trimmed form of the secret from %s (%s, issue #460)',
+      async (stream, method) => {
+        const secret = ' \nsk_synthetic\nline2 \n'
+        const request: ExecRequest = {
+          command: process.execPath,
+          args: ['-e', `process.${stream}.write('got <' + process.env.S.${method}() + '>\\n')`],
+          env: { S: '{{secret}}' },
+        }
+
+        const result = await delegatedExec(secret, request)
+
+        const output = result[stream]
+        expect(output).toBe('got <[REDACTED]>\n')
+        expect(output).not.toContain('sk_synthetic')
+        expect(output).not.toContain('line2')
+      },
+    )
+
+    // Review follow-up on #460: Python's str.strip() removes U+0085 and
+    // U+001C-U+001F (Rust/Go remove U+0085 only), which ECMAScript's trim() keeps.
+    it('redacts a secret core printed after a wider strip than trim()', async () => {
+      const secret = '\u001ctok-abc123\u0085'
+      const request: ExecRequest = {
+        command: process.execPath,
+        args: ['-e', "process.stdout.write('got <' + process.env.S.slice(1, -1) + '>')"],
+        env: { S: '{{secret}}' },
+      }
+
+      const result = await delegatedExec(secret, request)
+
+      expect(result.stdout).toBe('got <[REDACTED]>')
+    })
+
     it('redacts a secret value even when it appears in output but was not injected via that run', async () => {
       // A named secret present in the token map is scrubbed from output even if
       // the command surfaces it from another source — redaction is conservative.

@@ -9,6 +9,19 @@
  * - the raw value, its UTF-8 bytes decoded as Latin-1 (how Fetch decodes
  *   header bytes), and the value with leading/trailing HTTP whitespace trimmed
  *   (Fetch trims header values);
+ * - every form in this list is also built from the value's `trim()`,
+ *   `trimStart()`, and `trimEnd()` forms and the same forms stripped with a
+ *   wider class (adding NUL, U+001C–U+001F, and U+0085, a deliberate superset
+ *   of what common runtimes strip; see `secretVariants`),
+ *   because a server or client often strips surrounding whitespace and
+ *   newlines before reflecting a value. A secret whose stripped core is very
+ *   short over-redacts broadly, which fails safe;
+ * - for a delegated fetch, the secret with tab, CR, and LF removed, that form
+ *   with each `\` replaced by `/`, and each with C0 controls and spaces
+ *   stripped from its ends, because the URL parser applies these before a
+ *   URL-borne secret is sent (added by the caller). Other URL-parser rewrites,
+ *   such as `.`/`..` path-segment resolution and host lowercasing, are not
+ *   covered;
  * - any percent-encoding of the value (for example `encodeURIComponent`, form
  *   encoding with `+` for spaces, or a fully percent-encoded value), matched by
  *   decoding `%XX` escapes in the text; only the escape hex is case-insensitive.
@@ -38,7 +51,7 @@
 
 import { Buffer } from 'node:buffer'
 import { domainToUnicode } from 'node:url'
-import { REDACTED } from './redact.js'
+import { REDACTED, mergeRanges, secretVariants } from './redact.js'
 
 /** Base64 runs shorter than this are not matched on their own to avoid redacting ordinary text. */
 const MIN_BASE64_FRAGMENT = 4
@@ -344,21 +357,6 @@ function scan(
   }
 }
 
-/** Merge overlapping ranges so overlapping forms become a single redaction. */
-function mergeRanges(ranges: [number, number][]): [number, number][] {
-  ranges.sort((a, b) => a[0] - b[0] || b[1] - a[1])
-  const merged: [number, number][] = []
-  for (const [start, end] of ranges) {
-    const last = merged.at(-1)
-    if (last !== undefined && start < last[1]) {
-      last[1] = Math.max(last[1], end)
-    } else {
-      merged.push([start, end])
-    }
-  }
-  return merged
-}
-
 /** Drop duplicate and blank forms and order the rest longest-first. */
 function normalizeForms(forms: readonly string[]): string[] {
   return [...new Set(forms)]
@@ -384,11 +382,14 @@ export interface IMetadataRedactor {
 
 /**
  * Build a redactor for the given secrets. Empty and whitespace-only values are
- * ignored, as in `redactSecrets`. Every form is computed here, so a caller can
- * build the redactor before dispatching a request.
+ * ignored, as in `redactSecrets`, and each secret's whitespace-trimmed forms
+ * are redacted as secrets of their own. Every form is computed here, so a
+ * caller can build the redactor before dispatching a request.
  */
 export function createMetadataRedactor(secrets: readonly string[]): IMetadataRedactor {
-  const usable = secrets.filter((secret) => secret.trim().length > 0)
+  const usable = [
+    ...new Set(secrets.filter((secret) => secret.trim().length > 0).flatMap(secretVariants)),
+  ]
   const exactText = normalizeForms(usable.flatMap(exactForms))
   // The decoded view holds one Latin-1 character per byte, so every exact
   // form is also searched there as its UTF-8 bytes (a percent-encoded base64,
