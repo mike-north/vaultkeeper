@@ -585,6 +585,53 @@ describe('delegatedFetch', () => {
       },
     )
 
+    // Review follow-up on #460: header validation must run before the lease
+    // recheck (beforeDispatch) and before fetch, so nothing is dispatched.
+    it('rejects an invalid header before beforeDispatch and fetch run', async () => {
+      const beforeDispatch = vi.fn()
+      const request: FetchRequest = {
+        url: 'https://example.com',
+        headers: { Authorization: 'Bearer {{secret}}' },
+      }
+      await expect(delegatedFetch('line1\nline2', request, beforeDispatch)).rejects.toThrow(
+        'request header "Authorization" has an invalid name or value',
+      )
+      expect(beforeDispatch).not.toHaveBeenCalled()
+      expect(mockFetch).not.toHaveBeenCalled()
+    })
+
+    // Review follow-up on #460: the URL parser removes interior tab/CR/LF, so
+    // the wire form of such a secret would escape the metadata redactor.
+    it.each(['line1\nline2', 'a\tb', 'a\rb'])(
+      'rejects a resolved URL containing a tab or line break (%j)',
+      async (secret) => {
+        const beforeDispatch = vi.fn()
+        const request: FetchRequest = { url: 'https://example.com/k/{{secret}}' }
+        let caught: unknown
+        try {
+          await delegatedFetch(secret, request, beforeDispatch)
+        } catch (error) {
+          caught = error
+        }
+        expect(caught).toBeInstanceOf(FetchError)
+        expect(caught).toMatchObject({
+          message:
+            'Fetch failed for https://example.com/k/{{secret}}: the request URL contains a tab or line break',
+          url: 'https://example.com/k/{{secret}}',
+        })
+        expect(caught).not.toHaveProperty('cause')
+        expect(beforeDispatch).not.toHaveBeenCalled()
+        expect(mockFetch).not.toHaveBeenCalled()
+      },
+    )
+
+    it('still accepts a secret with a tab in a header-free body', async () => {
+      mockFetch.mockResolvedValueOnce(makeOkResponse())
+      const request: FetchRequest = { url: 'https://example.com', body: '{{secret}}' }
+      await delegatedFetch('a\tb', request)
+      expect(mockFetch).toHaveBeenCalledOnce()
+    })
+
     it.each([
       ['trim()', (value: string) => value.trim()],
       ['trimStart()', (value: string) => value.trimStart()],

@@ -141,7 +141,8 @@ console.log(result.stdout, result.exitCode)
 
 **Output redaction (on by default).** If the child process echoes the injected secret, `exec()`
 scrubs every occurrence of the secret value, and of its `trim()`, `trimStart()`, and `trimEnd()`
-forms, out of the captured `result.stdout` and `result.stderr`, replacing each with `[REDACTED]` before returning — so the raw secret does not leak back through
+forms (also stripped of NUL, U+001C–U+001F, and U+0085, which Python, Rust, or Go strip; a very
+short stripped core over-redacts broadly, which fails safe), out of the captured `result.stdout` and `result.stderr`, replacing each with `[REDACTED]` before returning — so the raw secret does not leak back through
 captured output. This is the same redaction the [`@vaultkeeper/cli`](https://www.npmjs.com/package/@vaultkeeper/cli)
 applies. With a `SecretTokenMap` (multiple secrets), **every** injected value is redacted. To opt
 out and receive the raw, unredacted output — for example when you need to parse a payload that

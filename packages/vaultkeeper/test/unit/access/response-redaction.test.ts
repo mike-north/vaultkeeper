@@ -119,6 +119,14 @@ describe('createMetadataRedactor', () => {
     expect(redactor.redact(`k=${encodeURIComponent(form(secret))}`)).toBe('k=[REDACTED]')
   })
 
+  it.each(['tok-abc123\u0085', '\u001ctok-abc123', 'tok-abc123\u0000'])(
+    'matches the core of a secret edged with whitespace that ECMAScript keeps (%j)',
+    (secret) => {
+      const redactor = createMetadataRedactor([secret])
+      expect(redactor.redact('X-Echo: tok-abc123')).toBe('X-Echo: [REDACTED]')
+    },
+  )
+
   it('folds case only for header names', () => {
     const redactor = createMetadataRedactor(['Synthetic-Key'])
     expect(redactor.matchesName('x-synthetic-key')).toBe(true)

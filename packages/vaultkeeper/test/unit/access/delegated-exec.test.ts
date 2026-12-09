@@ -322,6 +322,21 @@ describe('delegatedExec', () => {
       },
     )
 
+    // Review follow-up on #460: Python's str.strip() removes U+0085 and
+    // U+001C-U+001F, which ECMAScript's trim() keeps.
+    it('redacts a secret core printed after a wider strip than trim()', async () => {
+      const secret = '\u001ctok-abc123\u0085'
+      const request: ExecRequest = {
+        command: process.execPath,
+        args: ['-e', "process.stdout.write('got <' + process.env.S.slice(1, -1) + '>')"],
+        env: { S: '{{secret}}' },
+      }
+
+      const result = await delegatedExec(secret, request)
+
+      expect(result.stdout).toBe('got <[REDACTED]>')
+    })
+
     it('redacts a secret value even when it appears in output but was not injected via that run', async () => {
       // A named secret present in the token map is scrubbed from output even if
       // the command surfaces it from another source — redaction is conservative.

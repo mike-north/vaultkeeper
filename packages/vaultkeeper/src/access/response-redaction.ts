@@ -10,8 +10,11 @@
  *   header bytes), and the value with leading/trailing HTTP whitespace trimmed
  *   (Fetch trims header values);
  * - every form in this list is also built from the value's `trim()`,
- *   `trimStart()`, and `trimEnd()` forms, because a server or client often
- *   strips surrounding whitespace and newlines before reflecting a value;
+ *   `trimStart()`, and `trimEnd()` forms and the same forms stripped with a
+ *   wider class (adding NUL, U+001C–U+001F, and U+0085; see `secretVariants`),
+ *   because a server or client often strips surrounding whitespace and
+ *   newlines before reflecting a value. A secret whose stripped core is very
+ *   short over-redacts broadly, which fails safe;
  * - any percent-encoding of the value (for example `encodeURIComponent`, form
  *   encoding with `+` for spaces, or a fully percent-encoded value), matched by
  *   decoding `%XX` escapes in the text; only the escape hex is case-insensitive.
@@ -41,7 +44,7 @@
 
 import { Buffer } from 'node:buffer'
 import { domainToUnicode } from 'node:url'
-import { REDACTED, secretVariants } from './redact.js'
+import { REDACTED, mergeRanges, secretVariants } from './redact.js'
 
 /** Base64 runs shorter than this are not matched on their own to avoid redacting ordinary text. */
 const MIN_BASE64_FRAGMENT = 4
@@ -345,21 +348,6 @@ function scan(
       at = text.indexOf(form, last + period)
     }
   }
-}
-
-/** Merge overlapping ranges so overlapping forms become a single redaction. */
-function mergeRanges(ranges: [number, number][]): [number, number][] {
-  ranges.sort((a, b) => a[0] - b[0] || b[1] - a[1])
-  const merged: [number, number][] = []
-  for (const [start, end] of ranges) {
-    const last = merged.at(-1)
-    if (last !== undefined && start < last[1]) {
-      last[1] = Math.max(last[1], end)
-    } else {
-      merged.push([start, end])
-    }
-  }
-  return merged
 }
 
 /** Drop duplicate and blank forms and order the rest longest-first. */

@@ -186,12 +186,68 @@ describe('pipeRedacted', () => {
   it('passes unrelated output through unchanged', async () => {
     expect(await pipeChunks(secret, ['a\n', ' b \n'])).toBe('a\n b \n')
   })
+
+  // Review follow-up on #460: Python's str.strip() (and Rust/Go) strip U+0085
+  // and U+001C-U+001F, which ECMAScript's trim() keeps.
+  it.each([
+    ['U+0085', 'tok-abc123\u0085'],
+    ['U+001C', '\u001ctok-abc123'],
+    ['U+001F', 'tok-abc123\u001f'],
+    ['NUL', 'tok-abc123\u0000'],
+  ])('redacts the core of a secret edged with %s', async (_label, edged) => {
+    const out = await pipeChunks(edged, ['got <tok-abc', '123>\n'])
+    expect(out).toBe('got <[REDACTED]>\n')
+  })
+
+  // Review follow-up on #460: a chain of per-pattern streams rescanned the
+  // replacement text, so a short trimmed core matching part of "[REDACTED]"
+  // garbled an earlier replacement.
+  it('never rescans replacement text', async () => {
+    const out = await pipeChunks(' E\n', ['x E\n and RED'])
+    expect(out).toBe('x[REDACTED] and R[REDACTED]D')
+  })
+
+  it('redacts a longer form split across chunks when a shorter form completes first', async () => {
+    // "tok" completes in the first chunk, but the longer exact form may still
+    // follow, so it is held back and masked whole.
+    const out = await pipeChunks('tok\u0085', ['a tok', '\u0085 b'])
+    expect(out).toBe('a [REDACTED] b')
+    expect(await pipeChunks('tok\u0085', ['a tok', ' b'])).toBe('a [REDACTED] b')
+  })
+})
+
+describe('RedactingStream (multiple patterns)', () => {
+  it('replaces overlapping matches of different patterns as one range', async () => {
+    const stream = new RedactingStream(['abcd', 'cdef'])
+    expect(await collectStream(stream, [Buffer.from('xabcdefy')])).toBe('x[REDACTED]y')
+  })
+
+  it('masks every pattern at every chunk split', async () => {
+    const text = 'pre longsecret mid short post'
+    for (let split = 0; split <= text.length; split++) {
+      const stream = new RedactingStream(['longsecret', 'short'])
+      const out = await collectStream(stream, [
+        Buffer.from(text.slice(0, split)),
+        Buffer.from(text.slice(split)),
+      ])
+      expect(out).toBe('pre [REDACTED] mid [REDACTED] post')
+    }
+  })
 })
 
 describe('redactionPatterns', () => {
   it('lists the secret and its trimmed forms longest first, without duplicates', () => {
     expect(redactionPatterns(' ab\n')).toEqual([' ab\n', 'ab\n', ' ab', 'ab'])
     expect(redactionPatterns('ab')).toEqual(['ab'])
+  })
+
+  it('adds forms stripped with the wider whitespace class', () => {
+    expect(redactionPatterns('\u001ctok\u0085')).toEqual([
+      '\u001ctok\u0085',
+      'tok\u0085',
+      '\u001ctok',
+      'tok',
+    ])
   })
 
   it('keeps a whitespace-only secret but never an empty pattern', () => {

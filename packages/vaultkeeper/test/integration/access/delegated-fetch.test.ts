@@ -10,7 +10,7 @@ import { setFlagsFromString } from 'node:v8'
 import { createContext, Script } from 'node:vm'
 import { describe, expect, it, vi } from 'vitest'
 import { VaultKeeper } from '../../../src/index.js'
-import { VaultError } from '../../../src/errors.js'
+import { FetchError, VaultError } from '../../../src/errors.js'
 
 /** Exercise authorized delegation without accessing a system credential store. */
 async function authorizeFixture(secret: string): Promise<{ vault: VaultKeeper; token: string }> {
@@ -683,4 +683,53 @@ describe('VaultKeeper.fetch response metadata', () => {
       }
     },
   )
+})
+
+// Review follow-up on #460: these run against native Fetch (no mock), so a
+// change in how undici validates headers or parses URLs is caught here.
+describe('VaultKeeper.fetch request validation with native Fetch', () => {
+  it('rejects an invalid secret header value with the fixed message before contacting the host', async () => {
+    const secret = 'line1\nline2 \n'
+    const { vault, token } = await authorizeFixture(secret)
+    // Port 9 (discard) is never contacted: validation runs before dispatch.
+    const url = 'http://127.0.0.1:9/'
+    let caught: unknown
+    try {
+      await vault.fetch(token, { url, headers: { Authorization: 'Bearer {{secret}}' } })
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(FetchError)
+    const message = caught instanceof Error ? caught.message : ''
+    expect(message).toBe(
+      `Fetch failed for ${url}: request header "Authorization" has an invalid name or value`,
+    )
+    expect(message).not.toContain('line1')
+  })
+
+  it('rejects a secret with a tab or line break in the URL and sends nothing', async () => {
+    // Premise: the URL parser drops interior tab/CR/LF, so the wire form of
+    // the secret would differ from the injected value.
+    expect(new URL('http://127.0.0.1/a\nb\tc\rd').pathname).toBe('/abcd')
+
+    const secret = 'line1\nline2'
+    let requests = 0
+    const server = createServer((_request, response) => {
+      requests++
+      response.setHeader('X-Echo', 'line1line2')
+      response.end('ok')
+    })
+    const endpoint = await listen(server)
+    try {
+      const { vault, token } = await authorizeFixture(secret)
+      const url = `${endpoint}/k/{{secret}}`
+      await expect(vault.fetch(token, { url })).rejects.toMatchObject({
+        name: 'FetchError',
+        message: `Fetch failed for ${url}: the request URL contains a tab or line break`,
+      })
+      expect(requests).toBe(0)
+    } finally {
+      await close(server)
+    }
+  })
 })

@@ -269,6 +269,25 @@ function sanitizeResponse(
   )
 }
 
+/** Characters the URL parser silently removes from inside a URL. */
+const URL_STRIPPED = /[\t\n\r]/
+
+/**
+ * Reject a resolved URL containing a tab or line break before dispatch. The
+ * URL parser removes those characters, so a secret holding them would go on
+ * the wire in a form that differs from the injected value, and a server
+ * reflecting that form could escape metadata redaction. The message names
+ * only the template, never the resolved URL.
+ */
+function validateRequestUrl(resolved: string, urlTemplate: string): void {
+  if (URL_STRIPPED.test(resolved)) {
+    throw new FetchError(
+      `Fetch failed for ${urlTemplate}: the request URL contains a tab or line break`,
+      urlTemplate,
+    )
+  }
+}
+
 /**
  * Validate the request headers before dispatch so an invalid header fails with
  * a fixed message. Fetch builds its headers the same way, so headers that pass
@@ -302,7 +321,8 @@ function validateRequestHeaders(resolved: Record<string, string>, urlTemplate: s
  * @param beforeDispatch - Lease check before handing the prepared request to fetch
  * @returns A detached response carrying the body stream, status, redirect flag,
  *   and response headers, with secrets redacted from its metadata.
- * @throws {FetchError} If the URL or a request header is malformed, the server sends a Fetch
+ * @throws {FetchError} If the URL or a request header is malformed, the
+ *   resolved URL contains a tab or line break, the server sends a Fetch
  *   redirect, or the underlying network request fails.
  * @internal
  */
@@ -314,6 +334,7 @@ export async function delegatedFetch(
   // Keep this call's template for diagnostics if the caller reuses the request.
   const { url: urlTemplate, headers, body, method } = request
   const url = resolvePlaceholders(urlTemplate, secrets)
+  validateRequestUrl(url, urlTemplate)
 
   // Delegation covers the initial destination. Reject redirects in the
   // transport and keep redirect response metadata out of the return value.

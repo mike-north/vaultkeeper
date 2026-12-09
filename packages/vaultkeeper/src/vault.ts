@@ -796,7 +796,10 @@ export class VaultKeeper {
    * Latin-1 decoding, URL/percent encodings, base64 and base64url (including
    * Basic credentials), hex, JSON string escapes, and the value with
    * surrounding HTTP whitespace trimmed. Each form is also built from the
-   * value's `trim()`, `trimStart()`, and `trimEnd()` forms. A base64 token whose decoded bytes
+   * value's `trim()`, `trimStart()`, and `trimEnd()` forms and from the same
+   * forms stripped with a wider class (adding NUL, U+001C–U+001F, and
+   * U+0085). A secret whose stripped core is very short causes broad
+   * over-redaction, which fails safe. A base64 token whose decoded bytes
    * contain the secret, and an IDNA (punycode) hostname label whose Unicode
    * form contains it, are replaced whole. A server that transforms or
    * truncates the secret, or splits it across headers, is not covered. A
@@ -817,6 +820,8 @@ export class VaultKeeper {
    * @throws {VaultError} If a named placeholder references an unknown
    *   secret name.
    * @throws {FetchError} If the URL or a request header is malformed, the
+   *   resolved URL contains a tab or line break (the URL parser would drop
+   *   it, so the secret would go on the wire in a different form), the
    *   server sends a Fetch redirect, or the underlying network request fails.
    *   The message never quotes a rejected header value, and the same secret
    *   forms are redacted from any underlying error text it includes.
@@ -849,7 +854,7 @@ export class VaultKeeper {
    *
    * The raw secret is never exposed in the return value: by default the
    * captured `stdout`/`stderr` is scrubbed of every injected secret value and
-   * its `trim()`, `trimStart()`, and `trimEnd()` forms (replaced with
+   * its whitespace-stripped forms (see {@link redactSecrets}; replaced with
    * `[REDACTED]`), so a command that echoes the secret does not
    * leak it back. Pass `request.redact = false` to receive raw, unredacted
    * output — only when a caller genuinely needs it, since that forfeits the

@@ -3,28 +3,63 @@ import type { Readable, TransformCallback, Writable } from 'node:stream'
 import { REDACTED } from 'vaultkeeper'
 
 /**
- * The forms of `secret` that output redaction masks: the secret itself and its
- * `trim()`, `trimStart()`, and `trimEnd()` forms, without duplicates or empty
- * strings, longest first.
+ * Whitespace that some runtime's "strip" removes but ECMAScript's `trim()`
+ * keeps: NUL, U+001C–U+001F (Python's `str.strip()`, Rust's `trim()`), and
+ * NEXT LINE U+0085 (Python, Rust, Go).
+ */
+const EXTRA_STRIPPED = new Set([0x00, 0x1c, 0x1d, 0x1e, 0x1f, 0x85])
+
+/** ECMAScript whitespace and line terminators (what `trim()` strips). */
+const ECMASCRIPT_WHITESPACE = /^\s$/u
+
+function isWideWhitespace(char: string): boolean {
+  return EXTRA_STRIPPED.has(char.charCodeAt(0)) || ECMASCRIPT_WHITESPACE.test(char)
+}
+
+function wideTrim(text: string, start: boolean, end: boolean): string {
+  let from = 0
+  let to = text.length
+  // Every wide-whitespace character is a single UTF-16 code unit.
+  while (start && from < to && isWideWhitespace(text.charAt(from))) from++
+  while (end && to > from && isWideWhitespace(text.charAt(to - 1))) to--
+  return text.slice(from, to)
+}
+
+/**
+ * The forms of `secret` that output redaction masks: the secret itself, its
+ * `trim()`, `trimStart()`, and `trimEnd()` forms, and the same three forms
+ * stripped with a wider class (ECMAScript whitespace plus NUL, U+001C–U+001F,
+ * and U+0085), without duplicates or empty strings, longest first.
  *
  * A child process that echoes a secret often strips surrounding whitespace or
- * newlines first, so masking only the exact value would leave the trimmed
- * value visible. Longer forms come first so a shorter form never splits a
- * longer one and leaves part of it visible.
+ * newlines first (Python, Rust, and Go strip some characters ECMAScript keeps),
+ * so masking only the exact value would leave the trimmed value visible. A
+ * secret whose stripped core is very short makes that core a pattern of its
+ * own, which over-redacts broadly but fails safe.
  *
  * @internal
  */
 export function redactionPatterns(secret: string): string[] {
-  return [...new Set([secret, secret.trimStart(), secret.trimEnd(), secret.trim()])]
+  return [
+    ...new Set([
+      secret,
+      secret.trimStart(),
+      secret.trimEnd(),
+      secret.trim(),
+      wideTrim(secret, true, false),
+      wideTrim(secret, false, true),
+      wideTrim(secret, true, true),
+    ]),
+  ]
     .filter((pattern) => pattern.length > 0)
     .sort((a, b) => b.length - a.length)
 }
 
 /**
  * Pipe `source` to `destination`, masking every form of `secret` listed by
- * {@link redactionPatterns}. Each form gets its own {@link RedactingStream},
- * chained longest first, so a form split across chunk boundaries is still
- * masked.
+ * {@link redactionPatterns} with one multi-pattern {@link RedactingStream}, so
+ * replacement text is never rescanned and a form split across chunk
+ * boundaries is still masked.
  *
  * @internal
  */
@@ -34,58 +69,115 @@ export function pipeRedacted(
   secret: string,
   replacement = REDACTED,
 ): void {
-  let upstream: Readable = source
-  for (const pattern of redactionPatterns(secret)) {
-    upstream = upstream.pipe(new RedactingStream(pattern, replacement))
+  source.pipe(new RedactingStream(redactionPatterns(secret), replacement)).pipe(destination)
+}
+
+/** The prefix (failure) table of `pattern` for suffix recognition. */
+function prefixTable(pattern: Buffer): number[] {
+  const table = Array.from({ length: pattern.length }, () => 0)
+  let prefix = 0
+  for (let i = 1; i < pattern.length; i++) {
+    while (prefix > 0 && pattern[i] !== pattern[prefix]) {
+      prefix = table[prefix - 1] ?? 0
+    }
+    if (pattern[i] === pattern[prefix]) prefix++
+    table[i] = prefix
   }
-  upstream.pipe(destination)
+  return table
+}
+
+/** Sort `[start, end)` ranges and merge overlapping ones. Adjacent ranges stay separate. */
+function mergeRanges(ranges: [number, number][]): [number, number][] {
+  ranges.sort((a, b) => a[0] - b[0] || b[1] - a[1])
+  const merged: [number, number][] = []
+  for (const [start, end] of ranges) {
+    const last = merged.at(-1)
+    if (last !== undefined && start < last[1]) {
+      last[1] = Math.max(last[1], end)
+    } else {
+      merged.push([start, end])
+    }
+  }
+  return merged
 }
 
 /**
- * A Transform stream that replaces all occurrences of a secret value
- * with a replacement string in the piped output.
+ * A Transform stream that replaces every occurrence of one or more secret
+ * values with a replacement string in the piped output.
  *
- * Retains only a trailing prefix of the UTF-8 secret across chunk boundaries.
+ * All patterns are matched in a single pass over the input: occurrences of
+ * every pattern are located in the original bytes, overlapping occurrences are
+ * merged, and each merged range is replaced once, so replacement text is never
+ * rescanned. Only the longest trailing prefix of any pattern (at most the
+ * longest pattern's length minus one byte) is retained across chunk
+ * boundaries.
  *
  * @internal
  */
 export class RedactingStream extends Transform {
-  readonly #secret: Buffer
+  readonly #patterns: { readonly bytes: Buffer; readonly table: number[] }[]
+  readonly #longest: number
   readonly #replacement: Buffer
-  readonly #prefixLengths: number[]
   #tail: Buffer
 
-  constructor(secret: string, replacement = REDACTED) {
+  constructor(secret: string | readonly string[], replacement = REDACTED) {
     super()
-    this.#secret = Buffer.alloc(Buffer.byteLength(secret))
-    this.#secret.write(secret)
+    const sources = typeof secret === 'string' ? [secret] : secret
+    this.#patterns = [...new Set(sources)]
+      .filter((pattern) => pattern.length > 0)
+      .map((pattern) => {
+        const bytes = Buffer.alloc(Buffer.byteLength(pattern))
+        bytes.write(pattern)
+        // The prefix table bounds suffix recognition to linear time, even for
+        // secrets with many overlapping prefixes.
+        return { bytes, table: prefixTable(bytes) }
+      })
+    this.#longest = Math.max(0, ...this.#patterns.map(({ bytes }) => bytes.length))
     this.#replacement = Buffer.from(replacement)
-    // The prefix table bounds suffix recognition to linear time, even for
-    // secrets with many overlapping prefixes.
-    this.#prefixLengths = Array.from({ length: this.#secret.length }, () => 0)
-    let prefix = 0
-    for (let i = 1; i < this.#secret.length; i++) {
-      while (prefix > 0 && this.#secret[i] !== this.#secret[prefix]) {
-        prefix = this.#prefixLengths[prefix - 1] ?? 0
-      }
-      if (this.#secret[i] === this.#secret[prefix]) prefix++
-      this.#prefixLengths[i] = prefix
-    }
     this.#tail = Buffer.alloc(0)
   }
 
-  override _transform(chunk: Buffer, _encoding: BufferEncoding, callback: TransformCallback): void {
-    if (this.#secret.length === 0) {
-      this.push(chunk)
-      callback()
-      return
+  /** Length of the longest suffix of `bytes` that is a proper prefix of a pattern. */
+  #partialLength(bytes: Buffer): number {
+    let longest = 0
+    const from = Math.max(0, bytes.length - (this.#longest - 1))
+    for (const { bytes: pattern, table } of this.#patterns) {
+      let prefix = 0
+      for (let i = from; i < bytes.length; i++) {
+        while (prefix > 0 && bytes[i] !== pattern[prefix]) {
+          prefix = table[prefix - 1] ?? 0
+        }
+        if (bytes[i] === pattern[prefix]) prefix++
+        if (prefix === pattern.length) prefix = table[prefix - 1] ?? 0
+      }
+      longest = Math.max(longest, prefix)
     }
+    return longest
+  }
 
-    // Keep raw input in private storage. Emitted chunks must survive cleanup.
-    const bytes = Buffer.alloc(this.#tail.length + chunk.length)
-    this.#tail.copy(bytes)
-    chunk.copy(bytes, this.#tail.length)
-    this.#tail.fill(0)
+  /**
+   * Push `bytes` with every merged match replaced. Unless `final`, a trailing
+   * partial match is kept as the new tail. Returns false if the stream was
+   * destroyed while pushing.
+   */
+  #redact(bytes: Buffer, final: boolean): boolean {
+    const ranges: [number, number][] = []
+    for (const { bytes: pattern } of this.#patterns) {
+      for (let at = bytes.indexOf(pattern); at !== -1; at = bytes.indexOf(pattern, at + 1)) {
+        ranges.push([at, at + pattern.length])
+      }
+    }
+    const merged = mergeRanges(ranges)
+    let boundary = final ? bytes.length : bytes.length - this.#partialLength(bytes)
+    for (const [start, end] of merged) {
+      // A match starting in the held-back tail is found again with the next
+      // chunk, possibly as part of a longer pattern.
+      if (start >= boundary) break
+      // A complete match that reaches into the tail is emitted whole.
+      boundary = Math.max(boundary, end)
+    }
+    this.#tail = Buffer.alloc(bytes.length - boundary)
+    bytes.copy(this.#tail, 0, boundary)
 
     // Bound each downstream write without accumulating the entire redacted
     // output, including when replacements are much larger than the secret.
@@ -108,46 +200,55 @@ export class RedactingStream extends Transform {
     }
 
     try {
-      let position = 0
-      let match = bytes.indexOf(this.#secret, position)
-      while (match !== -1) {
-        if (!append(bytes.subarray(position, match)) || !append(this.#replacement)) {
-          callback()
-          return
+      let cursor = 0
+      for (const [start, end] of merged) {
+        if (start >= boundary) break
+        if (!append(bytes.subarray(cursor, start)) || !append(this.#replacement)) {
+          return false
         }
-        position = match + this.#secret.length
-        match = bytes.indexOf(this.#secret, position)
+        cursor = end
       }
-
-      let prefix = 0
-      for (let i = position; i < bytes.length; i++) {
-        while (prefix > 0 && bytes[i] !== this.#secret[prefix]) {
-          prefix = this.#prefixLengths[prefix - 1] ?? 0
-        }
-        if (bytes[i] === this.#secret[prefix]) prefix++
-      }
-      const end = bytes.length - prefix
-      this.#tail = Buffer.alloc(bytes.length - end)
-      bytes.copy(this.#tail, 0, end)
-      if (append(bytes.subarray(position, end)) && used > 0) {
-        this.push(Buffer.from(output.subarray(0, used)))
-      }
+      if (!append(bytes.subarray(cursor, boundary))) return false
+      if (used > 0) this.push(Buffer.from(output.subarray(0, used)))
+      return true
     } finally {
-      bytes.fill(0)
       output.fill(0)
     }
+  }
 
+  override _transform(chunk: Buffer, _encoding: BufferEncoding, callback: TransformCallback): void {
+    if (this.#patterns.length === 0) {
+      this.push(chunk)
+      callback()
+      return
+    }
+
+    // Keep raw input in private storage. Emitted chunks must survive cleanup.
+    const bytes = Buffer.alloc(this.#tail.length + chunk.length)
+    this.#tail.copy(bytes)
+    chunk.copy(bytes, this.#tail.length)
+    this.#tail.fill(0)
+    try {
+      this.#redact(bytes, false)
+    } finally {
+      bytes.fill(0)
+    }
     callback()
   }
 
   override _flush(callback: TransformCallback): void {
-    const tail = Buffer.from(this.#tail)
-    this.#tail.fill(0)
-    callback(null, tail)
+    const tail = this.#tail
+    this.#tail = Buffer.alloc(0)
+    try {
+      if (tail.length > 0) this.#redact(tail, true)
+    } finally {
+      tail.fill(0)
+    }
+    callback()
   }
 
   override _destroy(error: Error | null, callback: (error: Error | null) => void): void {
-    this.#secret.fill(0)
+    for (const { bytes } of this.#patterns) bytes.fill(0)
     this.#tail.fill(0)
     callback(error)
   }
