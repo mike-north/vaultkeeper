@@ -264,6 +264,21 @@ enum RegularRead {
     NotRegular,
     /// A regular file larger than the size cap.
     TooLarge,
+    /// The file system reports no identity that could pin the inspected
+    /// file to the opened handle (Windows only), so a swap between the two
+    /// cannot be ruled out.
+    Unpinnable,
+}
+
+/// What [`open_no_follow`] found at a path.
+enum NoFollowOpen {
+    /// An open handle that was not reached through a link.
+    File(std::fs::File),
+    /// A link, directory, FIFO, socket, device or other non-regular file.
+    NotRegular,
+    /// See [`RegularRead::Unpinnable`].
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Unpinnable,
 }
 
 /// Open `path` once without following a link at its final component and
@@ -272,12 +287,16 @@ enum RegularRead {
 ///
 /// The type and size are checked on the opened handle (`fstat`), and the read
 /// takes at most `max_len + 1` bytes, so a file that grows past the cap after
-/// the check is refused without being buffered whole.
+/// the check is refused without being buffered whole. Bytes already read are
+/// zeroed when the read fails or the file is refused.
 fn read_regular_file_no_follow(path: &Path, max_len: u64) -> std::io::Result<RegularRead> {
     use std::io::Read;
+    use zeroize::Zeroize;
 
-    let Some(file) = open_no_follow(path)? else {
-        return Ok(RegularRead::NotRegular);
+    let file = match open_no_follow(path)? {
+        NoFollowOpen::File(file) => file,
+        NoFollowOpen::NotRegular => return Ok(RegularRead::NotRegular),
+        NoFollowOpen::Unpinnable => return Ok(RegularRead::Unpinnable),
     };
     let metadata = file.metadata()?;
     if !metadata.is_file() {
@@ -288,19 +307,21 @@ fn read_regular_file_no_follow(path: &Path, max_len: u64) -> std::io::Result<Reg
     }
     // `metadata.len() <= max_len` here, so the hint never exceeds the cap.
     let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
-    file.take(max_len.saturating_add(1))
-        .read_to_end(&mut bytes)?;
+    if let Err(error) = file.take(max_len.saturating_add(1)).read_to_end(&mut bytes) {
+        bytes.zeroize();
+        return Err(error);
+    }
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_len {
-        zeroize::Zeroize::zeroize(&mut bytes);
+        bytes.zeroize();
         return Ok(RegularRead::TooLarge);
     }
     Ok(RegularRead::File(bytes))
 }
 
 /// Open `path` for reading without following a link at its final component
-/// and without blocking. `Ok(None)` reports a path that is not a regular file
-/// (a link, directory, FIFO, socket or device) where the open itself fails on
-/// one.
+/// and without blocking. [`NoFollowOpen::NotRegular`] reports a path that is
+/// not a regular file (a link, directory, FIFO, socket or device) where the
+/// open itself fails on one.
 ///
 /// Unix opens with `O_NOFOLLOW | O_NONBLOCK | O_NOCTTY`: a link fails the open
 /// (`ELOOP`, or `EMLINK` on FreeBSD and NetBSD), a FIFO opens at once instead
@@ -309,7 +330,7 @@ fn read_regular_file_no_follow(path: &Path, max_len: u64) -> std::io::Result<Reg
 /// failure on a path that `lstat` shows is not a regular file is reported as
 /// not regular rather than as that error.
 #[cfg(unix)]
-fn open_no_follow(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+fn open_no_follow(path: &Path) -> std::io::Result<NoFollowOpen> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let mut options = std::fs::OpenOptions::new();
@@ -317,8 +338,8 @@ fn open_no_follow(path: &Path) -> std::io::Result<Option<std::fs::File>> {
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC);
     match options.open(path) {
-        Ok(file) => Ok(Some(file)),
-        Err(error) if is_no_follow_refusal(&error) => Ok(None),
+        Ok(file) => Ok(NoFollowOpen::File(file)),
+        Err(error) if is_no_follow_refusal(&error) => Ok(NoFollowOpen::NotRegular),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(error),
         Err(error) => not_regular_or(path, error),
     }
@@ -332,54 +353,63 @@ fn open_no_follow(path: &Path) -> std::io::Result<Option<std::fs::File>> {
 /// data. So, as the Node host and the TypeScript library do:
 ///
 /// 1. inspect the path itself (as `lstat` does, opening it with
-///    `FILE_FLAG_OPEN_REPARSE_POINT` and no data access), refusing a
-///    symbolic link or junction (a name-surrogate reparse point) or anything
-///    else that is not a regular file, and record its identity (volume serial
-///    number and file index);
+///    `FILE_FLAG_OPEN_REPARSE_POINT` and only attribute access), refusing a
+///    symbolic link or junction (a name-surrogate reparse point), a
+///    directory, and any other reparse point except a Cloud Files
+///    placeholder (`IO_REPARSE_TAG_CLOUD*`) or a deduplicated file
+///    (`IO_REPARSE_TAG_DEDUP`) — so an `AF_UNIX` socket, which `std` reports
+///    as a file, is refused too — and record its identity (see
+///    [`windows_file_identity`]);
 /// 2. open the path normally, following reparse points so a placeholder is
 ///    hydrated;
 /// 3. refuse the opened handle unless it has the identity step 1 recorded: a
 ///    link or junction swapped in between the steps opens its target, which
-///    has another identity.
+///    has another identity. The step-1 handle stays open until this
+///    comparison, so the inspected file's identity cannot be reused by
+///    another file in between.
 ///
-/// A file without a file index cannot be pinned, so it is refused.
+/// A file system that reports no file identity (a zero file ID) cannot pin
+/// the file, so the read is refused as [`NoFollowOpen::Unpinnable`] rather
+/// than as a link.
 #[cfg(windows)]
-fn open_no_follow(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+fn open_no_follow(path: &Path) -> std::io::Result<NoFollowOpen> {
     use std::os::windows::fs::OpenOptionsExt;
+    /// `FILE_READ_ATTRIBUTES` from `winnt.h`.
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     /// `FILE_FLAG_OPEN_REPARSE_POINT` from `winbase.h`.
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     /// `FILE_FLAG_BACKUP_SEMANTICS` from `winbase.h`: lets a directory open.
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 
-    let inspected = {
-        let mut options = std::fs::OpenOptions::new();
-        options
-            .access_mode(0)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
-        let link = options.open(path)?;
-        // `is_file` is false for a symbolic link or junction (std reports a
-        // name-surrogate reparse point as a symlink) and for a directory.
-        if !link.metadata()?.is_file() {
-            return Ok(None);
-        }
-        match windows_file_identity(&link)? {
-            Some(identity) => identity,
-            None => return Ok(None),
-        }
+    let inspected = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    // `is_file` is false for a symbolic link or junction (std reports a
+    // name-surrogate reparse point as a symlink) and for a directory.
+    if !inspected.metadata()?.is_file() || !windows::is_plain_or_data_reparse_point(&inspected)? {
+        return Ok(NoFollowOpen::NotRegular);
+    }
+    let Some(identity) = windows::file_identity(&inspected)? else {
+        return Ok(NoFollowOpen::Unpinnable);
     };
     let file = match std::fs::OpenOptions::new().read(true).open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(error),
         Err(error) => return not_regular_or(path, error),
     };
-    if windows_file_identity(&file)? != Some(inspected) {
-        return Ok(None);
-    }
-    Ok(Some(file))
+    let same = windows::file_identity(&file)? == Some(identity);
+    // Held until here so the inspected identity stays allocated.
+    drop(inspected);
+    Ok(if same {
+        NoFollowOpen::File(file)
+    } else {
+        NoFollowOpen::NotRegular
+    })
 }
 
 #[cfg(not(any(unix, windows)))]
-fn open_no_follow(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+fn open_no_follow(path: &Path) -> std::io::Result<NoFollowOpen> {
     let _ = path;
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
@@ -387,12 +417,42 @@ fn open_no_follow(path: &Path) -> std::io::Result<Option<std::fs::File>> {
     ))
 }
 
-/// The volume serial number and file index of an open handle, or `None` when
-/// the file system reports no file index.
+/// Win32 file-information queries for [`open_no_follow`].
 #[cfg(windows)]
-fn windows_file_identity(file: &std::fs::File) -> std::io::Result<Option<(u32, u32, u32)>> {
+mod windows {
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
+
+    /// `FileAttributeTagInfo` from `FILE_INFO_BY_HANDLE_CLASS`.
+    const FILE_ATTRIBUTE_TAG_INFO_CLASS: i32 = 9;
+    /// `FileIdInfo` from `FILE_INFO_BY_HANDLE_CLASS`.
+    const FILE_ID_INFO_CLASS: i32 = 18;
+    /// `ERROR_INVALID_PARAMETER`: the file system does not support a class.
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+    /// `FILE_ATTRIBUTE_REPARSE_POINT` from `winnt.h`.
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    /// `IO_REPARSE_TAG_CLOUD` from `winnt.h`. `IO_REPARSE_TAG_CLOUD_1` to
+    /// `IO_REPARSE_TAG_CLOUD_F` differ only in bits 12-15.
+    const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
+    const IO_REPARSE_TAG_CLOUD_MASK: u32 = 0x0000_F000;
+    /// `IO_REPARSE_TAG_DEDUP` from `winnt.h`.
+    const IO_REPARSE_TAG_DEDUP: u32 = 0x8000_0013;
+
+    /// `FILE_ATTRIBUTE_TAG_INFO` from `winbase.h`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileAttributeTagInfo {
+        file_attributes: u32,
+        reparse_tag: u32,
+    }
+
+    /// `FILE_ID_INFO` from `winbase.h` (`FILE_ID_128` is 16 bytes).
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileIdInfo {
+        volume_serial_number: u64,
+        file_id: [u8; 16],
+    }
 
     /// `BY_HANDLE_FILE_INFORMATION` from `fileapi.h`.
     #[repr(C)]
@@ -412,6 +472,13 @@ fn windows_file_identity(file: &std::fs::File) -> std::io::Result<Option<(u32, u
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        #[link_name = "GetFileInformationByHandleEx"]
+        fn get_file_information_by_handle_ex(
+            handle: *mut c_void,
+            class: i32,
+            information: *mut c_void,
+            size: u32,
+        ) -> i32;
         #[link_name = "GetFileInformationByHandle"]
         fn get_file_information_by_handle(
             handle: *mut c_void,
@@ -419,21 +486,93 @@ fn windows_file_identity(file: &std::fs::File) -> std::io::Result<Option<(u32, u
         ) -> i32;
     }
 
-    let mut information = ByHandleFileInformation::default();
-    // SAFETY: the handle is owned by `file`, which outlives the call, and
-    // `information` is a writable `BY_HANDLE_FILE_INFORMATION`.
-    let ok = unsafe { get_file_information_by_handle(file.as_raw_handle(), &mut information) };
-    if ok == 0 {
-        return Err(std::io::Error::last_os_error());
+    /// Query `class` into `information`. `Ok(false)` when the file system
+    /// does not support the class (`ERROR_INVALID_PARAMETER`).
+    fn query<T>(file: &std::fs::File, class: i32, information: &mut T) -> std::io::Result<bool> {
+        let size = u32::try_from(std::mem::size_of::<T>()).unwrap_or(u32::MAX);
+        // SAFETY: the handle is owned by `file`, which outlives the call, and
+        // `information` is a writable `#[repr(C)]` buffer of `size` bytes of
+        // the layout `class` fills.
+        let ok = unsafe {
+            get_file_information_by_handle_ex(
+                file.as_raw_handle(),
+                class,
+                std::ptr::from_mut(information).cast::<c_void>(),
+                size,
+            )
+        };
+        if ok != 0 {
+            return Ok(true);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER) {
+            return Ok(false);
+        }
+        Err(error)
     }
-    if information.file_index_high == 0 && information.file_index_low == 0 {
-        return Ok(None);
+
+    /// Whether a reparse tag marks a Cloud Files placeholder or a
+    /// deduplicated file: data that a normal open reads transparently.
+    pub(super) fn is_data_reparse_tag(tag: u32) -> bool {
+        tag & !IO_REPARSE_TAG_CLOUD_MASK == IO_REPARSE_TAG_CLOUD || tag == IO_REPARSE_TAG_DEDUP
     }
-    Ok(Some((
-        information.volume_serial_number,
-        information.file_index_high,
-        information.file_index_low,
-    )))
+
+    /// Whether a handle opened with `FILE_FLAG_OPEN_REPARSE_POINT` is not a
+    /// reparse point at all, or only a Cloud Files placeholder or
+    /// deduplicated file. Any other reparse point (an `AF_UNIX` socket, a
+    /// link of a kind `std` does not recognise) is refused.
+    pub(super) fn is_plain_or_data_reparse_point(file: &std::fs::File) -> std::io::Result<bool> {
+        let mut information = FileAttributeTagInfo::default();
+        if !query(file, FILE_ATTRIBUTE_TAG_INFO_CLASS, &mut information)? {
+            // Without the tag, a reparse point cannot be told apart.
+            return Ok(file.metadata().is_ok_and(|metadata| {
+                use std::os::windows::fs::MetadataExt;
+                metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            }));
+        }
+        Ok(
+            information.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                || is_data_reparse_tag(information.reparse_tag),
+        )
+    }
+
+    /// A file's identity on its volume.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) enum FileIdentity {
+        /// `FILE_ID_INFO`: 64-bit volume serial number and 128-bit file ID,
+        /// unique on ReFS, where the legacy 64-bit index is not.
+        Id128 { volume: u64, id: [u8; 16] },
+        /// `BY_HANDLE_FILE_INFORMATION`, for file systems without
+        /// `FileIdInfo`.
+        Index { volume: u32, index: u64 },
+    }
+
+    /// The identity of an open handle, or `None` when the file system
+    /// reports a zero file ID. `FileIdInfo` is used where the file system
+    /// supports it; `GetFileInformationByHandle` only where it reports
+    /// `ERROR_INVALID_PARAMETER`.
+    pub(super) fn file_identity(file: &std::fs::File) -> std::io::Result<Option<FileIdentity>> {
+        let mut id_info = FileIdInfo::default();
+        if query(file, FILE_ID_INFO_CLASS, &mut id_info)? {
+            return Ok((id_info.file_id != [0; 16]).then_some(FileIdentity::Id128 {
+                volume: id_info.volume_serial_number,
+                id: id_info.file_id,
+            }));
+        }
+        let mut information = ByHandleFileInformation::default();
+        // SAFETY: the handle is owned by `file`, which outlives the call, and
+        // `information` is a writable `BY_HANDLE_FILE_INFORMATION`.
+        let ok = unsafe { get_file_information_by_handle(file.as_raw_handle(), &mut information) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let index =
+            (u64::from(information.file_index_high) << 32) | u64::from(information.file_index_low);
+        Ok((index != 0).then_some(FileIdentity::Index {
+            volume: information.volume_serial_number,
+            index,
+        }))
+    }
 }
 
 /// An open failed with `error`: report a path that `lstat` shows is not a
@@ -441,9 +580,9 @@ fn windows_file_identity(file: &std::fs::File) -> std::io::Result<Option<(u32, u
 /// a directory or junction that refuses a data open) as not regular, and
 /// anything else as the original error.
 #[cfg(any(unix, windows))]
-fn not_regular_or(path: &Path, error: std::io::Error) -> std::io::Result<Option<std::fs::File>> {
+fn not_regular_or(path: &Path, error: std::io::Error) -> std::io::Result<NoFollowOpen> {
     match std::fs::symlink_metadata(path) {
-        Ok(metadata) if !metadata.is_file() => Ok(None),
+        Ok(metadata) if !metadata.is_file() => Ok(NoFollowOpen::NotRegular),
         _ => Err(error),
     }
 }
@@ -1186,6 +1325,17 @@ impl HostPlatform for NativeHostPlatform {
         match read_regular_file_no_follow(path, max_len) {
             Ok(RegularRead::File(bytes)) => Ok(bytes),
             Ok(RegularRead::NotRegular) => Err(not_regular_file_error(path)),
+            Ok(RegularRead::Unpinnable) => Err(VaultError::Filesystem {
+                message: format!(
+                    "Refusing to read {}: cannot pin file identity on this file system \
+                     (it reports no file ID), so the file cannot be read without the risk \
+                     of following a link",
+                    path.display()
+                ),
+                path: path.display().to_string(),
+                permission: "read".to_string(),
+                code: Some("ENOTSUP".to_string()),
+            }),
             Ok(RegularRead::TooLarge) => Err(VaultError::Filesystem {
                 message: format!(
                     "Refusing to read {}: it is larger than {max_len} bytes",
@@ -4454,6 +4604,93 @@ mod tests {
         let socket = dir.path().join("socket");
         let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         assert_not_regular(read(socket), "a socket");
+    }
+
+    /// Issues #467/#471 on Windows (compile-checked only; CI does not run a
+    /// Windows job): a regular file reads, a missing path is `ENOENT`, and a
+    /// directory, junction, file symbolic link or directory symbolic link is
+    /// refused (`ELOOP`) rather than followed. Creating a symbolic link needs
+    /// Developer Mode or a privilege, so those cases are skipped, with a
+    /// note, where the link cannot be created.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_read_regular_file_refuses_links_junctions_and_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = NativeHostPlatform::new(dir.path().to_path_buf());
+        let assert_not_regular = |result: Result<Vec<u8>, VaultError>, what: &str| {
+            assert!(
+                matches!(&result, Err(VaultError::Filesystem { code: Some(code), .. }) if code == "ELOOP"),
+                "{what} must be refused as not a regular file, got {result:?}"
+            );
+        };
+        let regular = dir.path().join("regular");
+        fs::write(&regular, b"bytes").unwrap();
+        let target_dir = dir.path().join("target-dir");
+        fs::create_dir(&target_dir).unwrap();
+
+        assert_eq!(
+            host.read_regular_file(&regular, 1024).await.unwrap(),
+            b"bytes"
+        );
+        let missing = host
+            .read_regular_file(&dir.path().join("missing"), 1024)
+            .await;
+        assert!(
+            matches!(&missing, Err(VaultError::Filesystem { code: Some(code), .. }) if code == "ENOENT"),
+            "{missing:?}"
+        );
+        assert_not_regular(
+            host.read_regular_file(&target_dir, 1024).await,
+            "a directory",
+        );
+
+        // A junction needs no privilege.
+        let junction = dir.path().join("junction");
+        let created = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target_dir)
+            .status()
+            .is_ok_and(|status| status.success());
+        if created {
+            assert_not_regular(host.read_regular_file(&junction, 1024).await, "a junction");
+        } else {
+            eprintln!("skipping the junction case: mklink /J failed");
+        }
+
+        let file_link = dir.path().join("file-link");
+        match std::os::windows::fs::symlink_file(&regular, &file_link) {
+            Ok(()) => assert_not_regular(
+                host.read_regular_file(&file_link, 1024).await,
+                "a file symbolic link",
+            ),
+            Err(error) => eprintln!("skipping the file symbolic link case: {error}"),
+        }
+        let dir_link = dir.path().join("dir-link");
+        match std::os::windows::fs::symlink_dir(&target_dir, &dir_link) {
+            Ok(()) => assert_not_regular(
+                host.read_regular_file(&dir_link, 1024).await,
+                "a directory symbolic link",
+            ),
+            Err(error) => eprintln!("skipping the directory symbolic link case: {error}"),
+        }
+    }
+
+    /// Only Cloud Files placeholders and deduplicated files are read through
+    /// a reparse point on Windows; an `AF_UNIX` socket, a symbolic link or a
+    /// junction tag is refused.
+    #[cfg(windows)]
+    #[test]
+    fn windows_only_data_reparse_tags_are_read_through() {
+        // IO_REPARSE_TAG_CLOUD and IO_REPARSE_TAG_CLOUD_1..F, IO_REPARSE_TAG_DEDUP.
+        for tag in [0x9000_001A, 0x9000_101A, 0x9000_F01A, 0x8000_0013] {
+            assert!(super::windows::is_data_reparse_tag(tag), "{tag:#x}");
+        }
+        // IO_REPARSE_TAG_AF_UNIX, IO_REPARSE_TAG_SYMLINK,
+        // IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_APPEXECLINK.
+        for tag in [0x8000_0023, 0xA000_000C, 0xA000_0003, 0x8000_001B] {
+            assert!(!super::windows::is_data_reparse_tag(tag), "{tag:#x}");
+        }
     }
 
     /// A file larger than the cap is refused from its `fstat` size, before
