@@ -308,6 +308,14 @@ mod tests {
             })
         }
 
+        /// This double has no links or special files to refuse.
+        async fn read_regular_file(
+            &self,
+            path: &Path,
+            _max_len: u64,
+        ) -> Result<Vec<u8>, VaultError> {
+            self.read_file(path).await
+        }
         async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
             self.files
                 .lock()

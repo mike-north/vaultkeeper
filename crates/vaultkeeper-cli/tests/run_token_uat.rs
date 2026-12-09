@@ -29,6 +29,58 @@ fn vk_bin() -> &'static str {
     env!("CARGO_BIN_EXE_vaultkeeper")
 }
 
+/// Read a regular file of at most `max_len` bytes through one handle,
+/// without following a link at its final component and without blocking
+/// (the `HostPlatform::read_regular_file` contract).
+fn read_regular_file_no_follow(path: &Path, max_len: u64) -> Result<Vec<u8>, VaultError> {
+    use std::io::Read;
+    let error = |message: String, code: &str| VaultError::Filesystem {
+        message,
+        path: path.display().to_string(),
+        permission: "read".to_string(),
+        code: Some(code.to_string()),
+    };
+    let not_regular = || error(format!("not a regular file: {}", path.display()), "ELOOP");
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    #[cfg(not(unix))]
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.is_file() => return Err(not_regular()),
+        _ => {}
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(error(format!("read {}: {e}", path.display()), "ENOENT"));
+        }
+        Err(e) => {
+            return match std::fs::symlink_metadata(path) {
+                Ok(metadata) if !metadata.is_file() => Err(not_regular()),
+                _ => Err(error(format!("read {}: {e}", path.display()), "EIO")),
+            };
+        }
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|e| error(format!("stat {}: {e}", path.display()), "EIO"))?;
+    if !metadata.is_file() {
+        return Err(not_regular());
+    }
+    let mut bytes = Vec::new();
+    file.take(max_len.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| error(format!("read {}: {e}", path.display()), "EIO"))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_len {
+        return Err(error(format!("too large: {}", path.display()), "EFBIG"));
+    }
+    Ok(bytes)
+}
+
 /// A `HostPlatform` backed by the real filesystem, scoped to a single config
 /// directory — just enough to mint a token via `VaultKeeper::setup` (which
 /// persists key material to disk) before spawning the CLI subprocess under
@@ -50,6 +102,11 @@ impl HostPlatform for RealFsHost {
             stderr: Vec::new(),
             exit_code: 0,
         })
+    }
+    /// Never follows a link at the final component or blocks on a FIFO,
+    /// as `NativeHostPlatform` does.
+    async fn read_regular_file(&self, path: &Path, max_len: u64) -> Result<Vec<u8>, VaultError> {
+        read_regular_file_no_follow(path, max_len)
     }
     async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
         std::fs::read(path).map_err(|e| VaultError::Filesystem {

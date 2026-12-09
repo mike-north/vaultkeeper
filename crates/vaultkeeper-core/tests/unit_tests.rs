@@ -672,6 +672,14 @@ mod backend_registry {
                     exit_code: 0,
                 })
             }
+            /// This double has no links or special files to refuse.
+            async fn read_regular_file(
+                &self,
+                path: &Path,
+                _max_len: u64,
+            ) -> Result<Vec<u8>, VaultError> {
+                self.read_file(path).await
+            }
             async fn read_file(&self, _path: &Path) -> Result<Vec<u8>, VaultError> {
                 Err(VaultError::Other("not implemented".to_string()))
             }
@@ -948,6 +956,14 @@ mod vault_keeper {
                 stderr: Vec::new(),
                 exit_code: 0,
             })
+        }
+        /// This double has no links or special files to refuse.
+        async fn read_regular_file(
+            &self,
+            path: &Path,
+            _max_len: u64,
+        ) -> Result<Vec<u8>, VaultError> {
+            self.read_file(path).await
         }
         async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
             self.files
@@ -1960,6 +1976,14 @@ mod doctor_scoping {
                 stderr: Vec::new(),
                 exit_code: 0,
             })
+        }
+        /// This double has no links or special files to refuse.
+        async fn read_regular_file(
+            &self,
+            path: &Path,
+            _max_len: u64,
+        ) -> Result<Vec<u8>, VaultError> {
+            self.read_file(path).await
         }
         async fn read_file(&self, _path: &Path) -> Result<Vec<u8>, VaultError> {
             Err(VaultError::Other("not found".into()))
