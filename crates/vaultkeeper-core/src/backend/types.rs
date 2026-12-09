@@ -144,6 +144,43 @@ pub trait HostPlatform: Send + Sync {
     /// key reads fail after the wait, not only writes.
     async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError>;
 
+    /// Read a regular file of at most `max_len` bytes through one handle,
+    /// without following a link at its final path component and without
+    /// blocking on a special file.
+    ///
+    /// The file store reads every entry and its `.key` through this method
+    /// (issues #467, #471). Checking a path and then reading it by name
+    /// leaves a window in which a writer of the store directory can swap in
+    /// a link to another file, or plant a FIFO that blocks the read forever.
+    /// Implementations must therefore:
+    ///
+    /// - open the path without following a link at its final component
+    ///   (POSIX `O_NOFOLLOW`; on Windows, refuse a path whose `lstat` is not
+    ///   a regular file and require the opened handle to have the file
+    ///   identity that `lstat` inspected);
+    /// - never block while opening (POSIX `O_NONBLOCK`), so a FIFO is
+    ///   reported rather than waited on, and never acquire a controlling
+    ///   terminal (`O_NOCTTY`);
+    /// - check that the **opened handle** is a regular file no larger than
+    ///   `max_len` bytes, and read the contents through that same handle,
+    ///   reading no more than `max_len + 1` bytes so a file that grows past
+    ///   the cap after the check is still refused without being buffered.
+    ///
+    /// Report a missing path as [`VaultError::Filesystem`] with code
+    /// `ENOENT`; a link, directory, FIFO, socket, device or other non-regular
+    /// file as [`VaultError::Filesystem`] with code `ELOOP`; and a file
+    /// larger than `max_len` as [`VaultError::Filesystem`] with code `EFBIG`.
+    /// Any other failure is a [`VaultError::Filesystem`] carrying the host's
+    /// code.
+    ///
+    /// This method is required: a host must not fall back to
+    /// [`HostPlatform::read_file`], which follows links. A host that cannot
+    /// make these guarantees should fail with code `ENOTSUP`, which the file
+    /// store propagates rather than treating the entry as unreadable. Hosts
+    /// whose storage has no links or special files (for example an in-memory
+    /// test double) can delegate to `read_file`.
+    async fn read_regular_file(&self, path: &Path, max_len: u64) -> Result<Vec<u8>, VaultError>;
+
     /// Write a file with the given Unix permission `mode` (e.g. `0o600`).
     /// On non-Unix platforms the mode hint may be ignored.
     async fn write_file(&self, path: &Path, content: &[u8], mode: u32) -> Result<(), VaultError>;
@@ -211,6 +248,63 @@ pub trait HostPlatform: Send + Sync {
         self.delete_file(from).await
     }
 
+    /// Whether [`HostPlatform::rename_file`] is a genuine atomic rename that
+    /// fails when `from` does not exist (POSIX `rename(2)`, Windows
+    /// `MoveFileExW`), rather than the default read-write-delete copy.
+    ///
+    /// The key-state lock (see [`HostPlatform::try_create_lock_file`]) moves
+    /// a lock file aside with `rename_file` so that only one writer ever acts
+    /// on a given lock file (issue #459). With a non-atomic rename two
+    /// writers could both "move" the same lock, so key-state writes to an
+    /// existing store fail closed with [`VaultError::LockingNotSupported`]
+    /// unless this returns `true`. The default is `false`, so a host that
+    /// inherits the default `rename_file` cannot silently run the lock
+    /// protocol on top of it. `NativeHostPlatform` and the WASM bridge (when
+    /// the JS host provides `renameFile`) return `true`.
+    fn supports_atomic_rename(&self) -> bool {
+        false
+    }
+
+    /// Try to take an OS-level exclusive lock on the file `path` without
+    /// waiting: `flock(LOCK_EX | LOCK_NB)` on Unix, `LockFileEx` on Windows,
+    /// or an equivalent that the OS releases when the holder exits or
+    /// crashes.
+    ///
+    /// Create `path` if it is missing (owner-only, never following a
+    /// symbolic link) and never delete it: every process must lock the same
+    /// file, so a lock file that is removed and recreated would let two
+    /// holders lock different files. Return:
+    ///
+    /// - `Ok(Some(guard))` when this call now holds the lock. Dropping the
+    ///   guard releases it.
+    /// - `Ok(None)` when another holder (in this or another process) has it.
+    ///   Two calls in one process must exclude each other too.
+    /// - `Err(VaultError::LockingNotSupported)` when this host or this
+    ///   filesystem has no such lock. This is the default.
+    /// - Any other error for a genuine failure, which the caller propagates.
+    ///
+    /// [`crate::keys::storage`] holds this lock on `keys.enc.oslock`, beside
+    /// `keys.enc`, for each whole read-modify-write of an existing
+    /// `keys.enc`, outside the `keys.enc.lock` marker protocol (see
+    /// [`HostPlatform::try_create_lock_file`]). The marker protocol alone has
+    /// a residual window between its pre-publication check and the
+    /// `keys.enc` rename (issue #459). Writers that hold this OS lock never
+    /// run inside it at the same time, so among them no update can be lost.
+    /// Writers without it (hosts that return `LockingNotSupported`, such as
+    /// the WASM bridge, and the TypeScript library, none of which can take
+    /// an OS lock from Node.js) keep interoperating through the marker
+    /// protocol alone, and the residual window remains between them and
+    /// any other writer. `NativeHostPlatform` implements it.
+    async fn try_lock_exclusive(&self, path: &Path) -> Result<Option<Box<dyn Send>>, VaultError> {
+        Err(VaultError::LockingNotSupported {
+            message: format!(
+                "OS-level exclusive file locking is not supported by this host platform \
+                 (requested {}).",
+                path.display()
+            ),
+        })
+    }
+
     /// List filenames in a directory. Returns an empty vec if the dir doesn't exist.
     async fn list_dir(&self, path: &Path) -> Result<Vec<String>, VaultError>;
 
@@ -256,8 +350,16 @@ pub trait HostPlatform: Send + Sync {
     /// read-modify-write of an existing `keys.enc`: lease revocations
     /// (`mutate_revocation_state`) and token-key rotation/revocation
     /// (`VaultKeeper::rotate_key`/`revoke_key`). The lock file holds an
-    /// epoch-millisecond marker; release deletes it only while it still holds
-    /// the releasing writer's marker.
+    /// epoch-millisecond timestamp and a per-holder random nonce. A stale
+    /// lock is taken over, and a holder's own lock is released, by first
+    /// moving it to a unique sibling name with [`HostPlatform::rename_file`]
+    /// (so only one writer ever acts on a given lock file) and then
+    /// inspecting what was moved; a lock that turns out to be another
+    /// writer's is put back with this method. Hosts implementing this method
+    /// must therefore also implement `rename_file` as a genuine atomic
+    /// rename that fails when `from` no longer exists, and report it through
+    /// [`HostPlatform::supports_atomic_rename`]; without that the lock fails
+    /// closed with [`VaultError::LockingNotSupported`].
     ///
     /// # Contention
     ///
@@ -304,6 +406,12 @@ pub trait HostPlatform: Send + Sync {
 
     /// When `path` was last modified, in milliseconds since the Unix epoch,
     /// or `Ok(None)` when it does not exist or the host cannot tell.
+    ///
+    /// Hosts should judge the directory entry itself, without following a
+    /// symbolic link, and report `Ok(None)` for anything other than a regular
+    /// file: the key-state lock's sweep of stale aside files reads an entry
+    /// only after this reports a time for it, so it never reads through a
+    /// link or opens a FIFO on such a host.
     ///
     /// The key-state lock (see [`HostPlatform::try_create_lock_file`]) uses
     /// it to reclaim a lock file whose marker is empty or not a timestamp —

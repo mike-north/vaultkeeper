@@ -14,14 +14,17 @@ import {
   rm,
   stat,
   symlink,
+  truncate,
   writeFile,
 } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { mock, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { createNodeHost } from '../node-host.js'
+import { createNodeHost, readBounded } from '../node-host.js'
+import type { BoundedReadSource } from '../node-host.js'
 
 const unixOnly = { skip: process.platform === 'win32' }
 
@@ -565,4 +568,130 @@ await test('failed or interrupted key writes leave the destination intact', unix
       }
     })
   }
+})
+
+await test(
+  'readRegularFile reads a regular file and refuses links and special files without blocking',
+  { ...unixOnly, timeout: 10_000 },
+  async () => {
+    await withStorage(async (directory) => {
+      const host = createNodeHost(directory)
+      const read = (path: string): Promise<Uint8Array> => {
+        if (host.readRegularFile === undefined) {
+          throw new Error('createNodeHost must implement readRegularFile')
+        }
+        return host.readRegularFile(path, 1024)
+      }
+      const regular = join(directory, 'regular')
+      await writeFile(regular, 'bytes')
+      await symlink(regular, join(directory, 'link'))
+      await symlink(join(directory, 'missing'), join(directory, 'dangling'))
+      await mkdir(join(directory, 'directory'))
+      execFileSync('mkfifo', [join(directory, 'fifo')])
+
+      assert.equal(Buffer.from(await read(regular)).toString('utf8'), 'bytes')
+      await assert.rejects(read(join(directory, 'missing')), {
+        name: 'HostFilesystemError',
+        code: 'ENOENT',
+      })
+      // Issues #467/#471: a link (dangling or not) is never followed, and a
+      // FIFO is refused instead of blocking the open until a writer appears.
+      // A socket fails the open with ENXIO rather than as a link does.
+      const server = createServer()
+      await new Promise<void>((resolve) => {
+        server.listen(join(directory, 'socket'), resolve)
+      })
+      try {
+        for (const name of ['link', 'dangling', 'directory', 'fifo', 'socket']) {
+          await assert.rejects(
+            read(join(directory, name)),
+            { name: 'HostFilesystemError', code: 'ELOOP' },
+            name,
+          )
+        }
+      } finally {
+        await new Promise<void>((resolve) => {
+          server.close(() => {
+            resolve()
+          })
+        })
+      }
+    })
+  },
+)
+
+await test(
+  'readRegularFile refuses a file over the cap without reading it and returns the read buffer',
+  unixOnly,
+  async () => {
+    await withStorage(async (directory) => {
+      const host = createNodeHost(directory)
+      const read = (path: string, maxBytes: number): Promise<Uint8Array> => {
+        if (host.readRegularFile === undefined) {
+          throw new Error('createNodeHost must implement readRegularFile')
+        }
+        return host.readRegularFile(path, maxBytes)
+      }
+      // A sparse 1 TiB file is refused from its size, before any of it is read.
+      const sparse = join(directory, 'sparse')
+      await writeFile(sparse, '')
+      await truncate(sparse, 2 ** 40)
+      await assert.rejects(read(sparse, 16 * 1024 * 1024), {
+        name: 'HostFilesystemError',
+        code: 'EFBIG',
+      })
+      const exact = join(directory, 'exact')
+      await writeFile(exact, Buffer.alloc(32, 7))
+      await assert.rejects(read(exact, 31), { name: 'HostFilesystemError', code: 'EFBIG' })
+      // The buffer that was read is returned itself, not copied into another
+      // array that would leave the original unzeroed.
+      const bytes = await read(exact, 32)
+      assert.ok(Buffer.isBuffer(bytes))
+      assert.deepEqual(Buffer.from(bytes), Buffer.alloc(32, 7))
+    })
+  },
+)
+
+await test('readBounded returns exactly the bytes read when reads come back short', async () => {
+  const content = Buffer.from(Array.from({ length: 200 * 1024 + 7 }, (_, i) => (i * 31 + 7) % 251))
+  let offset = 0
+  let calls = 0
+  // A source that returns at most 1000 bytes per read, fewer than asked.
+  const source: BoundedReadSource = {
+    read(buffer, at, length) {
+      calls++
+      const bytesRead = Math.min(length, 1000, content.byteLength - offset)
+      content.copy(buffer, at, offset, offset + bytesRead)
+      offset += bytesRead
+      return Promise.resolve({ bytesRead })
+    },
+  }
+  const read = await readBounded(source, 'short', 16 * 1024 * 1024, content.byteLength)
+  assert.ok(calls > 1)
+  assert.equal(Buffer.compare(read, content), 0)
+
+  // A file that grew past the size `fstat` reported is still read whole
+  // within the cap, and refused past it.
+  offset = 0
+  const grown = await readBounded(source, 'grown', 16 * 1024 * 1024, 10)
+  assert.equal(Buffer.compare(grown, content), 0)
+  offset = 0
+  await assert.rejects(readBounded(source, 'capped', content.byteLength - 1, 10), {
+    name: 'HostFilesystemError',
+    code: 'EFBIG',
+  })
+})
+
+await test('readRegularFile round-trips an entry larger than 64 KiB', async () => {
+  await withStorage(async (directory) => {
+    const host = createNodeHost(directory)
+    if (host.readRegularFile === undefined) {
+      throw new Error('createNodeHost must implement readRegularFile')
+    }
+    const content = Buffer.from(Array.from({ length: 300 * 1024 + 3 }, (_, i) => (i * 17) % 256))
+    const path = join(directory, 'large')
+    await writeFile(path, content)
+    const read = await host.readRegularFile(path, 16 * 1024 * 1024)
+    assert.equal(Buffer.compare(Buffer.from(read), content), 0)
+  })
 })

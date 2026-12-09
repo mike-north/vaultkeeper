@@ -78,6 +78,43 @@ export interface WasmHostPlatform {
   ): Promise<{ stdout: Uint8Array; stderr: Uint8Array; exitCode: number }>
   readFile(path: string): Promise<Uint8Array>
   /**
+   * Read a regular file of at most `maxBytes` bytes through one handle,
+   * without following a link at the final path component and without
+   * blocking on a special file.
+   *
+   * @remarks
+   * Open `path` once with `O_NOFOLLOW | O_NONBLOCK | O_NOCTTY` (on Windows,
+   * which lacks them, require the opened handle to have the `dev`/`ino`
+   * identity an `lstat` of the path reported for a regular file), check that
+   * the opened handle is a regular file no larger than `maxBytes` with
+   * `fstat`, and read it through that handle, reading no more than
+   * `maxBytes + 1` bytes. Reject with an error whose `code` is `ENOENT` for a
+   * missing path, `ELOOP` for a link (dangling or not), directory, FIFO,
+   * socket, device or other non-regular file, and `EFBIG` for a file larger
+   * than `maxBytes`.
+   *
+   * The file backend reads each of its entries and its `.key` with this
+   * method, so that a writer of a configured storage directory cannot swap a
+   * checked entry for a link to another file, or for a FIFO that blocks the
+   * read. Optional for compatibility with hosts written before this method:
+   * when it is absent those reads fail closed with a `FilesystemError` whose
+   * code is `ENOTSUP`, rather than falling back to
+   * {@link WasmHostPlatform.readFile}, which follows links.
+   * {@link createNodeHost} implements it.
+   *
+   * The SDK takes ownership of the returned `Uint8Array`: once it has copied
+   * the bytes out (or refused an oversized result), it overwrites the array
+   * with zeros, because the bytes may be key material. Return a fresh array on
+   * every call, never a cached buffer or a view of memory the host still uses,
+   * or that memory is zeroed under it. Only the array's own range is zeroed: a
+   * view over a larger `ArrayBuffer` leaves the rest of that buffer untouched.
+   *
+   * @param path - The file to read.
+   * @param maxBytes - The largest file, in bytes, to read; a larger one is
+   *   rejected with code `EFBIG`.
+   */
+  readRegularFile?(path: string, maxBytes: number): Promise<Uint8Array>
+  /**
    * Persist bytes with the given Unix mode, which may protect raw key material
    * such as the file backend's `.key`. Apply and verify that mode before
    * writing any bytes. ACLs must preserve the requested access restrictions
@@ -120,12 +157,19 @@ export interface WasmHostPlatform {
    * which create the same file the same way. Without this method those
    * updates fail with `LockingNotSupportedError`; opening a vault and reading
    * key state do not need it. {@link createNodeHost} implements it.
+   *
+   * It must never replace an existing file: the core also uses it to put back
+   * a lock it moved aside by mistake (see {@link WasmHostPlatform.renameFile}),
+   * and that restore must lose to any lock created in the meantime.
    */
   tryCreateLockFile?(path: string, content: Uint8Array): Promise<void>
   /**
    * Resolve to the modification time of `path` in milliseconds since the
-   * Unix epoch (for example Node's `stat(path).mtimeMs`), or `undefined` when
-   * it does not exist.
+   * Unix epoch (for example Node's `lstat(path).mtimeMs`), or `undefined` when
+   * it does not exist or is not a regular file. Judge the entry itself,
+   * without following a symbolic link: the core reads a stale aside file of
+   * the key-state lock only after this reports a time for it, so it never
+   * reads through a link or opens a FIFO.
    *
    * @remarks
    * The core uses it to reclaim a `keys.enc.lock` whose marker is empty or not
@@ -148,6 +192,20 @@ export interface WasmHostPlatform {
    * A host without this capability cannot publish new trust approvals.
    */
   lockTrustManifest?(lockPath: string): Promise<{ directory: string; release: () => void }>
+  /**
+   * Rename `from` to `to`, replacing `to` if it exists, as one atomic
+   * filesystem operation (POSIX `rename(2)`, Node's `fs.rename`). Reject when
+   * `from` does not exist.
+   *
+   * @remarks
+   * Key-state writes publish `keys.enc` with this method, so a reader never
+   * sees a half-written file. The `keys.enc.lock` protocol also depends on it:
+   * a stale lock is taken over, and a holder's own lock is released, by
+   * renaming it to a unique name, so that only one writer ever acts on a given
+   * lock file. A copy-then-delete implementation would let two writers both
+   * "move" the same lock and admit two holders. {@link createNodeHost}
+   * implements it with `fs.rename`.
+   */
   renameFile(from: string, to: string): Promise<void>
   listDir(path: string): Promise<string[]>
   /**

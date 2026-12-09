@@ -1458,8 +1458,9 @@ mod mint_signing_lease_tests {
         config_dir: PathBuf,
         approve: bool,
         prompt_calls: AtomicUsize,
-        /// Fail `delete_file` for the key-state lock, like a release that
-        /// cannot remove the lock after the update was published.
+        /// Fail `delete_file` (and renaming away) for the key-state lock,
+        /// like a release that cannot remove the lock after the update was
+        /// published.
         fail_lock_delete: std::sync::atomic::AtomicBool,
     }
 
@@ -1492,6 +1493,14 @@ mod mint_signing_lease_tests {
         async fn prompt_approval(&self, _context: ApprovalContext<'_>) -> Result<bool, VaultError> {
             self.prompt_calls.fetch_add(1, Ordering::SeqCst);
             Ok(self.approve)
+        }
+        /// This double has no links or special files to refuse.
+        async fn read_regular_file(
+            &self,
+            path: &Path,
+            _max_len: u64,
+        ) -> Result<Vec<u8>, VaultError> {
+            self.read_file(path).await
         }
         async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
             self.files
@@ -1564,6 +1573,18 @@ mod mint_signing_lease_tests {
             Ok(())
         }
         async fn rename_file(&self, from: &Path, to: &Path) -> Result<(), VaultError> {
+            // Release renames the lock aside before deleting it; a directory
+            // that refuses to unlink the lock refuses that rename too.
+            if self.fail_lock_delete.load(Ordering::SeqCst)
+                && from.file_name() == Some(std::ffi::OsStr::new("keys.enc.lock"))
+            {
+                return Err(VaultError::Filesystem {
+                    message: "simulated rename failure".to_string(),
+                    path: to.display().to_string(),
+                    permission: "write".to_string(),
+                    code: Some("EIO".to_string()),
+                });
+            }
             let data = self
                 .files
                 .lock()
@@ -1575,6 +1596,9 @@ mod mint_signing_lease_tests {
         }
         async fn list_dir(&self, _path: &Path) -> Result<Vec<String>, VaultError> {
             Ok(Vec::new())
+        }
+        fn supports_atomic_rename(&self) -> bool {
+            true
         }
         fn platform(&self) -> Platform {
             Platform::Linux

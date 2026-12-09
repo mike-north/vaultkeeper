@@ -61,6 +61,10 @@ impl HostPlatform for TestHost {
             exit_code: 0,
         })
     }
+    /// This double has no links or special files to refuse.
+    async fn read_regular_file(&self, path: &Path, _max_len: u64) -> Result<Vec<u8>, VaultError> {
+        self.read_file(path).await
+    }
     async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
         self.files
             .lock()
@@ -124,6 +128,9 @@ impl HostPlatform for TestHost {
     }
     async fn list_dir(&self, _path: &Path) -> Result<Vec<String>, VaultError> {
         Ok(Vec::new())
+    }
+    fn supports_atomic_rename(&self) -> bool {
+        true
     }
     fn platform(&self) -> Platform {
         Platform::Linux

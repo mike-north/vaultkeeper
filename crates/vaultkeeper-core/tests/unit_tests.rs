@@ -672,6 +672,14 @@ mod backend_registry {
                     exit_code: 0,
                 })
             }
+            /// This double has no links or special files to refuse.
+            async fn read_regular_file(
+                &self,
+                path: &Path,
+                _max_len: u64,
+            ) -> Result<Vec<u8>, VaultError> {
+                self.read_file(path).await
+            }
             async fn read_file(&self, _path: &Path) -> Result<Vec<u8>, VaultError> {
                 Err(VaultError::Other("not implemented".to_string()))
             }
@@ -949,6 +957,14 @@ mod vault_keeper {
                 exit_code: 0,
             })
         }
+        /// This double has no links or special files to refuse.
+        async fn read_regular_file(
+            &self,
+            path: &Path,
+            _max_len: u64,
+        ) -> Result<Vec<u8>, VaultError> {
+            self.read_file(path).await
+        }
         async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
             self.files
                 .lock()
@@ -1035,6 +1051,19 @@ mod vault_keeper {
                     }
                 })
                 .collect())
+        }
+        /// One map operation under the mutex: an atomic rename that fails
+        /// when `from` is missing.
+        async fn rename_file(&self, from: &Path, to: &Path) -> Result<(), VaultError> {
+            let mut files = self.files.lock().unwrap();
+            let data = files
+                .remove(from)
+                .ok_or_else(|| VaultError::Other(format!("Not found: {}", from.display())))?;
+            files.insert(to.to_path_buf(), data);
+            Ok(())
+        }
+        fn supports_atomic_rename(&self) -> bool {
+            true
         }
         fn platform(&self) -> Platform {
             Platform::Linux
@@ -1947,6 +1976,14 @@ mod doctor_scoping {
                 stderr: Vec::new(),
                 exit_code: 0,
             })
+        }
+        /// This double has no links or special files to refuse.
+        async fn read_regular_file(
+            &self,
+            path: &Path,
+            _max_len: u64,
+        ) -> Result<Vec<u8>, VaultError> {
+            self.read_file(path).await
         }
         async fn read_file(&self, _path: &Path) -> Result<Vec<u8>, VaultError> {
             Err(VaultError::Other("not found".into()))

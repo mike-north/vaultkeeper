@@ -93,6 +93,18 @@ impl HostPlatform for WindowsNativeHost {
         })
     }
 
+    /// The DPAPI backend never reads through this operation, and this
+    /// minimal host cannot pin a file's identity without following links, so
+    /// it fails closed as the trait documents for such hosts.
+    async fn read_regular_file(&self, path: &Path, _max_len: u64) -> Result<Vec<u8>, VaultError> {
+        Err(VaultError::Filesystem {
+            message: format!("cannot read {} without following links", path.display()),
+            path: path.display().to_string(),
+            permission: "read".to_string(),
+            code: Some("ENOTSUP".to_string()),
+        })
+    }
+
     async fn write_file(&self, path: &Path, content: &[u8], _mode: u32) -> Result<(), VaultError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| VaultError::Filesystem {

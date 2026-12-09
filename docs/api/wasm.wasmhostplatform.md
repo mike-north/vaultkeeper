@@ -87,7 +87,7 @@ Whether the directory entry exists, including a dangling symlink.
 
 </td><td>
 
-_(Optional)_ Resolve to the modification time of `path` in milliseconds since the Unix epoch (for example Node's `stat(path).mtimeMs`<!-- -->), or `undefined` when it does not exist.
+_(Optional)_ Resolve to the modification time of `path` in milliseconds since the Unix epoch (for example Node's `lstat(path).mtimeMs`<!-- -->), or `undefined` when it does not exist or is not a regular file. Judge the entry itself, without following a symbolic link: the core reads a stale aside file of the key-state lock only after this reports a time for it, so it never reads through a link or opens a FIFO.
 
 
 </td></tr>
@@ -186,10 +186,23 @@ _(Optional)_ Atomically publish complete owner-only file contents. Resolve to fa
 </td></tr>
 <tr><td>
 
+[readRegularFile(path, maxBytes)?](./wasm.wasmhostplatform.readregularfile.md)
+
+
+</td><td>
+
+_(Optional)_ Read a regular file of at most `maxBytes` bytes through one handle, without following a link at the final path component and without blocking on a special file.
+
+
+</td></tr>
+<tr><td>
+
 [renameFile(from, to)](./wasm.wasmhostplatform.renamefile.md)
 
 
 </td><td>
+
+Rename `from` to `to`<!-- -->, replacing `to` if it exists, as one atomic filesystem operation (POSIX `rename(2)`<!-- -->, Node's `fs.rename`<!-- -->). Reject when `from` does not exist.
 
 
 </td></tr>
