@@ -323,8 +323,13 @@ SHA-384 hex digest (96 characters); Dev-tier leases retain the `dev` sentinel.
   state, but rotation, revocation, and lease revocation fail with `LockingNotSupported`
   (`LockingNotSupportedError`). The native CLI host and `createNodeHost()` implement both.
   Limits: an instance that is already open keeps honouring a key another process revoked until it
-  mutates key state itself or is reopened. TypeScript and WASM key changes do not take the native
-  CLI's `.token-admission.lock`, so they are not ordered against native token admissions. Residual
+  mutates key state itself or is reopened. The native CLI's `.token-admission.lock` is an OS
+  advisory lock (`flock`/`LockFileEx`), which Node.js and WASM hosts cannot take, so TypeScript and
+  WASM key changes take only `keys.enc.lock`. Native token admission therefore re-reads `keys.enc`
+  after durably committing a finite-use reservation and fails closed (`KeyRevoked`, the use stays
+  spent) if the authenticating key is no longer eligible. A key change from any runtime published
+  before that re-read refuses the admission; one published after it is ordered after the admission
+  (issue #474). Native key changes additionally wait for in-flight native admissions. Residual
   races, each in the gap between two consecutive host calls: two waiters taking over the same stale
   lock can both hold it if one recreates the lock between the other's confirmation read and delete
   (the pre-publication check then stops the later writer unless both pass it before either renames);

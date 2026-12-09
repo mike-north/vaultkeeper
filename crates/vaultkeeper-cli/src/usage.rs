@@ -47,7 +47,8 @@ struct UsageState {
 
 /// Reserve one use of an authenticated token before its handle can expose the
 /// secret. The key lookup uses the same key manager that authorized the token.
-/// A committed admission spends the use even if launching the child fails.
+/// A committed admission spends the use even if launching the child fails,
+/// or if a key change published while it committed makes the token ineligible.
 pub(crate) async fn reserve(
     host: &dyn HostPlatform,
     token: &str,
@@ -68,6 +69,7 @@ pub(crate) async fn reserve(
     // Take the per-token lock first so a launcher waiting for its budget
     // never delays key changes. Hold the shared key lock through the durable
     // commit to order admission against native rotation and revocation.
+    // Key changes from other runtimes are ordered by the re-check below.
     let _key_lock = acquire_lock(&config_dir.join(KEY_ADMISSION_LOCK), LockAccess::Shared).await?;
 
     check_key_eligibility(host, token, authorized_keys).await?;
@@ -112,7 +114,12 @@ pub(crate) async fn reserve(
         dir.sync_all()
             .map_err(|error| fs_error(path, "sync token usage directory", error))?;
     }
-    Ok(())
+
+    // TypeScript and WASM key changes cannot take the OS advisory lock above,
+    // so check the persisted keys again after the durable commit. A key change
+    // published before this read refuses the admission (the use stays spent,
+    // failing closed); one published after it is ordered after this admission.
+    check_key_eligibility(host, token, authorized_keys).await
 }
 
 /// Check the key that authenticated the protected JWE header against the
