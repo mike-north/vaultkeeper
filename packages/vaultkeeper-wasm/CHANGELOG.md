@@ -44,7 +44,7 @@ These changes shipped in 0.5.0 without changelog entries (added afterwards, #361
 
 - [#353](https://github.com/mike-north/vaultkeeper/pull/353) Add `LockingNotSupportedError`, raised when a host cannot create an exclusive lock file.
 
-The Rust crates share this version. The 0.5.0 crates were not published to crates.io (the release stopped at an npm publish failure), so these Rust changes reach crates.io with the next crates release:
+The Rust crates share this version. The 0.5.0 crates were not published to crates.io (the release stopped at an npm publish failure), so these Rust changes are not on crates.io until the 0.5.0 crates are published. The core changes (#330, #335) are also in this package's rebuilt `.wasm`:
 
 - [#335](https://github.com/mike-north/vaultkeeper/pull/335) The native CLI gains the `run` verb with full stdio and signal pass-through.
 - [#350](https://github.com/mike-north/vaultkeeper/pull/350) Native `exec` is folded into `run --token` / `--as` and deprecated.

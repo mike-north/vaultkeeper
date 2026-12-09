@@ -28,7 +28,7 @@ if [ -z "$published" ]; then
 fi
 
 if [ "${SKIP_LABEL:-false}" = "true" ]; then
-  echo "Published code changed; the changeset requirement is waived by by the no-changeset label."
+  echo "Published code changed; the changeset requirement is waived by the no-changeset label."
   exit 0
 fi
 
@@ -50,7 +50,7 @@ fail() {
 if printf '%s\n' "$published" | grep -qE "$RUST_RE"; then
   names_wasm=false
   while IFS= read -r f; do
-    if git show "$HEAD:$f" | sed -n '/^---$/,/^---$/p' | grep -qE "^['\"]?@vaultkeeper/wasm['\"]?:"; then
+    if git show "$HEAD:$f" | tr -d '\r' | awk 'NR==1 && /^---$/ {f=1; next} f && /^---$/ {exit} f' | grep -qE "^['\"]?@vaultkeeper/wasm['\"]?:"; then
       names_wasm=true
     fi
   done <<< "$changesets"
