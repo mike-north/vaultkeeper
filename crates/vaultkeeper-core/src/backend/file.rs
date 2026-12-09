@@ -604,22 +604,35 @@ impl FileBackend {
     /// Where the host reports that name too long, as in a directory near the
     /// platform path limit, it falls back to a compact undotted name no longer
     /// than the destination's own name, mirroring the TypeScript library's
-    /// `openStage`.
+    /// `openStage`. A compact name can be as short as 24 random bits, so it is
+    /// used only where the host creates stages without replacement: on a host
+    /// with only best-effort reservation the original `ENAMETOOLONG` error is
+    /// reported instead (#468).
     async fn publish_file(&self, path: &Path, content: &[u8]) -> Result<(), VaultError> {
         let destination_len = path.file_name().map_or(0, |name| name.len());
-        let mut compact = false;
+        // The error that refused the ordinary stage name, once one has.
+        let mut too_long: Option<VaultError> = None;
         for _ in 0..STAGE_ATTEMPTS {
+            let compact = too_long.is_some();
             let name = if compact {
                 compact_stage_name(destination_len)?
             } else {
                 stage_name()?
             };
             let temp = path.with_file_name(name);
-            match self.publish_stage(&temp, path, content).await {
+            match self.publish_stage(&temp, path, content, compact).await {
                 Ok(StageOutcome::Published) => return Ok(()),
                 Ok(StageOutcome::Occupied) => {}
-                Ok(StageOutcome::NameTooLong(_)) if !compact => compact = true,
-                Ok(StageOutcome::NameTooLong(error)) | Err(error) => return Err(error),
+                Ok(StageOutcome::NameTooLong(error)) => {
+                    if compact {
+                        return Err(error);
+                    }
+                    too_long = Some(error);
+                }
+                // Only compact names refuse best-effort reservation, and only
+                // after the ordinary name was refused; report that refusal.
+                Ok(StageOutcome::BestEffortOnly(error)) => return Err(too_long.unwrap_or(error)),
+                Err(error) => return Err(error),
             }
         }
         Err(VaultError::Filesystem {
@@ -632,13 +645,28 @@ impl FileBackend {
 
     /// Reserve `temp`, write `content` to it, and rename it over `path`.
     /// An error before the reservation succeeds leaves nothing behind.
+    /// With `exclusive_only`, a host without no-replace creation is refused
+    /// rather than given a best-effort reservation.
     async fn publish_stage(
         &self,
         temp: &Path,
         path: &Path,
         content: &[u8],
+        exclusive_only: bool,
     ) -> Result<StageOutcome, VaultError> {
-        match self.reserve_stage(temp, content).await {
+        let reserved = match self.host.write_file_if_absent(temp, content, 0o600).await {
+            // The host leaves the destination untouched on failure, so
+            // only a reserved stage needs cleanup.
+            Ok(reserved) => Ok(reserved),
+            Err(error @ VaultError::LockingNotSupported { .. }) if exclusive_only => {
+                return Ok(StageOutcome::BestEffortOnly(error));
+            }
+            Err(VaultError::LockingNotSupported { .. }) => {
+                self.reserve_stage_best_effort(temp, content).await
+            }
+            Err(error) => Err(error),
+        };
+        match reserved {
             Ok(true) => {
                 self.rename_owned_stage(temp, path).await?;
                 Ok(StageOutcome::Published)
@@ -649,39 +677,41 @@ impl FileBackend {
         }
     }
 
-    /// Create `temp` holding `content` unless it already exists, reporting
-    /// whether this call created it.
-    async fn reserve_stage(&self, temp: &Path, content: &[u8]) -> Result<bool, VaultError> {
-        match self.host.write_file_if_absent(temp, content, 0o600).await {
-            // The host leaves the destination untouched on failure, so
-            // only a reserved stage needs cleanup.
-            Ok(reserved) => Ok(reserved),
-            Err(VaultError::LockingNotSupported { .. }) => {
-                // Hosts without no-replace creation get a best-effort
-                // reservation: never overwrite a stage seen as occupied.
-                if self.host.file_exists(temp).await? {
-                    return Ok(false);
-                }
-                if let Err(error) = self.host.write_file(temp, content, 0o600).await {
-                    // A failed write can still create or partially fill
-                    // the stage (e.g. ENOSPC); never leave it behind.
-                    let _ = self.host.delete_file(temp).await;
-                    return Err(error);
-                }
-                // Another writer that probed the same name before this write
-                // landed may have overwritten it. Publishing that stage would
-                // put the other writer's ciphertext under this destination,
-                // so treat a stage whose bytes changed as occupied (it is now
-                // the other writer's to publish) and try a fresh name.
-                match self.host.read_file(temp).await {
-                    Ok(staged) => Ok(staged == content),
-                    Err(error) => {
-                        // Unverifiable: never publish it, never leave it.
-                        let _ = self.host.delete_file(temp).await;
-                        Err(error)
-                    }
-                }
-            }
+    /// Reserve `temp` on a host without no-replace creation, reporting
+    /// whether this call holds it with `content`.
+    ///
+    /// This narrows, but cannot close, the window in which two writers that
+    /// picked the same name both believe they hold it: between this call's
+    /// re-read and its rename, another writer can still overwrite the stage.
+    /// The 64 random bits of an ordinary stage name keep that collision
+    /// negligible, which is why compact names are never used here.
+    async fn reserve_stage_best_effort(
+        &self,
+        temp: &Path,
+        content: &[u8],
+    ) -> Result<bool, VaultError> {
+        // Never overwrite a stage seen as occupied.
+        if self.host.file_exists(temp).await? {
+            return Ok(false);
+        }
+        if let Err(error) = self.host.write_file(temp, content, 0o600).await {
+            // A failed write can still create or partially fill
+            // the stage (e.g. ENOSPC); never leave it behind.
+            let _ = self.host.delete_file(temp).await;
+            return Err(error);
+        }
+        // Another writer that probed the same name before this write landed
+        // may have overwritten it. Publishing that stage would put the other
+        // writer's ciphertext under this destination, so treat a stage whose
+        // bytes changed, or that is already gone (the other writer published
+        // it), as occupied and try a fresh name.
+        match self.host.read_file(temp).await {
+            Ok(staged) => Ok(staged == content),
+            Err(VaultError::Filesystem {
+                code: Some(code), ..
+            }) if code == "ENOENT" => Ok(false),
+            // Unverifiable: never publish it. It may now be the other
+            // writer's stage, so do not remove it either.
             Err(error) => Err(error),
         }
     }
@@ -724,6 +754,9 @@ enum StageOutcome {
     Occupied,
     /// The host refused the candidate name as too long; nothing was created.
     NameTooLong(VaultError),
+    /// The host offers only best-effort reservation, which a compact name is
+    /// too short to use safely; nothing was created.
+    BestEffortOnly(VaultError),
 }
 
 /// A fresh ordinary stage name: short and dotted, so it stays within an
@@ -1422,6 +1455,11 @@ mod tests {
         /// bytes right after they land, as a writer racing the best-effort
         /// reservation of the same name would.
         clobber_stage_writes: Mutex<usize>,
+        /// Remove this many plain stage writes right after they land, as a
+        /// racing writer that overwrote and then published the stage would.
+        vanish_stage_writes: Mutex<usize>,
+        /// Refuse to read stages back, without an errno code.
+        deny_stage_reads: Mutex<bool>,
     }
 
     /// Publication stages are `.<hex>.t` siblings of their target, or the
@@ -1489,12 +1527,26 @@ mod tests {
                     code: None,
                 });
             }
-            self.files
-                .lock()
-                .unwrap()
-                .get(path)
-                .cloned()
-                .ok_or_else(|| VaultError::Other(format!("Not found: {}", path.display())))
+            if is_stage(path) && *self.deny_stage_reads.lock().unwrap() {
+                return Err(VaultError::Filesystem {
+                    message: format!("Permission denied reading {}", path.display()),
+                    path: path.display().to_string(),
+                    permission: "read".to_string(),
+                    code: None,
+                });
+            }
+            let found = self.files.lock().unwrap().get(path).cloned();
+            match found {
+                Some(content) => Ok(content),
+                // A stage that is gone reads as the real hosts report it.
+                None if is_stage(path) => Err(VaultError::Filesystem {
+                    message: format!("Not found: {}", path.display()),
+                    path: path.display().to_string(),
+                    permission: "read".to_string(),
+                    code: Some("ENOENT".to_string()),
+                }),
+                None => Err(VaultError::Other(format!("Not found: {}", path.display()))),
+            }
         }
         async fn write_file(
             &self,
@@ -1522,6 +1574,11 @@ mod tests {
             } else {
                 content.to_vec()
             };
+            let mut vanish = self.vanish_stage_writes.lock().unwrap();
+            if is_stage(path) && *vanish > 0 {
+                *vanish -= 1;
+                return Ok(());
+            }
             self.files
                 .lock()
                 .unwrap()
@@ -1737,6 +1794,8 @@ mod tests {
             max_name_len: Mutex::new(None),
             stage_attempts: Mutex::new(Vec::new()),
             clobber_stage_writes: Mutex::new(0),
+            vanish_stage_writes: Mutex::new(0),
+            deny_stage_reads: Mutex::new(false),
         }
     }
 
@@ -2625,20 +2684,78 @@ mod tests {
         }
     }
 
-    /// A host without no-replace creation reports the overlong name from its
-    /// occupancy probe; that also selects the compact stage name.
+    /// A host without no-replace creation never gets a compact stage name:
+    /// with as few as 24 random bits, two writers could pick the same name and
+    /// one could publish the other's ciphertext under its entry. The host's
+    /// `ENAMETOOLONG` for the ordinary name is reported instead, and nothing
+    /// is staged under a compact name (#468).
     #[tokio::test]
-    async fn file_backend_store_uses_a_compact_stage_without_exclusive_creation() {
+    async fn file_backend_store_refuses_a_compact_stage_without_exclusive_creation() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
         backend.store("warm-up", "value").await.unwrap();
         *host.max_name_len.lock().unwrap() = Some("61.enc".len());
         *host.exclusive_unsupported.lock().unwrap() = true;
+        let writes_before = host.files.lock().unwrap().len();
+
+        let error = backend.store("a", "value").await.unwrap_err();
+
+        match &error {
+            VaultError::Filesystem {
+                code: Some(code),
+                path,
+                ..
+            } => {
+                assert_eq!(code, "ENAMETOOLONG");
+                // The refusal names the ordinary dotted stage.
+                let name = Path::new(path).file_name().unwrap().to_string_lossy();
+                assert!(name.starts_with('.') && name.ends_with(".t"), "{error:?}");
+            }
+            other => panic!("expected ENAMETOOLONG, got {other:?}"),
+        }
+        let files = host.files.lock().unwrap();
+        assert_eq!(files.len(), writes_before);
+        assert!(!files.keys().any(|path| is_stage(path)));
+    }
+
+    /// On a host without no-replace creation, a stage that is gone when this
+    /// writer reads it back was taken (overwritten and published) by another
+    /// writer that picked the same name. That is a collision, not a failure:
+    /// a fresh name is tried and the store succeeds.
+    #[tokio::test]
+    async fn best_effort_reservation_retries_a_stage_that_vanished_before_its_re_read() {
+        let host = make_test_host();
+        let backend = FileBackend::new(host.clone());
+        backend.store("warm-up", "value").await.unwrap();
+        *host.exclusive_unsupported.lock().unwrap() = true;
+        *host.vanish_stage_writes.lock().unwrap() = 2;
 
         backend.store("a", "value").await.unwrap();
 
         assert_eq!(backend.retrieve("a").await.unwrap(), "value");
+        assert_eq!(*host.vanish_stage_writes.lock().unwrap(), 0);
         assert!(!host.files.lock().unwrap().keys().any(|path| is_stage(path)));
+    }
+
+    /// On a host without no-replace creation, a stage this writer cannot read
+    /// back is neither published nor removed: another writer may own it now.
+    #[tokio::test]
+    async fn best_effort_reservation_leaves_a_stage_it_cannot_verify() {
+        let host = make_test_host();
+        let backend = FileBackend::new(host.clone());
+        backend.store("warm-up", "value").await.unwrap();
+        *host.exclusive_unsupported.lock().unwrap() = true;
+        *host.deny_stage_reads.lock().unwrap() = true;
+
+        let error = backend.store("a", "value").await.unwrap_err();
+
+        assert!(
+            matches!(&error, VaultError::Filesystem { code: None, message, .. }
+                if message.starts_with("Permission denied reading")),
+            "{error:?}"
+        );
+        let files = host.files.lock().unwrap();
+        assert_eq!(files.keys().filter(|path| is_stage(path)).count(), 1);
     }
 
     /// A compact stage name takes the destination's own length, so a longer
@@ -2654,9 +2771,11 @@ mod tests {
     }
 
     /// On a host without no-replace creation, a writer that probed the same
-    /// compact stage name can overwrite this writer's stage before it is
-    /// renamed. That stage is left to the other writer and a fresh name is
-    /// tried, so this entry never ends up holding the other's ciphertext.
+    /// stage name can overwrite this writer's stage before it is renamed. A
+    /// stage overwritten before this writer re-reads it is left to the other
+    /// writer and a fresh name is tried. (An overwrite after the re-read can
+    /// still slip through; the re-read narrows that window, it cannot close
+    /// it.)
     #[tokio::test]
     async fn best_effort_reservation_never_publishes_a_stage_another_writer_overwrote() {
         let host = make_test_host();

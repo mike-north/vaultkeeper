@@ -16,8 +16,10 @@ import * as assert from 'node:assert/strict'
 import { createCipheriv, createHash, hkdfSync, randomBytes } from 'node:crypto'
 import { EventEmitter, once } from 'node:events'
 import { promises } from 'node:fs'
+import type { PathLike, StatOptions } from 'node:fs'
 import {
   chmod,
+  lstat,
   mkdir,
   mkdtemp,
   readdir,
@@ -1281,45 +1283,52 @@ describe('@vaultkeeper/wasm SDK', () => {
     })
   })
 
+  /**
+   * Point `dir`'s config at a file store whose directory leaves room only for
+   * its shortest entry name, holding entry `b`, and return that directory.
+   */
+  async function storeAtPathLimit(dir: string): Promise<string> {
+    const configure = async (storage: string): Promise<void> => {
+      const config = {
+        version: 1,
+        backends: [{ type: 'file', enabled: true, path: storage }],
+        keyRotation: { gracePeriodDays: 7 },
+        defaults: { ttlMinutes: 60, trustTier: 3 },
+      }
+      await writeFile(join(dir, 'config.json'), JSON.stringify(config))
+    }
+    // A fresh store's first write also lists `signing-keys/` beside its
+    // entries, which cannot be addressed at this depth, so create the
+    // store at a short path and move it into place.
+    const shallow = join(dir, 's')
+    await configure(shallow)
+    const first = await VaultKeeper.create({ skipDoctor: true }, dir)
+    await first.store('b', 'other')
+    first.dispose()
+    // Linux PATH_MAX counts the terminating NUL; `61.enc` (ID `a`) then
+    // ends exactly at the limit, where a 19-byte stage name cannot.
+    const budget = 4096 - 1 - '/s/61.enc'.length
+    let parent = dir
+    while (parent.length < budget) {
+      const remaining = budget - parent.length - 1
+      parent = join(parent, 'd'.repeat(remaining > 200 ? Math.min(200, remaining - 2) : remaining))
+      await mkdir(parent)
+    }
+    assert.equal(parent.length, budget)
+    const storage = join(parent, 's')
+    await rename(shallow, storage)
+    await configure(storage)
+    return storage
+  }
+
   it(
     'publishes entries in a store directory at the path limit through a compact stage (#468)',
     { skip: process.platform !== 'linux' },
     async () => {
       await withTempDir(async (dir) => {
-        const openVault = async (storage: string): Promise<VaultKeeper> => {
-          const config = {
-            version: 1,
-            backends: [{ type: 'file', enabled: true, path: storage }],
-            keyRotation: { gracePeriodDays: 7 },
-            defaults: { ttlMinutes: 60, trustTier: 3 },
-          }
-          await writeFile(join(dir, 'config.json'), JSON.stringify(config))
-          return VaultKeeper.create({ skipDoctor: true }, dir)
-        }
-        // A fresh store's first write also lists `signing-keys/` beside its
-        // entries, which cannot be addressed at this depth, so create the
-        // store at a short path and move it into place.
-        const shallow = join(dir, 's')
-        const first = await openVault(shallow)
-        await first.store('b', 'other')
-        first.dispose()
-        // Linux PATH_MAX counts the terminating NUL; `61.enc` (ID `a`) then
-        // ends exactly at the limit, where a 19-byte stage name cannot.
-        const budget = 4096 - 1 - '/s/61.enc'.length
-        let parent = dir
-        while (parent.length < budget) {
-          const remaining = budget - parent.length - 1
-          parent = join(
-            parent,
-            'd'.repeat(remaining > 200 ? Math.min(200, remaining - 2) : remaining),
-          )
-          await mkdir(parent)
-        }
-        assert.equal(parent.length, budget)
-        const storage = join(parent, 's')
-        await rename(shallow, storage)
+        const storage = await storeAtPathLimit(dir)
 
-        const vault = await openVault(storage)
+        const vault = await VaultKeeper.create({ skipDoctor: true }, dir)
         await vault.store('a', 'first')
         await vault.store('a', 'second')
         assert.equal(await vault.retrieve('a'), 'second')
@@ -1334,6 +1343,69 @@ describe('@vaultkeeper/wasm SDK', () => {
       })
     },
   )
+
+  it(
+    'refuses a compact stage on a host without no-replace creation (#468)',
+    { skip: process.platform !== 'linux' },
+    async () => {
+      await withTempDir(async (dir) => {
+        const storage = await storeAtPathLimit(dir)
+        const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+        // A custom host without the optional atomic publisher can reserve a
+        // stage only best-effort, which a short compact name cannot make safe.
+        const host = createNodeHost(dir)
+        delete host.writeFileIfAbsent
+        const vault = await createVaultKeeper(
+          {
+            ...host,
+            // Write in place, as a simple custom host might, so only the
+            // stage name decides whether the write fits.
+            writeFile: (path: string, content: Uint8Array, mode: number) =>
+              writeFile(path, content, { mode }),
+          },
+          { skipDoctor: true },
+        )
+        try {
+          await assert.rejects(() => vault.store('a', 'value'), {
+            vaultErrorCode: 'filesystem',
+            code: 'ENAMETOOLONG',
+          })
+        } finally {
+          vault.free()
+        }
+        assert.deepEqual((await readdir(storage)).sort(), ['.key', '.keep', '62.enc'].sort())
+      })
+    },
+  )
+
+  it('reports a failure after a hard-link publication without its errno code (#468)', async (t) => {
+    await withTempDir(async (dir) => {
+      const host = createNodeHost(dir)
+      const writeFileIfAbsent = host.writeFileIfAbsent?.bind(host)
+      assert.ok(writeFileIfAbsent)
+      const destination = join(dir, 'entry.enc')
+      const realLstat = lstat
+      // Fail the post-link check that the destination still holds this
+      // writer's stage, with a code the core would otherwise act on.
+      t.mock.method(promises, 'lstat', (path: PathLike, options?: StatOptions) =>
+        path === destination && options?.bigint === true
+          ? Promise.reject(Object.assign(new Error('name too long'), { code: 'ENAMETOOLONG' }))
+          : realLstat(path, options),
+      )
+      syncBuiltinESMExports()
+      try {
+        await assert.rejects(writeFileIfAbsent(destination, new Uint8Array([1]), 0o600), {
+          code: undefined,
+          message: /name too long/,
+        })
+      } finally {
+        t.mock.restoreAll()
+        syncBuiltinESMExports()
+      }
+      // The destination was published before the failure.
+      assert.deepEqual(await readFile(destination), Buffer.from([1]))
+    })
+  })
 
   it('uses the configured file directory for storage, retrieval, and deletion', async () => {
     await withTempDir(async (dir) => {

@@ -172,6 +172,11 @@ function toHostFilesystemError(err: unknown, path: string): HostFilesystemError 
   return new HostFilesystemError(message, path, code)
 }
 
+/** The same failure with no errno code, for a failure after publication. */
+function withoutErrnoCode(err: HostFilesystemError): HostFilesystemError {
+  return new HostFilesystemError(err.message, err.path, undefined)
+}
+
 /**
  * Key and repair-candidate names the core publishes with `publishFileIfAbsent`
  * and then reads to seal records under, plus the initial token state. Only reads of these wait for a pending
@@ -647,9 +652,18 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
           }
           throw err
         }
-        return await afterRenameFallbackSettles(dir, () =>
-          stillHoldsStage(path, stage.path, content),
-        )
+        try {
+          return await afterRenameFallbackSettles(dir, () =>
+            stillHoldsStage(path, stage.path, content),
+          )
+        } catch (err) {
+          // `path` is linked now. Only failures that left nothing there carry
+          // their errno code, so the core never answers one of these (for
+          // example `ENAMETOOLONG`) by retrying under another name and
+          // leaving this published file behind. Mirrors the native CLI's
+          // `publish_local_file`.
+          throw withoutErrnoCode(toHostFilesystemError(err, path))
+        }
       } catch (err) {
         if (err instanceof LockingNotSupportedError) throw err
         throw toHostFilesystemError(err, path)
