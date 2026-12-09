@@ -566,3 +566,40 @@ await test('failed or interrupted key writes leave the destination intact', unix
     })
   }
 })
+
+await test(
+  'readRegularFile reads a regular file and refuses links and special files without blocking',
+  { ...unixOnly, timeout: 10_000 },
+  async () => {
+    await withStorage(async (directory) => {
+      const host = createNodeHost(directory)
+      const read = (path: string): Promise<Uint8Array> => {
+        if (host.readRegularFile === undefined) {
+          throw new Error('createNodeHost must implement readRegularFile')
+        }
+        return host.readRegularFile(path)
+      }
+      const regular = join(directory, 'regular')
+      await writeFile(regular, 'bytes')
+      await symlink(regular, join(directory, 'link'))
+      await symlink(join(directory, 'missing'), join(directory, 'dangling'))
+      await mkdir(join(directory, 'directory'))
+      execFileSync('mkfifo', [join(directory, 'fifo')])
+
+      assert.equal(Buffer.from(await read(regular)).toString('utf8'), 'bytes')
+      await assert.rejects(read(join(directory, 'missing')), {
+        name: 'HostFilesystemError',
+        code: 'ENOENT',
+      })
+      // Issues #467/#471: a link (dangling or not) is never followed, and a
+      // FIFO is refused instead of blocking the open until a writer appears.
+      for (const name of ['link', 'dangling', 'directory', 'fifo']) {
+        await assert.rejects(
+          read(join(directory, name)),
+          { name: 'HostFilesystemError', code: 'ELOOP' },
+          name,
+        )
+      }
+    })
+  },
+)

@@ -357,6 +357,23 @@ resolve aliases via
 `HostPlatform::canonicalize_path` or `WasmHostPlatform.canonicalizePath` at the
 Node bridge. Explicit overrides require this capability. Virtual hosts with
 alias-free paths can implement it by returning the input path.
+Because an alias check cannot stop a writer of the store directory from
+swapping a checked entry for a link or a FIFO before it is read, the Rust core
+reads every file-store entry, its `.key` and its `.k.r` repair candidate
+through `HostPlatform::read_regular_file` (WASM: the optional
+`WasmHostPlatform.readRegularFile`; issues #467, #471), matching the
+TypeScript backend's `readRegularFile`. The host opens the path once without
+following a link at its final component and without blocking (`O_NOFOLLOW |
+O_NONBLOCK`; on Windows the native host opens the reparse point itself and the
+Node host requires the opened handle to have the identity `lstat` reported),
+checks that the opened handle is a regular file, and reads through it. A
+missing path is code `ENOENT`; a link (dangling or not), directory, FIFO or
+device is a `FilesystemError` with code `ELOOP`, so `retrieve` fails and `list`
+omits the entry promptly instead of following or blocking. The default Rust
+implementation, and the WASM bridge when a custom host lacks the method, fail
+closed with code `ENOTSUP` rather than falling back to the link-following
+`read_file`. The config directory's `.keys.wrap` and `keys.enc` are still read
+through links.
 
 On Unix, the native CLI and Node/WASM host create every new persistent key file with mode `0600`,
 re-apply that mode to the open staging file (restoring any bits the umask removed) and verify the

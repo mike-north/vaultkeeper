@@ -205,6 +205,70 @@ async function renameFallbackMayBeActive(dir: string): Promise<boolean> {
 }
 
 /**
+ * Open flags that never follow a link at the final path component and never
+ * block on a FIFO planted at the path. Windows has neither flag; there
+ * {@link readRegularFileOnce} instead requires the opened handle to be the
+ * file that `lstat` inspected.
+ */
+const NO_FOLLOW_READ_FLAGS =
+  osPlatform() === 'win32'
+    ? constants.O_RDONLY
+    : constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+
+/** A link or special file in place of a file the core reads as a regular file. */
+function notRegularFile(path: string): HostFilesystemError {
+  return new HostFilesystemError(
+    `Refusing to read ${path}: it is not a regular file (a link, directory, FIFO or device)`,
+    path,
+    'ELOOP',
+  )
+}
+
+/**
+ * Open `path` once without following a link at its final component and
+ * without blocking, check the opened handle with `fstat`, and read it through
+ * that handle only when it is a regular file. Mirrors the TypeScript
+ * library's `readFileThroughHandle` and the native host's
+ * `read_regular_file` (issues #467, #471).
+ */
+async function readRegularFileOnce(path: string): Promise<Buffer> {
+  // Windows cannot open without following a link, so the regular file that
+  // `lstat` inspected is pinned by identity and the opened handle must match.
+  let inspected: { readonly dev: bigint; readonly ino: bigint } | undefined
+  if (osPlatform() === 'win32') {
+    const linkStat = await lstat(path, { bigint: true })
+    if (!linkStat.isFile()) throw notRegularFile(path)
+    inspected = { dev: linkStat.dev, ino: linkStat.ino }
+  }
+  let handle: FileHandle
+  try {
+    handle = await open(path, NO_FOLLOW_READ_FLAGS)
+  } catch (err) {
+    // `O_NOFOLLOW` reports a link at the final component as ELOOP (EMLINK on
+    // FreeBSD and NetBSD).
+    if (isErrnoException(err) && (err.code === 'ELOOP' || err.code === 'EMLINK')) {
+      throw notRegularFile(path)
+    }
+    throw err
+  }
+  try {
+    const opened = await handle.stat({ bigint: true })
+    if (!opened.isFile()) throw notRegularFile(path)
+    // A link swapped in after `lstat` opens its target, which has another
+    // identity. Without a file identity the swap cannot be ruled out: refuse.
+    if (
+      inspected !== undefined &&
+      (inspected.ino === 0n || opened.ino !== inspected.ino || opened.dev !== inspected.dev)
+    ) {
+      throw notRegularFile(path)
+    }
+    return await handle.readFile()
+  } finally {
+    await handle.close().catch(() => undefined)
+  }
+}
+
+/**
  * Remove inherited macOS ACLs from a new, empty staging directory before
  * creating the file. Clearing the file's ACL would leave a window for other
  * users to open it and retain a descriptor that could read later writes.
@@ -578,6 +642,23 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
           return new Uint8Array(await readFile(path))
         }
         return new Uint8Array(await withPublicationLock(dir, () => readFile(path)))
+      } catch (err) {
+        throw toHostFilesystemError(err, path)
+      }
+    },
+
+    async readRegularFile(path: string): Promise<Uint8Array> {
+      try {
+        const first = await readRegularFileOnce(path)
+        // As in `readFile`: a key file is returned only from a read made
+        // after a pending rename fallback (`.vkl`) is seen free, or inside it.
+        if (!SETTLED_KEY_FILES.has(basename(path))) return new Uint8Array(first)
+        first.fill(0)
+        const dir = dirname(path)
+        if (!(await renameFallbackMayBeActive(dir))) {
+          return new Uint8Array(await readRegularFileOnce(path))
+        }
+        return new Uint8Array(await withPublicationLock(dir, () => readRegularFileOnce(path)))
       } catch (err) {
         throw toHostFilesystemError(err, path)
       }

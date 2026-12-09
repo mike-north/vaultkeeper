@@ -44,6 +44,8 @@ fn is_uint8_array(value: &JsValue) -> bool {
 /// - `exec(cmd, args, options?)` → `Promise<{stdout, stderr, exitCode}>`, where
 ///   `options` is `{ stdin?, env?, cwd? }` (issue #239)
 /// - `readFile(path)` → `Promise<Uint8Array>`
+/// - `readRegularFile?(path)` → `Promise<Uint8Array>` (see below; the file
+///   store fails closed without it)
 /// - `writeFile(path, content, mode)` → `Promise<void>`
 /// - `writeFileIfAbsent?(path, content, mode)` → `Promise<boolean>`
 /// - `fileExists(path)` → `Promise<boolean>`
@@ -88,6 +90,19 @@ fn is_uint8_array(value: &JsValue) -> bool {
 /// file left with an empty or unreadable marker (a writer killed mid-create)
 /// once the file is older than the stale threshold. `createNodeHost()`
 /// implements both.
+///
+/// # Regular-file reads (issues #467, #471)
+///
+/// `HostPlatform::read_regular_file` forwards to the optional JS
+/// `readRegularFile(path)`, which must open `path` once without following a
+/// link at its final component and without blocking (`O_NOFOLLOW |
+/// O_NONBLOCK`; on Windows, require the opened handle to be the file `lstat`
+/// inspected), check that the opened handle is a regular file, and read it
+/// through that handle. It rejects with `code: 'ENOENT'` for a missing path
+/// and `code: 'ELOOP'` for a link or any non-regular file. The file store
+/// reads every entry and its `.key` this way. A host without it gets a
+/// `FilesystemError` with code `ENOTSUP` from those reads rather than a read
+/// that follows links. `createNodeHost()` implements it.
 ///
 /// # No-reentrancy contract
 ///
@@ -501,6 +516,46 @@ impl HostPlatform for JsHostPlatform {
         } else {
             Err(VaultError::Filesystem {
                 message: "readFile() result is not a Uint8Array".to_string(),
+                path: path.display().to_string(),
+                permission: "read".to_string(),
+                code: Some("EINVAL".to_string()),
+            })
+        }
+    }
+
+    /// Forward to the host's optional `readRegularFile`. Without it the read
+    /// fails closed instead of falling back to `readFile`, which follows
+    /// links and can block on a FIFO.
+    async fn read_regular_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
+        let read_fn = Reflect::get(&self.host, &JsValue::from_str("readRegularFile"))
+            .map_err(|e| fs_rejection_to_vault_error(&e, path, "read"))?;
+        if read_fn.is_undefined() {
+            return Err(VaultError::Filesystem {
+                message: format!(
+                    "Cannot read {} without following links: the host does not implement \
+                     readRegularFile",
+                    path.display()
+                ),
+                path: path.display().to_string(),
+                permission: "read".to_string(),
+                code: Some("ENOTSUP".to_string()),
+            });
+        }
+        let read_fn = read_fn
+            .dyn_into::<Function>()
+            .map_err(|_| js_err("readRegularFile is not a function"))?;
+        let js_path = JsValue::from_str(&path.to_string_lossy());
+        let promise = read_fn
+            .call1(&self.host, &js_path)
+            .map_err(|e| fs_rejection_to_vault_error(&e, path, "read"))?;
+        let result = JsFuture::from(Promise::from(promise))
+            .await
+            .map_err(|e| fs_rejection_to_vault_error(&e, path, "read"))?;
+        if is_uint8_array(&result) {
+            Ok(Uint8Array::new(&result).to_vec())
+        } else {
+            Err(VaultError::Filesystem {
+                message: "readRegularFile() result is not a Uint8Array".to_string(),
                 path: path.display().to_string(),
                 permission: "read".to_string(),
                 code: Some("EINVAL".to_string()),

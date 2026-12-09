@@ -1303,6 +1303,121 @@ describe('@vaultkeeper/wasm SDK', () => {
   })
 
   it(
+    'refuses a file-store entry or .key swapped for a link after the alias check',
+    { skip: process.platform === 'win32' },
+    async () => {
+      await withTempDir(async (dir) => {
+        const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+        // Two vaults, each with its own configured store.
+        const store = async (name: string): Promise<{ configDir: string; storage: string }> => {
+          const configDir = join(dir, `${name}-config`)
+          const storage = join(dir, name)
+          await mkdir(configDir)
+          const config = {
+            version: 1,
+            backends: [{ type: 'file', enabled: true, path: storage }],
+            keyRotation: { gracePeriodDays: 7 },
+            defaults: { ttlMinutes: 60, trustTier: 3 },
+          }
+          await writeFile(join(configDir, 'config.json'), JSON.stringify(config))
+          const vault = await VaultKeeper.create({ skipDoctor: true }, configDir)
+          try {
+            await vault.store('a', name)
+          } finally {
+            vault.dispose()
+          }
+          return { configDir, storage }
+        }
+        const victim = await store('victim')
+        const other = await store('other')
+        // `<hex("a")>` is `61`; a store apart from signing uses `.enc`.
+        const entry = (storage: string): string => join(storage, '61.enc')
+        // The alias check passes, as it does when the swap happens after it.
+        const swapped = () =>
+          createVaultKeeper(
+            {
+              ...createNodeHost(victim.configDir),
+              canonicalizePath: (path: string) => Promise.resolve(path),
+            },
+            { skipDoctor: true },
+          )
+
+        // Only `.key` is a link: following it would decrypt the copied entry
+        // with the other store's key and return its secret.
+        await writeFile(entry(victim.storage), await readFile(entry(other.storage)))
+        await unlink(join(victim.storage, '.key'))
+        await symlink(join(other.storage, '.key'), join(victim.storage, '.key'))
+        const keyVault = await swapped()
+        try {
+          await assert.rejects(keyVault.retrieve('a'), {
+            vaultErrorCode: 'filesystem',
+            code: 'ELOOP',
+            path: join(victim.storage, '.key'),
+          })
+        } finally {
+          keyVault.free()
+        }
+
+        // Now the entry is a link to the other store's entry too.
+        await unlink(entry(victim.storage))
+        await symlink(entry(other.storage), entry(victim.storage))
+        const entryVault = await swapped()
+        try {
+          await assert.rejects(entryVault.retrieve('a'), {
+            vaultErrorCode: 'filesystem',
+            code: 'ELOOP',
+            path: entry(victim.storage),
+          })
+        } finally {
+          entryVault.free()
+        }
+      })
+    },
+  )
+
+  it(
+    'fails promptly instead of blocking on a FIFO planted as a file-store entry',
+    { skip: process.platform === 'win32', timeout: 10_000 },
+    async () => {
+      await withTempDir(async (dir) => {
+        const storage = join(dir, 'isolated')
+        const config = {
+          version: 1,
+          backends: [{ type: 'file', enabled: true, path: storage }],
+          keyRotation: { gracePeriodDays: 7 },
+          defaults: { ttlMinutes: 60, trustTier: 3 },
+        }
+        await writeFile(join(dir, 'config.json'), JSON.stringify(config))
+        const vault = await VaultKeeper.create({ skipDoctor: true }, dir)
+        try {
+          await vault.store('kept', 'value')
+          // `<hex("a")>.sec` and `<hex("b")>.enc`.
+          for (const name of ['61.sec', '62.enc']) {
+            await new Promise<void>((resolve, reject) => {
+              spawn('mkfifo', [join(storage, name)], { stdio: 'ignore' })
+                .on('error', reject)
+                .on('exit', (code) => {
+                  if (code === 0) resolve()
+                  else reject(new Error(`mkfifo exited ${String(code)}`))
+                })
+            })
+          }
+          for (const id of ['a', 'b']) {
+            await assert.rejects(vault.retrieve(id), (error: unknown) => {
+              assert.ok(error instanceof FilesystemError, String(error))
+              assert.match(error.message, /not a regular file/)
+              return true
+            })
+          }
+          assert.equal(await vault.retrieve('kept'), 'value')
+        } finally {
+          vault.dispose()
+        }
+      })
+    },
+  )
+
+  it(
     'keeps healthy default and configured stores available when signing is inaccessible',
     { skip: !isPermissionTestable },
     async () => {

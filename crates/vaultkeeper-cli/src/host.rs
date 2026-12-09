@@ -256,6 +256,76 @@ fn io_error_code(error: &std::io::Error) -> Option<String> {
     too_long.then(|| "ENAMETOOLONG".to_string())
 }
 
+/// Open `path` once without following a link at its final component and
+/// without blocking, then read it through that handle only if the handle is a
+/// regular file. `Ok(None)` reports a directory, FIFO, device, socket or link.
+///
+/// On Unix the open uses `O_NOFOLLOW | O_NONBLOCK`, so a link fails the open
+/// and a FIFO opens at once instead of waiting for a writer. Windows has no
+/// `O_NOFOLLOW`: the open uses `FILE_FLAG_OPEN_REPARSE_POINT`, which opens a
+/// symbolic link or junction itself rather than its target, and the handle's
+/// own metadata then reports it as a link rather than a regular file.
+fn read_regular_file_no_follow(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        /// `FILE_FLAG_OPEN_REPARSE_POINT` from `winbase.h`.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    // The size is only a hint: cap it so a sparse file cannot force a huge allocation.
+    let hint = usize::try_from(metadata.len()).unwrap_or(0).min(64 * 1024);
+    let mut bytes = Vec::with_capacity(hint);
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+/// Whether an open failed because `O_NOFOLLOW` met a link at the final path
+/// component: `ELOOP` on Linux and macOS, `EMLINK` on FreeBSD and NetBSD.
+fn is_no_follow_refusal(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        let code = error.raw_os_error();
+        #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
+        if code == Some(libc::EMLINK) {
+            return true;
+        }
+        code == Some(libc::ELOOP)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+/// A file store entry or key that is a link or special file is not read.
+fn not_regular_file_error(path: &Path) -> VaultError {
+    VaultError::Filesystem {
+        message: format!(
+            "Refusing to read {}: it is not a regular file (a link, directory, FIFO or device)",
+            path.display()
+        ),
+        path: path.display().to_string(),
+        permission: "read".to_string(),
+        code: Some("ELOOP".to_string()),
+    }
+}
+
 /// Number of distinct four-byte names reserved for native publication stages.
 const PUBLICATION_STAGE_NAMES: u64 = 62 * 62;
 
@@ -962,6 +1032,20 @@ impl HostPlatform for NativeHostPlatform {
             permission: "read".to_string(),
             code: io_error_code(&e),
         })
+    }
+
+    async fn read_regular_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
+        match read_regular_file_no_follow(path) {
+            Ok(Some(bytes)) => Ok(bytes),
+            Ok(None) => Err(not_regular_file_error(path)),
+            Err(e) if is_no_follow_refusal(&e) => Err(not_regular_file_error(path)),
+            Err(e) => Err(VaultError::Filesystem {
+                message: format!("Failed to read {}: {e}", path.display()),
+                path: path.display().to_string(),
+                permission: "read".to_string(),
+                code: io_error_code(&e),
+            }),
+        }
     }
 
     async fn publish_file_if_absent(
@@ -4137,5 +4221,247 @@ mod tests {
             assert_eq!(reopened.list().await.unwrap(), ["z"]);
             assert_eq!(reopened.retrieve("z").await.unwrap(), "value");
         }
+    }
+
+    /// Plant a FIFO at `path`.
+    #[cfg(unix)]
+    fn mkfifo(path: &Path) {
+        let fifo = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: the NUL-terminated pathname remains live for the call.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    }
+
+    /// Run `work` on its own thread and fail, rather than hang the suite, if
+    /// it does not finish promptly (a blocking FIFO open never would).
+    fn finishes_promptly<T: Send + 'static>(
+        what: &str,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(work());
+        });
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap_or_else(|_| panic!("{what} blocked instead of failing promptly"))
+    }
+
+    fn assert_not_regular(result: Result<Vec<u8>, VaultError>, what: &str) {
+        assert!(
+            matches!(&result, Err(VaultError::Filesystem { code: Some(code), .. }) if code == "ELOOP"),
+            "{what} must be refused as not a regular file, got {result:?}"
+        );
+    }
+
+    /// Issues #467/#471: `read_regular_file` reads a regular file, reports a
+    /// missing path as `ENOENT`, and refuses links (dangling or not),
+    /// directories and FIFOs, without blocking on the FIFO.
+    #[cfg(unix)]
+    #[test]
+    fn read_regular_file_refuses_links_and_special_files() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let regular = dir.path().join("regular");
+        fs::write(&regular, b"bytes").unwrap();
+        let link = dir.path().join("link");
+        symlink(&regular, &link).unwrap();
+        let dangling = dir.path().join("dangling");
+        symlink(dir.path().join("missing"), &dangling).unwrap();
+        let fifo = dir.path().join("fifo");
+        mkfifo(&fifo);
+        let root = dir.path().to_path_buf();
+        let read = |path: PathBuf| {
+            let host = NativeHostPlatform::new(root.clone());
+            finishes_promptly("read_regular_file", move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(host.read_regular_file(&path))
+            })
+        };
+
+        assert_eq!(read(regular).unwrap(), b"bytes");
+        let missing = read(dir.path().join("missing"));
+        assert!(
+            matches!(&missing, Err(VaultError::Filesystem { code: Some(code), .. }) if code == "ENOENT"),
+            "{missing:?}"
+        );
+        assert_not_regular(read(link), "a link to a regular file");
+        assert_not_regular(read(dangling), "a dangling link");
+        assert_not_regular(read(dir.path().to_path_buf()), "a directory");
+        assert_not_regular(read(fifo), "a FIFO");
+    }
+
+    /// A native host whose alias checks always pass, as they do when an entry
+    /// is swapped for a link after `FileBackend` checked it. Everything else
+    /// is the real native host.
+    struct SwappedAfterCheck(NativeHostPlatform);
+
+    #[async_trait::async_trait]
+    impl HostPlatform for SwappedAfterCheck {
+        async fn exec(
+            &self,
+            cmd: &str,
+            args: &[&str],
+            options: ExecOptions<'_>,
+        ) -> Result<ExecOutput, VaultError> {
+            self.0.exec(cmd, args, options).await
+        }
+        async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
+            self.0.read_file(path).await
+        }
+        async fn read_regular_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
+            self.0.read_regular_file(path).await
+        }
+        async fn write_file(&self, path: &Path, bytes: &[u8], mode: u32) -> Result<(), VaultError> {
+            self.0.write_file(path, bytes, mode).await
+        }
+        async fn write_file_if_absent(
+            &self,
+            path: &Path,
+            bytes: &[u8],
+            mode: u32,
+        ) -> Result<bool, VaultError> {
+            self.0.write_file_if_absent(path, bytes, mode).await
+        }
+        async fn publish_file_if_absent(
+            &self,
+            path: &Path,
+            bytes: &[u8],
+        ) -> Result<bool, VaultError> {
+            self.0.publish_file_if_absent(path, bytes).await
+        }
+        async fn file_exists(&self, path: &Path) -> Result<bool, VaultError> {
+            self.0.file_exists(path).await
+        }
+        async fn canonicalize_path(&self, path: &Path) -> Result<Option<PathBuf>, VaultError> {
+            Ok(Some(path.to_path_buf()))
+        }
+        async fn delete_file(&self, path: &Path) -> Result<(), VaultError> {
+            self.0.delete_file(path).await
+        }
+        async fn rename_file(&self, from: &Path, to: &Path) -> Result<(), VaultError> {
+            self.0.rename_file(from, to).await
+        }
+        async fn list_dir(&self, path: &Path) -> Result<Vec<String>, VaultError> {
+            self.0.list_dir(path).await
+        }
+        fn platform(&self) -> Platform {
+            self.0.platform()
+        }
+        fn config_dir(&self) -> &Path {
+            self.0.config_dir()
+        }
+    }
+
+    /// Issues #467/#471: an entry or `.key` swapped for a link after the
+    /// alias check is refused at the read, not followed into another store.
+    /// Reading by path would follow both links and return the other store's
+    /// secret.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_store_refuses_entries_and_keys_swapped_for_links_after_the_check() {
+        use std::os::unix::fs::symlink;
+        use std::sync::Arc;
+        use vaultkeeper_core::backend::{FileBackend, ListableBackend, SecretBackend};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("config");
+        let open = |store: &Path, host: Arc<dyn HostPlatform>| {
+            let mut config = vaultkeeper_core::config::default_config();
+            config.backends[0].path = Some(store.display().to_string());
+            FileBackend::from_config(host, &config).unwrap()
+        };
+        let native = || Arc::new(NativeHostPlatform::new(config_dir.clone()));
+        let (victim, other) = (dir.path().join("victim"), dir.path().join("other"));
+        open(&victim, native()).store("a", "victim").await.unwrap();
+        open(&other, native()).store("a", "other").await.unwrap();
+        // `<hex("a")>` is `61`; a store apart from signing uses the `.enc` name.
+        let entry = |store: &Path| store.join("61.enc");
+        assert!(entry(&victim).is_file() && entry(&other).is_file());
+        let swapped = || {
+            open(
+                &victim,
+                Arc::new(SwappedAfterCheck(NativeHostPlatform::new(
+                    config_dir.clone(),
+                ))),
+            )
+        };
+
+        // Only `.key` is swapped: the entry is a copy of the other store's,
+        // and following the link would decrypt it with the other store's key.
+        fs::copy(entry(&other), entry(&victim)).unwrap();
+        fs::remove_file(victim.join(".key")).unwrap();
+        symlink(other.join(".key"), victim.join(".key")).unwrap();
+        let error = swapped().retrieve("a").await.unwrap_err();
+        assert!(
+            matches!(&error, VaultError::Filesystem { code: Some(code), path, .. }
+                if code == "ELOOP" && path.ends_with(".key")),
+            "a linked .key must be refused, got {error:?}"
+        );
+
+        // Now the entry too is a link to the other store's entry.
+        fs::remove_file(entry(&victim)).unwrap();
+        symlink(entry(&other), entry(&victim)).unwrap();
+        let error = swapped().retrieve("a").await.unwrap_err();
+        assert!(
+            matches!(&error, VaultError::Filesystem { code: Some(code), path, .. }
+                if code == "ELOOP" && path.ends_with("61.enc")),
+            "a linked entry must be refused, got {error:?}"
+        );
+        assert_eq!(swapped().list().await.unwrap(), Vec::<String>::new());
+        assert_eq!(open(&other, native()).retrieve("a").await.unwrap(), "other");
+    }
+
+    /// Issues #467/#471: a FIFO planted at an entry name makes `retrieve`
+    /// fail and `list` omit it promptly, instead of blocking forever in an
+    /// open that waits for a writer.
+    #[cfg(unix)]
+    #[test]
+    fn file_store_does_not_block_on_a_fifo_planted_as_an_entry() {
+        use std::sync::Arc;
+        use vaultkeeper_core::backend::{FileBackend, ListableBackend, SecretBackend};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("config");
+        let store = dir.path().join("custom");
+        let backend = move || {
+            let mut config = vaultkeeper_core::config::default_config();
+            config.backends[0].path = Some(store.display().to_string());
+            (
+                FileBackend::from_config(
+                    Arc::new(NativeHostPlatform::new(config_dir.clone())),
+                    &config,
+                )
+                .unwrap(),
+                store.clone(),
+            )
+        };
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let (setup, store) = backend();
+        runtime().block_on(setup.store("kept", "value")).unwrap();
+        // `<hex("a")>.sec` and `<hex("b")>.enc`.
+        mkfifo(&store.join("61.sec"));
+        mkfifo(&store.join("62.enc"));
+
+        for id in ["a", "b"] {
+            let backend = backend.clone();
+            let result = finishes_promptly("retrieve", move || {
+                runtime().block_on(backend().0.retrieve(id))
+            });
+            assert!(
+                matches!(&result, Err(VaultError::Filesystem { code: Some(code), .. }) if code == "ELOOP"),
+                "retrieving a FIFO entry must fail, got {result:?}"
+            );
+        }
+        let listed = finishes_promptly("list", move || runtime().block_on(backend().0.list()));
+        assert_eq!(listed.unwrap(), ["kept"]);
     }
 }

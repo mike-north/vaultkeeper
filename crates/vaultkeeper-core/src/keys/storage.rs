@@ -22,8 +22,8 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::util::persistent_key::{
-    FileStoreSecrets, Publication, SealedDir, SealedRecords, open_key_for_write_unless_sealed,
-    read_if_present, read_key,
+    FileStoreSecrets, Links, Publication, SealedDir, SealedRecords,
+    open_key_for_write_unless_sealed, read_if_present, read_key,
 };
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
@@ -1327,6 +1327,7 @@ async fn write_raw_state(
                     foreign: Some(&FileStoreSecrets),
                 }],
             },
+            Links::Follow,
         )
         .await?
     };

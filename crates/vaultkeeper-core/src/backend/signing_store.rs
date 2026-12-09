@@ -42,8 +42,8 @@ use crate::keys::storage::KEY_WRAP_FILE;
 use crate::signing::ml_dsa::{self, SigningKey};
 use crate::types::{SigningAlgorithm, SigningPublicKey};
 use crate::util::persistent_key::{
-    FileStoreSecrets, Publication, SealedDir, SealedRecords, open_key_for_write_unless_sealed,
-    read_if_present, read_key,
+    FileStoreSecrets, Links, Publication, SealedDir, SealedRecords,
+    open_key_for_write_unless_sealed, read_if_present, read_key,
 };
 
 /// Subdirectory (of the host config dir) holding sealed signing-key private
@@ -217,6 +217,7 @@ async fn get_signing_seal_key(
                     foreign: Some(&FileStoreSecrets),
                 }],
             },
+            Links::Follow,
         )
         .await?
     } else {
@@ -691,6 +692,10 @@ mod tests {
                 .get(path)
                 .cloned()
                 .ok_or_else(|| VaultError::Other(format!("Not found: {}", path.display())))
+        }
+        /// In-memory storage has no links or special files to refuse.
+        async fn read_regular_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
+            self.read_file(path).await
         }
         async fn write_file(
             &self,

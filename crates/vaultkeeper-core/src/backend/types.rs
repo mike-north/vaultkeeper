@@ -129,6 +129,47 @@ pub trait HostPlatform: Send + Sync {
     /// Read a file.
     async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError>;
 
+    /// Read a regular file through one handle, without following a link at
+    /// its final path component and without blocking on a special file.
+    ///
+    /// The file store reads every entry and its `.key` through this method
+    /// (issues #467, #471). Checking a path and then reading it by name
+    /// leaves a window in which a writer of the store directory can swap in
+    /// a link to another file, or plant a FIFO that blocks the read forever.
+    /// Implementations must therefore:
+    ///
+    /// - open the path without following a link at its final component
+    ///   (POSIX `O_NOFOLLOW`; on Windows, open the reparse point itself, or
+    ///   require the opened handle to have the file identity an `lstat` of
+    ///   the path inspected);
+    /// - never block while opening (POSIX `O_NONBLOCK`), so a FIFO is
+    ///   reported rather than waited on;
+    /// - check that the **opened handle** is a regular file, and read the
+    ///   contents through that same handle.
+    ///
+    /// Report a missing path as [`VaultError::Filesystem`] with code
+    /// `ENOENT`, and a link, directory, FIFO, device or other non-regular
+    /// file as [`VaultError::Filesystem`] with code `ELOOP`. Any other
+    /// failure is a [`VaultError::Filesystem`] carrying the host's code.
+    ///
+    /// The default fails closed with code `ENOTSUP`: a host that cannot make
+    /// these guarantees must not fall back to [`HostPlatform::read_file`],
+    /// which follows links. Hosts whose storage has no links or special
+    /// files (for example an in-memory test double) can implement this by
+    /// delegating to `read_file`.
+    async fn read_regular_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
+        Err(VaultError::Filesystem {
+            message: format!(
+                "Cannot read {} without following links: this host platform does not \
+                 support regular-file reads",
+                path.display()
+            ),
+            path: path.display().to_string(),
+            permission: "read".to_string(),
+            code: Some("ENOTSUP".to_string()),
+        })
+    }
+
     /// Write a file with the given Unix permission `mode` (e.g. `0o600`).
     /// On non-Unix platforms the mode hint may be ignored.
     async fn write_file(&self, path: &Path, content: &[u8], mode: u32) -> Result<(), VaultError>;

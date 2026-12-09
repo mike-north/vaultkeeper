@@ -14,8 +14,8 @@ use crate::backend::types::{
 use crate::errors::VaultError;
 use crate::types::{SigningAlgorithm, SigningPublicKey};
 use crate::util::persistent_key::{
-    self, ForeignRecords, Publication, SealedDir, SealedRecords, open_key_for_write_unless_sealed,
-    read_key,
+    self, ForeignRecords, Links, Publication, SealedDir, SealedRecords,
+    open_key_for_write_unless_sealed, read_key_with,
 };
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
@@ -492,7 +492,9 @@ impl FileBackend {
             return Ok(false);
         }
         // Settled read: a concurrent first writer may be publishing the key.
-        let Some(key) = persistent_key::read_if_present(self.host.as_ref(), &key_path).await?
+        let Some(key) =
+            persistent_key::read_if_present_with(self.host.as_ref(), &key_path, Links::Refuse)
+                .await?
         else {
             return Ok(false);
         };
@@ -559,6 +561,7 @@ impl FileBackend {
                     },
                 ],
             },
+            Links::Refuse,
         )
         .await?;
         // A concurrent publisher's key is read rather than replaced. Confirm
@@ -572,7 +575,7 @@ impl FileBackend {
     async fn read_store_key(&self, entry_path: &Path) -> Result<Zeroizing<Vec<u8>>, VaultError> {
         let key_path = entry_path.with_file_name(KEY_FILE);
         self.ensure_unaliased(&key_path).await?;
-        read_key(self.host.as_ref(), &key_path).await
+        read_key_with(self.host.as_ref(), &key_path, Links::Refuse).await
     }
 
     /// Refuse an entry whose final component resolves somewhere else.
@@ -654,8 +657,13 @@ impl FileBackend {
 
     /// An existence probe can establish absence. If it fails, the original
     /// read error remains the most relevant diagnostic.
+    ///
+    /// The read never follows a link and never blocks on a special file
+    /// (see [`HostPlatform::read_regular_file`]): the alias check before it
+    /// cannot stop a writer of the directory from swapping in a link or FIFO
+    /// afterward, so the entry is checked again through the opened handle.
     async fn read_if_present(&self, path: &Path) -> Result<Option<Vec<u8>>, VaultError> {
-        match self.host.read_file(path).await {
+        match self.host.read_regular_file(path).await {
             Ok(data) => Ok(Some(data)),
             Err(read_err) => match self.host.file_exists(path).await {
                 Ok(false) => Ok(None),
@@ -779,7 +787,8 @@ impl ForeignRecords for StoreOwnership<'_> {
         if self.backend.ensure_unaliased(path).await.is_err() {
             return false;
         }
-        let Ok(Some(data)) = persistent_key::read_if_present(host, path).await else {
+        let Ok(Some(data)) = persistent_key::read_if_present_with(host, path, Links::Refuse).await
+        else {
             return false;
         };
         let Ok(envelope) = std::str::from_utf8(&data) else {
@@ -813,7 +822,8 @@ pub(crate) async fn authenticates_secret_envelope(
         return Ok(false);
     }
     // Settled read: a concurrent first writer may be publishing the key.
-    let Some(key) = persistent_key::read_if_present(host, &key_path).await? else {
+    let Some(key) = persistent_key::read_if_present_with(host, &key_path, Links::Refuse).await?
+    else {
         return Ok(false);
     };
     let key = Zeroizing::new(key);
@@ -1140,17 +1150,20 @@ impl SigningBackend for FileBackend {
 }
 
 impl FileBackend {
-    /// Whether a secret-only entry names a secret. Only a dangling link or
-    /// an entry that is gone is omitted. One that exists but cannot be read
-    /// (for example, permission denied) is still listed, as the TypeScript
-    /// backend lists it, so its retrieval reports the real failure; a
-    /// failure to probe its existence propagates.
+    /// Whether a secret-only entry names a secret. An entry that is gone, a
+    /// link (dangling or not) and a special file such as a FIFO are omitted,
+    /// as the TypeScript backend omits them; the entry is read without
+    /// following a link or blocking (see
+    /// [`HostPlatform::read_regular_file`]). One that exists but cannot be
+    /// read (for example, permission denied) is still listed, as the
+    /// TypeScript backend lists it, so its retrieval reports the real
+    /// failure; a failure to probe its existence propagates.
     async fn secret_only_entry_present(&self, path: &Path) -> Result<bool, VaultError> {
-        match self.host.read_file(path).await {
+        match self.host.read_regular_file(path).await {
             Ok(_) => Ok(true),
             Err(VaultError::Filesystem {
                 code: Some(code), ..
-            }) if code == "ENOENT" => Ok(false),
+            }) if code == "ENOENT" || code == "ELOOP" => Ok(false),
             Err(_) => self.host.file_exists(path).await,
         }
     }
@@ -1163,7 +1176,8 @@ impl FileBackend {
             return true;
         }
         let path = layout.directory.join(filename);
-        let Ok(data) = self.host.read_file(&path).await else {
+        // Never through a link, and never blocking on a FIFO.
+        let Ok(data) = self.host.read_regular_file(&path).await else {
             return false;
         };
         // An entry whose ownership cannot be decided, for example because
@@ -1369,6 +1383,27 @@ mod tests {
                 .get(path)
                 .cloned()
                 .ok_or_else(|| VaultError::Other(format!("Not found: {}", path.display())))
+        }
+        /// As the real hosts do, a link (dangling or not) is refused rather
+        /// than followed; anything else reads as `read_file` does.
+        async fn read_regular_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
+            if self.dangling.lock().unwrap().contains(path)
+                || self.aliases.lock().unwrap().contains_key(path)
+            {
+                if path.file_name().is_some_and(|name| {
+                    let name = name.to_string_lossy();
+                    name.ends_with(SECRET_SUFFIX) || name.ends_with(SECRET_ONLY_SUFFIX)
+                }) {
+                    *self.entry_read_count.lock().unwrap() += 1;
+                }
+                return Err(VaultError::Filesystem {
+                    message: format!("Not a regular file: {}", path.display()),
+                    path: path.display().to_string(),
+                    permission: "read".to_string(),
+                    code: Some("ELOOP".to_string()),
+                });
+            }
+            self.read_file(path).await
         }
         async fn write_file(
             &self,

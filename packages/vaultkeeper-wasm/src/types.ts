@@ -78,6 +78,29 @@ export interface WasmHostPlatform {
   ): Promise<{ stdout: Uint8Array; stderr: Uint8Array; exitCode: number }>
   readFile(path: string): Promise<Uint8Array>
   /**
+   * Read a regular file through one handle, without following a link at the
+   * final path component and without blocking on a special file.
+   *
+   * @remarks
+   * Open `path` once with `O_NOFOLLOW | O_NONBLOCK` (on Windows, which lacks
+   * both, require the opened handle to have the `dev`/`ino` identity an
+   * `lstat` of the path reported for a regular file), check that the opened
+   * handle is a regular file with `fstat`, and read it through that handle.
+   * Reject with an error whose `code` is `ENOENT` for a missing path and
+   * `ELOOP` for a link (dangling or not), directory, FIFO, device or other
+   * non-regular file.
+   *
+   * The file backend reads each of its entries and its `.key` with this
+   * method, so that a writer of a configured storage directory cannot swap a
+   * checked entry for a link to another file, or for a FIFO that blocks the
+   * read. Optional for compatibility with hosts written before this method:
+   * when it is absent those reads fail closed with a `FilesystemError` whose
+   * code is `ENOTSUP`, rather than falling back to
+   * {@link WasmHostPlatform.readFile}, which follows links.
+   * {@link createNodeHost} implements it.
+   */
+  readRegularFile?(path: string): Promise<Uint8Array>
+  /**
    * Persist bytes with the given Unix mode, which may protect raw key material
    * such as the file backend's `.key`. Apply and verify that mode before
    * writing any bytes. ACLs must preserve the requested access restrictions
