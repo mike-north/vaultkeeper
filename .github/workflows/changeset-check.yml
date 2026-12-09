@@ -1,0 +1,32 @@
+name: Changeset Check
+
+# Fails a pull request that changes published code without adding a changeset,
+# so merged work cannot silently miss a release again (#361). Add the
+# `no-changeset` label to a PR whose change needs no release (refactors,
+# tests, tooling).
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+jobs:
+  changeset:
+    name: Changeset present
+    runs-on: ubuntu-latest
+    # The Version Packages PR consumes changesets rather than adding them.
+    if: github.head_ref != 'changeset-release/main'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Require a changeset for published-code changes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          SKIP_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'no-changeset') }}
+        run: bash scripts/check-changeset.sh "$BASE_SHA" "$HEAD_SHA"
