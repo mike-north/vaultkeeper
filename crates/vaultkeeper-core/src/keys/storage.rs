@@ -410,6 +410,14 @@ pub async fn load_revocation_for_validation(
 /// config directory.
 const REVOCATION_LOCK_FILE: &str = "keys.enc.lock";
 
+/// Filename of the OS-level lock file (see
+/// [`HostPlatform::try_lock_exclusive`]) that hosts able to take one hold
+/// around the whole `keys.enc.lock` protocol and critical section. Created
+/// once and never deleted, so every writer locks the same file. Its name
+/// does not start with `keys.enc.lock.`, so the aside-file sweep never
+/// touches it.
+const OS_LOCK_FILE: &str = "keys.enc.oslock";
+
 /// How long (ms) an unrenewed lock file is treated as abandoned and eligible
 /// for takeover by another acquirer — recovers a lock left behind by a
 /// process that crashed or panicked mid-critical-section, at the cost of a
@@ -452,7 +460,7 @@ const LOCK_WAIT_BUDGET_MS: u64 = 10_000;
 // takeover much later.
 const _: () = assert!((LOCK_WAIT_BUDGET_MS as u128) < LOCK_STALE_AFTER_MS);
 
-/// RAII guard for the key-state lock, returned by [`acquire_lock`].
+/// RAII guard for the key-state lock, returned by [`acquire_lock_within`].
 ///
 /// Release the lock via the explicit async [`LockGuard::release`] — every
 /// caller in this module goes through [`with_revocation_lock`], which
@@ -474,14 +482,19 @@ const _: () = assert!((LOCK_WAIT_BUDGET_MS as u128) < LOCK_STALE_AFTER_MS);
 struct LockGuard<'a> {
     host: &'a dyn HostPlatform,
     lock_path: std::path::PathBuf,
-    /// The marker this guard wrote. Release deletes the lock file only while
-    /// it still holds this marker: if this holder stalled past
-    /// [`LOCK_STALE_AFTER_MS`] and another writer took the lock over, the
-    /// file now belongs to that writer and must be left alone. A marker
-    /// written after a takeover is always later than this one (takeover
-    /// requires this marker to be stale), so the comparison distinguishes
-    /// the two holders.
+    /// The marker this guard wrote (see [`new_lock_marker`]): a timestamp
+    /// plus a random per-holder nonce, so no two holders ever write the same
+    /// marker. "The lock file at `lock_path` holds this marker" is what
+    /// holding the lock means; the fence and release both check it. If this
+    /// holder stalled past [`LOCK_STALE_AFTER_MS`] and another writer took
+    /// the lock over, the file now holds that writer's marker and must be
+    /// left alone.
     marker: Vec<u8>,
+    /// Whether this holder saw its lock missing or being rewritten while it
+    /// confirmed it (or adopted it after a taker put it back). A taker may
+    /// then still hold a copy it is about to put back, so release leaves a
+    /// tombstone for this marker (see [`abandon_marker`]).
+    interfered: bool,
 }
 
 impl LockGuard<'_> {
@@ -494,23 +507,93 @@ impl LockGuard<'_> {
         }
     }
 
-    /// Delete the lock file if it is still this guard's. A lock already
+    /// Remove the lock file if it is still this guard's. A lock already
     /// taken over by another writer (or already gone) is left alone and is
-    /// not an error; a failure to read or delete our own lock is returned.
+    /// not an error; a failure to move our own lock out of the way is
+    /// returned.
+    ///
+    /// Release reads the marker first and touches the lock path only when
+    /// it holds this guard's own marker. A holder that was taken over (it
+    /// stalled past [`LOCK_STALE_AFTER_MS`]) therefore never moves its
+    /// successor's live lock, even for a moment: moving it aside, even to
+    /// put it back, would fail the successor's fence and could let a third
+    /// writer create the lock in the gap.
+    ///
+    /// When the marker is ours, release does not delete by path: a writer
+    /// that stalled between the read and a delete for longer than
+    /// [`LOCK_STALE_AFTER_MS`] would delete the lock of the writer that took
+    /// over from it (issue #473). It atomically renames the lock to a name
+    /// only this releaser uses and inspects what it moved (see
+    /// [`claim_aside`]): its own marker is deleted, and anything else (a
+    /// takeover that landed between the read and the rename) is put back.
+    ///
+    /// A lock missing at release is normally already gone. It can also be
+    /// ours, moved aside for a moment by a taker that misjudged it and is
+    /// about to put it back, so release looks again a few times before
+    /// concluding there is nothing to remove; otherwise the restored lock
+    /// would exclude every writer until it went stale.
+    ///
+    /// Unless release removed its own lock and nothing ever interfered with
+    /// it, a taker may still hold a copy it is about to put back, after this
+    /// holder has gone. Release then leaves a tombstone for its marker (see
+    /// [`abandon_marker`]) so such a phantom lock is reclaimed at once.
     async fn release(self) -> Result<(), VaultError> {
-        let current = match self.host.read_file(&self.lock_path).await {
-            Ok(current) => current,
-            Err(err) => {
-                return match self.host.file_exists(&self.lock_path).await {
-                    Ok(false) => Ok(()),
-                    Ok(true) | Err(_) => Err(err),
-                };
-            }
-        };
-        if current != self.marker {
-            return Ok(());
+        let (removed_own, result) = self.remove_own_lock().await;
+        if self.interfered || !removed_own {
+            abandon_marker(self.host, &self.lock_path, &self.marker).await;
         }
-        self.host.delete_file(&self.lock_path).await
+        result
+    }
+
+    /// The body of [`LockGuard::release`]: also reports whether it deleted
+    /// this holder's own lock file.
+    async fn remove_own_lock(&self) -> (bool, Result<(), VaultError>) {
+        let aside = aside_path(&self.lock_path, "rel", &marker_nonce(&self.marker));
+        let mut failure = None;
+        for attempt in 0..ACQUIRE_CONFIRM_ATTEMPTS {
+            if attempt > 0 {
+                pause_before_retry(0).await;
+            }
+            match self.host.read_file(&self.lock_path).await {
+                Ok(current) if current == self.marker => {}
+                // Another writer's lock (or one being created right now):
+                // ours is gone, and theirs must not be touched.
+                Ok(_) => return (false, Ok(())),
+                // Missing, or unreadable: look again.
+                Err(err) => {
+                    failure = Some(err);
+                    continue;
+                }
+            }
+            match self.host.rename_file(&self.lock_path, &aside).await {
+                Ok(()) => {
+                    let marker = self.marker.as_slice();
+                    return match claim_aside(self.host, &self.lock_path, &aside, |captured, _| {
+                        captured == marker
+                    })
+                    .await
+                    {
+                        Ok(removed_own) => (removed_own, Ok(())),
+                        Err(err) => (false, Err(err)),
+                    };
+                }
+                Err(err) => failure = Some(err),
+            }
+        }
+        let result = match self.host.read_file(&self.lock_path).await {
+            Ok(current) if current == self.marker => Err(failure.unwrap_or_else(|| {
+                VaultError::Other(format!(
+                    "Could not release the key-state lock at {}",
+                    self.lock_path.display()
+                ))
+            })),
+            Ok(_) => Ok(()),
+            Err(err) => match self.host.file_exists(&self.lock_path).await {
+                Ok(false) => Ok(()),
+                Ok(true) | Err(_) => Err(err),
+            },
+        };
+        (false, result)
     }
 }
 
@@ -518,10 +601,39 @@ impl LockGuard<'_> {
 /// immediately before it publishes `keys.enc` (fencing).
 ///
 /// Stale-lock takeover can pre-empt a holder that stalled past
-/// [`LOCK_STALE_AFTER_MS`], and the takeover race described on
-/// [`take_over_if_stale`] can, rarely, admit a second holder. Either way the
+/// [`LOCK_STALE_AFTER_MS`], and a taker that misjudges a fresh lock moves it
+/// aside and may fail to put it back (see [`claim_aside`]). Either way the
 /// pre-empted writer finds a marker that is not its own here and abandons
 /// its write instead of publishing over the new holder's update.
+///
+/// **Residual window** (issues #459, #473): the check and the `keys.enc`
+/// rename that follows it are two host calls, and no portable filesystem
+/// primitive makes "publish only while the lock holds my marker" atomic. A
+/// lost update does **not** need a long stall. It needs ordinary preemption
+/// in the gap between this check and the rename, coinciding with a mistaken
+/// move-aside of this holder's lock that lets a second writer acquire: for
+/// example, the takeover race in which a lock is recreated between
+/// [`take_over_if_stale`]'s confirmation read and its rename (a crashed
+/// holder plus three or more waiters), where the mistaken taker's restore
+/// loses to a new creator. The second writer then publishes while this
+/// holder, already past its check, publishes too.
+///
+/// **Closed among writers with an OS lock.** Hosts that implement
+/// [`HostPlatform::try_lock_exclusive`] (the native CLI host) hold an OS
+/// lock on `keys.enc.oslock` around the whole marker protocol and critical
+/// section (see [`acquire_os_lock`]). Two such writers are never inside it
+/// at once, so neither can move the other's marker lock aside or acquire it
+/// while the other is in this gap: among them no update can be lost.
+///
+/// **Narrowed for mixed fleets.** The TypeScript library and the WASM SDK
+/// cannot take an OS lock, so they use the marker protocol alone. When such
+/// writers share a directory with each other or with native writers, at
+/// most one native writer is inside the protocol at a time, but the window
+/// above remains between it and them, and among them. Closing it there
+/// needs an OS lock in those runtimes or a compare-and-publish primitive,
+/// which the WASM host contract cannot offer today. The check runs after the
+/// replacement file is fully written, immediately before the rename, to keep
+/// the gap as small as it can be.
 struct LockFence {
     lock_path: std::path::PathBuf,
     marker: Vec<u8>,
@@ -538,7 +650,8 @@ impl LockFence {
         if !held {
             return Err(VaultError::Filesystem {
                 message: format!(
-                    "The key-state lock at {} was taken over by another writer before this                      update was saved, so nothing was written. Retry the operation",
+                    "The key-state lock at {} was taken over by another writer before this \
+                     update was saved, so nothing was written. Retry the operation",
                     self.lock_path.display()
                 ),
                 path: self.lock_path.display().to_string(),
@@ -551,7 +664,8 @@ impl LockFence {
         if !unchanged {
             return Err(VaultError::Filesystem {
                 message: format!(
-                    "{} changed while this update held the key-state lock, so nothing was                      written. Retry the operation",
+                    "{} changed while this update held the key-state lock, so nothing was \
+                     written. Retry the operation",
                     state_path.display()
                 ),
                 path: state_path.display().to_string(),
@@ -563,86 +677,433 @@ impl LockFence {
     }
 }
 
+/// Length, in hex digits, of the per-holder nonce in a lock marker.
+const LOCK_NONCE_HEX_LEN: usize = 32;
+
+/// A fresh lock marker: `<epoch ms>-<32 lowercase hex digits>`.
+///
+/// The timestamp is what [`lock_is_stale`] judges. The random nonce makes
+/// every holder's marker unique, so a holder (its fence and its release) and
+/// a taker that moved a lock aside can tell one holder's lock from another's
+/// even when both were created in the same millisecond (issue #472).
+///
+/// Compatibility: every runtime that writes this lock (Rust core, TypeScript
+/// library, WASM SDK) has, since the release that introduced the empty-marker
+/// reclaim (#409), judged a marker that is not purely decimal by the lock
+/// file's modification time, which for these markers is the creation time.
+/// Those readers therefore still reclaim a stale new-format lock, and this
+/// reader still accepts the older purely decimal marker. Releases older than
+/// that never reclaim a non-decimal marker; they wait out their budget and a
+/// current writer reclaims the lock instead.
+fn new_lock_marker() -> Result<Vec<u8>, VaultError> {
+    let mut nonce = [0u8; LOCK_NONCE_HEX_LEN / 2];
+    getrandom::fill(&mut nonce).map_err(|e| {
+        VaultError::Other(format!("Failed to generate a key-state lock nonce: {e}"))
+    })?;
+    let nonce_hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!("{}-{nonce_hex}", time::now_millis()).into_bytes())
+}
+
+/// The creation time a lock marker carries: a bare decimal epoch-ms
+/// timestamp (written by older releases) or [`new_lock_marker`]'s
+/// `<epoch ms>-<nonce>`. `None` for an empty or malformed marker.
+fn marker_created_ms(marker: &[u8]) -> Option<u128> {
+    let text = std::str::from_utf8(marker).ok()?.trim();
+    let (millis, nonce) = match text.split_once('-') {
+        Some((millis, nonce)) => (millis, Some(nonce)),
+        None => (text, None),
+    };
+    if millis.is_empty() || !millis.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if let Some(nonce) = nonce
+        && (nonce.len() != LOCK_NONCE_HEX_LEN
+            || !nonce
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    {
+        return None;
+    }
+    millis.parse::<u128>().ok()
+}
+
+/// A filesystem-safe token that names the holder of `marker` in the aside
+/// file its release uses. Markers are unique per holder, so this is too; an
+/// older bare-timestamp marker (never written by this release) or a
+/// malformed one falls back to a random token.
+fn marker_nonce(marker: &[u8]) -> String {
+    std::str::from_utf8(marker)
+        .ok()
+        .and_then(|text| text.trim().split_once('-'))
+        .map(|(_, nonce)| nonce.to_string())
+        .filter(|nonce| nonce.len() == LOCK_NONCE_HEX_LEN)
+        .unwrap_or_else(random_token)
+}
+
+/// 16 random hex digits for an aside name. Aside names only need to differ
+/// between writers acting on the lock at the same moment, which 64 random
+/// bits make certain in practice. A failing OS random source falls back to
+/// the jitter generator, which hashes the time and thread with a
+/// per-process random key, rather than failing the takeover.
+fn random_token() -> String {
+    let mut bytes = [0u8; 8];
+    let value = if getrandom::fill(&mut bytes).is_ok() {
+        u64::from_le_bytes(bytes)
+    } else {
+        jitter_random()
+    };
+    format!("{value:016x}")
+}
+
+/// Where a taker or releaser moves the lock file while it inspects it:
+/// `keys.enc.lock.<token>.<kind>` beside the lock.
+fn aside_path(lock_path: &Path, kind: &str, token: &str) -> std::path::PathBuf {
+    let mut name = lock_path
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_default();
+    name.push(format!(".{token}.{kind}"));
+    lock_path.with_file_name(name)
+}
+
 /// Whether a lock file holding `marker`, last modified at `modified_ms`
 /// (when the host can tell), is abandoned at wall-clock time `now_ms`.
 ///
-/// - A decimal epoch-millisecond marker (what every writer of this lock
-///   writes) is stale once it is more than [`LOCK_STALE_AFTER_MS`] away from
-///   `now_ms` in **either** direction. Capping a future-dated marker the same
-///   way bounds the wait after a backward clock step (NTP correction, a bad
+/// - A marker carrying a creation time (see [`marker_created_ms`]) is stale
+///   once that time is more than [`LOCK_STALE_AFTER_MS`] away from `now_ms`
+///   in **either** direction. Capping a future-dated marker the same way
+///   bounds the wait after a backward clock step (NTP correction, a bad
 ///   RTC) to the stale threshold instead of the size of the step.
-/// - An empty or non-numeric marker is left by a writer killed between
+/// - An empty or malformed marker is left by a writer killed between
 ///   creating the file and writing its marker (creators do not `fsync`), so
 ///   power loss can leave a zero-byte file too. It is judged by the file's
 ///   own modification time, with the same two-sided threshold. A host that
 ///   cannot report modification times (`Ok(None)` from
-///   [`HostPlatform::file_modified_ms`]) never reclaims such a file.
+///   [`HostPlatform::file_modified_ms`]) never reclaims such a file: with no
+///   evidence of its age, reclaiming it could admit a second holder.
 fn lock_is_stale(marker: &[u8], modified_ms: Option<u64>, now_ms: u128) -> bool {
-    let created_ms = std::str::from_utf8(marker)
-        .ok()
-        .map(str::trim)
-        .filter(|text| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
-        .and_then(|text| text.parse::<u128>().ok());
-    match (created_ms, modified_ms) {
+    match (marker_created_ms(marker), modified_ms) {
         (Some(created_ms), _) => now_ms.abs_diff(created_ms) > LOCK_STALE_AFTER_MS,
         (None, Some(modified_ms)) => now_ms.abs_diff(u128::from(modified_ms)) > LOCK_STALE_AFTER_MS,
         (None, None) => false,
     }
 }
 
-/// Attempt to take over `lock_path` if the lock file currently there is
-/// abandoned (see [`lock_is_stale`]). An unreadable lock file is left alone.
+/// Inspect a lock file this caller atomically moved from `lock_path` to
+/// `aside`, which no other writer touches. If `discard(bytes, modified_ms)`
+/// says it is the file the caller meant to remove, delete it. Otherwise it
+/// is someone else's live lock that the caller moved by mistake: put it back
+/// with an exclusive create (never replacing a lock another writer created
+/// meanwhile), then delete the aside copy.
 ///
-/// **TOCTOU note** (issue #322 review): a naive "read, decide stale, delete"
-/// sequence has a real race, not just a theoretical one — a *second*
-/// contender can independently observe the same stale marker, delete it, and
-/// successfully recreate the lock (a legitimate fresh acquisition) in the
-/// gap between this function's read and its delete. An unconditional delete
-/// at that point would tear down that contender's brand-new, valid lock
-/// (not the stale one this function decided to reap), and the file's mere
-/// absence afterward would let a *third* party acquire it too — two holders
-/// believing they exclusively hold the lock simultaneously, exactly the bug
-/// this whole mechanism exists to prevent. This function closes that window
-/// by re-reading the marker (and the modification time, which is what tells
-/// two empty markers apart) immediately before deleting and only deleting
-/// when both are identical to what was originally observed as stale — a
-/// lock recreated in between (by definition carrying a fresh timestamp)
-/// never matches, so it is left alone. This does not require a new atomic
-/// compare-and-delete primitive (none exists in the POSIX/Windows
-/// filesystem calls this maps to) — it shrinks the race to the residual gap
-/// between the confirmation read and the delete call directly below it. A
-/// writer that still loses its lock in that gap is caught before it
-/// publishes: see [`LockFence`]. See
-/// `take_over_if_stale_never_deletes_a_lock_recreated_between_its_reads` for
-/// the regression test that exercises exactly this interleaving.
+/// Putting it back can fail because another writer created a lock in the
+/// moment the path was empty. The writer whose lock was moved then no longer
+/// holds the lock: its fence ([`LockFence::confirm`]) fails before it
+/// publishes, unless it already passed its fence (see [`LockFence`]'s
+/// residual window).
+///
+/// Errors leave the aside file where it is, never deleted and never moved
+/// back by rename (a rename replaces, so "move back if the path is free"
+/// would be a check-then-act race that could overwrite a lock created in
+/// between). That covers a moved entry that cannot be read (nothing tells
+/// whose lock it is) and a put-back that fails for a reason other than
+/// contention. [`sweep_stale_asides`] removes such a file once it is stale.
+async fn claim_aside(
+    host: &dyn HostPlatform,
+    lock_path: &Path,
+    aside: &Path,
+    discard: impl FnOnce(&[u8], Option<u64>) -> bool,
+) -> Result<bool, VaultError> {
+    let captured = host.read_file(aside).await?;
+    let modified = host.file_modified_ms(aside).await.ok().flatten();
+    let discarded = discard(&captured, modified);
+    if !discarded {
+        match host.try_create_lock_file(lock_path, &captured).await {
+            Ok(()) => {}
+            // Lost to a new creator: see above.
+            Err(ref err) if is_lock_contention(err) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    // Best effort: the lock path is already free (or restored), so a stray
+    // aside file only costs disk space until it is swept.
+    let _ = host.delete_file(aside).await;
+    Ok(discarded)
+}
+
+/// Record that the holder of `marker` has stopped using it, by creating the
+/// empty tombstone `keys.enc.lock.<nonce>.gone` beside the lock.
+///
+/// A taker that moved a fresh lock aside by mistake puts it back (see
+/// [`claim_aside`]). If its holder has already given that lock up (it saw
+/// another writer's marker, failed its fence, or finished), the restored
+/// lock is a phantom that nobody will release, and every writer would wait
+/// until it went stale. A waiter that finds a lock whose marker has a
+/// tombstone takes it over at once (see [`take_over_if_stale`]). Markers
+/// are never reused, so a tombstone can only ever match a lock that is
+/// abandoned. Best effort: without the tombstone such a phantom is still
+/// reclaimed once it is stale. Tombstones are removed by
+/// [`sweep_stale_asides`] once stale.
+async fn abandon_marker(host: &dyn HostPlatform, lock_path: &Path, marker: &[u8]) {
+    if let Some(nonce) = holder_nonce(marker) {
+        let _ = host
+            .write_file(&aside_path(lock_path, "gone", &nonce), b"", 0o600)
+            .await;
+    }
+}
+
+/// Whether the holder of `marker` has left a tombstone for it (see
+/// [`abandon_marker`]). Only a well-formed `<epoch ms>-<nonce>` marker can.
+async fn marker_abandoned(host: &dyn HostPlatform, lock_path: &Path, marker: &[u8]) -> bool {
+    match holder_nonce(marker) {
+        Some(nonce) => matches!(
+            host.file_exists(&aside_path(lock_path, "gone", &nonce))
+                .await,
+            Ok(true)
+        ),
+        None => false,
+    }
+}
+
+/// The nonce of a well-formed `<epoch ms>-<nonce>` marker (see
+/// [`new_lock_marker`]); `None` for anything else.
+fn holder_nonce(marker: &[u8]) -> Option<String> {
+    marker_created_ms(marker)?;
+    std::str::from_utf8(marker)
+        .ok()?
+        .trim()
+        .split_once('-')
+        .map(|(_, nonce)| nonce.to_string())
+}
+
+/// Whether `err` is [`HostPlatform::try_create_lock_file`]'s typed
+/// contention signal (the lock path already exists).
+fn is_lock_contention(err: &VaultError) -> bool {
+    matches!(err, VaultError::Filesystem { permission, code, .. }
+        if permission == "lock" && code.as_deref() == Some("EEXIST"))
+}
+
+/// Whether `name` is one of the aside names [`aside_path`] gives
+/// `lock_name`: `<lock_name>.<16 or 32 lowercase hex digits>.<kind>`, where
+/// `kind` is `stale` (a taker's), `rel` (a releaser's) or `gone` (a
+/// tombstone, see [`abandon_marker`]).
+fn is_aside_name(name: &str, lock_name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix(lock_name)
+        .and_then(|rest| rest.strip_prefix('.'))
+    else {
+        return false;
+    };
+    let Some((token, kind)) = rest.split_once('.') else {
+        return false;
+    };
+    matches!(kind, "stale" | "rel" | "gone")
+        && matches!(token.len(), 16 | LOCK_NONCE_HEX_LEN)
+        && token
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether `name` is a staging file a host's
+/// [`HostPlatform::try_create_lock_file`] writes the marker to before
+/// linking it into place: `<lock_name>.<16 lowercase hex digits>.tmp` (the
+/// native host, the Node.js WASM host and the TypeScript library all use
+/// this name). A creator killed in between leaves it behind.
+fn is_lock_staging_name(name: &str, lock_name: &str) -> bool {
+    name.strip_prefix(lock_name)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+        .is_some_and(|token| {
+            token.len() == 16
+                && token
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
+/// Delete aside files ([`aside_path`]) left beside `lock_path` by a writer
+/// that crashed or failed while it held one, tombstones
+/// ([`abandon_marker`]), and lock-creation staging files
+/// ([`is_lock_staging_name`]), once they are stale.
+///
+/// Only names matching those patterns exactly are considered, and only
+/// when the host reports a modification time more than
+/// [`LOCK_STALE_AFTER_MS`] in the past and the contents (when readable) are
+/// a stale lock too. A fresh aside file is one a taker or releaser may be
+/// inspecting right now. [`HostPlatform::file_modified_ms`] judges the entry
+/// itself and reports `None` for anything other than a regular file (a
+/// symbolic link, a FIFO), so such an entry is skipped before anything reads
+/// it: the sweep never reads through a link or blocks opening a FIFO.
+/// Deletion uses [`HostPlatform::delete_file`], which removes a symbolic
+/// link itself rather than its target. Every failure is ignored: the sweep
+/// only reclaims disk space.
+async fn sweep_stale_asides(host: &dyn HostPlatform, lock_path: &Path) {
+    let (Some(dir), Some(lock_name)) = (
+        lock_path.parent(),
+        lock_path.file_name().and_then(std::ffi::OsStr::to_str),
+    ) else {
+        return;
+    };
+    let Ok(names) = host.list_dir(dir).await else {
+        return;
+    };
+    for name in names
+        .iter()
+        .filter(|name| is_aside_name(name, lock_name) || is_lock_staging_name(name, lock_name))
+    {
+        let path = dir.join(name);
+        let Ok(Some(modified)) = host.file_modified_ms(&path).await else {
+            continue;
+        };
+        let now = time::now_millis();
+        if now.saturating_sub(u128::from(modified)) <= LOCK_STALE_AFTER_MS {
+            continue;
+        }
+        if let Ok(contents) = host.read_file(&path).await
+            && !lock_is_stale(&contents, Some(modified), now)
+        {
+            continue;
+        }
+        let _ = host.delete_file(&path).await;
+    }
+}
+
+/// Attempt to take over `lock_path` if the lock file currently there is
+/// abandoned: stale (see [`lock_is_stale`]), or holding a marker whose
+/// holder left a tombstone for it (see [`abandon_marker`]). An unreadable
+/// lock file is left alone.
+///
+/// **Atomicity** (issues #322, #459, #472): several waiters can observe the
+/// same stale lock at once. If each deleted what it had judged stale, one
+/// could delete the fresh lock that another writer created after a first
+/// waiter's takeover, admitting two holders, and a revocation could be lost
+/// while its call returned `Ok`. A takeover therefore:
+///
+/// 1. reads the marker and modification time, and returns if the lock is
+///    not stale;
+/// 2. reads both again and returns if either changed — a cheap filter that
+///    leaves a lock recreated in between alone without touching it;
+/// 3. atomically renames the lock file to a name unique to this waiter.
+///    Only one renamer can move a given file, so at most one waiter acts on
+///    each lock file, and a waiter that lost the race finds nothing to move;
+/// 4. judges the file it moved on its own content and age, and deletes it
+///    only if that file is itself stale. A fresh lock moved by mistake
+///    (recreated between step 2 and step 3) is put back (see
+///    [`claim_aside`]).
+///
+/// Holding the lock means the lock path holds the holder's own unique
+/// marker, so the rare restore that loses to a new creator is caught by the
+/// displaced holder's fence before it publishes, unless that holder was
+/// already between its fence and its `keys.enc` rename (the residual window
+/// documented on [`LockFence`]). See
+/// `take_over_if_stale_never_deletes_a_lock_recreated_between_its_reads` and
+/// `take_over_never_deletes_a_lock_recreated_after_its_confirmation_read`.
 async fn take_over_if_stale(host: &dyn HostPlatform, lock_path: &Path) {
     let Ok(existing) = host.read_file(lock_path).await else {
         return;
     };
     let modified = host.file_modified_ms(lock_path).await.ok().flatten();
-    if !lock_is_stale(&existing, modified, time::now_millis()) {
+    let abandoned = marker_abandoned(host, lock_path, &existing).await;
+    if !abandoned && !lock_is_stale(&existing, modified, time::now_millis()) {
         return;
     }
 
-    // Re-verify immediately before deleting — see the doc comment above.
+    // Re-verify before acting — see the doc comment above.
     let Ok(current) = host.read_file(lock_path).await else {
         // Already gone: a concurrent takeover or a normal release beat us
-        // to it. Nothing to delete.
+        // to it.
         return;
     };
     let current_modified = host.file_modified_ms(lock_path).await.ok().flatten();
     if current != existing || current_modified != modified {
-        // The lock changed since we decided it was stale — a concurrent
-        // acquirer already took over (or the original holder released and
-        // someone else acquired). This is no longer the stale lock we
-        // observed, so it must not be deleted.
+        // The lock changed since we decided it was stale, so it is no
+        // longer the lock we observed.
         return;
     }
 
-    // Best-effort: if a concurrent release/takeover removes it in the
-    // instant between this check and the delete call itself, this simply
-    // no-ops — there is nothing left to distinguish at that point.
-    let _ = host.delete_file(lock_path).await;
+    let aside = aside_path(lock_path, "stale", &random_token());
+    if host.rename_file(lock_path, &aside).await.is_err() {
+        // Another waiter moved it first, or a holder released it.
+        return;
+    }
+    // An unreadable moved entry was put back (or left aside); either way
+    // there is nothing more a waiter can do about it here.
+    let _ = claim_aside(host, lock_path, &aside, |captured, captured_modified| {
+        (abandoned && captured == existing.as_slice())
+            || lock_is_stale(captured, captured_modified, time::now_millis())
+    })
+    .await;
+}
+
+/// How many times [`confirm_acquired`] re-creates a lock it just created
+/// and then found missing before giving the attempt up as contention, and
+/// how many times release looks for its own lock.
+const ACQUIRE_CONFIRM_ATTEMPTS: u32 = 4;
+
+/// After a successful [`HostPlatform::try_create_lock_file`] with `marker`,
+/// confirm that the lock path still holds one of `ours` (every marker this
+/// acquire call has written, `marker` included) before treating the lock as
+/// held (issue #459): a taker that misjudged our brand-new lock may have
+/// moved it aside. Returns the marker found when it is ours, and `None`
+/// when another writer's marker is there (contention: never touch it),
+/// together with whether the lock was ever seen missing or empty (see
+/// [`LockGuard`]'s `interfered`).
+///
+/// - A missing lock means a taker moved ours aside and has not yet put it
+///   back (see [`claim_aside`]). Re-creating it with the same marker is safe
+///   either way: if the taker puts it back first, the lock holds our marker;
+///   if we re-create first, the taker's restore fails and only deletes its
+///   aside copy.
+/// - An empty lock is one being created right now by a host without hard
+///   links (exclusive create, then write), possibly a taker restoring a
+///   lock it moved by mistake. It is not yet contention: read again, within
+///   the acquire wait budget.
+async fn confirm_acquired(
+    host: &dyn HostPlatform,
+    lock_path: &Path,
+    marker: &[u8],
+    ours: &[Vec<u8>],
+    wait: &LockWait,
+) -> Result<(Option<Vec<u8>>, bool), VaultError> {
+    let mut recreated = 0;
+    let mut interfered = false;
+    loop {
+        match host.read_file(lock_path).await {
+            Ok(current) if current.is_empty() => {
+                interfered = true;
+                if wait.exhausted() {
+                    return Ok((None, interfered));
+                }
+            }
+            Ok(current) => {
+                return Ok((ours.iter().find(|m| **m == current).cloned(), interfered));
+            }
+            Err(err) => {
+                interfered = true;
+                if recreated == ACQUIRE_CONFIRM_ATTEMPTS {
+                    // Still unreadable while present: our own new lock must
+                    // be readable, so this is a genuine failure.
+                    let missing = matches!(&err, VaultError::Filesystem { code: Some(code), .. } if code == "ENOENT")
+                        || !matches!(host.file_exists(lock_path).await, Ok(true));
+                    return if missing || !matches!(err, VaultError::Filesystem { .. }) {
+                        Ok((None, interfered))
+                    } else {
+                        Err(err)
+                    };
+                }
+                recreated += 1;
+                // Missing (or replaced while being read): put our marker
+                // back. A lock already there, ours restored or another
+                // writer's, is read on the next pass.
+                match host.try_create_lock_file(lock_path, marker).await {
+                    Ok(()) => continue,
+                    Err(ref err) if is_lock_contention(err) => {}
+                    Err(other) => return Err(other),
+                }
+            }
+        }
+        pause_before_retry(0).await;
+    }
 }
 
 /// Base delay for [`pause_before_retry`]: the ceiling of the pause after
@@ -893,37 +1354,101 @@ impl LockWait {
     }
 }
 
-/// Acquire the key-state lock, with a bounded wait and stale-lock takeover.
-///
-/// A host that cannot create the lock file exclusively
-/// ([`VaultError::LockingNotSupported`]) fails the write: proceeding unlocked
-/// could lose a concurrent writer's revocation.
+/// Acquire the `keys.enc.lock` marker lock alone (without the OS-level lock
+/// [`with_revocation_lock_outcome`] also takes), with the production wait
+/// budget. Tests use it to play a holder.
+#[cfg(test)]
 async fn acquire_lock(host: &dyn HostPlatform) -> Result<LockGuard<'_>, VaultError> {
     acquire_lock_within(host, LockWait::start(LOCK_WAIT_BUDGET_MS)).await
 }
 
-/// [`acquire_lock`] with the wait bound supplied by the caller, so tests can
-/// exercise the timeout path with a short budget instead of the production
-/// [`LOCK_WAIT_BUDGET_MS`].
+/// Acquire the `keys.enc.lock` marker lock, with a bounded wait and
+/// stale-lock takeover, within the wait bound supplied by the caller (the
+/// production [`LOCK_WAIT_BUDGET_MS`], less any time spent on the OS-level
+/// lock; tests pass a short budget to exercise the timeout path).
+///
+/// A host that cannot create the lock file exclusively
+/// ([`VaultError::LockingNotSupported`]) fails the write: proceeding unlocked
+/// could lose a concurrent writer's revocation.
+///
+/// **Adopting our own earlier lock.** Every marker this call writes is
+/// remembered. A taker that moved one of them aside by mistake can put it
+/// back after this call has already given that attempt up as contention
+/// (for example: taker W1 moves our lock aside, W4 creates the lock, our
+/// confirmation sees W4's marker, W4 releases, then W1's restore lands).
+/// Nobody else believes they hold that lock, so if it is left alone every
+/// writer waits until it is stale. When the lock path holds one of our own
+/// markers, this call adopts it instead.
+///
+/// When this call ends, it leaves a tombstone for every marker it gave up
+/// (see [`abandon_marker`]), so a restore that lands after it has returned
+/// (it acquired with a later marker, or ran out of budget) is reclaimed by
+/// the next waiter at once instead of blocking writers until it is stale.
+/// Only a tombstone write that fails leaves that availability residual
+/// (at most [`LOCK_STALE_AFTER_MS`]); it never admits a second holder.
 async fn acquire_lock_within(
     host: &dyn HostPlatform,
     mut wait: LockWait,
 ) -> Result<LockGuard<'_>, VaultError> {
     let lock_path = host.config_dir().join(REVOCATION_LOCK_FILE);
+    if !host.supports_atomic_rename() {
+        return Err(VaultError::LockingNotSupported {
+            message: format!(
+                "Cannot update key state in {}: the key-state lock requires an atomic \
+                 HostPlatform::rename_file (renameFile on a WASM host) that fails when the \
+                 source is missing, and this host does not declare one \
+                 (HostPlatform::supports_atomic_rename).",
+                host.config_dir().display()
+            ),
+        });
+    }
+    // Every marker this call has written, and those it gave up after
+    // seeing another writer's marker in their place (a taker may still put
+    // one of those back, so they are tombstoned when this call ends).
+    let mut ours: Vec<Vec<u8>> = Vec::new();
+    let mut given_up: Vec<Vec<u8>> = Vec::new();
 
     loop {
         let attempt = wait.attempts;
         wait.record_attempt();
-        let marker = time::now_millis().to_string().into_bytes();
+        let marker = new_lock_marker()?;
+        ours.push(marker.clone());
         match host.try_create_lock_file(&lock_path, &marker).await {
             Ok(()) => {
-                return Ok(LockGuard {
-                    host,
-                    lock_path,
-                    marker,
-                });
+                let (held, interfered) =
+                    match confirm_acquired(host, &lock_path, &marker, &ours, &wait).await {
+                        Ok(confirmed) => confirmed,
+                        Err(err) => {
+                            given_up.push(marker);
+                            abandon_markers(host, &lock_path, &given_up).await;
+                            return Err(err);
+                        }
+                    };
+                if let Some(held) = held {
+                    // An earlier marker of ours, put back by a mistaken
+                    // taker, replaced the one just created: that one was
+                    // moved aside, and its taker may still put it back after
+                    // this writer has gone, so it is tombstoned. The adopted
+                    // lock was interfered with as well.
+                    let interfered = interfered || held != marker;
+                    if held != marker {
+                        given_up.push(marker);
+                    }
+                    given_up.retain(|m| *m != held);
+                    return Ok(acquired(host, lock_path, held, interfered, &given_up).await);
+                }
+                // Another writer holds the lock after all. Its marker is
+                // there now, not ours, so there is nothing of ours to
+                // clean up; wait and retry like any other contention.
+                given_up.push(marker);
+                if wait.exhausted() {
+                    abandon_markers(host, &lock_path, &given_up).await;
+                    return Err(lock_timeout(&lock_path, &wait));
+                }
+                pause_before_retry(attempt).await;
             }
             Err(VaultError::LockingNotSupported { message }) => {
+                abandon_markers(host, &lock_path, &given_up).await;
                 return Err(VaultError::LockingNotSupported {
                     message: format!(
                         "Cannot update key state in {}: writes to keys.enc require exclusive \
@@ -933,41 +1458,81 @@ async fn acquire_lock_within(
                     ),
                 });
             }
-            // Contention: someone else currently holds this lock.
-            Err(VaultError::Filesystem {
-                ref permission,
-                ref code,
-                ..
-            }) if permission == "lock" && code.as_deref() == Some("EEXIST") => {
+            // Contention: someone else currently holds this lock, or a
+            // mistaken taker has just put back one of ours (see above).
+            Err(ref err) if is_lock_contention(err) => {
+                if let Ok(current) = host.read_file(&lock_path).await
+                    && ours.contains(&current)
+                {
+                    given_up.retain(|m| *m != current);
+                    return Ok(acquired(host, lock_path, current, true, &given_up).await);
+                }
                 take_over_if_stale(host, &lock_path).await;
                 if wait.exhausted() {
-                    return Err(VaultError::Filesystem {
-                        message: format!(
-                            "Timed out waiting for the key-state lock at {} after {}. Another \
-                             vaultkeeper process is updating key state; retry the operation. A \
-                             lock left by a process that crashed is reclaimed automatically \
-                             once it is more than {}s old, so do not delete it by hand",
-                            lock_path.display(),
-                            wait.describe(),
-                            LOCK_STALE_AFTER_MS / 1000
-                        ),
-                        path: lock_path.display().to_string(),
-                        permission: "lock".to_string(),
-                        code: Some("EEXIST".to_string()),
-                    });
+                    abandon_markers(host, &lock_path, &given_up).await;
+                    return Err(lock_timeout(&lock_path, &wait));
                 }
                 // Pause even after a stale-lock takeover. Retrying at once
                 // would land a fresh lock inside the window between a
-                // concurrent taker's confirmation read and its delete (see
-                // `take_over_if_stale`), making that race far more likely,
-                // and a stale lock that cannot be deleted would turn into a
-                // busy loop that never yields the executor thread.
+                // concurrent taker's confirmation read and its rename (see
+                // `take_over_if_stale`), making a mistaken move (and its
+                // restore) far more likely, and a stale lock that cannot be
+                // removed would turn into a busy loop that never yields the
+                // executor thread.
                 pause_before_retry(attempt).await;
             }
             // A genuine failure (not contention) — e.g. permission denied,
             // disk full. Propagate rather than retry.
-            Err(other) => return Err(other),
+            Err(other) => {
+                abandon_markers(host, &lock_path, &given_up).await;
+                return Err(other);
+            }
         }
+    }
+}
+
+/// The guard for a lock this writer now holds with `marker`, after
+/// tombstoning the markers it gave up (see [`abandon_marker`]) and an
+/// opportunistic sweep of stale aside files (see [`sweep_stale_asides`]).
+async fn acquired<'a>(
+    host: &'a dyn HostPlatform,
+    lock_path: std::path::PathBuf,
+    marker: Vec<u8>,
+    interfered: bool,
+    given_up: &[Vec<u8>],
+) -> LockGuard<'a> {
+    abandon_markers(host, &lock_path, given_up).await;
+    sweep_stale_asides(host, &lock_path).await;
+    LockGuard {
+        host,
+        lock_path,
+        marker,
+        interfered,
+    }
+}
+
+/// [`abandon_marker`] for each of `markers`.
+async fn abandon_markers(host: &dyn HostPlatform, lock_path: &Path, markers: &[Vec<u8>]) {
+    for marker in markers {
+        abandon_marker(host, lock_path, marker).await;
+    }
+}
+
+/// The error for a waiter that ran out of [`LOCK_WAIT_BUDGET_MS`].
+fn lock_timeout(lock_path: &Path, wait: &LockWait) -> VaultError {
+    VaultError::Filesystem {
+        message: format!(
+            "Timed out waiting for the key-state lock at {} after {}. Another \
+             vaultkeeper process is updating key state; retry the operation. A \
+             lock left by a process that crashed is reclaimed automatically \
+             once it is more than {}s old, so do not delete it by hand",
+            lock_path.display(),
+            wait.describe(),
+            LOCK_STALE_AFTER_MS / 1000
+        ),
+        path: lock_path.display().to_string(),
+        permission: "lock".to_string(),
+        code: Some("EEXIST".to_string()),
     }
 }
 
@@ -988,25 +1553,92 @@ where
     F: FnOnce(LockFence) -> Fut,
     Fut: std::future::Future<Output = Result<T, VaultError>>,
 {
-    let guard = acquire_lock(host).await?;
+    let mut wait = LockWait::start(LOCK_WAIT_BUDGET_MS);
+    // Taken first and released last, so the whole marker protocol, the
+    // read-modify-write and the publication run under it (see
+    // `acquire_os_lock`).
+    let os_lock = acquire_os_lock(host, &mut wait).await?;
+    let guard = acquire_lock_within(host, wait).await?;
     let lock_path = guard.lock_path.clone();
     let result = critical_section(guard.fence()).await;
     let released = guard
         .release()
         .await
         .map_err(|err| release_failure(&lock_path, &err));
+    drop(os_lock);
     Ok((result, released))
 }
 
+/// Take the OS-level exclusive lock on [`OS_LOCK_FILE`] when the host can
+/// (see [`HostPlatform::try_lock_exclusive`]), waiting within `wait`'s
+/// budget, which the `keys.enc.lock` acquisition that follows then shares.
+///
+/// Returns `None` when the host has no OS lock: the marker protocol alone
+/// then excludes writers, as it does for the TypeScript library and the
+/// WASM SDK. Any other host failure is returned, so a write never proceeds
+/// without a lock the host claims to support.
+///
+/// Why both locks: the marker protocol has a residual window between
+/// [`LockFence::confirm`] and the `keys.enc` rename (issue #459). Writers
+/// that hold the OS lock never overlap, so no other writer of that kind can
+/// take the marker lock over, move it aside, or acquire it while one of them
+/// is in that window. The OS lock is released by the OS when its holder
+/// exits or crashes, so it never needs takeover. The marker lock stays
+/// inside it so that writers without an OS lock still exclude, and are
+/// excluded by, these writers.
+async fn acquire_os_lock(
+    host: &dyn HostPlatform,
+    wait: &mut LockWait,
+) -> Result<Option<Box<dyn Send>>, VaultError> {
+    let os_lock_path = host.config_dir().join(OS_LOCK_FILE);
+    loop {
+        let attempt = wait.attempts;
+        match host.try_lock_exclusive(&os_lock_path).await {
+            Ok(Some(guard)) => return Ok(Some(guard)),
+            Ok(None) => {
+                wait.record_attempt();
+                if wait.exhausted() {
+                    return Err(os_lock_timeout(&os_lock_path, wait));
+                }
+                pause_before_retry(attempt).await;
+            }
+            Err(VaultError::LockingNotSupported { .. }) => return Ok(None),
+            Err(other) => return Err(other),
+        }
+    }
+}
+
+/// The error for a waiter that ran out of [`LOCK_WAIT_BUDGET_MS`] waiting
+/// for the OS-level lock. Same shape as [`lock_timeout`], so callers treat
+/// both alike.
+fn os_lock_timeout(os_lock_path: &Path, wait: &LockWait) -> VaultError {
+    VaultError::Filesystem {
+        message: format!(
+            "Timed out waiting for the key-state lock at {} after {}. Another \
+             vaultkeeper process is updating key state; retry the operation. This \
+             lock is released by the operating system when its holder exits, so do \
+             not delete it",
+            os_lock_path.display(),
+            wait.describe(),
+        ),
+        path: os_lock_path.display().to_string(),
+        permission: "lock".to_string(),
+        code: Some("EEXIST".to_string()),
+    }
+}
+
 /// The error for a lock that could not be released after a saved update. It
-/// says the update itself was persisted, so the caller neither retries
-/// blindly nor loses the fact that other writers will wait until the lock is
-/// reclaimed as stale.
+/// says the update itself was persisted, so the caller does not retry
+/// blindly. Release leaves a tombstone for a lock it could not remove (see
+/// [`abandon_marker`]), so the next writer normally reclaims it at once; only
+/// if that tombstone could not be written either do other writers wait
+/// until the lock is reclaimed as stale.
 fn release_failure(lock_path: &Path, err: &VaultError) -> VaultError {
     VaultError::Filesystem {
         message: format!(
             "The key-state update was saved, but releasing the lock at {} failed: {err}. \
-             Other writers wait until the lock is reclaimed as stale ({}s)",
+             The next writer normally reclaims the lock at once; if it cannot, the lock \
+             is reclaimed once it is more than {}s old, so do not delete it by hand",
             lock_path.display(),
             LOCK_STALE_AFTER_MS / 1000
         ),
@@ -1603,13 +2235,37 @@ mod tests {
         /// Leave every `rename_file` pending forever, like host I/O that a
         /// cancelled writer started but never saw settle.
         hang_rename: std::sync::atomic::AtomicBool,
-        /// Fail `delete_file` for the key-state lock file.
+        /// Fail `delete_file` for the key-state lock file, and renaming it
+        /// away (release and takeover rename it before deleting).
         fail_lock_delete: std::sync::atomic::AtomicBool,
         /// Fail every `rename_file`.
         fail_rename: std::sync::atomic::AtomicBool,
+        /// Fail every `try_create_lock_file` with a non-contention error.
+        fail_lock_create: std::sync::atomic::AtomicBool,
         /// Modification times (epoch ms), set to now on every write and
         /// back-dated by tests.
         modified: Mutex<HashMap<PathBuf, u64>>,
+        /// An in-memory OS-level lock (see
+        /// [`HostPlatform::try_lock_exclusive`]): `None` (the default) means
+        /// the host has none, like the WASM bridge; `Some(held)` is set while
+        /// a guard is alive.
+        os_lock: Option<Arc<std::sync::atomic::AtomicBool>>,
+        /// Fail `try_lock_exclusive` with a genuine (not "unsupported")
+        /// error.
+        fail_os_lock: std::sync::atomic::AtomicBool,
+        /// For each rename of `keys.enc.lock` itself, whether the OS lock
+        /// was held at that moment.
+        os_lock_held_at_lock_moves: Mutex<Vec<bool>>,
+    }
+
+    /// The guard [`TestHost::try_lock_exclusive`] returns: clears the held
+    /// flag on drop, like closing a `flock`ed file.
+    struct TestOsLockGuard(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for TestOsLockGuard {
+        fn drop(&mut self) {
+            self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     impl TestHost {
@@ -1623,8 +2279,22 @@ mod tests {
                 hang_rename: std::sync::atomic::AtomicBool::new(false),
                 fail_lock_delete: std::sync::atomic::AtomicBool::new(false),
                 fail_rename: std::sync::atomic::AtomicBool::new(false),
+                fail_lock_create: std::sync::atomic::AtomicBool::new(false),
                 modified: Mutex::new(HashMap::new()),
+                os_lock: None,
+                fail_os_lock: std::sync::atomic::AtomicBool::new(false),
+                os_lock_held_at_lock_moves: Mutex::new(Vec::new()),
             }
+        }
+
+        /// A host with an in-memory OS-level lock, and its held flag.
+        fn with_os_lock() -> (Self, Arc<std::sync::atomic::AtomicBool>) {
+            let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let host = Self {
+                os_lock: Some(Arc::clone(&held)),
+                ..Self::new()
+            };
+            (host, held)
         }
 
         fn touch(&self, path: &Path) {
@@ -1740,6 +2410,28 @@ mod tests {
             Ok(())
         }
         async fn rename_file(&self, from: &Path, to: &Path) -> Result<(), VaultError> {
+            // A directory that refuses to unlink the lock refuses to rename
+            // it away too: both need write access to the directory.
+            if self
+                .fail_lock_delete
+                .load(std::sync::atomic::Ordering::SeqCst)
+                && from.file_name() == Some(std::ffi::OsStr::new(REVOCATION_LOCK_FILE))
+            {
+                return Err(VaultError::Filesystem {
+                    message: "simulated rename failure".to_string(),
+                    path: to.display().to_string(),
+                    permission: "write".to_string(),
+                    code: Some("EIO".to_string()),
+                });
+            }
+            if from.file_name() == Some(std::ffi::OsStr::new(REVOCATION_LOCK_FILE))
+                && let Some(held) = &self.os_lock
+            {
+                self.os_lock_held_at_lock_moves
+                    .lock()
+                    .unwrap()
+                    .push(held.load(std::sync::atomic::Ordering::SeqCst));
+            }
             if self.hang_rename.load(std::sync::atomic::Ordering::SeqCst) {
                 std::future::pending::<()>().await;
             }
@@ -1758,7 +2450,12 @@ mod tests {
                 .remove(from)
                 .ok_or_else(|| VaultError::Other(format!("Not found: {}", from.display())))?;
             self.files.lock().unwrap().insert(to.to_path_buf(), data);
-            self.touch(to);
+            // Like a real rename, keep the file's modification time.
+            let mut modified = self.modified.lock().unwrap();
+            match modified.remove(from) {
+                Some(ms) => modified.insert(to.to_path_buf(), ms),
+                None => modified.remove(to),
+            };
             Ok(())
         }
         async fn list_dir(&self, path: &Path) -> Result<Vec<String>, VaultError> {
@@ -1771,6 +2468,34 @@ mod tests {
                 .filter_map(|file| file.file_name()?.to_str().map(String::from))
                 .collect())
         }
+        async fn try_lock_exclusive(
+            &self,
+            path: &Path,
+        ) -> Result<Option<Box<dyn Send>>, VaultError> {
+            let Some(held) = &self.os_lock else {
+                return Err(VaultError::LockingNotSupported {
+                    message: format!("no OS lock for {}", path.display()),
+                });
+            };
+            if self.fail_os_lock.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(VaultError::Filesystem {
+                    message: "simulated OS lock failure".to_string(),
+                    path: path.display().to_string(),
+                    permission: "lock".to_string(),
+                    code: Some("EIO".to_string()),
+                });
+            }
+            assert_eq!(path, self.config_dir.join(OS_LOCK_FILE));
+            let acquired = held
+                .compare_exchange(
+                    false,
+                    true,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                )
+                .is_ok();
+            Ok(acquired.then(|| -> Box<dyn Send> { Box::new(TestOsLockGuard(Arc::clone(held))) }))
+        }
         /// Real locking support (issue #322), simulating `O_EXCL` via a
         /// single `Mutex` critical section spanning the existence check and
         /// the insert — genuine mutual exclusion, including across real OS
@@ -1781,6 +2506,17 @@ mod tests {
             path: &Path,
             content: &[u8],
         ) -> Result<(), VaultError> {
+            if self
+                .fail_lock_create
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(VaultError::Filesystem {
+                    message: "simulated create failure".to_string(),
+                    path: path.display().to_string(),
+                    permission: "lock".to_string(),
+                    code: Some("EIO".to_string()),
+                });
+            }
             let mut files = self.files.lock().unwrap();
             if files.contains_key(path) {
                 return Err(VaultError::Filesystem {
@@ -1793,6 +2529,9 @@ mod tests {
             files.insert(path.to_path_buf(), content.to_vec());
             self.touch(path);
             Ok(())
+        }
+        fn supports_atomic_rename(&self) -> bool {
+            true
         }
         fn platform(&self) -> Platform {
             Platform::Linux
@@ -3066,6 +3805,9 @@ mod tests {
                     "some unrelated failure this host chose to report generically".into(),
                 ))
             }
+            fn supports_atomic_rename(&self) -> bool {
+                true
+            }
             fn platform(&self) -> Platform {
                 Platform::Linux
             }
@@ -3097,6 +3839,9 @@ mod tests {
     struct ContendedFreshHost {
         config_dir: PathBuf,
         remaining_collisions: Mutex<Option<usize>>,
+        /// The marker of the acquisition that finally succeeded, which the
+        /// acquirer reads back to confirm it holds the lock.
+        held: Mutex<Option<Vec<u8>>>,
     }
 
     #[async_trait::async_trait]
@@ -3110,6 +3855,9 @@ mod tests {
             unimplemented!("not exercised by this test")
         }
         async fn read_file(&self, _path: &Path) -> Result<Vec<u8>, VaultError> {
+            if let Some(held) = self.held.lock().unwrap().clone() {
+                return Ok(held);
+            }
             // Always "just created" — never stale, so `take_over_if_stale`
             // never fires and the retry loop must run to genuine
             // exhaustion rather than resolving via takeover.
@@ -3127,21 +3875,27 @@ mod tests {
             unimplemented!("not exercised by this test")
         }
         async fn delete_file(&self, _path: &Path) -> Result<(), VaultError> {
-            // `take_over_if_stale` would call this if it ever decided the
-            // marker was stale, which it never does here — present only so
-            // the trait is satisfied.
+            // Release removes the acquired lock (moved aside first); a
+            // takeover never decides the marker is stale here.
+            self.held.lock().unwrap().take();
+            Ok(())
+        }
+        async fn rename_file(&self, _from: &Path, _to: &Path) -> Result<(), VaultError> {
+            // Release moves the held lock aside before deleting it.
             Ok(())
         }
         async fn list_dir(&self, _path: &Path) -> Result<Vec<String>, VaultError> {
-            unimplemented!("not exercised by this test")
+            // The aside sweep after acquisition finds nothing to remove.
+            Ok(Vec::new())
         }
         async fn try_create_lock_file(
             &self,
             path: &Path,
-            _content: &[u8],
+            content: &[u8],
         ) -> Result<(), VaultError> {
             if let Some(remaining) = self.remaining_collisions.lock().unwrap().as_mut() {
                 if *remaining == 0 {
+                    *self.held.lock().unwrap() = Some(content.to_vec());
                     return Ok(());
                 }
                 *remaining -= 1;
@@ -3152,6 +3906,9 @@ mod tests {
                 permission: "lock".to_string(),
                 code: Some("EEXIST".to_string()),
             })
+        }
+        fn supports_atomic_rename(&self) -> bool {
+            true
         }
         fn platform(&self) -> Platform {
             Platform::Linux
@@ -3168,6 +3925,7 @@ mod tests {
         let host = ContendedFreshHost {
             config_dir: PathBuf::from("/test/config"),
             remaining_collisions: Mutex::new(Some(50)),
+            held: Mutex::new(None),
         };
 
         let guard = acquire_lock(&host)
@@ -3193,6 +3951,7 @@ mod tests {
         let host = ContendedFreshHost {
             config_dir: PathBuf::from("/test/config"),
             remaining_collisions: Mutex::new(None),
+            held: Mutex::new(None),
         };
 
         let start = std::time::Instant::now();
@@ -3570,6 +4329,9 @@ mod tests {
         ) -> Result<(), VaultError> {
             self.inner.try_create_lock_file(path, content).await
         }
+        fn supports_atomic_rename(&self) -> bool {
+            true
+        }
         fn platform(&self) -> Platform {
             self.inner.platform()
         }
@@ -3631,6 +4393,800 @@ mod tests {
         assert!(
             host.inner.file_exists(&lock_path).await.unwrap(),
             "a lock recreated between the two reads must survive"
+        );
+    }
+
+    /// Which host call [`InterleaveHost`] is about to make.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum LockOp {
+        Read,
+        Modified,
+        Rename,
+        Delete,
+        Create,
+    }
+
+    /// [`TestHost`] with a hook that runs just before every call on the lock
+    /// path (`Rename` is matched on its source), so a test can inject another
+    /// writer's action at an exact point of an acquire, takeover or release.
+    /// The hook receives the operation and how many calls of that operation
+    /// on the lock path came before it.
+    struct InterleaveHost {
+        inner: TestHost,
+        counts: Mutex<HashMap<&'static str, usize>>,
+        #[allow(clippy::type_complexity)]
+        hook: Box<dyn Fn(&TestHost, LockOp, usize) + Send + Sync>,
+    }
+
+    impl InterleaveHost {
+        fn new(hook: impl Fn(&TestHost, LockOp, usize) + Send + Sync + 'static) -> Self {
+            Self {
+                inner: TestHost::new(),
+                counts: Mutex::new(HashMap::new()),
+                hook: Box::new(hook),
+            }
+        }
+
+        fn before(&self, path: &Path, op: LockOp) {
+            if path != self.inner.config_dir().join(REVOCATION_LOCK_FILE) {
+                return;
+            }
+            let key = match op {
+                LockOp::Read => "read",
+                LockOp::Modified => "modified",
+                LockOp::Rename => "rename",
+                LockOp::Delete => "delete",
+                LockOp::Create => "create",
+            };
+            let index = {
+                let mut counts = self.counts.lock().unwrap();
+                let count = counts.entry(key).or_insert(0);
+                *count += 1;
+                *count - 1
+            };
+            (self.hook)(&self.inner, op, index);
+        }
+    }
+
+    /// Replace the lock file's bytes without changing its modification
+    /// time: another writer's lock appearing between two calls.
+    fn put_lock(host: &TestHost, marker: &[u8]) {
+        let lock_path = host.config_dir().join(REVOCATION_LOCK_FILE);
+        host.files
+            .lock()
+            .unwrap()
+            .insert(lock_path.clone(), marker.to_vec());
+        host.touch(&lock_path);
+    }
+
+    #[async_trait::async_trait]
+    impl HostPlatform for InterleaveHost {
+        async fn exec(
+            &self,
+            cmd: &str,
+            args: &[&str],
+            options: ExecOptions<'_>,
+        ) -> Result<ExecOutput, VaultError> {
+            self.inner.exec(cmd, args, options).await
+        }
+        async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
+            self.before(path, LockOp::Read);
+            self.inner.read_file(path).await
+        }
+        async fn write_file(
+            &self,
+            path: &Path,
+            content: &[u8],
+            mode: u32,
+        ) -> Result<(), VaultError> {
+            self.inner.write_file(path, content, mode).await
+        }
+        async fn publish_file_if_absent(
+            &self,
+            path: &Path,
+            content: &[u8],
+        ) -> Result<bool, VaultError> {
+            self.inner.publish_file_if_absent(path, content).await
+        }
+        async fn file_exists(&self, path: &Path) -> Result<bool, VaultError> {
+            self.inner.file_exists(path).await
+        }
+        async fn file_modified_ms(&self, path: &Path) -> Result<Option<u64>, VaultError> {
+            self.before(path, LockOp::Modified);
+            self.inner.file_modified_ms(path).await
+        }
+        async fn delete_file(&self, path: &Path) -> Result<(), VaultError> {
+            self.before(path, LockOp::Delete);
+            self.inner.delete_file(path).await
+        }
+        async fn rename_file(&self, from: &Path, to: &Path) -> Result<(), VaultError> {
+            self.before(from, LockOp::Rename);
+            self.inner.rename_file(from, to).await
+        }
+        async fn list_dir(&self, path: &Path) -> Result<Vec<String>, VaultError> {
+            self.inner.list_dir(path).await
+        }
+        async fn try_create_lock_file(
+            &self,
+            path: &Path,
+            content: &[u8],
+        ) -> Result<(), VaultError> {
+            self.before(path, LockOp::Create);
+            self.inner.try_create_lock_file(path, content).await
+        }
+        fn supports_atomic_rename(&self) -> bool {
+            true
+        }
+        fn platform(&self) -> Platform {
+            self.inner.platform()
+        }
+        fn config_dir(&self) -> &Path {
+            self.inner.config_dir()
+        }
+    }
+
+    /// Issue #459: the interleaving the confirmation read cannot close. Two
+    /// waiters judge the same lock stale; the other one takes it over and a
+    /// new writer creates a fresh lock **after** this waiter's confirmation
+    /// read but before it acts. Deleting by path at that point (the old
+    /// behaviour) removed the new writer's live lock, so a third writer could
+    /// acquire too. Takeover now renames the lock aside, sees that what it
+    /// moved is fresh, and puts it back.
+    #[tokio::test]
+    async fn take_over_never_deletes_a_lock_recreated_after_its_confirmation_read() {
+        let fresh = new_lock_marker().unwrap();
+        let injected = fresh.clone();
+        let host = InterleaveHost::new(move |inner, op, index| {
+            // Just before the confirmation read's modification-time call
+            // (the confirmation already read "0"), the other waiter takes
+            // over and a new writer creates its lock. The swap keeps the
+            // stale modification time, so the confirmation still matches.
+            if op == LockOp::Modified && index == 1 {
+                let inner_lock = inner.config_dir().join(REVOCATION_LOCK_FILE);
+                let stale_modified = inner.modified.lock().unwrap().get(&inner_lock).copied();
+                put_lock(inner, &injected);
+                if let Some(ms) = stale_modified {
+                    inner.set_modified(&inner_lock, ms);
+                }
+            }
+        });
+        let lock_path = host.config_dir().join(REVOCATION_LOCK_FILE);
+        host.inner
+            .write_file(&lock_path, b"0", 0o600)
+            .await
+            .unwrap();
+        host.inner.set_modified(&lock_path, now_ms() - 60_000);
+
+        take_over_if_stale(&host, &lock_path).await;
+
+        assert_eq!(
+            host.inner.read_file(&lock_path).await.unwrap(),
+            fresh,
+            "the new writer's lock must survive the takeover"
+        );
+        assert_no_aside_files(&host.inner).await;
+    }
+
+    /// Issue #459: a lock this writer just created can be moved aside by a
+    /// taker that misjudged it, and another writer can create the lock in
+    /// the moment the path is empty. Creation succeeding is then not enough:
+    /// the acquirer reads its marker back and treats another writer's marker
+    /// as contention, leaving that lock alone.
+    #[tokio::test]
+    async fn acquire_treats_a_lock_replaced_right_after_creation_as_contention() {
+        let other = new_lock_marker().unwrap();
+        let injected = other.clone();
+        let host = InterleaveHost::new(move |inner, op, index| {
+            // The read right after the first successful create.
+            if op == LockOp::Read && index == 0 {
+                put_lock(inner, &injected);
+            }
+        });
+        let lock_path = host.config_dir().join(REVOCATION_LOCK_FILE);
+
+        let Err(err) = acquire_lock_within(&host, LockWait::start(30)).await else {
+            panic!("a writer whose lock was replaced must not believe it holds it");
+        };
+        assert!(
+            matches!(&err, VaultError::Filesystem { code: Some(code), .. } if code == "EEXIST"),
+            "{err:?}"
+        );
+        assert_eq!(host.inner.read_file(&lock_path).await.unwrap(), other);
+    }
+
+    /// A lock this writer just created that a mistaken taker moved aside
+    /// (and has not yet put back) is re-created with the same marker, so the
+    /// writer holds it and the taker's later restore finds the path taken.
+    #[tokio::test]
+    async fn acquire_recreates_its_own_lock_moved_aside_by_a_mistaken_taker() {
+        let host = InterleaveHost::new(move |inner, op, index| {
+            if op == LockOp::Read && index == 0 {
+                let lock_path = inner.config_dir().join(REVOCATION_LOCK_FILE);
+                inner.files.lock().unwrap().remove(&lock_path);
+            }
+        });
+        let lock_path = host.config_dir().join(REVOCATION_LOCK_FILE);
+        let Ok(guard) = acquire_lock_within(&host, LockWait::start(1_000)).await else {
+            panic!("the writer must hold its re-created lock");
+        };
+        assert_eq!(
+            host.inner.read_file(&lock_path).await.unwrap(),
+            guard.marker
+        );
+        guard.release().await.unwrap();
+        assert!(!host.inner.file_exists(&lock_path).await.unwrap());
+    }
+
+    /// Issue #473: a holder that stalls inside release for longer than the
+    /// stale threshold can find its lock taken over by the time it acts.
+    /// Release used to read the marker and then delete the path, so a
+    /// takeover landing between those calls lost its lock. Release now
+    /// renames whatever is at the path aside and puts back a lock that is
+    /// not its own.
+    #[tokio::test]
+    async fn release_never_removes_a_lock_taken_over_while_it_stalled() {
+        let other = new_lock_marker().unwrap();
+        let injected = other.clone();
+        let releasing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let armed = Arc::clone(&releasing);
+        let host = InterleaveHost::new(move |inner, op, _| {
+            // The takeover lands just before release acts on the lock path:
+            // after the old protocol's marker check, before its delete; and
+            // before the new protocol's rename.
+            if armed.load(std::sync::atomic::Ordering::SeqCst)
+                && matches!(op, LockOp::Delete | LockOp::Rename)
+            {
+                armed.store(false, std::sync::atomic::Ordering::SeqCst);
+                put_lock(inner, &injected);
+            }
+        });
+        let lock_path = host.config_dir().join(REVOCATION_LOCK_FILE);
+        let Ok(guard) = acquire_lock(&host).await else {
+            panic!("an uncontended lock must be acquired");
+        };
+        releasing.store(true, std::sync::atomic::Ordering::SeqCst);
+        guard.release().await.unwrap();
+        assert_eq!(host.inner.read_file(&lock_path).await.unwrap(), other);
+        assert_no_aside_files(&host.inner).await;
+    }
+
+    /// Review of #480: a holder that was taken over (it stalled past the
+    /// stale threshold) releases while its successor holds the lock. Release
+    /// used to rename whatever was at the lock path aside before reading it,
+    /// so the successor's live lock was moved (and only later put back): its
+    /// fence failed in that gap, and a third writer could create the lock.
+    /// Release now reads first and leaves another writer's lock untouched.
+    #[tokio::test]
+    async fn taken_over_releaser_never_moves_its_successors_lock() {
+        let touched = Arc::new(Mutex::new(Vec::new()));
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (log, gate) = (Arc::clone(&touched), Arc::clone(&armed));
+        let host = InterleaveHost::new(move |_, op, _| {
+            if gate.load(std::sync::atomic::Ordering::SeqCst)
+                && matches!(op, LockOp::Rename | LockOp::Delete | LockOp::Create)
+            {
+                log.lock().unwrap().push(op);
+            }
+        });
+        seed_key_state(&host.inner).await;
+        let state_path = host.config_dir().join(KEY_STATE_FILE);
+        let lock_path = host.config_dir().join(REVOCATION_LOCK_FILE);
+        let Ok(stalled) = acquire_lock(&host).await else {
+            panic!("an uncontended lock must be acquired");
+        };
+
+        // The successor took the lock over while the first holder stalled.
+        let successor = new_lock_marker().unwrap();
+        put_lock(&host.inner, &successor);
+        let successor_fence = LockFence {
+            lock_path: lock_path.clone(),
+            marker: successor.clone(),
+        };
+
+        armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        stalled.release().await.unwrap();
+        armed.store(false, std::sync::atomic::Ordering::SeqCst);
+
+        assert_eq!(
+            *touched.lock().unwrap(),
+            Vec::<LockOp>::new(),
+            "release must not move, delete or recreate another writer's lock"
+        );
+        assert_eq!(host.inner.read_file(&lock_path).await.unwrap(), successor);
+        let envelope = host.inner.read_file(&state_path).await.unwrap();
+        successor_fence.confirm(&host, &envelope).await.unwrap();
+        assert_no_aside_files(&host.inner).await;
+    }
+
+    /// Review of #480 (phantom lock): a mistaken taker can put back a lock
+    /// this acquirer created and already gave up as contention. Nobody else
+    /// owns it, so the acquirer adopts it instead of waiting for it to go
+    /// stale.
+    #[tokio::test]
+    async fn acquire_adopts_its_own_earlier_lock_put_back_by_a_mistaken_taker() {
+        let first = Arc::new(Mutex::new(None::<Vec<u8>>));
+        let seen = Arc::clone(&first);
+        let other = new_lock_marker().unwrap();
+        let host = InterleaveHost::new(move |inner, op, index| {
+            let lock_path = inner.config_dir().join(REVOCATION_LOCK_FILE);
+            match (op, index) {
+                // Right after our first create: a taker moves our lock
+                // aside and another writer creates the lock.
+                (LockOp::Read, 0) => {
+                    let ours = inner.files.lock().unwrap().get(&lock_path).cloned();
+                    *seen.lock().unwrap() = ours;
+                    put_lock(inner, &other);
+                }
+                // Before our next create: that writer releases, and the
+                // taker's restore of our first lock lands.
+                (LockOp::Create, 1) => {
+                    let ours = seen.lock().unwrap().clone().unwrap();
+                    put_lock(inner, &ours);
+                }
+                _ => {}
+            }
+        });
+        let lock_path = host.config_dir().join(REVOCATION_LOCK_FILE);
+        let Ok(guard) = acquire_lock_within(&host, LockWait::start(300)).await else {
+            panic!("the writer must adopt its own restored lock, not wait for it to go stale");
+        };
+        let restored = first.lock().unwrap().clone().unwrap();
+        assert_eq!(guard.marker, restored);
+        guard.release().await.unwrap();
+        assert!(!host.inner.file_exists(&lock_path).await.unwrap());
+        assert_no_aside_files(&host.inner).await;
+    }
+
+    /// Review of #480 (second round): confirmation can find an earlier
+    /// marker of ours, put back by a mistaken taker, in place of the one
+    /// just created. The writer adopts it, and the marker it just created
+    /// (moved aside by another taker, which may put it back later) is
+    /// tombstoned, so a late put-back of it is reclaimed at once instead of
+    /// blocking writers until it goes stale.
+    #[tokio::test]
+    async fn adopting_an_earlier_marker_tombstones_the_one_just_created() {
+        let first = Arc::new(Mutex::new(None::<Vec<u8>>));
+        let second = Arc::new(Mutex::new(None::<Vec<u8>>));
+        let (seen_first, seen_second) = (Arc::clone(&first), Arc::clone(&second));
+        let other = new_lock_marker().unwrap();
+        let host = InterleaveHost::new(move |inner, op, index| {
+            let lock_path = inner.config_dir().join(REVOCATION_LOCK_FILE);
+            let current = || inner.files.lock().unwrap().get(&lock_path).cloned();
+            match (op, index) {
+                // Right after our first create: a taker moves it aside and
+                // another writer creates the lock.
+                (LockOp::Read, 0) => {
+                    *seen_first.lock().unwrap() = current();
+                    put_lock(inner, &other);
+                }
+                // That writer releases before our second create.
+                (LockOp::Create, 1) => {
+                    inner.files.lock().unwrap().remove(&lock_path);
+                }
+                // Right after our second create: a second taker moves it
+                // aside, and the first taker's restore of our first lock
+                // lands.
+                (LockOp::Read, 1) => {
+                    *seen_second.lock().unwrap() = current();
+                    let restored = seen_first.lock().unwrap().clone().unwrap();
+                    put_lock(inner, &restored);
+                }
+                _ => {}
+            }
+        });
+        let lock_path = host.config_dir().join(REVOCATION_LOCK_FILE);
+        let Ok(guard) = acquire_lock_within(&host, LockWait::start(300)).await else {
+            panic!("the writer must adopt its own restored lock");
+        };
+        let (first, second) = (
+            first.lock().unwrap().clone().unwrap(),
+            second.lock().unwrap().clone().unwrap(),
+        );
+        assert_eq!(guard.marker, first);
+        assert!(guard.interfered, "an adopted lock was interfered with");
+        assert!(
+            marker_abandoned(&host.inner, &lock_path, &second).await,
+            "the marker just created must be tombstoned"
+        );
+        guard.release().await.unwrap();
+
+        // The second taker's late put-back of the marker just created.
+        put_lock(&host.inner, &second);
+        let Ok(next) = acquire_lock_within(&host.inner, LockWait::start(300)).await else {
+            panic!("a late put-back of a tombstoned marker must be reclaimed at once");
+        };
+        next.release().await.unwrap();
+    }
+
+    /// Review of #480 (phantom lock): a restore can land after the holder
+    /// of that lock has given it up. The holder leaves a tombstone for its
+    /// marker, and the next waiter reclaims such a lock at once instead of
+    /// waiting for it to go stale.
+    #[tokio::test]
+    async fn phantom_lock_with_a_tombstone_is_reclaimed_at_once() {
+        let host = TestHost::new();
+        let lock_path = host.config_dir().join(REVOCATION_LOCK_FILE);
+        let phantom = new_lock_marker().unwrap();
+        host.write_file(&lock_path, &phantom, 0o600).await.unwrap();
+        abandon_marker(&host, &lock_path, &phantom).await;
+
+        let Ok(guard) = acquire_lock_within(&host, LockWait::start(300)).await else {
+            panic!("a tombstoned phantom lock must not block writers until it is stale");
+        };
+        assert_ne!(guard.marker, phantom);
+        guard.release().await.unwrap();
+        assert!(!host.file_exists(&lock_path).await.unwrap());
+        assert_no_aside_files(&host).await;
+    }
+
+    /// Review of #480 (second round): a tombstone only reclaims the lock
+    /// whose marker it names. A live lock without one is never taken over,
+    /// whatever other tombstones lie beside it.
+    #[tokio::test]
+    async fn live_lock_is_not_taken_over_because_of_other_tombstones() {
+        let host = TestHost::new();
+        let lock_path = host.config_dir().join(REVOCATION_LOCK_FILE);
+        let live = new_lock_marker().unwrap();
+        host.write_file(&lock_path, &live, 0o600).await.unwrap();
+        for _ in 0..3 {
+            abandon_marker(&host, &lock_path, &new_lock_marker().unwrap()).await;
+        }
+
+        let Err(err) = acquire_lock_within(&host, LockWait::start(100)).await else {
+            panic!("a live lock without a tombstone must not be taken over");
+        };
+        assert!(
+            matches!(&err, VaultError::Filesystem { code: Some(code), .. } if code == "EEXIST"),
+            "{err:?}"
+        );
+        assert_eq!(host.read_file(&lock_path).await.unwrap(), live);
+        assert!(!marker_abandoned(&host, &lock_path, &live).await);
+    }
+
+    /// A holder whose lock was interfered with (or that lost it) leaves a
+    /// tombstone at release; an undisturbed holder leaves nothing.
+    #[tokio::test]
+    async fn release_tombstones_only_after_interference() {
+        let host = TestHost::new();
+        let lock_path = host.config_dir().join(REVOCATION_LOCK_FILE);
+        let tombstones = |host: &TestHost| {
+            host.files
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|path| path.extension().is_some_and(|ext| ext == "gone"))
+                .count()
+        };
+
+        let Ok(guard) = acquire_lock(&host).await else {
+            panic!("an uncontended lock must be acquired");
+        };
+        guard.release().await.unwrap();
+        assert_eq!(tombstones(&host), 0);
+
+        let Ok(guard) = acquire_lock(&host).await else {
+            panic!("an uncontended lock must be acquired");
+        };
+        let marker = guard.marker.clone();
+        host.files.lock().unwrap().remove(&lock_path);
+        guard.release().await.unwrap();
+        assert!(marker_abandoned(&host, &lock_path, &marker).await);
+        assert_eq!(tombstones(&host), 1);
+    }
+
+    /// Review of #480: an empty lock is one being created right now (an
+    /// exclusive create whose marker is not written yet, such as a taker
+    /// restoring our lock on a host without hard links). Confirmation reads
+    /// again instead of treating it as contention.
+    #[tokio::test]
+    async fn confirmation_waits_out_an_empty_lock_being_written() {
+        let held = Arc::new(Mutex::new(None::<Vec<u8>>));
+        let seen = Arc::clone(&held);
+        let host = InterleaveHost::new(move |inner, op, index| {
+            let lock_path = inner.config_dir().join(REVOCATION_LOCK_FILE);
+            match (op, index) {
+                (LockOp::Read, 0) => {
+                    let ours = inner.files.lock().unwrap().get(&lock_path).cloned();
+                    *seen.lock().unwrap() = ours;
+                    put_lock(inner, b"");
+                }
+                (LockOp::Read, 1) => {
+                    let ours = seen.lock().unwrap().clone().unwrap();
+                    put_lock(inner, &ours);
+                }
+                _ => {}
+            }
+        });
+        let Ok(guard) = acquire_lock_within(&host, LockWait::start(1_000)).await else {
+            panic!("an empty lock being written must not count as contention");
+        };
+        assert_eq!(
+            *host.counts.lock().unwrap().get("create").unwrap(),
+            1,
+            "the first attempt must succeed"
+        );
+        assert_eq!(Some(guard.marker.clone()), *held.lock().unwrap());
+        guard.release().await.unwrap();
+    }
+
+    /// Review of #480: a moved-aside entry that cannot be read is never
+    /// moved back by rename (a check-then-rename would replace a lock created
+    /// in between); it stays aside and the error is returned.
+    #[tokio::test]
+    async fn unreadable_aside_is_left_aside_not_renamed_back() {
+        let host = TestHost::new();
+        let lock_path = host.config_dir().join(REVOCATION_LOCK_FILE);
+        let aside = aside_path(&lock_path, "stale", &random_token());
+        host.write_file(&aside, b"0", 0o600).await.unwrap();
+        host.deny_read.lock().unwrap().insert(aside.clone());
+
+        let result = claim_aside(&host, &lock_path, &aside, |_, _| true).await;
+
+        assert!(result.is_err());
+        assert!(!host.file_exists(&lock_path).await.unwrap());
+        assert!(host.file_exists(&aside).await.unwrap());
+    }
+
+    /// Review of #480: putting back a lock moved by mistake can fail for a
+    /// reason other than contention. That is returned, and the aside copy is
+    /// kept rather than deleted.
+    #[tokio::test]
+    async fn failed_put_back_is_reported_and_keeps_the_aside_copy() {
+        let host = TestHost::new();
+        let lock_path = host.config_dir().join(REVOCATION_LOCK_FILE);
+        let aside = aside_path(&lock_path, "stale", &random_token());
+        let live = new_lock_marker().unwrap();
+        host.write_file(&aside, &live, 0o600).await.unwrap();
+        host.fail_lock_create
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let result = claim_aside(&host, &lock_path, &aside, |_, _| false).await;
+
+        assert!(
+            matches!(&result, Err(VaultError::Filesystem { code: Some(code), .. }) if code == "EIO"),
+            "{result:?}"
+        );
+        assert_eq!(host.read_file(&aside).await.unwrap(), live);
+    }
+
+    /// Review of #480: a host that inherits the default, non-atomic
+    /// `rename_file` cannot run the lock protocol safely (two writers could
+    /// both "move" the same lock), so key-state writes fail closed.
+    #[tokio::test]
+    async fn host_without_atomic_rename_refuses_key_state_writes() {
+        struct CopyRenameHost(TestHost);
+
+        #[async_trait::async_trait]
+        impl HostPlatform for CopyRenameHost {
+            async fn exec(
+                &self,
+                cmd: &str,
+                args: &[&str],
+                options: ExecOptions<'_>,
+            ) -> Result<ExecOutput, VaultError> {
+                self.0.exec(cmd, args, options).await
+            }
+            async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
+                self.0.read_file(path).await
+            }
+            async fn write_file(
+                &self,
+                path: &Path,
+                content: &[u8],
+                mode: u32,
+            ) -> Result<(), VaultError> {
+                self.0.write_file(path, content, mode).await
+            }
+            async fn publish_file_if_absent(
+                &self,
+                path: &Path,
+                content: &[u8],
+            ) -> Result<bool, VaultError> {
+                self.0.publish_file_if_absent(path, content).await
+            }
+            async fn file_exists(&self, path: &Path) -> Result<bool, VaultError> {
+                self.0.file_exists(path).await
+            }
+            async fn delete_file(&self, path: &Path) -> Result<(), VaultError> {
+                self.0.delete_file(path).await
+            }
+            async fn list_dir(&self, path: &Path) -> Result<Vec<String>, VaultError> {
+                self.0.list_dir(path).await
+            }
+            async fn try_create_lock_file(
+                &self,
+                path: &Path,
+                content: &[u8],
+            ) -> Result<(), VaultError> {
+                self.0.try_create_lock_file(path, content).await
+            }
+            fn platform(&self) -> Platform {
+                self.0.platform()
+            }
+            fn config_dir(&self) -> &Path {
+                self.0.config_dir()
+            }
+        }
+
+        let host = CopyRenameHost(TestHost::new());
+        seed_key_state(&host.0).await;
+        let state_path = host.config_dir().join(KEY_STATE_FILE);
+        let before = host.read_file(&state_path).await.unwrap();
+        let err = mutate_revocation_state(&host, |state| {
+            state.revoke_jti("never-applied-jti", 9_999_999_999);
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, VaultError::LockingNotSupported { message } if message.contains("rename")),
+            "{err:?}"
+        );
+        assert_eq!(host.read_file(&state_path).await.unwrap(), before);
+        assert!(
+            !host
+                .file_exists(&host.config_dir().join(REVOCATION_LOCK_FILE))
+                .await
+                .unwrap()
+        );
+    }
+
+    /// Review of #480: aside files left by a writer that crashed while it
+    /// held one are swept once stale. Fresh aside files (possibly being
+    /// inspected right now) and names outside the aside pattern are kept.
+    #[tokio::test]
+    async fn acquire_sweeps_stale_aside_files_only() {
+        let host = TestHost::new();
+        let lock_path = host.config_dir().join(REVOCATION_LOCK_FILE);
+        let dir = host.config_dir().to_path_buf();
+        let old = now_ms() - 120_000;
+        let stale_taker = aside_path(&lock_path, "stale", &random_token());
+        let stale_releaser = aside_path(&lock_path, "rel", &"ab".repeat(16));
+        let fresh = aside_path(&lock_path, "stale", &random_token());
+        let unrelated = dir.join("keys.enc.lock.backup");
+        let wrong_kind = dir.join(format!("keys.enc.lock.{}.tmp2", random_token()));
+        for (path, marker) in [
+            (&stale_taker, b"1".to_vec()),
+            (&stale_releaser, b"2".to_vec()),
+            (&unrelated, b"3".to_vec()),
+            (&wrong_kind, b"4".to_vec()),
+        ] {
+            host.write_file(path, &marker, 0o600).await.unwrap();
+            host.set_modified(path, old);
+        }
+        host.write_file(&fresh, &new_lock_marker().unwrap(), 0o600)
+            .await
+            .unwrap();
+
+        let Ok(guard) = acquire_lock(&host).await else {
+            panic!("an uncontended lock must be acquired");
+        };
+        guard.release().await.unwrap();
+
+        assert!(!host.file_exists(&stale_taker).await.unwrap());
+        assert!(!host.file_exists(&stale_releaser).await.unwrap());
+        assert!(host.file_exists(&fresh).await.unwrap());
+        assert!(host.file_exists(&unrelated).await.unwrap());
+        assert!(host.file_exists(&wrong_kind).await.unwrap());
+    }
+
+    /// Review of #480 (second round): a lock-creation staging file left by
+    /// a creator killed before it linked the lock into place is swept once
+    /// stale; a fresh one (a creation in progress) and near-miss names are
+    /// kept.
+    #[tokio::test]
+    async fn acquire_sweeps_stale_lock_staging_files_only() {
+        let host = TestHost::new();
+        let dir = host.config_dir().to_path_buf();
+        let old = now_ms() - 120_000;
+        let stale = dir.join("keys.enc.lock.0123456789abcdef.tmp");
+        let stale_empty = dir.join("keys.enc.lock.fedcba9876543210.tmp");
+        let fresh = dir.join("keys.enc.lock.00112233445566ff.tmp");
+        let near_misses = [
+            dir.join("keys.enc.lock.0123456789ABCDEF.tmp"),
+            dir.join("keys.enc.lock.0123456789abcdef0.tmp"),
+            dir.join("keys.enc.lock.0123456789abcdef.tmpx"),
+        ];
+        host.write_file(&stale, b"1", 0o600).await.unwrap();
+        host.set_modified(&stale, old);
+        host.write_file(&stale_empty, b"", 0o600).await.unwrap();
+        host.set_modified(&stale_empty, old);
+        host.write_file(&fresh, &new_lock_marker().unwrap(), 0o600)
+            .await
+            .unwrap();
+        for path in &near_misses {
+            host.write_file(path, b"1", 0o600).await.unwrap();
+            host.set_modified(path, old);
+        }
+
+        let Ok(guard) = acquire_lock(&host).await else {
+            panic!("an uncontended lock must be acquired");
+        };
+        guard.release().await.unwrap();
+
+        assert!(!host.file_exists(&stale).await.unwrap());
+        assert!(!host.file_exists(&stale_empty).await.unwrap());
+        assert!(host.file_exists(&fresh).await.unwrap());
+        for path in &near_misses {
+            assert!(host.file_exists(path).await.unwrap(), "{}", path.display());
+        }
+    }
+
+    #[test]
+    fn aside_names_match_only_the_aside_pattern() {
+        let hex16 = "0123456789abcdef";
+        let hex32 = "0123456789abcdef0123456789abcdef";
+        for name in [
+            format!("keys.enc.lock.{hex16}.stale"),
+            format!("keys.enc.lock.{hex32}.rel"),
+        ] {
+            assert!(is_aside_name(&name, REVOCATION_LOCK_FILE), "{name}");
+        }
+        for name in [
+            "keys.enc.lock".to_string(),
+            format!("keys.enc.lock.{hex16}.tmp"),
+            format!("keys.enc.lock.{}.stale", hex16.to_uppercase()),
+            format!("keys.enc.lock.{hex16}0.stale"),
+            format!("keys.enc.lock.{hex16}.stale.x"),
+            format!("keys.enc.lockx{hex16}.stale"),
+            format!("keys.enc.{hex16}.stale"),
+        ] {
+            assert!(!is_aside_name(&name, REVOCATION_LOCK_FILE), "{name}");
+        }
+    }
+
+    /// Lock markers carry a per-holder nonce (issue #472), so two holders
+    /// created in the same millisecond are still told apart, and staleness
+    /// is still judged by the timestamp in front of it.
+    #[test]
+    fn lock_markers_are_unique_and_carry_their_creation_time() {
+        let first = new_lock_marker().unwrap();
+        let second = new_lock_marker().unwrap();
+        assert_ne!(first, second);
+        let now = time::now_millis();
+        let created = marker_created_ms(&first).expect("a new marker carries its time");
+        assert!(now.abs_diff(created) < 5_000);
+        assert!(!lock_is_stale(&first, None, now));
+        assert!(lock_is_stale(
+            &first,
+            None,
+            now + LOCK_STALE_AFTER_MS + 5_000
+        ));
+
+        // Older releases wrote a bare decimal timestamp; still accepted.
+        assert_eq!(marker_created_ms(b"1700000000000"), Some(1_700_000_000_000));
+        let nonce = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            marker_created_ms(format!("1700000000000-{nonce}").as_bytes()),
+            Some(1_700_000_000_000)
+        );
+        // Anything else is malformed and judged by modification time.
+        for malformed in [
+            "".to_string(),
+            "-".to_string(),
+            format!("-{nonce}"),
+            "1700000000000-".to_string(),
+            "1700000000000-xyz".to_string(),
+            format!("1700000000000-{}", nonce.to_uppercase()),
+            format!("1700000000000-{nonce}0"),
+            format!("1700000000000-{nonce}-1"),
+        ] {
+            assert_eq!(
+                marker_created_ms(malformed.as_bytes()),
+                None,
+                "{malformed:?}"
+            );
+        }
+    }
+
+    /// No `.stale`/`.rel` aside file is left. Tombstones (`.gone`, see
+    /// [`abandon_marker`]) are expected after interference and swept later.
+    async fn assert_no_aside_files(host: &TestHost) {
+        let names = host.list_dir(host.config_dir()).await.unwrap();
+        assert!(
+            !names
+                .iter()
+                .any(|name| name.starts_with("keys.enc.lock.") && !name.ends_with(".gone")),
+            "aside files left behind: {names:?}"
         );
     }
 
@@ -3905,5 +5461,179 @@ mod tests {
                 "revocation of jti-{i} was lost to a concurrent writer"
             );
         }
+    }
+
+    // -------------------------------------------------------------------
+    // OS-level lock around the marker protocol (issue #459 residual).
+    // -------------------------------------------------------------------
+
+    /// A host with an OS-level lock holds it from before it creates
+    /// `keys.enc.lock` until after it has released it, so the critical
+    /// section, the fence and the publication all run under it.
+    #[tokio::test]
+    async fn os_lock_is_held_around_the_marker_lock_and_the_critical_section() {
+        let (host, held) = TestHost::with_os_lock();
+        seed_key_state(&host).await;
+        let lock_path = host.config_dir.join(REVOCATION_LOCK_FILE);
+
+        let observed = Arc::new(Mutex::new(None));
+        let seen = Arc::clone(&observed);
+        let seen_held = Arc::clone(&held);
+        let marker_present = host.files.lock().unwrap().contains_key(&lock_path);
+        assert!(!marker_present);
+        mutate_revocation_state(&host, move |state| {
+            *seen.lock().unwrap() = Some(seen_held.load(std::sync::atomic::Ordering::SeqCst));
+            state.revoke_jti("os-locked-jti", 9_999_999_999);
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(*observed.lock().unwrap(), Some(true));
+        assert!(!held.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!host.files.lock().unwrap().contains_key(&lock_path));
+        // Release moved the marker lock aside while the OS lock was held.
+        let moves = host.os_lock_held_at_lock_moves.lock().unwrap().clone();
+        assert!(!moves.is_empty());
+        assert!(moves.iter().all(|held| *held), "{moves:?}");
+        let revocation = load_revocation_for_validation(&host, 0).await.unwrap();
+        assert!(revocation.is_jti_revoked("os-locked-jti"));
+    }
+
+    /// The residual window of issue #459, among writers with an OS lock: a
+    /// holder's `keys.enc.lock` was moved aside by mistake (here: it is
+    /// simply missing) while that holder is between its fence and its
+    /// publication. Another writer on such a host must still wait, because
+    /// the holder keeps the OS lock until it has released, and must not
+    /// read or write `keys.enc` meanwhile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn os_lock_excludes_a_writer_even_when_the_marker_lock_is_gone() {
+        let (host, held) = TestHost::with_os_lock();
+        seed_key_state(&host).await;
+        let host = Arc::new(host);
+        let before = host
+            .files
+            .lock()
+            .unwrap()
+            .get(&host.config_dir.join(KEY_STATE_FILE))
+            .cloned();
+
+        // The "holder": owns the OS lock, has no marker on disk.
+        let holder = host
+            .try_lock_exclusive(&host.config_dir.join(OS_LOCK_FILE))
+            .await
+            .unwrap()
+            .expect("OS lock is free");
+        assert!(held.load(std::sync::atomic::Ordering::SeqCst));
+
+        let task_host = Arc::clone(&host);
+        let writer = tokio::spawn(async move {
+            mutate_revocation_state(task_host.as_ref(), |state| {
+                state.revoke_jti("waiting-jti", 9_999_999_999);
+            })
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            !writer.is_finished(),
+            "a writer ran while another held the OS lock"
+        );
+        let during = host
+            .files
+            .lock()
+            .unwrap()
+            .get(&host.config_dir.join(KEY_STATE_FILE))
+            .cloned();
+        assert_eq!(
+            during, before,
+            "keys.enc changed under another holder's OS lock"
+        );
+        assert!(
+            !host
+                .files
+                .lock()
+                .unwrap()
+                .contains_key(&host.config_dir.join(REVOCATION_LOCK_FILE)),
+            "the waiter created keys.enc.lock while another holder had the OS lock"
+        );
+
+        drop(holder);
+        writer.await.unwrap().unwrap();
+        let revocation = load_revocation_for_validation(host.as_ref(), 0)
+            .await
+            .unwrap();
+        assert!(revocation.is_jti_revoked("waiting-jti"));
+    }
+
+    /// A waiter that cannot get the OS lock within its budget reports a
+    /// lock timeout (`permission: "lock"`) naming the OS lock file.
+    #[tokio::test]
+    async fn os_lock_wait_is_bounded_by_the_lock_budget() {
+        let (host, _held) = TestHost::with_os_lock();
+        let os_lock_path = host.config_dir.join(OS_LOCK_FILE);
+        let _holder = host
+            .try_lock_exclusive(&os_lock_path)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut wait = LockWait::start(50);
+        match acquire_os_lock(&host, &mut wait).await {
+            Err(VaultError::Filesystem {
+                permission, path, ..
+            }) => {
+                assert_eq!(permission, "lock");
+                assert_eq!(path, os_lock_path.display().to_string());
+            }
+            Err(other) => panic!("expected a lock timeout, got {other:?}"),
+            Ok(_) => panic!("expected a lock timeout, got the lock"),
+        }
+        assert!(wait.attempts >= 1);
+    }
+
+    /// A host without an OS-level lock (the default, like the WASM bridge)
+    /// runs the marker protocol alone, as before.
+    #[tokio::test]
+    async fn host_without_os_lock_uses_the_marker_lock_alone() {
+        let host = TestHost::new();
+        let mut wait = LockWait::start(LOCK_WAIT_BUDGET_MS);
+        assert!(acquire_os_lock(&host, &mut wait).await.unwrap().is_none());
+
+        seed_key_state(&host).await;
+        mutate_revocation_state(&host, |state| {
+            state.revoke_jti("marker-only-jti", 9_999_999_999);
+        })
+        .await
+        .unwrap();
+        let revocation = load_revocation_for_validation(&host, 0).await.unwrap();
+        assert!(revocation.is_jti_revoked("marker-only-jti"));
+    }
+
+    /// A genuine OS-lock failure (not "unsupported") fails the write
+    /// closed: no marker lock is created and `keys.enc` is untouched.
+    #[tokio::test]
+    async fn os_lock_failure_fails_the_write_closed() {
+        let (host, _held) = TestHost::with_os_lock();
+        seed_key_state(&host).await;
+        let state_path = host.config_dir.join(KEY_STATE_FILE);
+        let before = host.files.lock().unwrap().get(&state_path).cloned();
+        host.fail_os_lock
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let result = mutate_revocation_state(&host, |state| {
+            state.revoke_jti("never-written", 9_999_999_999);
+        })
+        .await;
+        assert!(
+            matches!(&result, Err(VaultError::Filesystem { message, .. }) if message.contains("simulated OS lock failure")),
+            "{result:?}"
+        );
+        assert_eq!(host.files.lock().unwrap().get(&state_path).cloned(), before);
+        assert!(
+            !host
+                .files
+                .lock()
+                .unwrap()
+                .contains_key(&host.config_dir.join(REVOCATION_LOCK_FILE))
+        );
     }
 }

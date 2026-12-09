@@ -10,7 +10,7 @@ import { setFlagsFromString } from 'node:v8'
 import { createContext, Script } from 'node:vm'
 import { describe, expect, it, vi } from 'vitest'
 import { VaultKeeper } from '../../../src/index.js'
-import { VaultError } from '../../../src/errors.js'
+import { FetchError, VaultError } from '../../../src/errors.js'
 
 /** Exercise authorized delegation without accessing a system credential store. */
 async function authorizeFixture(secret: string): Promise<{ vault: VaultKeeper; token: string }> {
@@ -683,4 +683,85 @@ describe('VaultKeeper.fetch response metadata', () => {
       }
     },
   )
+})
+
+// Review follow-up on #460: these run against native Fetch (no mock), so a
+// change in how undici validates headers or parses URLs is caught here.
+describe('VaultKeeper.fetch request validation with native Fetch', () => {
+  it('rejects an invalid secret header value with the fixed message before contacting the host', async () => {
+    const secret = 'line1\nline2 \n'
+    const { vault, token } = await authorizeFixture(secret)
+    // Port 9 (discard) is never contacted: validation runs before dispatch.
+    const url = 'http://127.0.0.1:9/'
+    let caught: unknown
+    try {
+      await vault.fetch(token, { url, headers: { Authorization: 'Bearer {{secret}}' } })
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(FetchError)
+    const message = caught instanceof Error ? caught.message : ''
+    expect(message).toBe(
+      `Fetch failed for ${url}: request header "Authorization" has an invalid name or value`,
+    )
+    expect(message).not.toContain('line1')
+  })
+
+  it('sends a secret with a trailing CRLF in the query and redacts its wire form', async () => {
+    // Premise: the URL parser drops tab/CR/LF, so the wire form of the secret
+    // differs from the injected value. `vaultkeeper store --raw` keeps a
+    // final newline, so such secrets occur in practice.
+    expect(new URL('http://127.0.0.1/a\nb\tc\rd').pathname).toBe('/abcd')
+
+    const secret = 'sk-line1\nline2\r\n'
+    const wire = 'sk-line1line2'
+    let received: string | undefined
+    const server = createServer((request, response) => {
+      received = new URL(request.url ?? '/', 'http://localhost').searchParams.get('key') ?? ''
+      // Reflect the wire form back in a header and the reason phrase.
+      response.setHeader('X-Echo', `key=${received}`)
+      response.statusMessage = `bad key ${received}`
+      response.end('ok')
+    })
+    const endpoint = await listen(server)
+    try {
+      const { vault, token } = await authorizeFixture(secret)
+      const { response } = await vault.fetch(token, { url: `${endpoint}/k?key={{secret}}` })
+      expect(received).toBe(wire)
+      expect(response.headers.get('X-Echo')).toBe('key=[REDACTED]')
+      expect(response.statusText).toBe('bad key [REDACTED]')
+      expect(await response.text()).toBe('ok')
+    } finally {
+      await close(server)
+    }
+  })
+
+  it('sends a secret with backslashes in the path and redacts its slash wire form', async () => {
+    // Premise: for http(s) the URL parser turns `\` in the path into `/`.
+    expect(new URL('http://127.0.0.1/p/a\\b').pathname).toBe('/p/a/b')
+
+    const secret = 'sk\\live\\abc123'
+    const wire = 'sk/live/abc123'
+    let received: string | undefined
+    const server = createServer((request, response) => {
+      received = request.url ?? ''
+      // Reflect the path back in a header and the reason phrase.
+      response.setHeader('X-Echo', `path=${received}`)
+      response.statusMessage = `not found ${received}`
+      response.statusCode = 404
+      response.end('missing')
+    })
+    const endpoint = await listen(server)
+    try {
+      const { vault, token } = await authorizeFixture(secret)
+      const { response } = await vault.fetch(token, { url: `${endpoint}/p/{{secret}}` })
+      expect(received).toBe(`/p/${wire}`)
+      expect(response.status).toBe(404)
+      expect(response.headers.get('X-Echo')).toBe('path=/p/[REDACTED]')
+      expect(response.statusText).toBe('not found /p/[REDACTED]')
+      expect(await response.text()).toBe('missing')
+    } finally {
+      await close(server)
+    }
+  })
 })
