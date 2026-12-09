@@ -372,9 +372,12 @@ O_NOCTTY`), checks that the opened handle is a regular file of at most
 both the native and the Node host refuse a path whose `lstat` is not a regular
 file (so a symbolic link or junction), open it normally so a cloud placeholder
 is hydrated, and refuse the opened handle unless it has the file identity
-`lstat` saw. The native host also refuses any reparse point other than a Cloud
-Files placeholder (`IO_REPARSE_TAG_CLOUD*`) or a deduplicated file
-(`IO_REPARSE_TAG_DEDUP`), such as an `AF_UNIX` socket; takes the identity from
+`lstat` saw. The native host also refuses a name-surrogate reparse point, an
+`AF_UNIX` socket (`IO_REPARSE_TAG_AF_UNIX`) and an app execution alias
+(`IO_REPARSE_TAG_APPEXECLINK`), and reads any other reparse point (a Cloud Files
+placeholder, a deduplicated or WOF-compressed file, an Azure File Sync, ProjFS
+or HSM stub) through, as libuv's `lstat` and the TypeScript library do; a
+reparse point whose tag the file system does not report is refused; takes the identity from
 `FileIdInfo` (64-bit volume serial number and 128-bit file ID, unique on ReFS),
 falling back to `GetFileInformationByHandle` only where the file system does
 not support that class; and keeps the inspected handle open until the

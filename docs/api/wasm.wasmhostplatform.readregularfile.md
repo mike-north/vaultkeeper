@@ -74,3 +74,5 @@ Open `path` once with `O_NOFOLLOW | O_NONBLOCK | O_NOCTTY` (on Windows, which la
 
 The file backend reads each of its entries and its `.key` with this method, so that a writer of a configured storage directory cannot swap a checked entry for a link to another file, or for a FIFO that blocks the read. Optional for compatibility with hosts written before this method: when it is absent those reads fail closed with a `FilesystemError` whose code is `ENOTSUP`<!-- -->, rather than falling back to [WasmHostPlatform.readFile()](./wasm.wasmhostplatform.readfile.md)<!-- -->, which follows links. [createNodeHost()](./wasm.createnodehost.md) implements it.
 
+The SDK takes ownership of the returned `Uint8Array`<!-- -->: once it has copied the bytes out (or refused an oversized result), it overwrites the array with zeros, because the bytes may be key material. Return a fresh array on every call, never a cached buffer or a view of memory the host still uses, or that memory is zeroed under it. Only the array's own range is zeroed: a view over a larger `ArrayBuffer` leaves the rest of that buffer untouched.
+

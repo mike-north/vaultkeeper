@@ -102,6 +102,13 @@ export interface WasmHostPlatform {
    * {@link WasmHostPlatform.readFile}, which follows links.
    * {@link createNodeHost} implements it.
    *
+   * The SDK takes ownership of the returned `Uint8Array`: once it has copied
+   * the bytes out (or refused an oversized result), it overwrites the array
+   * with zeros, because the bytes may be key material. Return a fresh array on
+   * every call, never a cached buffer or a view of memory the host still uses,
+   * or that memory is zeroed under it. Only the array's own range is zeroed: a
+   * view over a larger `ArrayBuffer` leaves the rest of that buffer untouched.
+   *
    * @param path - The file to read.
    * @param maxBytes - The largest file, in bytes, to read; a larger one is
    *   rejected with code `EFBIG`.

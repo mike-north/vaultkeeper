@@ -349,17 +349,19 @@ fn open_no_follow(path: &Path) -> std::io::Result<NoFollowOpen> {
 ///
 /// Windows has no `O_NOFOLLOW`. Opening with `FILE_FLAG_OPEN_REPARSE_POINT`
 /// and reading that handle would read a non-link reparse point (a OneDrive or
-/// Cloud Files placeholder, a deduplicated file) as itself, possibly its stub
-/// data. So, as the Node host and the TypeScript library do:
+/// Cloud Files placeholder, a deduplicated or WOF-compressed file, an Azure
+/// File Sync or HSM stub) as itself, possibly its stub data. So, as the Node
+/// host and the TypeScript library do:
 ///
 /// 1. inspect the path itself (as `lstat` does, opening it with
 ///    `FILE_FLAG_OPEN_REPARSE_POINT` and only attribute access), refusing a
-///    symbolic link or junction (a name-surrogate reparse point), a
-///    directory, and any other reparse point except a Cloud Files
-///    placeholder (`IO_REPARSE_TAG_CLOUD*`) or a deduplicated file
-///    (`IO_REPARSE_TAG_DEDUP`) — so an `AF_UNIX` socket, which `std` reports
-///    as a file, is refused too — and record its identity (see
-///    [`windows_file_identity`]);
+///    directory, a name-surrogate reparse point (a symbolic link, junction
+///    or other redirection), an `AF_UNIX` socket (`IO_REPARSE_TAG_AF_UNIX`,
+///    which `std` reports as a file) and an app execution alias
+///    (`IO_REPARSE_TAG_APPEXECLINK`, which libuv reports as a link), and
+///    record its identity (see `windows::file_identity`). Any other reparse
+///    point is data the file system presents transparently and is read, as
+///    libuv's `lstat` and the TypeScript library accept it;
 /// 2. open the path normally, following reparse points so a placeholder is
 ///    hydrated;
 /// 3. refuse the opened handle unless it has the identity step 1 recorded: a
@@ -427,16 +429,23 @@ mod windows {
     const FILE_ATTRIBUTE_TAG_INFO_CLASS: i32 = 9;
     /// `FileIdInfo` from `FILE_INFO_BY_HANDLE_CLASS`.
     const FILE_ID_INFO_CLASS: i32 = 18;
-    /// `ERROR_INVALID_PARAMETER`: the file system does not support a class.
+    /// `ERROR_INVALID_FUNCTION`, `ERROR_NOT_SUPPORTED` and
+    /// `ERROR_INVALID_PARAMETER`: the errors with which file systems and
+    /// redirectors (FAT, network shares, third-party drivers) report an
+    /// information class they do not implement.
+    const ERROR_INVALID_FUNCTION: i32 = 1;
+    const ERROR_NOT_SUPPORTED: i32 = 50;
     const ERROR_INVALID_PARAMETER: i32 = 87;
     /// `FILE_ATTRIBUTE_REPARSE_POINT` from `winnt.h`.
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    /// `IO_REPARSE_TAG_CLOUD` from `winnt.h`. `IO_REPARSE_TAG_CLOUD_1` to
-    /// `IO_REPARSE_TAG_CLOUD_F` differ only in bits 12-15.
-    const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
-    const IO_REPARSE_TAG_CLOUD_MASK: u32 = 0x0000_F000;
-    /// `IO_REPARSE_TAG_DEDUP` from `winnt.h`.
-    const IO_REPARSE_TAG_DEDUP: u32 = 0x8000_0013;
+    /// The name-surrogate bit of a reparse tag (`IsReparseTagNameSurrogate`
+    /// in `winnt.h`): the reparse point names another file or directory.
+    const REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
+    /// `IO_REPARSE_TAG_AF_UNIX` from `winnt.h`: a Unix domain socket.
+    const IO_REPARSE_TAG_AF_UNIX: u32 = 0x8000_0023;
+    /// `IO_REPARSE_TAG_APPEXECLINK` from `winnt.h`: an app execution alias,
+    /// which libuv's `lstat` reports as a symbolic link.
+    const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000_001B;
 
     /// `FILE_ATTRIBUTE_TAG_INFO` from `winbase.h`.
     #[repr(C)]
@@ -486,8 +495,17 @@ mod windows {
         ) -> i32;
     }
 
+    /// Whether a `GetFileInformationByHandleEx` error means the file system
+    /// does not support the information class.
+    pub(super) fn is_class_unsupported(code: Option<i32>) -> bool {
+        matches!(
+            code,
+            Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_INVALID_PARAMETER)
+        )
+    }
+
     /// Query `class` into `information`. `Ok(false)` when the file system
-    /// does not support the class (`ERROR_INVALID_PARAMETER`).
+    /// does not support the class (see [`is_class_unsupported`]).
     fn query<T>(file: &std::fs::File, class: i32, information: &mut T) -> std::io::Result<bool> {
         let size = u32::try_from(std::mem::size_of::<T>()).unwrap_or(u32::MAX);
         // SAFETY: the handle is owned by `file`, which outlives the call, and
@@ -505,30 +523,37 @@ mod windows {
             return Ok(true);
         }
         let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER) {
+        if is_class_unsupported(error.raw_os_error()) {
             return Ok(false);
         }
         Err(error)
     }
 
-    /// Whether a reparse tag marks a Cloud Files placeholder or a
-    /// deduplicated file: data that a normal open reads transparently.
+    /// Whether a reparse tag marks data that a normal open reads
+    /// transparently (a Cloud Files placeholder, a deduplicated or
+    /// WOF-compressed file, an Azure File Sync, ProjFS or HSM stub), rather
+    /// than a redirection to another file (any name-surrogate tag: a symbolic
+    /// link, junction or similar), an `AF_UNIX` socket or an app execution
+    /// alias. Redirection by a tag that is not marked as a name surrogate is
+    /// still caught: the followed open then has another identity.
     pub(super) fn is_data_reparse_tag(tag: u32) -> bool {
-        tag & !IO_REPARSE_TAG_CLOUD_MASK == IO_REPARSE_TAG_CLOUD || tag == IO_REPARSE_TAG_DEDUP
+        tag & REPARSE_TAG_NAME_SURROGATE == 0
+            && tag != IO_REPARSE_TAG_AF_UNIX
+            && tag != IO_REPARSE_TAG_APPEXECLINK
     }
 
     /// Whether a handle opened with `FILE_FLAG_OPEN_REPARSE_POINT` is not a
-    /// reparse point at all, or only a Cloud Files placeholder or
-    /// deduplicated file. Any other reparse point (an `AF_UNIX` socket, a
-    /// link of a kind `std` does not recognise) is refused.
+    /// reparse point at all, or only a data reparse point (see
+    /// [`is_data_reparse_tag`]). A link, an `AF_UNIX` socket or an app
+    /// execution alias is refused.
     pub(super) fn is_plain_or_data_reparse_point(file: &std::fs::File) -> std::io::Result<bool> {
         let mut information = FileAttributeTagInfo::default();
         if !query(file, FILE_ATTRIBUTE_TAG_INFO_CLASS, &mut information)? {
-            // Without the tag, a reparse point cannot be told apart.
-            return Ok(file.metadata().is_ok_and(|metadata| {
-                use std::os::windows::fs::MetadataExt;
-                metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
-            }));
+            // Without the tag, a reparse point cannot be told apart, so only
+            // a file that is not one is read. A failure to read the
+            // attributes is that error, not a refusal.
+            use std::os::windows::fs::MetadataExt;
+            return Ok(file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0);
         }
         Ok(
             information.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
@@ -549,8 +574,8 @@ mod windows {
 
     /// The identity of an open handle, or `None` when the file system
     /// reports a zero file ID. `FileIdInfo` is used where the file system
-    /// supports it; `GetFileInformationByHandle` only where it reports
-    /// `ERROR_INVALID_PARAMETER`.
+    /// supports it; `GetFileInformationByHandle` only where it reports the
+    /// class unsupported (see [`is_class_unsupported`]).
     pub(super) fn file_identity(file: &std::fs::File) -> std::io::Result<Option<FileIdentity>> {
         let mut id_info = FileIdInfo::default();
         if query(file, FILE_ID_INFO_CLASS, &mut id_info)? {
@@ -4676,21 +4701,62 @@ mod tests {
         }
     }
 
-    /// Only Cloud Files placeholders and deduplicated files are read through
-    /// a reparse point on Windows; an `AF_UNIX` socket, a symbolic link or a
-    /// junction tag is refused.
+    /// Data reparse points are read through on Windows, as libuv's `lstat`
+    /// and the TypeScript library accept them; a name surrogate (symbolic
+    /// link, junction or other redirection), an `AF_UNIX` socket or an app
+    /// execution alias is refused.
     #[cfg(windows)]
     #[test]
     fn windows_only_data_reparse_tags_are_read_through() {
-        // IO_REPARSE_TAG_CLOUD and IO_REPARSE_TAG_CLOUD_1..F, IO_REPARSE_TAG_DEDUP.
-        for tag in [0x9000_001A, 0x9000_101A, 0x9000_F01A, 0x8000_0013] {
+        // IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD_1..F, IO_REPARSE_TAG_DEDUP,
+        // IO_REPARSE_TAG_WOF, IO_REPARSE_TAG_STORAGE_SYNC (Azure File Sync),
+        // IO_REPARSE_TAG_PROJFS, IO_REPARSE_TAG_HSM, IO_REPARSE_TAG_HSM2,
+        // IO_REPARSE_TAG_SIS.
+        for tag in [
+            0x9000_001A,
+            0x9000_101A,
+            0x9000_F01A,
+            0x8000_0013,
+            0x8000_0017,
+            0x8000_001E,
+            0x9000_001C,
+            0xC000_0004,
+            0x8000_0006,
+            0x8000_0007,
+        ] {
             assert!(super::windows::is_data_reparse_tag(tag), "{tag:#x}");
         }
         // IO_REPARSE_TAG_AF_UNIX, IO_REPARSE_TAG_SYMLINK,
-        // IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_APPEXECLINK.
-        for tag in [0x8000_0023, 0xA000_000C, 0xA000_0003, 0x8000_001B] {
+        // IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_APPEXECLINK,
+        // IO_REPARSE_TAG_LX_SYMLINK, IO_REPARSE_TAG_GLOBAL_REPARSE and an
+        // arbitrary name-surrogate tag.
+        for tag in [
+            0x8000_0023,
+            0xA000_000C,
+            0xA000_0003,
+            0x8000_001B,
+            0xA000_001D,
+            0xA000_0019,
+            0x2000_1234,
+        ] {
             assert!(!super::windows::is_data_reparse_tag(tag), "{tag:#x}");
         }
+    }
+
+    /// `ERROR_INVALID_FUNCTION`, `ERROR_NOT_SUPPORTED` and
+    /// `ERROR_INVALID_PARAMETER` mean the file system lacks an information
+    /// class, so identity falls back to `GetFileInformationByHandle`; any
+    /// other error (access denied, a sharing violation) is reported as is.
+    #[cfg(windows)]
+    #[test]
+    fn windows_unsupported_information_class_errors() {
+        for code in [1, 50, 87] {
+            assert!(super::windows::is_class_unsupported(Some(code)), "{code}");
+        }
+        for code in [5, 6, 32] {
+            assert!(!super::windows::is_class_unsupported(Some(code)), "{code}");
+        }
+        assert!(!super::windows::is_class_unsupported(None));
     }
 
     /// A file larger than the cap is refused from its `fstat` size, before
