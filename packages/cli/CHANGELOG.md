@@ -27,6 +27,12 @@
 - Updated dependencies [[`1634277`](https://github.com/mike-north/vaultkeeper/commit/1634277934d256e207a0a5fd086fc602bd1e1a12), [`bfd80e4`](https://github.com/mike-north/vaultkeeper/commit/bfd80e426314e401380732c9c08cefb882b1756a), [`764f8e7`](https://github.com/mike-north/vaultkeeper/commit/764f8e786ca218df56bd4a88bbdf00b2d492a595), [`af22ccb`](https://github.com/mike-north/vaultkeeper/commit/af22ccb7a4cc3c6b99a987e558931bb8aab34cb5), [`bc6fafa`](https://github.com/mike-north/vaultkeeper/commit/bc6fafa03f8512c16bfbbfab9ec5a9258f325048), [`db08e7a`](https://github.com/mike-north/vaultkeeper/commit/db08e7a25217c81b9f262789b48b453437c8889e), [`88857e0`](https://github.com/mike-north/vaultkeeper/commit/88857e0355de4ddeaf7f583dbbbb6a611a6a91d6), [`2410202`](https://github.com/mike-north/vaultkeeper/commit/241020293f478f13d59794b9982e466bd48f1c8e), [`e1689eb`](https://github.com/mike-north/vaultkeeper/commit/e1689ebe68350c203a9df3a686de1e11240dfaeb), [`1680ef2`](https://github.com/mike-north/vaultkeeper/commit/1680ef2ccb5b97f5d658ac19afb8ad6c01466e0f), [`f659e75`](https://github.com/mike-north/vaultkeeper/commit/f659e754bb20844e04aeb90ac4aec6d9566d2af5)]:
   - vaultkeeper@0.9.0
 
+### Also in this release
+
+These changes shipped in 0.3.0 without changelog entries (added afterwards, #361):
+
+- [#350](https://github.com/mike-north/vaultkeeper/pull/350) Add `vaultkeeper run --token <jwe> [--as VAR]`, which redeems a capability token and runs a command with the secret in the named environment variable (default `VAULTKEEPER_SECRET`), with full stdio and signal pass-through. The existing `exec` command is unchanged.
+
 ## 0.2.2
 
 ### Patch Changes

@@ -18,11 +18,15 @@ jobs:
     name: Changeset present
     runs-on: ubuntu-latest
     # The Version Packages PR consumes changesets rather than adding them.
-    if: github.head_ref != 'changeset-release/main'
+    # Matching on the branch name alone would let a fork skip the check.
+    if: >-
+      !(github.head_ref == 'changeset-release/main' &&
+        github.event.pull_request.head.repo.full_name == github.repository)
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Require a changeset for published-code changes
         env:

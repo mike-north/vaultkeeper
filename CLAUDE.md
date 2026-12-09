@@ -306,7 +306,7 @@ report that to the user and stop.
 
 ### Changesets and versions
 
-Every PR that changes published code (a published package's `src/`, `wasm/` or `package.json`, or `vaultkeeper-core`/`vaultkeeper-cli`/`vaultkeeper-wasm` sources or `Cargo.toml`) must add a changeset (`pnpm exec changeset`). The `Changeset Check` CI job (`scripts/check-changeset.sh`) enforces this; add the `no-changeset` label to a PR that should not be released.
+Every PR that changes published code (a published package's `src/` or `package.json`, `packages/vaultkeeper-wasm/wasm/` or `host/`, the root `Cargo.toml`/`Cargo.lock`, or `vaultkeeper-core`/`vaultkeeper-cli`/`vaultkeeper-wasm` sources or `Cargo.toml`) must add or edit a changeset (`pnpm exec changeset`). A Rust change's changeset must bump `@vaultkeeper/wasm`. The `Changeset Check` CI job (`scripts/check-changeset.sh`) enforces this; add the `no-changeset` label to a PR that should not be released.
 
 The Cargo workspace version is not a separate decision: `scripts/version.sh` copies `@vaultkeeper/wasm`'s new version into `Cargo.toml` when the Version Packages PR is built, because the WASM SDK wraps the Rust core. So a Rust-only change ships by adding a `@vaultkeeper/wasm` changeset that describes it.
 
