@@ -524,6 +524,14 @@ mod tests {
             panic!("unexpected DPAPI script invocation: {script:?}");
         }
 
+        /// This double has no links or special files to refuse.
+        async fn read_regular_file(
+            &self,
+            path: &Path,
+            _max_len: u64,
+        ) -> Result<Vec<u8>, VaultError> {
+            self.read_file(path).await
+        }
         async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
             self.files
                 .lock()
@@ -813,6 +821,14 @@ mod tests {
                     stderr: b"ProtectedData.Protect threw an exception".to_vec(),
                     exit_code: 1,
                 })
+            }
+            /// This double has no links or special files to refuse.
+            async fn read_regular_file(
+                &self,
+                path: &Path,
+                _max_len: u64,
+            ) -> Result<Vec<u8>, VaultError> {
+                self.read_file(path).await
             }
             async fn read_file(&self, p: &Path) -> Result<Vec<u8>, VaultError> {
                 self.inner.read_file(p).await

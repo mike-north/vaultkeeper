@@ -42,8 +42,8 @@ use crate::keys::storage::KEY_WRAP_FILE;
 use crate::signing::ml_dsa::{self, SigningKey};
 use crate::types::{SigningAlgorithm, SigningPublicKey};
 use crate::util::persistent_key::{
-    FileStoreSecrets, Publication, SealedDir, SealedRecords, open_key_for_write_unless_sealed,
-    read_if_present, read_key,
+    FileStoreSecrets, Links, Publication, RECORD_MAX_BYTES, SealedDir, SealedRecords,
+    open_key_for_write_unless_sealed, read_if_present, read_if_present_with, read_key,
 };
 
 /// Subdirectory (of the host config dir) holding sealed signing-key private
@@ -214,9 +214,13 @@ async fn get_signing_seal_key(
                     suffixes: &[LEGACY_SIGNING_SUFFIX, SIGNING_ONLY_SUFFIX],
                     // A configured file store can share this directory. Its
                     // established-name secrets are sealed under its own key.
+                    // Its entries are scanned without following links (see
+                    // `SealedRecords::first`).
                     foreign: Some(&FileStoreSecrets),
                 }],
             },
+            // `.keys.wrap` itself is still read through links.
+            Links::Follow,
         )
         .await?
     } else {
@@ -367,6 +371,20 @@ fn unsupported_key_error(id: &str) -> VaultError {
     }
 }
 
+/// Read a signing record (`.enc` or `.sig`) under `signing/`, or `None` when
+/// the path is confirmed absent.
+///
+/// A configured file store can share `signing/`, so a writer of that store
+/// could plant a link or FIFO at a signing record's name. The record is read
+/// with [`HostPlatform::read_regular_file`]: never through a link, never
+/// blocking on a special file, and capped at [`RECORD_MAX_BYTES`]. A link or
+/// special file (`ELOOP`), an oversized file (`EFBIG`) or a host that cannot
+/// read without following links (`ENOTSUP`) is an error, never absence; only
+/// a confirmed-missing path is `None` (see [`read_if_present_with`]).
+async fn read_record(host: &dyn HostPlatform, path: &Path) -> Result<Option<Vec<u8>>, VaultError> {
+    read_if_present_with(host, path, Links::Refuse, RECORD_MAX_BYTES).await
+}
+
 /// Load and decrypt the PKCS#8 private key for `id`, or
 /// [`VaultError::SigningKeyNotFound`] when no signing key exists under `id`.
 async fn load_signing_key(host: &dyn HostPlatform, id: &str) -> Result<SigningKey, VaultError> {
@@ -378,15 +396,9 @@ async fn load_signing_key(host: &dyn HostPlatform, id: &str) -> Result<SigningKe
     let established_path = signing_key_path(host, id);
     let mut stored = None;
     for path in [&signing_only_path, &established_path] {
-        match host.read_file(path).await {
-            Ok(data) => {
-                stored = Some((path.to_path_buf(), data));
-                break;
-            }
-            Err(read_err) => match host.file_exists(path).await {
-                Ok(false) => {}
-                Ok(true) | Err(_) => return Err(read_err),
-            },
+        if let Some(data) = read_record(host, path).await? {
+            stored = Some((path.to_path_buf(), data));
+            break;
         }
     }
     let Some((path, data)) = stored else {
@@ -484,8 +496,8 @@ pub(crate) async fn generate_signing_key(
     }
 
     let established_path = signing_key_path(host, id);
-    let path = match host.read_file(&established_path).await {
-        Ok(data) => {
+    let path = match read_record(host, &established_path).await? {
+        Some(data) => {
             let Ok(envelope) = std::str::from_utf8(&data) else {
                 return Err(VaultError::SigningKeyAlreadyExists {
                     message: format!("Signing key already exists: {id}"),
@@ -510,10 +522,7 @@ pub(crate) async fn generate_signing_key(
                 });
             }
         }
-        Err(read_err) => match host.file_exists(&established_path).await {
-            Ok(false) => established_path.clone(),
-            Ok(true) | Err(_) => return Err(read_err),
-        },
+        None => established_path.clone(),
     };
 
     let signing_key = ml_dsa::generate_signing_key()?;
@@ -575,15 +584,12 @@ async fn sole_identity_after_publication(
     // `.sig` was chosen because a secret owned `.enc`. Anything other than a
     // secret there now (and not merely its absence, which a later `.enc`
     // publisher detects by finding this `.sig`) may be a concurrent identity.
-    match host.read_file(established_path).await {
-        Ok(data) => match std::str::from_utf8(&data) {
+    match read_record(host, established_path).await? {
+        Some(data) => match std::str::from_utf8(&data) {
             Ok(envelope) => authenticates_secret_envelope(host, established_path, envelope).await,
             Err(_) => Ok(false),
         },
-        Err(read_err) => match host.file_exists(established_path).await {
-            Ok(false) => Ok(true),
-            Ok(true) | Err(_) => Err(read_err),
-        },
+        None => Ok(true),
     }
 }
 
@@ -648,6 +654,10 @@ mod tests {
         /// Runs once, right after `write_file_if_absent` publishes the given
         /// path, to model a concurrent writer acting at that moment.
         after_publish: Mutex<Option<AfterPublish>>,
+        /// Paths that model a link to their stored content: `read_file`
+        /// follows it, while `read_regular_file` refuses it with `ELOOP`, as
+        /// the real hosts do for a link, FIFO or other special file.
+        links: std::sync::Arc<Mutex<HashSet<PathBuf>>>,
     }
 
     type AfterPublish = (
@@ -666,6 +676,7 @@ mod tests {
                 missing_key_barrier: None,
                 barrier_missing_paths: HashSet::new(),
                 after_publish: Mutex::new(None),
+                links: std::sync::Arc::new(Mutex::new(HashSet::new())),
             }
         }
     }
@@ -691,6 +702,23 @@ mod tests {
                 .get(path)
                 .cloned()
                 .ok_or_else(|| VaultError::Other(format!("Not found: {}", path.display())))
+        }
+        /// Refuses a path marked in `links`, as the real hosts refuse a
+        /// link or special file; anything else reads as `read_file` does.
+        async fn read_regular_file(
+            &self,
+            path: &Path,
+            _max_len: u64,
+        ) -> Result<Vec<u8>, VaultError> {
+            if self.links.lock().unwrap().contains(path) {
+                return Err(VaultError::Filesystem {
+                    message: format!("Not a regular file: {}", path.display()),
+                    path: path.display().to_string(),
+                    permission: "read".to_string(),
+                    code: Some("ELOOP".to_string()),
+                });
+            }
+            self.read_file(path).await
         }
         async fn write_file(
             &self,
@@ -994,6 +1022,78 @@ mod tests {
             "a .sig identity must not shadow the concurrent .enc identity"
         );
         assert_eq!(files.get(&enc_path), Some(&concurrent));
+    }
+
+    fn is_not_regular(result: &Result<impl std::fmt::Debug, VaultError>) -> bool {
+        matches!(result, Err(VaultError::Filesystem { code: Some(code), .. }) if code == "ELOOP")
+    }
+
+    /// Issue #471: signing records live in `signing/`, which a configured
+    /// file store can share, so a link planted at a signing record's name is
+    /// refused rather than followed. Following a `.sig` link to another
+    /// identity's record would hand out that identity's key under this id.
+    #[tokio::test]
+    async fn signing_records_planted_as_links_are_refused_not_followed() {
+        let host = TestHost::new();
+        generate_signing_key(&host, "real", SigningAlgorithm::MlDsa87)
+            .await
+            .unwrap();
+        let real = host
+            .files
+            .lock()
+            .unwrap()
+            .get(&signing_key_path(&host, "real"))
+            .cloned()
+            .unwrap();
+        // `.sig` and `.enc` "links" to the real identity's record.
+        for path in [
+            signing_only_key_path(&host, "via-sig"),
+            signing_key_path(&host, "via-enc"),
+        ] {
+            host.files
+                .lock()
+                .unwrap()
+                .insert(path.clone(), real.clone());
+            host.links.lock().unwrap().insert(path);
+        }
+
+        for id in ["via-sig", "via-enc"] {
+            let result = get_public_key(&host, id).await;
+            assert!(is_not_regular(&result), "{id}: {result:?}");
+            let result = sign_with_key(&host, id, b"payload").await;
+            assert!(is_not_regular(&result), "{id}: {result:?}");
+        }
+        // Enrollment reads the established name to decide ownership.
+        let result = generate_signing_key(&host, "via-enc", SigningAlgorithm::MlDsa87).await;
+        assert!(is_not_regular(&result), "{result:?}");
+    }
+
+    /// Issue #471: the post-publication check of a `.sig` enrollment reads
+    /// the same id's `.enc` without following a link. A link swapped in for
+    /// the secret there is not proof that a secret still owns the name, so
+    /// the enrollment is withdrawn instead of succeeding.
+    #[tokio::test]
+    async fn signing_only_enrollment_withdraws_when_the_secret_is_swapped_for_a_link() {
+        let host = TestHost::new();
+        seed_secret_at_established_name(&host, "raced");
+        let sig_path = signing_only_key_path(&host, "raced");
+        let enc_path = signing_key_path(&host, "raced");
+        let links = std::sync::Arc::clone(&host.links);
+        let target = enc_path.clone();
+        *host.after_publish.lock().unwrap() = Some((
+            sig_path.clone(),
+            Box::new(move |_files| {
+                links.lock().unwrap().insert(target);
+            }),
+        ));
+
+        let result = generate_signing_key(&host, "raced", SigningAlgorithm::MlDsa87).await;
+
+        assert!(is_not_regular(&result), "{result:?}");
+        assert!(
+            !host.files.lock().unwrap().contains_key(&sig_path),
+            "the .sig identity must be withdrawn"
+        );
     }
 
     #[tokio::test]
