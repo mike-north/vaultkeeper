@@ -9,6 +9,9 @@
  * - the raw value, its UTF-8 bytes decoded as Latin-1 (how Fetch decodes
  *   header bytes), and the value with leading/trailing HTTP whitespace trimmed
  *   (Fetch trims header values);
+ * - every form in this list is also built from the value's `trim()`,
+ *   `trimStart()`, and `trimEnd()` forms, because a server or client often
+ *   strips surrounding whitespace and newlines before reflecting a value;
  * - any percent-encoding of the value (for example `encodeURIComponent`, form
  *   encoding with `+` for spaces, or a fully percent-encoded value), matched by
  *   decoding `%XX` escapes in the text; only the escape hex is case-insensitive.
@@ -38,7 +41,7 @@
 
 import { Buffer } from 'node:buffer'
 import { domainToUnicode } from 'node:url'
-import { REDACTED } from './redact.js'
+import { REDACTED, secretVariants } from './redact.js'
 
 /** Base64 runs shorter than this are not matched on their own to avoid redacting ordinary text. */
 const MIN_BASE64_FRAGMENT = 4
@@ -384,11 +387,14 @@ export interface IMetadataRedactor {
 
 /**
  * Build a redactor for the given secrets. Empty and whitespace-only values are
- * ignored, as in `redactSecrets`. Every form is computed here, so a caller can
- * build the redactor before dispatching a request.
+ * ignored, as in `redactSecrets`, and each secret's whitespace-trimmed forms
+ * are redacted as secrets of their own. Every form is computed here, so a
+ * caller can build the redactor before dispatching a request.
  */
 export function createMetadataRedactor(secrets: readonly string[]): IMetadataRedactor {
-  const usable = secrets.filter((secret) => secret.trim().length > 0)
+  const usable = [
+    ...new Set(secrets.filter((secret) => secret.trim().length > 0).flatMap(secretVariants)),
+  ]
   const exactText = normalizeForms(usable.flatMap(exactForms))
   // The decoded view holds one Latin-1 character per byte, so every exact
   // form is also searched there as its UTF-8 bytes (a percent-encoded base64,

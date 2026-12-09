@@ -795,7 +795,8 @@ export class VaultKeeper {
    * These whole-secret forms are replaced with `[REDACTED]`: the raw value, its
    * Latin-1 decoding, URL/percent encodings, base64 and base64url (including
    * Basic credentials), hex, JSON string escapes, and the value with
-   * surrounding HTTP whitespace trimmed. A base64 token whose decoded bytes
+   * surrounding HTTP whitespace trimmed. Each form is also built from the
+   * value's `trim()`, `trimStart()`, and `trimEnd()` forms. A base64 token whose decoded bytes
    * contain the secret, and an IDNA (punycode) hostname label whose Unicode
    * form contains it, are replaced whole. A server that transforms or
    * truncates the secret, or splits it across headers, is not covered. A
@@ -815,8 +816,10 @@ export class VaultKeeper {
    *   dispatch.
    * @throws {VaultError} If a named placeholder references an unknown
    *   secret name.
-   * @throws {FetchError} If the URL is malformed, the server sends a Fetch
-   *   redirect, or the underlying network request fails.
+   * @throws {FetchError} If the URL or a request header is malformed, the
+   *   server sends a Fetch redirect, or the underlying network request fails.
+   *   The message never quotes a rejected header value, and the same secret
+   *   forms are redacted from any underlying error text it includes.
    */
   async fetch(
     token: CapabilityToken | SecretTokenMap,
@@ -845,8 +848,9 @@ export class VaultKeeper {
    * `ps` and often collected in logs and telemetry.
    *
    * The raw secret is never exposed in the return value: by default the
-   * captured `stdout`/`stderr` is scrubbed of every injected secret value
-   * (replaced with `[REDACTED]`), so a command that echoes the secret does not
+   * captured `stdout`/`stderr` is scrubbed of every injected secret value and
+   * its `trim()`, `trimStart()`, and `trimEnd()` forms (replaced with
+   * `[REDACTED]`), so a command that echoes the secret does not
    * leak it back. Pass `request.redact = false` to receive raw, unredacted
    * output — only when a caller genuinely needs it, since that forfeits the
    * guarantee.

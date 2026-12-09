@@ -1,6 +1,45 @@
 import { Transform } from 'node:stream'
-import type { TransformCallback } from 'node:stream'
+import type { Readable, TransformCallback, Writable } from 'node:stream'
 import { REDACTED } from 'vaultkeeper'
+
+/**
+ * The forms of `secret` that output redaction masks: the secret itself and its
+ * `trim()`, `trimStart()`, and `trimEnd()` forms, without duplicates or empty
+ * strings, longest first.
+ *
+ * A child process that echoes a secret often strips surrounding whitespace or
+ * newlines first, so masking only the exact value would leave the trimmed
+ * value visible. Longer forms come first so a shorter form never splits a
+ * longer one and leaves part of it visible.
+ *
+ * @internal
+ */
+export function redactionPatterns(secret: string): string[] {
+  return [...new Set([secret, secret.trimStart(), secret.trimEnd(), secret.trim()])]
+    .filter((pattern) => pattern.length > 0)
+    .sort((a, b) => b.length - a.length)
+}
+
+/**
+ * Pipe `source` to `destination`, masking every form of `secret` listed by
+ * {@link redactionPatterns}. Each form gets its own {@link RedactingStream},
+ * chained longest first, so a form split across chunk boundaries is still
+ * masked.
+ *
+ * @internal
+ */
+export function pipeRedacted(
+  source: Readable,
+  destination: Writable,
+  secret: string,
+  replacement = REDACTED,
+): void {
+  let upstream: Readable = source
+  for (const pattern of redactionPatterns(secret)) {
+    upstream = upstream.pipe(new RedactingStream(pattern, replacement))
+  }
+  upstream.pipe(destination)
+}
 
 /**
  * A Transform stream that replaces all occurrences of a secret value

@@ -105,6 +105,20 @@ describe('createMetadataRedactor', () => {
     expect(redactor.redact('synthetic-padded')).toBe('[REDACTED]')
   })
 
+  it.each([
+    ['trim()', (value: string) => value.trim()],
+    ['trimStart()', (value: string) => value.trimStart()],
+    ['trimEnd()', (value: string) => value.trimEnd()],
+  ])('matches the %s form of a secret with surrounding newlines (issue #460)', (_label, form) => {
+    const secret = '\nline1\nline2 \n'
+    const redactor = createMetadataRedactor([secret])
+    const text = `Headers.append: "Bearer ${form(secret)}" is an invalid header value.`
+    const out = redactor.redact(text)
+    expect(out).toBe('Headers.append: "Bearer [REDACTED]" is an invalid header value.')
+    // Encoded forms are built from the trimmed value as well.
+    expect(redactor.redact(`k=${encodeURIComponent(form(secret))}`)).toBe('k=[REDACTED]')
+  })
+
   it('folds case only for header names', () => {
     const redactor = createMetadataRedactor(['Synthetic-Key'])
     expect(redactor.matchesName('x-synthetic-key')).toBe(true)

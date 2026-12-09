@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest'
-import { RedactingStream } from '../../src/redact.js'
+import { PassThrough } from 'node:stream'
+import { RedactingStream, pipeRedacted, redactionPatterns } from '../../src/redact.js'
 
 async function collectStream(stream: RedactingStream, chunks: Buffer[]): Promise<string> {
   return (await collectBytes(stream, chunks)).toString('utf8')
@@ -138,5 +139,63 @@ describe('RedactingStream', () => {
     expect(Buffer.concat(output).toString()).toBe('[REDACTED]'.repeat(32768))
     expect(output.length).toBeLessThanOrEqual(32)
     stream.end()
+  })
+})
+
+// Issue #460: a child that strips surrounding whitespace before printing the
+// secret must not leak the trimmed value through `vaultkeeper exec`.
+describe('pipeRedacted', () => {
+  function pipeChunks(secret: string, chunks: string[]): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const source = new PassThrough()
+      const destination = new PassThrough()
+      const result: Buffer[] = []
+      destination.on('data', (chunk: Buffer) => {
+        result.push(chunk)
+      })
+      destination.on('end', () => {
+        resolve(Buffer.concat(result).toString('utf8'))
+      })
+      destination.on('error', reject)
+      pipeRedacted(source, destination, secret)
+      for (const chunk of chunks) {
+        source.write(chunk)
+      }
+      source.end()
+    })
+  }
+
+  const secret = ' \nsk_synthetic\nline2 \n'
+
+  it.each([
+    ['trim()', secret.trim()],
+    ['trimStart()', secret.trimStart()],
+    ['trimEnd()', secret.trimEnd()],
+    ['exact', secret],
+  ])('redacts the %s form of the secret', async (_label, form) => {
+    const out = await pipeChunks(secret, [`got <${form}>\n`])
+    expect(out).toBe('got <[REDACTED]>\n')
+  })
+
+  it('redacts a trimmed form split across chunk boundaries', async () => {
+    const out = await pipeChunks(secret, ['got <sk_syn', 'thetic\nli', 'ne2> done'])
+    expect(out).toBe('got <[REDACTED]> done')
+    expect(out).not.toContain('sk_synthetic')
+  })
+
+  it('passes unrelated output through unchanged', async () => {
+    expect(await pipeChunks(secret, ['a\n', ' b \n'])).toBe('a\n b \n')
+  })
+})
+
+describe('redactionPatterns', () => {
+  it('lists the secret and its trimmed forms longest first, without duplicates', () => {
+    expect(redactionPatterns(' ab\n')).toEqual([' ab\n', 'ab\n', ' ab', 'ab'])
+    expect(redactionPatterns('ab')).toEqual(['ab'])
+  })
+
+  it('keeps a whitespace-only secret but never an empty pattern', () => {
+    expect(redactionPatterns(' \n')).toEqual([' \n'])
+    expect(redactionPatterns('')).toEqual([])
   })
 })

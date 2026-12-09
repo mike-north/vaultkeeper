@@ -1,6 +1,24 @@
 /** Secret redaction for buffered text output. */
 
 /**
+ * The secret and its `trim()`, `trimStart()`, and `trimEnd()` forms, without
+ * duplicates or empty strings.
+ *
+ * Consumers routinely strip surrounding whitespace before echoing a value:
+ * a child process may print the trimmed secret, and Fetch trims a header
+ * value before its constructor rejects it, so the error text holds the trimmed
+ * form rather than the exact secret. Redacting only the exact value would
+ * leave those forms visible.
+ *
+ * @internal
+ */
+export function secretVariants(secret: string): string[] {
+  return [...new Set([secret, secret.trimStart(), secret.trimEnd(), secret.trim()])].filter(
+    (variant) => variant.length > 0,
+  )
+}
+
+/**
  * The token substituted for a redacted secret value.
  *
  * @public
@@ -16,6 +34,9 @@ export const REDACTED = '[REDACTED]'
  * Before redacting, the secret set is normalized so masking is complete and
  * order-independent:
  *
+ * - **Whitespace-trimmed forms are added.** For each secret, its `trim()`,
+ *   `trimStart()`, and `trimEnd()` forms are redacted too, because a program
+ *   that echoes a secret often strips its surrounding whitespace or newlines.
  * - **Empty/whitespace-only values are dropped.** An empty string matches
  *   between every character, and a whitespace-only value matches ubiquitous
  *   whitespace, so redacting either would blank the text rather than a secret.
@@ -35,7 +56,8 @@ export const REDACTED = '[REDACTED]'
  *
  * @param text - The text to scrub.
  * @param secrets - The secret values to redact. Every non-empty, non-whitespace
- *   value has all of its occurrences replaced.
+ *   value, and each of its whitespace-trimmed forms, has all of its
+ *   occurrences replaced.
  * @param replacement - The token to substitute for each occurrence, inserted
  *   literally. Defaults to {@link REDACTED}.
  * @returns `text` with every occurrence of each redactable secret replaced.
@@ -47,7 +69,7 @@ export function redactSecrets(
   secrets: readonly string[],
   replacement: string = REDACTED,
 ): string {
-  const ordered = [...new Set(secrets)]
+  const ordered = [...new Set(secrets.flatMap(secretVariants))]
     .filter((secret) => secret.trim().length > 0)
     .sort((a, b) => b.length - a.length)
 

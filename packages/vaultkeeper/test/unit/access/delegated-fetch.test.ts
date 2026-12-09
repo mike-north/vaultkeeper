@@ -548,6 +548,60 @@ describe('delegatedFetch', () => {
       await expect(delegatedFetch('s', request)).rejects.toThrow('network error')
     })
 
+    // Issue #460: Fetch trims a header value before rejecting it and quotes
+    // the trimmed value in its error, so the exact secret does not match it.
+    it.each(['line1\nline2 \n', ' line1\nline2', '\tline1\rline2\n'])(
+      'reports an invalid secret header value with a fixed message (%j)',
+      async (secret) => {
+        // Prove the premise: the native error quotes a trimmed form of the secret.
+        let nativeMessage = ''
+        try {
+          new Headers().append('Authorization', `Bearer ${secret}`)
+        } catch (error) {
+          nativeMessage = error instanceof Error ? error.message : String(error)
+        }
+        expect(nativeMessage).toContain('line1')
+
+        const request: FetchRequest = {
+          url: 'https://example.com',
+          headers: { Authorization: 'Bearer {{secret}}' },
+        }
+        let caught: unknown
+        try {
+          await delegatedFetch(secret, request)
+        } catch (error) {
+          caught = error
+        }
+
+        expect(caught).toBeInstanceOf(FetchError)
+        const message = caught instanceof Error ? caught.message : ''
+        expect(message).toBe(
+          'Fetch failed for https://example.com: request header "Authorization" has an invalid name or value',
+        )
+        expect(message).not.toContain('line1')
+        expect(message).not.toContain('line2')
+        expect(caught).not.toHaveProperty('cause')
+        expect(mockFetch).not.toHaveBeenCalled()
+      },
+    )
+
+    it.each([
+      ['trim()', (value: string) => value.trim()],
+      ['trimStart()', (value: string) => value.trimStart()],
+      ['trimEnd()', (value: string) => value.trimEnd()],
+    ])(
+      'redacts the %s form of a secret from a transport error (issue #460)',
+      async (_label, form) => {
+        const secret = '\nsk_synthetic\nline2 \n'
+        mockFetch.mockRejectedValueOnce(new TypeError(`rejected "${form(secret)}"`))
+        const request: FetchRequest = { url: 'https://example.com', body: '{{secret}}' }
+
+        await expect(delegatedFetch(secret, request)).rejects.toMatchObject({
+          message: 'Fetch failed for https://example.com: rejected "[REDACTED]"',
+        })
+      },
+    )
+
     it('FetchError is an instance of VaultError', async () => {
       mockFetch.mockRejectedValueOnce(new Error('network error'))
       const request: FetchRequest = { url: 'https://example.com' }

@@ -445,7 +445,8 @@ whether membership is intentional.
   `redirected` as false because delegated redirects are rejected. In the response and its clones,
   known whole-secret encodings of an injected secret (raw, Latin-1, URL/percent-encoded,
   base64/base64url including Basic credentials, hex, JSON-escaped, and the value with surrounding HTTP
-  whitespace trimmed) in a header value or `statusText` are replaced with `[REDACTED]` on a best-effort
+  whitespace trimmed; each also built from the value's `trim()`, `trimStart()`, and `trimEnd()` forms)
+  in a header value or `statusText` are replaced with `[REDACTED]` on a best-effort
   basis, as is the whole of any base64 token whose decoded bytes contain the secret and any IDNA
   (punycode) hostname label whose Unicode form contains it, and a header whose name contains a secret is dropped. A server that transforms or truncates
   the secret, or splits it across headers, is not covered. `url` is the request URL template with each

@@ -270,6 +270,30 @@ function sanitizeResponse(
 }
 
 /**
+ * Validate the request headers before dispatch so an invalid header fails with
+ * a fixed message. Fetch builds its headers the same way, so headers that pass
+ * here cannot fail header construction inside `fetch`. Fetch normalizes a header value (trimming surrounding
+ * whitespace) before rejecting it and quotes the normalized value in its
+ * error, so that text can hold a form of the secret that differs from the
+ * injected value. The native error is therefore never surfaced or attached as
+ * `cause`; only the header name, which comes from the caller's template and
+ * never holds a resolved placeholder, is reported.
+ */
+function validateRequestHeaders(resolved: Record<string, string>, urlTemplate: string): void {
+  const probe = new Headers()
+  for (const [name, value] of Object.entries(resolved)) {
+    try {
+      probe.append(name, value)
+    } catch {
+      throw new FetchError(
+        `Fetch failed for ${urlTemplate}: request header "${name}" has an invalid name or value`,
+        urlTemplate,
+      )
+    }
+  }
+}
+
+/**
  * Execute a delegated HTTP fetch with secrets injected into the request.
  *
  * @param secrets - A single secret string (replaces `{{secret}}`) or a
@@ -278,7 +302,7 @@ function sanitizeResponse(
  * @param beforeDispatch - Lease check before handing the prepared request to fetch
  * @returns A detached response carrying the body stream, status, redirect flag,
  *   and response headers, with secrets redacted from its metadata.
- * @throws {FetchError} If the URL is malformed, the server sends a Fetch
+ * @throws {FetchError} If the URL or a request header is malformed, the server sends a Fetch
  *   redirect, or the underlying network request fails.
  * @internal
  */
@@ -298,7 +322,9 @@ export async function delegatedFetch(
     init.method = method
   }
   if (headers !== undefined) {
-    init.headers = resolvePlaceholdersInRecord(headers, secrets)
+    const resolvedHeaders = resolvePlaceholdersInRecord(headers, secrets)
+    validateRequestHeaders(resolvedHeaders, urlTemplate)
+    init.headers = resolvedHeaders
   }
   if (body !== undefined) {
     init.body = resolvePlaceholders(body, secrets)
