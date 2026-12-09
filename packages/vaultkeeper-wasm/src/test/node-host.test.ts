@@ -14,9 +14,11 @@ import {
   rm,
   stat,
   symlink,
+  truncate,
   writeFile,
 } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { mock, test } from 'node:test'
@@ -577,7 +579,7 @@ await test(
         if (host.readRegularFile === undefined) {
           throw new Error('createNodeHost must implement readRegularFile')
         }
-        return host.readRegularFile(path)
+        return host.readRegularFile(path, 1024)
       }
       const regular = join(directory, 'regular')
       await writeFile(regular, 'bytes')
@@ -593,13 +595,58 @@ await test(
       })
       // Issues #467/#471: a link (dangling or not) is never followed, and a
       // FIFO is refused instead of blocking the open until a writer appears.
-      for (const name of ['link', 'dangling', 'directory', 'fifo']) {
-        await assert.rejects(
-          read(join(directory, name)),
-          { name: 'HostFilesystemError', code: 'ELOOP' },
-          name,
-        )
+      // A socket fails the open with ENXIO rather than as a link does.
+      const server = createServer()
+      await new Promise<void>((resolve) => {
+        server.listen(join(directory, 'socket'), resolve)
+      })
+      try {
+        for (const name of ['link', 'dangling', 'directory', 'fifo', 'socket']) {
+          await assert.rejects(
+            read(join(directory, name)),
+            { name: 'HostFilesystemError', code: 'ELOOP' },
+            name,
+          )
+        }
+      } finally {
+        await new Promise<void>((resolve) => {
+          server.close(() => {
+            resolve()
+          })
+        })
       }
+    })
+  },
+)
+
+await test(
+  'readRegularFile refuses a file over the cap without reading it and returns the read buffer',
+  unixOnly,
+  async () => {
+    await withStorage(async (directory) => {
+      const host = createNodeHost(directory)
+      const read = (path: string, maxBytes: number): Promise<Uint8Array> => {
+        if (host.readRegularFile === undefined) {
+          throw new Error('createNodeHost must implement readRegularFile')
+        }
+        return host.readRegularFile(path, maxBytes)
+      }
+      // A sparse 1 TiB file is refused from its size, before any of it is read.
+      const sparse = join(directory, 'sparse')
+      await writeFile(sparse, '')
+      await truncate(sparse, 2 ** 40)
+      await assert.rejects(read(sparse, 16 * 1024 * 1024), {
+        name: 'HostFilesystemError',
+        code: 'EFBIG',
+      })
+      const exact = join(directory, 'exact')
+      await writeFile(exact, Buffer.alloc(32, 7))
+      await assert.rejects(read(exact, 31), { name: 'HostFilesystemError', code: 'EFBIG' })
+      // The buffer that was read is returned itself, not copied into another
+      // array that would leave the original unzeroed.
+      const bytes = await read(exact, 32)
+      assert.ok(Buffer.isBuffer(bytes))
+      assert.deepEqual(Buffer.from(bytes), Buffer.alloc(32, 7))
     })
   },
 )

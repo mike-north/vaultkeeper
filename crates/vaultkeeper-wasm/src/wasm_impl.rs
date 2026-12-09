@@ -44,8 +44,8 @@ fn is_uint8_array(value: &JsValue) -> bool {
 /// - `exec(cmd, args, options?)` → `Promise<{stdout, stderr, exitCode}>`, where
 ///   `options` is `{ stdin?, env?, cwd? }` (issue #239)
 /// - `readFile(path)` → `Promise<Uint8Array>`
-/// - `readRegularFile?(path)` → `Promise<Uint8Array>` (see below; the file
-///   store fails closed without it)
+/// - `readRegularFile?(path, maxBytes)` → `Promise<Uint8Array>` (see below;
+///   the file store fails closed without it)
 /// - `writeFile(path, content, mode)` → `Promise<void>`
 /// - `writeFileIfAbsent?(path, content, mode)` → `Promise<boolean>`
 /// - `fileExists(path)` → `Promise<boolean>`
@@ -94,12 +94,13 @@ fn is_uint8_array(value: &JsValue) -> bool {
 /// # Regular-file reads (issues #467, #471)
 ///
 /// `HostPlatform::read_regular_file` forwards to the optional JS
-/// `readRegularFile(path)`, which must open `path` once without following a
-/// link at its final component and without blocking (`O_NOFOLLOW |
-/// O_NONBLOCK`; on Windows, require the opened handle to be the file `lstat`
-/// inspected), check that the opened handle is a regular file, and read it
-/// through that handle. It rejects with `code: 'ENOENT'` for a missing path
-/// and `code: 'ELOOP'` for a link or any non-regular file. The file store
+/// `readRegularFile(path, maxBytes)`, which must open `path` once without
+/// following a link at its final component and without blocking (`O_NOFOLLOW
+/// | O_NONBLOCK | O_NOCTTY`; on Windows, require the opened handle to be the
+/// file `lstat` inspected), check that the opened handle is a regular file of
+/// at most `maxBytes` bytes, and read it through that handle. It rejects with
+/// `code: 'ENOENT'` for a missing path, `code: 'ELOOP'` for a link or any
+/// non-regular file, and `code: 'EFBIG'` for a file over `maxBytes`. The file store
 /// reads every entry and its `.key` this way. A host without it gets a
 /// `FilesystemError` with code `ENOTSUP` from those reads rather than a read
 /// that follows links. `createNodeHost()` implements it.
@@ -525,8 +526,9 @@ impl HostPlatform for JsHostPlatform {
 
     /// Forward to the host's optional `readRegularFile`. Without it the read
     /// fails closed instead of falling back to `readFile`, which follows
-    /// links and can block on a FIFO.
-    async fn read_regular_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
+    /// links and can block on a FIFO. The cap is passed as `maxBytes` and
+    /// checked again on the result.
+    async fn read_regular_file(&self, path: &Path, max_len: u64) -> Result<Vec<u8>, VaultError> {
         let read_fn = Reflect::get(&self.host, &JsValue::from_str("readRegularFile"))
             .map_err(|e| fs_rejection_to_vault_error(&e, path, "read"))?;
         if read_fn.is_undefined() {
@@ -545,14 +547,30 @@ impl HostPlatform for JsHostPlatform {
             .dyn_into::<Function>()
             .map_err(|_| js_err("readRegularFile is not a function"))?;
         let js_path = JsValue::from_str(&path.to_string_lossy());
+        // Every cap the core passes fits in a `u32`; a larger one is clamped,
+        // and the result's length is checked against `max_len` below.
+        let js_max =
+            JsValue::from_f64(u32::try_from(max_len).map_or(f64::from(u32::MAX), f64::from));
         let promise = read_fn
-            .call1(&self.host, &js_path)
+            .call2(&self.host, &js_path, &js_max)
             .map_err(|e| fs_rejection_to_vault_error(&e, path, "read"))?;
         let result = JsFuture::from(Promise::from(promise))
             .await
             .map_err(|e| fs_rejection_to_vault_error(&e, path, "read"))?;
         if is_uint8_array(&result) {
-            Ok(Uint8Array::new(&result).to_vec())
+            let array = Uint8Array::new(&result);
+            if u64::from(array.length()) > max_len {
+                return Err(VaultError::Filesystem {
+                    message: format!(
+                        "readRegularFile() returned more than {max_len} bytes for {}",
+                        path.display()
+                    ),
+                    path: path.display().to_string(),
+                    permission: "read".to_string(),
+                    code: Some("EFBIG".to_string()),
+                });
+            }
+            Ok(array.to_vec())
         } else {
             Err(VaultError::Filesystem {
                 message: "readRegularFile() result is not a Uint8Array".to_string(),

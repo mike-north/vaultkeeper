@@ -29,8 +29,8 @@ impl HostPlatform for SnapshotGate<'_> {
         Ok(bytes)
     }
 
-    async fn read_regular_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
-        self.native.read_regular_file(path).await
+    async fn read_regular_file(&self, path: &Path, max_len: u64) -> Result<Vec<u8>, VaultError> {
+        self.native.read_regular_file(path, max_len).await
     }
 
     async fn exec(

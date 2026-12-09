@@ -256,68 +256,216 @@ fn io_error_code(error: &std::io::Error) -> Option<String> {
     too_long.then(|| "ENAMETOOLONG".to_string())
 }
 
+/// What [`read_regular_file_no_follow`] found at a path.
+enum RegularRead {
+    /// A regular file within the size cap, read through the checked handle.
+    File(Vec<u8>),
+    /// A link, directory, FIFO, socket, device or other non-regular file.
+    NotRegular,
+    /// A regular file larger than the size cap.
+    TooLarge,
+}
+
 /// Open `path` once without following a link at its final component and
 /// without blocking, then read it through that handle only if the handle is a
-/// regular file. `Ok(None)` reports a directory, FIFO, device, socket or link.
+/// regular file of at most `max_len` bytes.
 ///
-/// On Unix the open uses `O_NOFOLLOW | O_NONBLOCK`, so a link fails the open
-/// and a FIFO opens at once instead of waiting for a writer. Windows has no
-/// `O_NOFOLLOW`: the open uses `FILE_FLAG_OPEN_REPARSE_POINT`, which opens a
-/// symbolic link or junction itself rather than its target, and the handle's
-/// own metadata then reports it as a link rather than a regular file.
-fn read_regular_file_no_follow(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+/// The type and size are checked on the opened handle (`fstat`), and the read
+/// takes at most `max_len + 1` bytes, so a file that grows past the cap after
+/// the check is refused without being buffered whole.
+fn read_regular_file_no_follow(path: &Path, max_len: u64) -> std::io::Result<RegularRead> {
     use std::io::Read;
 
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        /// `FILE_FLAG_OPEN_REPARSE_POINT` from `winbase.h`.
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let mut file = options.open(path)?;
+    let Some(file) = open_no_follow(path)? else {
+        return Ok(RegularRead::NotRegular);
+    };
     let metadata = file.metadata()?;
     if !metadata.is_file() {
+        return Ok(RegularRead::NotRegular);
+    }
+    if metadata.len() > max_len {
+        return Ok(RegularRead::TooLarge);
+    }
+    // `metadata.len() <= max_len` here, so the hint never exceeds the cap.
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    file.take(max_len.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_len {
+        zeroize::Zeroize::zeroize(&mut bytes);
+        return Ok(RegularRead::TooLarge);
+    }
+    Ok(RegularRead::File(bytes))
+}
+
+/// Open `path` for reading without following a link at its final component
+/// and without blocking. `Ok(None)` reports a path that is not a regular file
+/// (a link, directory, FIFO, socket or device) where the open itself fails on
+/// one.
+///
+/// Unix opens with `O_NOFOLLOW | O_NONBLOCK | O_NOCTTY`: a link fails the open
+/// (`ELOOP`, or `EMLINK` on FreeBSD and NetBSD), a FIFO opens at once instead
+/// of waiting for a writer, and a terminal device never becomes the
+/// controlling terminal. A socket fails the open with `ENXIO`; any open
+/// failure on a path that `lstat` shows is not a regular file is reported as
+/// not regular rather than as that error.
+#[cfg(unix)]
+fn open_no_follow(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC);
+    match options.open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if is_no_follow_refusal(&error) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(error),
+        Err(error) => not_regular_or(path, error),
+    }
+}
+
+/// Open `path` for reading without following a link at its final component.
+///
+/// Windows has no `O_NOFOLLOW`. Opening with `FILE_FLAG_OPEN_REPARSE_POINT`
+/// and reading that handle would read a non-link reparse point (a OneDrive or
+/// Cloud Files placeholder, a deduplicated file) as itself, possibly its stub
+/// data. So, as the Node host and the TypeScript library do:
+///
+/// 1. inspect the path itself (as `lstat` does, opening it with
+///    `FILE_FLAG_OPEN_REPARSE_POINT` and no data access), refusing a
+///    symbolic link or junction (a name-surrogate reparse point) or anything
+///    else that is not a regular file, and record its identity (volume serial
+///    number and file index);
+/// 2. open the path normally, following reparse points so a placeholder is
+///    hydrated;
+/// 3. refuse the opened handle unless it has the identity step 1 recorded: a
+///    link or junction swapped in between the steps opens its target, which
+///    has another identity.
+///
+/// A file without a file index cannot be pinned, so it is refused.
+#[cfg(windows)]
+fn open_no_follow(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    /// `FILE_FLAG_OPEN_REPARSE_POINT` from `winbase.h`.
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    /// `FILE_FLAG_BACKUP_SEMANTICS` from `winbase.h`: lets a directory open.
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+    let inspected = {
+        let mut options = std::fs::OpenOptions::new();
+        options
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
+        let link = options.open(path)?;
+        // `is_file` is false for a symbolic link or junction (std reports a
+        // name-surrogate reparse point as a symlink) and for a directory.
+        if !link.metadata()?.is_file() {
+            return Ok(None);
+        }
+        match windows_file_identity(&link)? {
+            Some(identity) => identity,
+            None => return Ok(None),
+        }
+    };
+    let file = match std::fs::OpenOptions::new().read(true).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(error),
+        Err(error) => return not_regular_or(path, error),
+    };
+    if windows_file_identity(&file)? != Some(inspected) {
         return Ok(None);
     }
-    // The size is only a hint: cap it so a sparse file cannot force a huge allocation.
-    let hint = usize::try_from(metadata.len()).unwrap_or(0).min(64 * 1024);
-    let mut bytes = Vec::with_capacity(hint);
-    file.read_to_end(&mut bytes)?;
-    Ok(Some(bytes))
+    Ok(Some(file))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_no_follow(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    let _ = path;
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "reading without following links is not supported on this platform",
+    ))
+}
+
+/// The volume serial number and file index of an open handle, or `None` when
+/// the file system reports no file index.
+#[cfg(windows)]
+fn windows_file_identity(file: &std::fs::File) -> std::io::Result<Option<(u32, u32, u32)>> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    /// `BY_HANDLE_FILE_INFORMATION` from `fileapi.h`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: [u32; 2],
+        last_access_time: [u32; 2],
+        last_write_time: [u32; 2],
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        #[link_name = "GetFileInformationByHandle"]
+        fn get_file_information_by_handle(
+            handle: *mut c_void,
+            information: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+
+    let mut information = ByHandleFileInformation::default();
+    // SAFETY: the handle is owned by `file`, which outlives the call, and
+    // `information` is a writable `BY_HANDLE_FILE_INFORMATION`.
+    let ok = unsafe { get_file_information_by_handle(file.as_raw_handle(), &mut information) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if information.file_index_high == 0 && information.file_index_low == 0 {
+        return Ok(None);
+    }
+    Ok(Some((
+        information.volume_serial_number,
+        information.file_index_high,
+        information.file_index_low,
+    )))
+}
+
+/// An open failed with `error`: report a path that `lstat` shows is not a
+/// regular file (for example a socket, which fails the open with `ENXIO`, or
+/// a directory or junction that refuses a data open) as not regular, and
+/// anything else as the original error.
+#[cfg(any(unix, windows))]
+fn not_regular_or(path: &Path, error: std::io::Error) -> std::io::Result<Option<std::fs::File>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.is_file() => Ok(None),
+        _ => Err(error),
+    }
 }
 
 /// Whether an open failed because `O_NOFOLLOW` met a link at the final path
-/// component: `ELOOP` on Linux and macOS, `EMLINK` on FreeBSD and NetBSD.
+/// component (`ELOOP` on Linux and macOS, `EMLINK` on FreeBSD and NetBSD), or
+/// because the path is a socket or a device without a driver (`ENXIO`).
+#[cfg(unix)]
 fn is_no_follow_refusal(error: &std::io::Error) -> bool {
-    #[cfg(unix)]
-    {
-        let code = error.raw_os_error();
-        #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
-        if code == Some(libc::EMLINK) {
-            return true;
-        }
-        code == Some(libc::ELOOP)
+    let code = error.raw_os_error();
+    #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
+    if code == Some(libc::EMLINK) {
+        return true;
     }
-    #[cfg(not(unix))]
-    {
-        let _ = error;
-        false
-    }
+    code == Some(libc::ELOOP) || code == Some(libc::ENXIO)
 }
 
 /// A file store entry or key that is a link or special file is not read.
 fn not_regular_file_error(path: &Path) -> VaultError {
     VaultError::Filesystem {
         message: format!(
-            "Refusing to read {}: it is not a regular file (a link, directory, FIFO or device)",
+            "Refusing to read {}: it is not a regular file (a link, directory, FIFO, socket or device)",
             path.display()
         ),
         path: path.display().to_string(),
@@ -1034,11 +1182,19 @@ impl HostPlatform for NativeHostPlatform {
         })
     }
 
-    async fn read_regular_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
-        match read_regular_file_no_follow(path) {
-            Ok(Some(bytes)) => Ok(bytes),
-            Ok(None) => Err(not_regular_file_error(path)),
-            Err(e) if is_no_follow_refusal(&e) => Err(not_regular_file_error(path)),
+    async fn read_regular_file(&self, path: &Path, max_len: u64) -> Result<Vec<u8>, VaultError> {
+        match read_regular_file_no_follow(path, max_len) {
+            Ok(RegularRead::File(bytes)) => Ok(bytes),
+            Ok(RegularRead::NotRegular) => Err(not_regular_file_error(path)),
+            Ok(RegularRead::TooLarge) => Err(VaultError::Filesystem {
+                message: format!(
+                    "Refusing to read {}: it is larger than {max_len} bytes",
+                    path.display()
+                ),
+                path: path.display().to_string(),
+                permission: "read".to_string(),
+                code: Some("EFBIG".to_string()),
+            }),
             Err(e) => Err(VaultError::Filesystem {
                 message: format!("Failed to read {}: {e}", path.display()),
                 path: path.display().to_string(),
@@ -4233,6 +4389,7 @@ mod tests {
 
     /// Run `work` on its own thread and fail, rather than hang the suite, if
     /// it does not finish promptly (a blocking FIFO open never would).
+    #[cfg(unix)]
     fn finishes_promptly<T: Send + 'static>(
         what: &str,
         work: impl FnOnce() -> T + Send + 'static,
@@ -4246,6 +4403,7 @@ mod tests {
             .unwrap_or_else(|_| panic!("{what} blocked instead of failing promptly"))
     }
 
+    #[cfg(unix)]
     fn assert_not_regular(result: Result<Vec<u8>, VaultError>, what: &str) {
         assert!(
             matches!(&result, Err(VaultError::Filesystem { code: Some(code), .. }) if code == "ELOOP"),
@@ -4278,7 +4436,7 @@ mod tests {
                     .enable_all()
                     .build()
                     .unwrap()
-                    .block_on(host.read_regular_file(&path))
+                    .block_on(host.read_regular_file(&path, 1024))
             })
         };
 
@@ -4292,13 +4450,109 @@ mod tests {
         assert_not_regular(read(dangling), "a dangling link");
         assert_not_regular(read(dir.path().to_path_buf()), "a directory");
         assert_not_regular(read(fifo), "a FIFO");
+        // A socket fails the open itself (`ENXIO`), not as a link does.
+        let socket = dir.path().join("socket");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        assert_not_regular(read(socket), "a socket");
+    }
+
+    /// A file larger than the cap is refused from its `fstat` size, before
+    /// any of it is read: a sparse 1 TiB file returns `EFBIG` at once rather
+    /// than being buffered. A file exactly at the cap is read.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_regular_file_refuses_a_file_over_the_cap_without_reading_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = NativeHostPlatform::new(dir.path().to_path_buf());
+        let sparse = dir.path().join("sparse");
+        fs::File::create(&sparse).unwrap().set_len(1 << 40).unwrap();
+        let result = host.read_regular_file(&sparse, 16 * 1024 * 1024).await;
+        assert!(
+            matches!(&result, Err(VaultError::Filesystem { code: Some(code), .. }) if code == "EFBIG"),
+            "an oversized file must be refused, got {result:?}"
+        );
+
+        let exact = dir.path().join("exact");
+        fs::write(&exact, [7u8; 32]).unwrap();
+        assert_eq!(host.read_regular_file(&exact, 32).await.unwrap(), [7u8; 32]);
+        let result = host.read_regular_file(&exact, 31).await;
+        assert!(
+            matches!(&result, Err(VaultError::Filesystem { code: Some(code), .. }) if code == "EFBIG"),
+            "a file one byte over the cap must be refused, got {result:?}"
+        );
+    }
+
+    /// The record scan that guards creating `.keys.wrap` never follows a
+    /// link or blocks on a FIFO in `signing/`, a directory a configured file
+    /// store can share: a FIFO planted there counts as a dependent record
+    /// (it cannot be read), so enrollment is refused promptly instead of
+    /// hanging in an open that waits for a writer.
+    #[cfg(unix)]
+    #[test]
+    fn signing_enrollment_does_not_block_on_a_fifo_planted_in_the_signing_directory() {
+        use std::sync::Arc;
+        use vaultkeeper_core::backend::{FileBackend, SigningBackend};
+        use vaultkeeper_core::types::SigningAlgorithm;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().to_path_buf();
+        fs::create_dir_all(config_dir.join("signing")).unwrap();
+        mkfifo(&config_dir.join("signing").join("planted.enc"));
+        let host_dir = config_dir.clone();
+        let result = finishes_promptly("signing enrollment", move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(
+                    FileBackend::new(Arc::new(NativeHostPlatform::new(host_dir)))
+                        .generate_signing_key("release", SigningAlgorithm::MlDsa87),
+                )
+        });
+        assert!(
+            matches!(&result, Err(VaultError::Decryption { message, .. })
+                if message.contains("planted.enc")),
+            "a FIFO in signing/ must count as a sealed record, got {result:?}"
+        );
+        assert!(!config_dir.join(".keys.wrap").exists());
+    }
+
+    /// A socket planted at an entry name is omitted from `list`, as a link
+    /// or FIFO is, instead of being listed as an unreadable secret.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_store_list_omits_a_socket_planted_as_an_entry() {
+        use std::sync::Arc;
+        use vaultkeeper_core::backend::{FileBackend, ListableBackend, SecretBackend};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("s");
+        let mut config = vaultkeeper_core::config::default_config();
+        config.backends[0].path = Some(store.display().to_string());
+        let backend = FileBackend::from_config(
+            Arc::new(NativeHostPlatform::new(dir.path().join("config"))),
+            &config,
+        )
+        .unwrap();
+        backend.store("kept", "value").await.unwrap();
+        // `<hex("a")>.sec`; kept short for the socket path length limit.
+        let _listener = std::os::unix::net::UnixListener::bind(store.join("61.sec")).unwrap();
+
+        assert_eq!(backend.list().await.unwrap(), ["kept"]);
+        let result = backend.retrieve("a").await;
+        assert!(
+            matches!(&result, Err(VaultError::Filesystem { code: Some(code), .. }) if code == "ELOOP"),
+            "retrieving a socket entry must fail as not regular, got {result:?}"
+        );
     }
 
     /// A native host whose alias checks always pass, as they do when an entry
     /// is swapped for a link after `FileBackend` checked it. Everything else
     /// is the real native host.
+    #[cfg(unix)]
     struct SwappedAfterCheck(NativeHostPlatform);
 
+    #[cfg(unix)]
     #[async_trait::async_trait]
     impl HostPlatform for SwappedAfterCheck {
         async fn exec(
@@ -4312,8 +4566,12 @@ mod tests {
         async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
             self.0.read_file(path).await
         }
-        async fn read_regular_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
-            self.0.read_regular_file(path).await
+        async fn read_regular_file(
+            &self,
+            path: &Path,
+            max_len: u64,
+        ) -> Result<Vec<u8>, VaultError> {
+            self.0.read_regular_file(path, max_len).await
         }
         async fn write_file(&self, path: &Path, bytes: &[u8], mode: u32) -> Result<(), VaultError> {
             self.0.write_file(path, bytes, mode).await

@@ -8,6 +8,16 @@ use crate::{VaultError, backend::HostPlatform};
 
 const KEY_BYTES: usize = 32;
 
+/// The most bytes read from a key file (`.key`, `.k.r`) without following
+/// links, matching the TypeScript library's `MAX_KEY_FILE_BYTES`. A larger
+/// file is malformed key material and is never buffered whole.
+pub(crate) const KEY_FILE_MAX_BYTES: u64 = 1024;
+
+/// The most bytes read from a file-store entry or sealed record without
+/// following links. Envelopes are far smaller; the cap only stops a planted
+/// oversized (for example sparse) file from being read into memory.
+pub(crate) const RECORD_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
 /// How a key or record path is read.
 ///
 /// The token state and the config directory's `.keys.wrap` are read through
@@ -22,10 +32,18 @@ pub(crate) enum Links {
 }
 
 impl Links {
-    async fn read(self, host: &dyn HostPlatform, path: &Path) -> Result<Vec<u8>, VaultError> {
+    /// Read `path`. `max_len` bounds a [`Links::Refuse`] read (see
+    /// [`HostPlatform::read_regular_file`]); a [`Links::Follow`] read is
+    /// unchanged.
+    async fn read(
+        self,
+        host: &dyn HostPlatform,
+        path: &Path,
+        max_len: u64,
+    ) -> Result<Vec<u8>, VaultError> {
         match self {
             Self::Follow => host.read_file(path).await,
-            Self::Refuse => host.read_regular_file(path).await,
+            Self::Refuse => host.read_regular_file(path, max_len).await,
         }
     }
 }
@@ -35,17 +53,19 @@ pub(crate) async fn read_if_present(
     host: &dyn HostPlatform,
     path: &Path,
 ) -> Result<Option<Vec<u8>>, VaultError> {
-    read_if_present_with(host, path, Links::Follow).await
+    read_if_present_with(host, path, Links::Follow, RECORD_MAX_BYTES).await
 }
 
 /// [`read_if_present`] reading with `links`. With [`Links::Refuse`], a link
-/// or special file at `path` is an error (code `ELOOP`), never absence.
+/// or special file at `path` is an error (code `ELOOP`), and a file larger
+/// than `max_len` is an error (code `EFBIG`), never absence.
 pub(crate) async fn read_if_present_with(
     host: &dyn HostPlatform,
     path: &Path,
     links: Links,
+    max_len: u64,
 ) -> Result<Option<Vec<u8>>, VaultError> {
-    match links.read(host, path).await {
+    match links.read(host, path, max_len).await {
         Ok(bytes) => Ok(Some(bytes)),
         Err(err) if matches!(&err, VaultError::Filesystem { code: Some(code), .. } if code != "ENOENT") => {
             Err(err)
@@ -54,7 +74,11 @@ pub(crate) async fn read_if_present_with(
             Ok(false) => Ok(None),
             // A concurrent publisher can fill the path between the failed
             // read and the existence check.
-            Ok(true) => links.read(host, path).await.map(Some).map_err(|_| original),
+            Ok(true) => links
+                .read(host, path, max_len)
+                .await
+                .map(Some)
+                .map_err(|_| original),
             Err(_) => Err(original),
         },
     }
@@ -87,15 +111,23 @@ async fn read_key_if_present(
     path: &Path,
     links: Links,
 ) -> Result<Option<Zeroizing<Vec<u8>>>, VaultError> {
-    let Some(bytes) = read_if_present_with(host, path, links).await? else {
-        return Ok(None);
+    let invalid = || VaultError::Decryption {
+        message: "Invalid key material: expected 32 bytes".to_string(),
+        path: path.display().to_string(),
+    };
+    let bytes = match read_if_present_with(host, path, links, KEY_FILE_MAX_BYTES).await {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(None),
+        // An oversized key file is malformed key material, as in the
+        // TypeScript library, not a file that cannot be read.
+        Err(VaultError::Filesystem {
+            code: Some(code), ..
+        }) if code == "EFBIG" => return Err(invalid()),
+        Err(err) => return Err(err),
     };
     let key = Zeroizing::new(bytes);
     if key.len() != KEY_BYTES {
-        return Err(VaultError::Decryption {
-            message: "Invalid key material: expected 32 bytes".to_string(),
-            path: path.display().to_string(),
-        });
+        return Err(invalid());
     }
     Ok(Some(key))
 }
@@ -197,7 +229,9 @@ impl ForeignRecords for FileStoreSecrets {
             return false;
         }
         // File store entries are never read through a link.
-        let Ok(Some(bytes)) = read_if_present_with(host, path, Links::Refuse).await else {
+        let Ok(Some(bytes)) =
+            read_if_present_with(host, path, Links::Refuse, RECORD_MAX_BYTES).await
+        else {
             return false;
         };
         let Ok(envelope) = std::str::from_utf8(&bytes) else {
@@ -216,7 +250,14 @@ impl SealedRecords<'_> {
     /// Fails closed: a record file or directory that cannot be inspected is
     /// reported as a dependent record, because treating an unreadable
     /// directory as empty would let a repair destroy the key its records need.
-    async fn first(&self, host: &dyn HostPlatform, links: Links) -> Option<String> {
+    ///
+    /// Directory entries are always read without following links
+    /// ([`Links::Refuse`]), even when the key itself is read through them: a
+    /// configured file store can share a scanned directory (such as the
+    /// config directory's `signing/`), so a writer of it could otherwise plant
+    /// a link or FIFO there. A link or special file cannot be read, so it
+    /// counts as a dependent record and the key is not created or repaired.
+    async fn first(&self, host: &dyn HostPlatform) -> Option<String> {
         for file in self.files {
             match host.file_exists(file).await {
                 Ok(false) => {}
@@ -246,7 +287,7 @@ impl SealedRecords<'_> {
                 let path = dir.path.join(&name);
                 // An entry that is gone, or is not an envelope at all, is not
                 // sealed under any key. One that cannot be read still counts.
-                match read_if_present_with(host, &path, links).await {
+                match read_if_present_with(host, &path, Links::Refuse, RECORD_MAX_BYTES).await {
                     Ok(None) => continue,
                     Ok(Some(bytes)) if !crate::backend::file::is_encrypted_entry(&bytes) => {
                         continue;
@@ -286,8 +327,10 @@ impl SealedRecords<'_> {
 /// permanently undecryptable, so both cases fail closed with a typed
 /// [`VaultError::Decryption`].
 ///
-/// `links` governs how the key, its repair candidate and the sealed records
-/// are read: the file store refuses links ([`Links::Refuse`]) for all of them.
+/// `links` governs how the key and its repair candidate are read: the file
+/// store refuses links ([`Links::Refuse`]); the config directory's
+/// `.keys.wrap` follows them. Sealed records in directories are never read
+/// through a link (see [`SealedRecords::first`]).
 pub(crate) async fn open_key_for_write_unless_sealed(
     host: &dyn HostPlatform,
     path: &Path,
@@ -302,7 +345,7 @@ pub(crate) async fn open_key_for_write_unless_sealed(
         Err(VaultError::Decryption { message, .. }) => (message, true),
         Err(err) => return Err(err),
     };
-    let Some(record) = sealed.first(host, links).await else {
+    let Some(record) = sealed.first(host).await else {
         let repair = malformed.then_some(repair_path);
         return open_key_for_write_with(host, path, repair, publication, links).await;
     };
@@ -450,6 +493,14 @@ mod tests {
             _options: ExecOptions<'_>,
         ) -> Result<ExecOutput, VaultError> {
             unreachable!()
+        }
+        /// This double has no links or special files to refuse.
+        async fn read_regular_file(
+            &self,
+            path: &Path,
+            _max_len: u64,
+        ) -> Result<Vec<u8>, VaultError> {
+            self.read_file(path).await
         }
         async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
             // The sealed record itself is unreadable, so it still counts.

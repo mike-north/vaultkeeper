@@ -78,17 +78,20 @@ export interface WasmHostPlatform {
   ): Promise<{ stdout: Uint8Array; stderr: Uint8Array; exitCode: number }>
   readFile(path: string): Promise<Uint8Array>
   /**
-   * Read a regular file through one handle, without following a link at the
-   * final path component and without blocking on a special file.
+   * Read a regular file of at most `maxBytes` bytes through one handle,
+   * without following a link at the final path component and without
+   * blocking on a special file.
    *
    * @remarks
-   * Open `path` once with `O_NOFOLLOW | O_NONBLOCK` (on Windows, which lacks
-   * both, require the opened handle to have the `dev`/`ino` identity an
-   * `lstat` of the path reported for a regular file), check that the opened
-   * handle is a regular file with `fstat`, and read it through that handle.
-   * Reject with an error whose `code` is `ENOENT` for a missing path and
-   * `ELOOP` for a link (dangling or not), directory, FIFO, device or other
-   * non-regular file.
+   * Open `path` once with `O_NOFOLLOW | O_NONBLOCK | O_NOCTTY` (on Windows,
+   * which lacks them, require the opened handle to have the `dev`/`ino`
+   * identity an `lstat` of the path reported for a regular file), check that
+   * the opened handle is a regular file no larger than `maxBytes` with
+   * `fstat`, and read it through that handle, reading no more than
+   * `maxBytes + 1` bytes. Reject with an error whose `code` is `ENOENT` for a
+   * missing path, `ELOOP` for a link (dangling or not), directory, FIFO,
+   * socket, device or other non-regular file, and `EFBIG` for a file larger
+   * than `maxBytes`.
    *
    * The file backend reads each of its entries and its `.key` with this
    * method, so that a writer of a configured storage directory cannot swap a
@@ -98,8 +101,12 @@ export interface WasmHostPlatform {
    * code is `ENOTSUP`, rather than falling back to
    * {@link WasmHostPlatform.readFile}, which follows links.
    * {@link createNodeHost} implements it.
+   *
+   * @param path - The file to read.
+   * @param maxBytes - The largest file, in bytes, to read; a larger one is
+   *   rejected with code `EFBIG`.
    */
-  readRegularFile?(path: string): Promise<Uint8Array>
+  readRegularFile?(path: string, maxBytes: number): Promise<Uint8Array>
   /**
    * Persist bytes with the given Unix mode, which may protect raw key material
    * such as the file backend's `.key`. Apply and verify that mode before

@@ -31,7 +31,7 @@ import {
 } from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { lockTrustManifest } from '../../host/trust-lock.js'
 import {
@@ -1416,6 +1416,79 @@ describe('@vaultkeeper/wasm SDK', () => {
       })
     },
   )
+
+  it('reads file-store entries and keys with a size cap and fails closed without readRegularFile', async () => {
+    await withTempDir(async (dir) => {
+      const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+      const storage = join(dir, 'isolated')
+      const config = {
+        version: 1,
+        backends: [{ type: 'file', enabled: true, path: storage }],
+        keyRotation: { gracePeriodDays: 7 },
+        defaults: { ttlMinutes: 60, trustTier: 3 },
+      }
+      await writeFile(join(dir, 'config.json'), JSON.stringify(config))
+      const nodeHost = createNodeHost(dir)
+      const readRegularFile = (path: string, maxBytes: number): Promise<Uint8Array> => {
+        if (nodeHost.readRegularFile === undefined) {
+          throw new Error('createNodeHost must implement readRegularFile')
+        }
+        return nodeHost.readRegularFile(path, maxBytes)
+      }
+      // Each cap the core passes, by file name.
+      const caps = new Map<string, number>()
+      const vault = await createVaultKeeper(
+        {
+          ...nodeHost,
+          readRegularFile: (path: string, maxBytes: number) => {
+            caps.set(basename(path), maxBytes)
+            return readRegularFile(path, maxBytes)
+          },
+        },
+        { skipDoctor: true },
+      )
+      try {
+        await vault.store('a', 'value')
+        assert.equal(await vault.retrieve('a'), 'value')
+      } finally {
+        vault.free()
+      }
+      // A `.key` is read with the key-file cap, an entry with the entry cap.
+      assert.equal(caps.get('.key'), 1024)
+      assert.equal(caps.get('61.enc'), 16 * 1024 * 1024)
+
+      // A host result over the cap is refused by the bridge as well.
+      const oversized = await createVaultKeeper(
+        {
+          ...nodeHost,
+          readRegularFile: (_path: string, maxBytes: number) =>
+            Promise.resolve(new Uint8Array(maxBytes + 1)),
+        },
+        { skipDoctor: true },
+      )
+      try {
+        await assert.rejects(oversized.retrieve('a'), {
+          vaultErrorCode: 'filesystem',
+          code: 'EFBIG',
+        })
+      } finally {
+        oversized.free()
+      }
+
+      // A host without readRegularFile never falls back to a link-following read.
+      const legacyHost = createNodeHost(dir)
+      delete legacyHost.readRegularFile
+      const legacy = await createVaultKeeper(legacyHost, { skipDoctor: true })
+      try {
+        await assert.rejects(legacy.retrieve('a'), {
+          vaultErrorCode: 'filesystem',
+          code: 'ENOTSUP',
+        })
+      } finally {
+        legacy.free()
+      }
+    })
+  })
 
   it(
     'keeps healthy default and configured stores available when signing is inaccessible',

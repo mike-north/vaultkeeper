@@ -186,12 +186,12 @@ _(Optional)_ Atomically publish complete owner-only file contents. Resolve to fa
 </td></tr>
 <tr><td>
 
-[readRegularFile(path)?](./wasm.wasmhostplatform.readregularfile.md)
+[readRegularFile(path, maxBytes)?](./wasm.wasmhostplatform.readregularfile.md)
 
 
 </td><td>
 
-_(Optional)_ Read a regular file through one handle, without following a link at the final path component and without blocking on a special file.
+_(Optional)_ Read a regular file of at most `maxBytes` bytes through one handle, without following a link at the final path component and without blocking on a special file.
 
 
 </td></tr>

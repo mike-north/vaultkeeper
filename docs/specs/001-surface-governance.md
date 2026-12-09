@@ -360,20 +360,31 @@ alias-free paths can implement it by returning the input path.
 Because an alias check cannot stop a writer of the store directory from
 swapping a checked entry for a link or a FIFO before it is read, the Rust core
 reads every file-store entry, its `.key` and its `.k.r` repair candidate
-through `HostPlatform::read_regular_file` (WASM: the optional
-`WasmHostPlatform.readRegularFile`; issues #467, #471), matching the
-TypeScript backend's `readRegularFile`. The host opens the path once without
-following a link at its final component and without blocking (`O_NOFOLLOW |
-O_NONBLOCK`; on Windows the native host opens the reparse point itself and the
-Node host requires the opened handle to have the identity `lstat` reported),
-checks that the opened handle is a regular file, and reads through it. A
-missing path is code `ENOENT`; a link (dangling or not), directory, FIFO or
-device is a `FilesystemError` with code `ELOOP`, so `retrieve` fails and `list`
-omits the entry promptly instead of following or blocking. The default Rust
-implementation, and the WASM bridge when a custom host lacks the method, fail
-closed with code `ENOTSUP` rather than falling back to the link-following
-`read_file`. The config directory's `.keys.wrap` and `keys.enc` are still read
-through links.
+through the required `HostPlatform::read_regular_file(path, max_len)` (WASM:
+the optional `WasmHostPlatform.readRegularFile(path, maxBytes)`; issues #467,
+#471), matching the TypeScript backend's `readRegularFile`. The host opens the
+path once without following a link at its final component, without blocking
+and without acquiring a controlling terminal (`O_NOFOLLOW | O_NONBLOCK |
+O_NOCTTY`), checks that the opened handle is a regular file of at most
+`max_len` bytes, and reads at most `max_len + 1` bytes through it. On Windows
+both the native and the Node host refuse a path whose `lstat` is not a regular
+file (so a symbolic link or junction), open it normally so a cloud placeholder
+is hydrated, and refuse the opened handle unless it has the file identity
+`lstat` saw (native: volume serial number and file index). A missing path is
+code `ENOENT`; a link (dangling or not), directory, FIFO, socket or device is a
+`FilesystemError` with code `ELOOP`; a file over the cap is code `EFBIG`. The
+cap is 1024 bytes for a `.key` or `.k.r` (an oversized key is malformed key
+material, as in the TypeScript library) and 16 MiB for an entry. `retrieve`
+fails and `list` omits a link or special file promptly instead of following or
+blocking on it. A host that cannot read without following links fails with
+code `ENOTSUP` (the WASM bridge does so when a custom host lacks
+`readRegularFile`); the file store propagates that from `list`, `retrieve` and
+every other read rather than falling back to the link-following `read_file`
+or treating the entry as unreadable. The config directory's `.keys.wrap` and
+`keys.enc` are still read through links, but the sealed-record scan that guards
+creating or repairing `.keys.wrap` reads the entries of `signing/` (which a
+configured file store can share) without following links: a link or special
+file there counts as a dependent record, so the key is not created or repaired.
 
 On Unix, the native CLI and Node/WASM host create every new persistent key file with mode `0600`,
 re-apply that mode to the open staging file (restoring any bits the umask removed) and verify the

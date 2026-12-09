@@ -214,9 +214,12 @@ async fn get_signing_seal_key(
                     suffixes: &[LEGACY_SIGNING_SUFFIX, SIGNING_ONLY_SUFFIX],
                     // A configured file store can share this directory. Its
                     // established-name secrets are sealed under its own key.
+                    // Its entries are scanned without following links (see
+                    // `SealedRecords::first`).
                     foreign: Some(&FileStoreSecrets),
                 }],
             },
+            // `.keys.wrap` itself is still read through links.
             Links::Follow,
         )
         .await?
@@ -694,7 +697,11 @@ mod tests {
                 .ok_or_else(|| VaultError::Other(format!("Not found: {}", path.display())))
         }
         /// In-memory storage has no links or special files to refuse.
-        async fn read_regular_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
+        async fn read_regular_file(
+            &self,
+            path: &Path,
+            _max_len: u64,
+        ) -> Result<Vec<u8>, VaultError> {
             self.read_file(path).await
         }
         async fn write_file(

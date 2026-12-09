@@ -129,8 +129,9 @@ pub trait HostPlatform: Send + Sync {
     /// Read a file.
     async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError>;
 
-    /// Read a regular file through one handle, without following a link at
-    /// its final path component and without blocking on a special file.
+    /// Read a regular file of at most `max_len` bytes through one handle,
+    /// without following a link at its final path component and without
+    /// blocking on a special file.
     ///
     /// The file store reads every entry and its `.key` through this method
     /// (issues #467, #471). Checking a path and then reading it by name
@@ -139,36 +140,31 @@ pub trait HostPlatform: Send + Sync {
     /// Implementations must therefore:
     ///
     /// - open the path without following a link at its final component
-    ///   (POSIX `O_NOFOLLOW`; on Windows, open the reparse point itself, or
-    ///   require the opened handle to have the file identity an `lstat` of
-    ///   the path inspected);
+    ///   (POSIX `O_NOFOLLOW`; on Windows, refuse a path whose `lstat` is not
+    ///   a regular file and require the opened handle to have the file
+    ///   identity that `lstat` inspected);
     /// - never block while opening (POSIX `O_NONBLOCK`), so a FIFO is
-    ///   reported rather than waited on;
-    /// - check that the **opened handle** is a regular file, and read the
-    ///   contents through that same handle.
+    ///   reported rather than waited on, and never acquire a controlling
+    ///   terminal (`O_NOCTTY`);
+    /// - check that the **opened handle** is a regular file no larger than
+    ///   `max_len` bytes, and read the contents through that same handle,
+    ///   reading no more than `max_len + 1` bytes so a file that grows past
+    ///   the cap after the check is still refused without being buffered.
     ///
     /// Report a missing path as [`VaultError::Filesystem`] with code
-    /// `ENOENT`, and a link, directory, FIFO, device or other non-regular
-    /// file as [`VaultError::Filesystem`] with code `ELOOP`. Any other
-    /// failure is a [`VaultError::Filesystem`] carrying the host's code.
+    /// `ENOENT`; a link, directory, FIFO, socket, device or other non-regular
+    /// file as [`VaultError::Filesystem`] with code `ELOOP`; and a file
+    /// larger than `max_len` as [`VaultError::Filesystem`] with code `EFBIG`.
+    /// Any other failure is a [`VaultError::Filesystem`] carrying the host's
+    /// code.
     ///
-    /// The default fails closed with code `ENOTSUP`: a host that cannot make
-    /// these guarantees must not fall back to [`HostPlatform::read_file`],
-    /// which follows links. Hosts whose storage has no links or special
-    /// files (for example an in-memory test double) can implement this by
-    /// delegating to `read_file`.
-    async fn read_regular_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
-        Err(VaultError::Filesystem {
-            message: format!(
-                "Cannot read {} without following links: this host platform does not \
-                 support regular-file reads",
-                path.display()
-            ),
-            path: path.display().to_string(),
-            permission: "read".to_string(),
-            code: Some("ENOTSUP".to_string()),
-        })
-    }
+    /// This method is required: a host must not fall back to
+    /// [`HostPlatform::read_file`], which follows links. A host that cannot
+    /// make these guarantees should fail with code `ENOTSUP`, which the file
+    /// store propagates rather than treating the entry as unreadable. Hosts
+    /// whose storage has no links or special files (for example an in-memory
+    /// test double) can delegate to `read_file`.
+    async fn read_regular_file(&self, path: &Path, max_len: u64) -> Result<Vec<u8>, VaultError>;
 
     /// Write a file with the given Unix permission `mode` (e.g. `0o600`).
     /// On non-Unix platforms the mode hint may be ignored.
