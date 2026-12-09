@@ -1798,15 +1798,7 @@ impl HostPlatform for NativeHostPlatform {
         match file.try_lock() {
             Ok(()) => Ok(Some(Box::new(file))),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-            Err(std::fs::TryLockError::Error(e)) if os_lock_unsupported(&e) => {
-                Err(VaultError::LockingNotSupported {
-                    message: format!(
-                        "The filesystem holding {} does not support OS file locks: {e}",
-                        path.display()
-                    ),
-                })
-            }
-            Err(std::fs::TryLockError::Error(e)) => Err(os_lock_failure(path, &e)),
+            Err(std::fs::TryLockError::Error(e)) => Err(classify_os_lock_failure(path, &e)),
         }
     }
     fn platform(&self) -> Platform {
@@ -1870,13 +1862,21 @@ fn open_os_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
     }
 }
 
-/// Report a failed OS lock without treating it as an unsupported filesystem.
-fn os_lock_failure(path: &Path, error: &std::io::Error) -> VaultError {
+/// Distinguish unsupported locks, which permit fallback, from failures that must stop the write.
+fn classify_os_lock_failure(path: &Path, error: &std::io::Error) -> VaultError {
+    if os_lock_unsupported(error) {
+        return VaultError::LockingNotSupported {
+            message: format!(
+                "The filesystem holding {} does not support OS file locks: {error}",
+                path.display()
+            ),
+        };
+    }
     #[cfg(unix)]
     if error.raw_os_error() == Some(libc::ENOLCK) {
         return VaultError::Filesystem {
             message: format!(
-                "The filesystem holding the vault refused an OS lock at {}. An NFS lock service may not be running, or the lock table may be full. Start the lock service (rpc.statd / lockd), mount with local locks, or keep the vault on a local disk.",
+                "The filesystem holding the vault refused an OS lock at {}: {error}. An NFS lock service may not be running, or the lock table may be full. Start the lock service (rpc.statd / lockd), mount with local locks only if a single machine writes the vault, or keep the vault on a local disk.",
                 path.display()
             ),
             path: path.display().to_string(),
@@ -4339,7 +4339,8 @@ mod tests {
     #[test]
     fn os_lock_enolck_reports_cause_and_remedies() {
         let path = Path::new("/vault/keys.enc.oslock");
-        let error = os_lock_failure(path, &std::io::Error::from_raw_os_error(libc::ENOLCK));
+        let original = std::io::Error::from_raw_os_error(libc::ENOLCK);
+        let error = classify_os_lock_failure(path, &original);
         match error {
             VaultError::Filesystem {
                 message,
@@ -4360,13 +4361,36 @@ mod tests {
                     "rpc.statd",
                     "lockd",
                     "local locks",
+                    "only if a single machine writes the vault",
                     "local disk",
                 ] {
                     assert!(message.contains(expected), "missing {expected}: {message}");
                 }
+                assert!(message.contains(&original.to_string()));
             }
             other => panic!("expected filesystem error, got {other:?}"),
         }
+    }
+
+    /// Only unsupported locks permit the caller's fallback; other failures stay closed.
+    #[cfg(unix)]
+    #[test]
+    fn os_lock_failure_classification_preserves_fallback_boundary() {
+        let path = Path::new("/vault/keys.enc.oslock");
+        for error in [
+            std::io::Error::from_raw_os_error(libc::EOPNOTSUPP),
+            std::io::Error::from_raw_os_error(libc::ENOTSUP),
+            std::io::Error::from_raw_os_error(libc::ENOSYS),
+            std::io::Error::from(std::io::ErrorKind::Unsupported),
+        ] {
+            assert!(matches!(
+                classify_os_lock_failure(path, &error),
+                VaultError::LockingNotSupported { .. }
+            ));
+        }
+        let io_error =
+            classify_os_lock_failure(path, &std::io::Error::from_raw_os_error(libc::EIO));
+        assert!(matches!(io_error, VaultError::Filesystem { .. }));
     }
 
     /// The OS lock is never taken through a symbolic link: the link could
