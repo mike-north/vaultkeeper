@@ -1806,7 +1806,7 @@ impl HostPlatform for NativeHostPlatform {
                     ),
                 })
             }
-            Err(std::fs::TryLockError::Error(e)) => Err(failure("lock", &e)),
+            Err(std::fs::TryLockError::Error(e)) => Err(os_lock_failure(path, &e)),
         }
     }
     fn platform(&self) -> Platform {
@@ -1867,6 +1867,28 @@ fn open_os_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
             reopen(true).or_else(|_| reopen(false)).map_err(|_| error)
         }
         result => result,
+    }
+}
+
+/// Report a failed OS lock without treating it as an unsupported filesystem.
+fn os_lock_failure(path: &Path, error: &std::io::Error) -> VaultError {
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::ENOLCK) {
+        return VaultError::Filesystem {
+            message: format!(
+                "The filesystem holding the vault refused an OS lock at {}. An NFS lock service may not be running, or the lock table may be full. Start the lock service (rpc.statd / lockd), mount with local locks, or keep the vault on a local disk.",
+                path.display()
+            ),
+            path: path.display().to_string(),
+            permission: "lock".to_string(),
+            code: Some("ENOLCK".to_string()),
+        };
+    }
+    VaultError::Filesystem {
+        message: format!("Failed to lock the lock file {}: {error}", path.display()),
+        path: path.display().to_string(),
+        permission: "lock".to_string(),
+        code: None,
     }
 }
 
@@ -4310,6 +4332,41 @@ mod tests {
         assert!(os_lock_unsupported(&std::io::Error::from(
             std::io::ErrorKind::Unsupported
         )));
+    }
+
+    /// Lock exhaustion must remain a write failure and explain how to restore locking.
+    #[cfg(unix)]
+    #[test]
+    fn os_lock_enolck_reports_cause_and_remedies() {
+        let path = Path::new("/vault/keys.enc.oslock");
+        let error = os_lock_failure(path, &std::io::Error::from_raw_os_error(libc::ENOLCK));
+        match error {
+            VaultError::Filesystem {
+                message,
+                path,
+                permission,
+                code,
+            } => {
+                assert_eq!(path, "/vault/keys.enc.oslock");
+                assert_eq!(permission, "lock");
+                assert_eq!(code.as_deref(), Some("ENOLCK"));
+                for expected in [
+                    "/vault/keys.enc.oslock",
+                    "refused",
+                    "OS lock",
+                    "NFS",
+                    "lock service",
+                    "lock table",
+                    "rpc.statd",
+                    "lockd",
+                    "local locks",
+                    "local disk",
+                ] {
+                    assert!(message.contains(expected), "missing {expected}: {message}");
+                }
+            }
+            other => panic!("expected filesystem error, got {other:?}"),
+        }
     }
 
     /// The OS lock is never taken through a symbolic link: the link could
