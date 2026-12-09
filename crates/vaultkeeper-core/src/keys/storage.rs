@@ -124,7 +124,11 @@ impl From<&JtiEntry> for RawJtiEntry {
 struct RawKeyState {
     version: u32,
     current: RawKeyMaterial,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_previous"
+    )]
     previous: Option<RawKeyMaterial>,
     #[serde(
         default,
@@ -140,16 +144,28 @@ struct RawKeyState {
     key_generations: HashMap<String, u64>,
 }
 
+/// Reader for a `previous` field that is present: it must be a key object.
+/// An absent field is `None` via `#[serde(default)]`, but an explicit `null`
+/// is invalid state, as the TS `isRawKeyState` treats it, not "no previous
+/// key" (issue #476).
+fn present_previous<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<RawKeyMaterial>, D::Error> {
+    RawKeyMaterial::deserialize(deserializer).map(Some)
+}
+
 /// Lenient reader for `gracePeriodExpiresAt` (issue #476).
 ///
 /// Older TypeScript versions wrote the expiry as `Date.now() + graceMs`
 /// without rounding, so a store they rotated can hold a fractional number of
 /// milliseconds. A finite, non-negative number is accepted and rounded up (a
-/// grace period never ends early); a negative number, or any value that is
-/// not a number (including `null`), is invalid state. JSON cannot encode NaN
-/// or an infinity, and a literal too large for an `f64` fails to parse, so
-/// those never reach the visitor; the finiteness check is defence in depth.
-/// Values are always written back as integers.
+/// grace period never ends early); a negative number, one that rounds up
+/// past `Number.MAX_SAFE_INTEGER` (2^53 - 1, the largest JSON-safe integer;
+/// spec 001 L8), or any value that is not a number (including `null`), is
+/// invalid state. JSON cannot encode NaN or an infinity, and a literal too
+/// large for an `f64` fails to parse, so those never reach the visitor; the
+/// finiteness check is defence in depth. Values are always written back as
+/// integers.
 mod grace_expiry {
     use serde::Deserializer;
     use serde::de::{self, Visitor};
@@ -165,11 +181,17 @@ mod grace_expiry {
         }
 
         fn visit_u64<E: de::Error>(self, v: u64) -> Result<u64, E> {
+            if v > MAX_SAFE_INTEGER {
+                return Err(E::custom(
+                    "gracePeriodExpiresAt is above Number.MAX_SAFE_INTEGER",
+                ));
+            }
             Ok(v)
         }
 
         fn visit_i64<E: de::Error>(self, v: i64) -> Result<u64, E> {
-            u64::try_from(v).map_err(|_| E::custom("gracePeriodExpiresAt is negative"))
+            let v = u64::try_from(v).map_err(|_| E::custom("gracePeriodExpiresAt is negative"))?;
+            self.visit_u64(v)
         }
 
         fn visit_f64<E: de::Error>(self, v: f64) -> Result<u64, E> {
@@ -179,18 +201,22 @@ mod grace_expiry {
         }
     }
 
-    /// Round a finite, non-negative millisecond count up to an integer.
+    /// `Number.MAX_SAFE_INTEGER`: the largest expiry accepted (2^53 - 1).
+    pub(super) const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+    /// Round a finite, non-negative millisecond count up to an integer no
+    /// greater than [`MAX_SAFE_INTEGER`].
     pub(super) fn from_f64(v: f64) -> Option<u64> {
-        // `u64::MAX as f64` rounds up to 2^64, which itself does not fit.
-        const LIMIT: f64 = 18_446_744_073_709_551_616.0;
+        // Exactly representable: 2^53 - 1 is below 2^53.
+        const LIMIT: f64 = 9_007_199_254_740_991.0;
         if !v.is_finite() || v < 0.0 {
             return None;
         }
         let ceil = v.ceil();
-        if ceil >= LIMIT {
+        if ceil > LIMIT {
             return None;
         }
-        // Exact: `ceil` is a non-negative integer below 2^64.
+        // Exact: `ceil` is a non-negative integer no greater than 2^53 - 1.
         Some(ceil as u64)
     }
 
@@ -2657,6 +2683,89 @@ mod tests {
         write_sealed_state(&host, &json).await;
 
         assert_store_refused(&host, "Invalid previous token key").await;
+
+        // Lease revocation never touches key material, so it still works over
+        // the unusable previous key and writes it back verbatim.
+        let revoked = mutate_revocation_state(&host, |state| {
+            state.jti.push(JtiEntry {
+                jti: "lease-1".into(),
+                exp: u64::MAX,
+            });
+        })
+        .await
+        .unwrap();
+        assert_eq!(revoked.jti.len(), 1);
+        let wrap = host
+            .read_file(&host.config_dir().join(KEY_WRAP_FILE))
+            .await
+            .unwrap();
+        let envelope = host
+            .read_file(&host.config_dir().join(KEY_STATE_FILE))
+            .await
+            .unwrap();
+        let plaintext = decrypt_gcm(&wrap, std::str::from_utf8(&envelope).unwrap()).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&plaintext).unwrap();
+        assert_eq!(
+            value["previous"],
+            serde_json::json!({
+                "id": "k-0-prev",
+                "key": "AQID",
+                "createdAt": "2024-01-15T10:30:00.000Z",
+            })
+        );
+        assert_eq!(value["gracePeriodExpiresAt"], serde_json::json!(FUTURE_MS));
+        assert_eq!(value["jti"][0]["jti"], "lease-1");
+        // ...and the store is still refused for token-key use.
+        assert_store_refused(&host, "Invalid previous token key").await;
+    }
+
+    /// An explicit `null` previous key is invalid state, as the TS reader
+    /// treats it, not an absent one.
+    #[test]
+    fn previous_reader_refuses_null() {
+        fn parse(previous: Option<&str>) -> Option<Option<String>> {
+            let current = raw_key_json("k-1-aaaa", 0x11);
+            let json = match previous {
+                Some(value) => format!(r#"{{"version":1,"current":{current},"previous":{value}}}"#),
+                None => format!(r#"{{"version":1,"current":{current}}}"#),
+            };
+            serde_json::from_str::<RawKeyState>(&json)
+                .ok()
+                .map(|state| state.previous.map(|key| key.id))
+        }
+        assert_eq!(parse(None), Some(None));
+        assert_eq!(
+            parse(Some(&raw_key_json("k-0-prev", 0x22))),
+            Some(Some("k-0-prev".into()))
+        );
+        assert_eq!(parse(Some("null")), None);
+        assert_eq!(parse(Some(r#""k-0-prev""#)), None);
+        assert_eq!(parse(Some("{}")), None);
+    }
+
+    #[tokio::test]
+    async fn null_previous_key_fails_closed() {
+        let host = TestHost::new();
+        seed_key_state(&host).await;
+        let json = format!(
+            r#"{{"version":1,"current":{},"previous":null}}"#,
+            raw_key_json("k-1-aaaa", 0x11)
+        );
+        write_sealed_state(&host, &json).await;
+        let state_path = host.config_dir().join(KEY_STATE_FILE);
+        let before = host.read_file(&state_path).await.unwrap();
+
+        assert!(load_key_state(&host).await.unwrap().is_none());
+        let err = match mutate_key_state(&host, |_| Ok(())).await {
+            Ok(_) => panic!("a store with a null previous key must not be updated"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(&err, VaultError::Decryption { message, .. } if message.contains("failed to authenticate or parse")),
+            "{err:?}"
+        );
+        assert!(mutate_revocation_state(&host, |_| {}).await.is_err());
+        assert_eq!(host.read_file(&state_path).await.unwrap(), before);
     }
 
     #[tokio::test]
@@ -2754,6 +2863,13 @@ mod tests {
         assert_eq!(parse("-0.5"), None);
         assert_eq!(parse("1e400"), None);
         assert_eq!(parse("1e30"), None);
+        // Bounded to Number.MAX_SAFE_INTEGER (spec 001 L8: a JSON-safe integer).
+        assert_eq!(parse("9007199254740991"), Some(Some(9_007_199_254_740_991)));
+        assert_eq!(parse("9007199254740992"), None);
+        assert_eq!(parse("9007199254740992.0"), None);
+        assert_eq!(parse("10000000000000000000"), None);
+        assert_eq!(parse("1e19"), None);
+        assert_eq!(parse("18446744073709551615"), None);
         assert_eq!(parse("null"), None);
         assert_eq!(parse(r#""1700000000000""#), None);
         assert_eq!(parse("true"), None);
@@ -2762,6 +2878,12 @@ mod tests {
         assert_eq!(grace_expiry::from_f64(f64::INFINITY), None);
         assert_eq!(grace_expiry::from_f64(f64::NEG_INFINITY), None);
         assert_eq!(grace_expiry::from_f64(-0.0), Some(0));
+        assert_eq!(
+            grace_expiry::from_f64(9_007_199_254_740_991.0),
+            Some(9_007_199_254_740_991)
+        );
+        assert_eq!(grace_expiry::from_f64(9_007_199_254_740_992.0), None);
+        assert_eq!(grace_expiry::from_f64(1e19), None);
     }
 
     #[tokio::test]

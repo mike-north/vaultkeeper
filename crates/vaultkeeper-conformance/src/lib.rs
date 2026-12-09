@@ -917,6 +917,10 @@ const KEY_STATE_GRACE_WITHOUT_PREVIOUS: &str = "AwMDAwMDAwMDAwMD:V9Q4bmwebYKQk+Q
 /// — a fractional grace expiry, as older TypeScript versions wrote it.
 const KEY_STATE_FRACTIONAL_GRACE: &str = "BAQEBAQEBAQEBAQE:erhuJ82iyIeD0MBgYkY+Yw==:GjYDLl6uyA1zwOFQNKdEzSbrl/i5397eSauNGIdHJGbfwpyZY5sc1Zr2mZHAeY7cMsIZ1Uu5MzrqBP1ug5q9qTcPlrcQbnKwzoKGnenyg+pWihVOfhmIM4MtJ4LRqPuScZ8os480fSvc9zB/nyTTdcUscnifCp8yHcMVn/PhaFmEJGN7kiURFu+0rNPmobDDU8cbQ9pZ0eF6twfeu1m/wnHQuFQJ8Lp+tFeBLVj19+thPZVJ7IFj1HWcPhZF777l1Gq9sZCrLT/aHMjjXmAdAXCYrsrVRIvweiYVHBjCLEsmtgytuh6NS0Gkn5MI+a0QSgpN2cgrDTknwe4fPwndTwornMfaJ/vrVtMNREgFiA1rZ9cwPnyeuTRojA4UbcqDfnAt5RQUDOK9uIYx";
 
+/// `{"version":1,"current":{<valid key>},"previous":null}` — an explicit
+/// `null` previous key, which the TypeScript reader rejects as invalid state.
+const KEY_STATE_NULL_PREVIOUS: &str = "BQUFBQUFBQUFBQUF:xKDtpHaqR/V7JD3n+wvf0g==:yPVauTFhN3mM5hMFEbI5oxkuk+/6BTqKQjXZbFkjnBPXW0rZAF+sYrnCq7ju9nrjhwUic1/eLgYEjj9cmOeMAxiarAAus1R6Q1L3vcj0g6wKDgD08MIwh6Jj9Dg2phTSryz60q4SY4kIXKDRrN8iWzfwR5uL695NHyHezM854ZVAwWudrGTNbzZ3nHMZv3wL3Usj5UzA+s8=";
+
 /// Recovery guidance every unusable `keys.enc` error carries.
 const UNUSABLE_KEY_STATE_GUIDANCE: &str = "exists but cannot be authenticated or parsed with .keys.wrap, so vaultkeeper will not replace it";
 
@@ -967,6 +971,11 @@ fn unusable_key_state_cases() -> Vec<ConformanceCase> {
             &format!(
                 r"Invalid key state: previous and gracePeriodExpiresAt must appear together\. \S*keys\.enc {guidance}"
             ),
+        ),
+        unusable_key_state_case(
+            "a null previous key fails closed",
+            key_state_files(KEY_STATE_NULL_PREVIOUS),
+            &format!(r"\S*keys\.enc {guidance}"),
         ),
         unusable_key_state_case(
             "a directory at keys.enc is reported with recovery steps",

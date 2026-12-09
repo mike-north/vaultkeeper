@@ -1012,6 +1012,35 @@
     "stubScenario": null
   },
   {
+    "name": "a null previous key fails closed",
+    "command": [
+      "revoke-key"
+    ],
+    "stdin": null,
+    "needsConfig": true,
+    "expectedExitCode": 1,
+    "expectedStdout": {
+      "type": "Exact",
+      "value": ""
+    },
+    "expectedStderr": {
+      "type": "Regex",
+      "value": "\\S*keys\\.enc exists but cannot be authenticated or parsed with \\.keys\\.wrap, so vaultkeeper will not replace it"
+    },
+    "expectedConfigFile": null,
+    "extraFiles": [
+      [
+        ".keys.wrap",
+        "vaultkeeper-conformance-wrap-key"
+      ],
+      [
+        "keys.enc",
+        "BQUFBQUFBQUFBQUF:xKDtpHaqR/V7JD3n+wvf0g==:yPVauTFhN3mM5hMFEbI5oxkuk+/6BTqKQjXZbFkjnBPXW0rZAF+sYrnCq7ju9nrjhwUic1/eLgYEjj9cmOeMAxiarAAus1R6Q1L3vcj0g6wKDgD08MIwh6Jj9Dg2phTSryz60q4SY4kIXKDRrN8iWzfwR5uL695NHyHezM854ZVAwWudrGTNbzZ3nHMZv3wL3Usj5UzA+s8="
+      ]
+    ],
+    "stubScenario": null
+  },
+  {
     "name": "a directory at keys.enc is reported with recovery steps",
     "command": [
       "revoke-key"

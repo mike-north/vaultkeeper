@@ -1729,6 +1729,32 @@ mod tests {
     /// Regression test for PR #135 review feedback: `file_exists` must map a
     /// genuine "does not exist" (ENOENT) to `Ok(false)`, not lose that
     /// distinction the way `Path::exists()` does.
+    /// Issue #476: the core tells a directory at `keys.enc`/`.keys.wrap`
+    /// from other read failures by `EISDIR`. Unix reports it as
+    /// `IsADirectory`, Windows as access denied, so both paths must map to
+    /// the same code; a missing file still reports `ENOENT`.
+    #[tokio::test]
+    async fn read_file_reports_eisdir_for_a_directory_and_enoent_for_a_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = NativeHostPlatform::new(dir.path().to_path_buf());
+
+        let subdir = dir.path().join("keys.enc");
+        fs::create_dir(&subdir).unwrap();
+        let err = host.read_file(&subdir).await.unwrap_err();
+        assert!(
+            matches!(&err, VaultError::Filesystem { code: Some(code), permission, .. }
+                if code == "EISDIR" && permission == "read"),
+            "{err:?}"
+        );
+
+        let missing = dir.path().join("missing");
+        let err = host.read_file(&missing).await.unwrap_err();
+        assert!(
+            matches!(&err, VaultError::Filesystem { code: Some(code), .. } if code == "ENOENT"),
+            "{err:?}"
+        );
+    }
+
     #[tokio::test]
     async fn file_exists_returns_false_for_missing_path() {
         let dir = tempfile::tempdir().unwrap();
