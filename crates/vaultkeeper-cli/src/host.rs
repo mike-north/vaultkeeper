@@ -404,9 +404,19 @@ fn publish_local_file(
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
-    // The code lets callers tell a destination name the platform cannot
-    // hold (`ENAMETOOLONG`) from other failures, and choose a shorter one.
     let error = |err: std::io::Error| VaultError::Filesystem {
+        message: format!("Failed to publish {}: {err}", path.display()),
+        path: path.display().to_string(),
+        permission: "write".to_string(),
+        code: None,
+    };
+    // Failures to create the stage or to link it to `path` carry their code,
+    // so callers can tell a name the platform cannot hold (`ENAMETOOLONG`)
+    // from other failures and choose a shorter one. Only these failures do:
+    // they leave nothing at `path`. Once `path` is linked, a later failure
+    // must never invite a retry under another name that would leave this
+    // published file behind.
+    let unpublished_error = |err: std::io::Error| VaultError::Filesystem {
         message: format!("Failed to publish {}: {err}", path.display()),
         path: path.display().to_string(),
         permission: "write".to_string(),
@@ -455,7 +465,7 @@ fn publish_local_file(
             match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
                 Ok(()) => {}
                 Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
-                Err(err) => return Err(error(err)),
+                Err(err) => return Err(unpublished_error(err)),
             }
             if let Err(err) = make_staging_dir_private(&dir) {
                 let _ = std::fs::remove_dir(&dir);
@@ -473,7 +483,7 @@ fn publish_local_file(
                 if let Some(dir) = stage_dir {
                     let _ = std::fs::remove_dir(dir);
                 }
-                return Err(error(err));
+                return Err(unpublished_error(err));
             }
         }
     };
@@ -507,7 +517,7 @@ fn publish_local_file(
                     });
                 }
             }
-            Err(err) => return Err(error(err)),
+            Err(err) => return Err(unpublished_error(err)),
         }
 
         // Without hard links, check-then-rename is only safe under the lock.
@@ -2829,6 +2839,35 @@ mod tests {
             .filter(|name| !name.starts_with("61.") && !name.starts_with("62."))
             .collect();
         assert!(names.is_empty(), "leftover stages: {names:?}");
+    }
+
+    /// Publication reports `ENAMETOOLONG` only where nothing was published:
+    /// a destination name the platform cannot hold is refused with that
+    /// code, but other failures in the publication (here, creating the
+    /// parent directory) carry no code, so a caller never answers them by
+    /// retrying under a shorter name (#468).
+    #[cfg(unix)]
+    #[test]
+    fn publication_tags_only_unpublished_name_failures_as_too_long() {
+        let dir = tempfile::tempdir().unwrap();
+        let too_long = "n".repeat(300);
+
+        let refused = publish_local_file(&dir.path().join(&too_long), b"x", 0o600, false);
+        assert!(matches!(
+            refused,
+            Err(VaultError::Filesystem { code: Some(ref code), .. }) if code == "ENAMETOOLONG"
+        ));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        let in_overlong_dir =
+            publish_local_file(&dir.path().join(&too_long).join("e"), b"x", 0o600, false);
+        assert!(
+            matches!(
+                in_overlong_dir,
+                Err(VaultError::Filesystem { code: None, .. })
+            ),
+            "{in_overlong_dir:?}"
+        );
     }
 
     /// An entry whose name is at the platform's `NAME_MAX` (a 125-byte ID,

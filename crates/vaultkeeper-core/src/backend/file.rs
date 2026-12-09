@@ -603,12 +603,18 @@ impl FileBackend {
     /// The stage is first given a dotted name, which directory listings hide.
     /// Where the host reports that name too long, as in a directory near the
     /// platform path limit, it falls back to a compact undotted name no longer
-    /// than any destination published here, mirroring the TypeScript
-    /// library's `openStage`.
+    /// than the destination's own name, mirroring the TypeScript library's
+    /// `openStage`.
     async fn publish_file(&self, path: &Path, content: &[u8]) -> Result<(), VaultError> {
+        let destination_len = path.file_name().map_or(0, |name| name.len());
         let mut compact = false;
         for _ in 0..STAGE_ATTEMPTS {
-            let temp = path.with_file_name(stage_name(compact)?);
+            let name = if compact {
+                compact_stage_name(destination_len)?
+            } else {
+                stage_name()?
+            };
+            let temp = path.with_file_name(name);
             match self.publish_stage(&temp, path, content).await {
                 Ok(StageOutcome::Published) => return Ok(()),
                 Ok(StageOutcome::Occupied) => {}
@@ -662,7 +668,19 @@ impl FileBackend {
                     let _ = self.host.delete_file(temp).await;
                     return Err(error);
                 }
-                Ok(true)
+                // Another writer that probed the same name before this write
+                // landed may have overwritten it. Publishing that stage would
+                // put the other writer's ciphertext under this destination,
+                // so treat a stage whose bytes changed as occupied (it is now
+                // the other writer's to publish) and try a fresh name.
+                match self.host.read_file(temp).await {
+                    Ok(staged) => Ok(staged == content),
+                    Err(error) => {
+                        // Unverifiable: never publish it, never leave it.
+                        let _ = self.host.delete_file(temp).await;
+                        Err(error)
+                    }
+                }
             }
             Err(error) => Err(error),
         }
@@ -708,23 +726,37 @@ enum StageOutcome {
     NameTooLong(VaultError),
 }
 
-/// A fresh candidate stage name.
+/// A fresh ordinary stage name: short and dotted, so it stays within an
+/// entry's path budget, directory listings hide it, and it can never be
+/// mistaken for a key, entry, marker, or sentinel.
+fn stage_name() -> Result<String, VaultError> {
+    Ok(format!(".{}.t", hex_encode(&random_bytes::<8>()?)))
+}
+
+/// Longest compact stage name, in hex digits (128 random bits).
+const MAX_COMPACT_STAGE_LEN: usize = 32;
+
+/// A fresh compact stage name for a destination whose final component is
+/// `destination_len` bytes long.
 ///
-/// The ordinary name is short and dotted, so it stays within an entry's path
-/// budget and can never be mistaken for a key, entry, marker, or sentinel.
-/// The compact name is four lowercase hex digits with no dot: no longer than
-/// `.key`, the shortest destination in a store directory, so it fits wherever
-/// any destination fits. Having no dot, it cannot alias `.key`, `.k.r`, the
-/// `.vkl` publication lock, the `.keep` sentinel, or a suffixed entry.
-fn stage_name(compact: bool) -> Result<String, VaultError> {
-    let mut nonce = [0u8; 8];
-    getrandom::fill(&mut nonce)
+/// The name is lowercase hex with no dot, as long as the destination's own
+/// name (up to [`MAX_COMPACT_STAGE_LEN`]), so it fits wherever the destination
+/// fits while keeping as many random bits as that allows: the shortest entry
+/// name (`61.enc`) still gets six digits (24 bits). Having no dot,
+/// it cannot alias `.key`, `.k.r`, the `.vkl` publication lock, the `.keep`
+/// sentinel, or a suffixed entry.
+fn compact_stage_name(destination_len: usize) -> Result<String, VaultError> {
+    let len = destination_len.min(MAX_COMPACT_STAGE_LEN);
+    let mut name = hex_encode(&random_bytes::<{ MAX_COMPACT_STAGE_LEN / 2 }>()?);
+    name.truncate(len.max(1));
+    Ok(name)
+}
+
+fn random_bytes<const N: usize>() -> Result<[u8; N], VaultError> {
+    let mut bytes = [0u8; N];
+    getrandom::fill(&mut bytes)
         .map_err(|e| VaultError::Other(format!("Failed to generate file name: {e}")))?;
-    Ok(if compact {
-        hex_encode(&nonce[..2])
-    } else {
-        format!(".{}.t", hex_encode(&nonce))
-    })
+    Ok(bytes)
 }
 
 /// Whether the host refused a path because it, or one of its components, is
@@ -1386,16 +1418,20 @@ mod tests {
         max_name_len: Mutex<Option<usize>>,
         /// Every stage name a reservation was attempted with, in order.
         stage_attempts: Mutex<Vec<String>>,
+        /// Overwrite this many plain stage writes with another writer's
+        /// bytes right after they land, as a writer racing the best-effort
+        /// reservation of the same name would.
+        clobber_stage_writes: Mutex<usize>,
     }
 
     /// Publication stages are `.<hex>.t` siblings of their target, or the
-    /// compact four-hex-digit form.
+    /// compact undotted hex form.
     fn is_stage(path: &Path) -> bool {
         path.file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| {
                 (name.starts_with('.') && name.ends_with(".t"))
-                    || (name.len() == 4 && name.bytes().all(|b| b.is_ascii_hexdigit()))
+                    || (!name.is_empty() && name.bytes().all(|b| b.is_ascii_hexdigit()))
             })
     }
 
@@ -1479,10 +1515,17 @@ mod tests {
                     code: Some("ENOSPC".to_string()),
                 });
             }
+            let mut clobber = self.clobber_stage_writes.lock().unwrap();
+            let content = if is_stage(path) && *clobber > 0 {
+                *clobber -= 1;
+                b"other writer".to_vec()
+            } else {
+                content.to_vec()
+            };
             self.files
                 .lock()
                 .unwrap()
-                .insert(path.to_path_buf(), content.to_vec());
+                .insert(path.to_path_buf(), content);
             Ok(())
         }
         async fn write_file_if_absent(
@@ -1693,6 +1736,7 @@ mod tests {
             fail_stage_write: Mutex::new(false),
             max_name_len: Mutex::new(None),
             stage_attempts: Mutex::new(Vec::new()),
+            clobber_stage_writes: Mutex::new(0),
         }
     }
 
@@ -2561,9 +2605,13 @@ mod tests {
         let attempts = host.stage_attempts.lock().unwrap().clone();
         assert_eq!(attempts.len(), 4, "{attempts:?}");
         assert!(attempts[0].starts_with('.') && attempts[0].ends_with(".t"));
+        // Each compact name is as long as `61.enc`: 24 random bits.
         for compact in &attempts[1..] {
-            assert_eq!(compact.len(), 4, "{attempts:?}");
-            assert!(!compact.contains('.'), "{attempts:?}");
+            assert_eq!(compact.len(), "61.enc".len(), "{attempts:?}");
+            assert!(
+                compact.bytes().all(|b| b.is_ascii_hexdigit()),
+                "{attempts:?}"
+            );
         }
         // Only the two stages another writer held remain.
         let files = host.files.lock().unwrap();
@@ -2591,6 +2639,45 @@ mod tests {
 
         assert_eq!(backend.retrieve("a").await.unwrap(), "value");
         assert!(!host.files.lock().unwrap().keys().any(|path| is_stage(path)));
+    }
+
+    /// A compact stage name takes the destination's own length, so a longer
+    /// entry name gets more random bits, up to 128.
+    #[test]
+    fn compact_stage_names_track_the_destination_name_length() {
+        for (destination, expected) in [(5, 5), (6, 6), (13, 13), (32, 32), (254, 32)] {
+            let name = compact_stage_name(destination).unwrap();
+            assert_eq!(name.len(), expected, "{name}");
+            assert!(!name.contains('.'));
+            assert!(name.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+    }
+
+    /// On a host without no-replace creation, a writer that probed the same
+    /// compact stage name can overwrite this writer's stage before it is
+    /// renamed. That stage is left to the other writer and a fresh name is
+    /// tried, so this entry never ends up holding the other's ciphertext.
+    #[tokio::test]
+    async fn best_effort_reservation_never_publishes_a_stage_another_writer_overwrote() {
+        let host = make_test_host();
+        let backend = FileBackend::new(host.clone());
+        backend.store("warm-up", "value").await.unwrap();
+        *host.exclusive_unsupported.lock().unwrap() = true;
+        *host.clobber_stage_writes.lock().unwrap() = 2;
+
+        backend.store("a", "value").await.unwrap();
+
+        assert_eq!(backend.retrieve("a").await.unwrap(), "value");
+        // The two overwritten stages stay with the writer that owns them.
+        let files = host.files.lock().unwrap();
+        let stages: Vec<_> = files.keys().filter(|path| is_stage(path)).collect();
+        assert_eq!(stages.len(), 2, "{stages:?}");
+        for stage in stages {
+            assert_eq!(
+                files.get(stage).map(Vec::as_slice),
+                Some(&b"other writer"[..])
+            );
+        }
     }
 
     /// When even the compact stage name is too long, the host's error is
