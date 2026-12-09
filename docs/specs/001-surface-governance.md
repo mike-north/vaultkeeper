@@ -89,9 +89,15 @@ invocations reserve uses atomically, and exhaustion is a typed operational failu
 the persisted key state and token expiry after acquiring the per-token usage lock. Native `rotate-key`
 and `revoke-key` are ordered against the key-state check and durable usage commit. If the token's
 encryption key was revoked before that check, the launcher refuses the token without spending a use.
+TypeScript and WASM key changes cannot take the native admission lock, so the launcher re-reads the
+key state after the durable commit: a key change from any runtime that lands during admission and
+leaves the token's key ineligible refuses the token (`KeyRevoked`), and the use stays spent. A filesystem error on that re-read is retried once,
+then fails closed the same way; absent key state also refuses the token.
 A key still in rotation grace remains eligible for tokens that name it in their protected header.
-Unlimited tokens and `--dry-run` do not use the ledger. Keep the ledger with the keys in a trusted
-config tree.
+Unlimited tokens and `--dry-run` do not use the ledger. An unlimited token's key is still checked
+against one fresh read of the persisted key state, without the lock or ledger, so a key revoked (or
+rotated out of grace) after the CLI loaded its keys is refused. Keep the ledger with the keys in a
+trusted config tree.
 The TypeScript CLI uses the SDK's process-local accounting. Each TypeScript invocation starts with
 the full token budget, including when it shares key material with the native CLI.
 
@@ -352,8 +358,15 @@ SHA-384 hex digest (96 characters); Dev-tier leases retain the `dev` sentinel.
   state, but rotation, revocation, and lease revocation fail with `LockingNotSupported`
   (`LockingNotSupportedError`). The native CLI host and `createNodeHost()` implement both.
   Limits: an instance that is already open keeps honouring a key another process revoked until it
-  mutates key state itself or is reopened. TypeScript and WASM key changes do not take the native
-  CLI's `.token-admission.lock`, so they are not ordered against native token admissions.
+  mutates key state itself or is reopened. The native CLI's `.token-admission.lock` is an OS
+  advisory lock (`flock`/`LockFileEx`), which Node.js and WASM hosts cannot take, so TypeScript and
+  WASM key changes take only `keys.enc.lock`. Native token admission therefore re-reads `keys.enc`
+  after durably committing a finite-use reservation and fails closed (`KeyRevoked`, the use stays
+  spent) if the authenticating key is no longer eligible. A key change from any runtime published
+  before that re-read refuses the admission; one published after it is ordered after the admission
+  (issue #474); a filesystem error on that re-read is retried once before failing closed. Unlimited
+  tokens get one fresh key-state read at admission, unordered against key changes. Native key changes
+  additionally wait for in-flight native admissions.
   OS-level lock (issue #459): a Rust host that implements `HostPlatform::try_lock_exclusive(path)`
   (non-blocking; `Ok(Some(guard))` holds the lock until the guard is dropped, `Ok(None)` means
   another holder has it, and the default `Err(LockingNotSupported)` means the host has none) holds
