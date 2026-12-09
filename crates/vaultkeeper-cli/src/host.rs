@@ -1217,6 +1217,65 @@ impl HostPlatform for NativeHostPlatform {
     fn supports_atomic_rename(&self) -> bool {
         true
     }
+
+    /// Take a non-blocking OS exclusive lock on `path` with std's
+    /// `File::try_lock` (`flock` on Unix, `LockFileEx` on Windows), the same
+    /// primitive the native `.token-admission.lock` uses. Each call opens
+    /// its own file handle, so two calls in one process exclude each other
+    /// as two processes do, and the OS releases the lock when the returned
+    /// guard (the open file) is dropped or the process exits.
+    ///
+    /// The lock file is created owner-only (`0600`) beside its parent,
+    /// which is created owner-only if missing, is never deleted, and is never
+    /// opened through a symbolic link. A filesystem without this kind of
+    /// lock reports `LockingNotSupported`, so the caller falls back to the
+    /// `keys.enc.lock` marker protocol alone, as before this lock existed.
+    async fn try_lock_exclusive(&self, path: &Path) -> Result<Option<Box<dyn Send>>, VaultError> {
+        let failure = |action: &str, e: &std::io::Error| VaultError::Filesystem {
+            message: format!("Failed to {action} the lock file {}: {e}", path.display()),
+            path: path.display().to_string(),
+            permission: "lock".to_string(),
+            code: None,
+        };
+        if let Some(parent) = path.parent() {
+            create_dir_all_secure(parent).map_err(|e| VaultError::Filesystem {
+                message: format!("Failed to create directory {}: {e}", parent.display()),
+                path: parent.display().to_string(),
+                permission: "lock".to_string(),
+                code: None,
+            })?;
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = options.open(path).map_err(|e| failure("open", &e))?;
+        let metadata = file.metadata().map_err(|e| failure("inspect", &e))?;
+        if !metadata.is_file() {
+            return Err(VaultError::Filesystem {
+                message: format!("The lock file {} is not a regular file", path.display()),
+                path: path.display().to_string(),
+                permission: "lock".to_string(),
+                code: None,
+            });
+        }
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Box::new(file))),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) if os_lock_unsupported(&e) => {
+                Err(VaultError::LockingNotSupported {
+                    message: format!(
+                        "The filesystem holding {} does not support OS file locks: {e}",
+                        path.display()
+                    ),
+                })
+            }
+            Err(std::fs::TryLockError::Error(e)) => Err(failure("lock", &e)),
+        }
+    }
     fn platform(&self) -> Platform {
         if cfg!(target_os = "macos") {
             Platform::Darwin
@@ -1233,6 +1292,26 @@ impl HostPlatform for NativeHostPlatform {
 
     fn legacy_file_store_dir(&self) -> Option<&Path> {
         self.legacy_file_store_dir.as_deref()
+    }
+}
+
+/// Whether a failed OS file lock means the filesystem or platform has no
+/// such lock (some network and FUSE filesystems), rather than a genuine
+/// failure.
+fn os_lock_unsupported(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        matches!(
+            error.raw_os_error(),
+            Some(code) if code == libc::ENOLCK || code == libc::EOPNOTSUPP || code == libc::ENOSYS
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        false
     }
 }
 
@@ -3128,6 +3207,140 @@ mod tests {
         assert_eq!(fs::read(path).unwrap(), b"complete candidate");
     }
 
+    // ---------------------------------------------------------------------
+    // `try_lock_exclusive`: the OS-level lock around the key-state lock
+    // protocol (issue #459).
+    // ---------------------------------------------------------------------
+
+    /// A second handle, in the same process, cannot take the lock while
+    /// the first guard is alive, and can once it is dropped. The lock file
+    /// and a missing parent are created owner-only and the file is never
+    /// deleted.
+    #[tokio::test]
+    async fn try_lock_exclusive_excludes_a_second_handle_until_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let host = NativeHostPlatform::new(config.clone());
+        let path = config.join("keys.enc.oslock");
+
+        let first = host.try_lock_exclusive(&path).await.unwrap();
+        assert!(first.is_some());
+        assert!(host.try_lock_exclusive(&path).await.unwrap().is_none());
+        let other_host = NativeHostPlatform::new(config.clone());
+        assert!(
+            other_host
+                .try_lock_exclusive(&path)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        drop(first);
+        assert!(path.is_file(), "the OS lock file must never be deleted");
+        let again = host.try_lock_exclusive(&path).await.unwrap();
+        assert!(again.is_some());
+        drop(again);
+        assert!(path.is_file());
+        assert_eq!(fs::read(&path).unwrap(), b"");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(&config).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+    }
+
+    /// The OS lock is never taken through a symbolic link: the link could
+    /// point every writer at different files, or at a file the attacker
+    /// controls.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn try_lock_exclusive_never_follows_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = NativeHostPlatform::new(dir.path().to_path_buf());
+        let target = dir.path().join("elsewhere");
+        fs::write(&target, b"untouched").unwrap();
+        let path = dir.path().join("keys.enc.oslock");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        let result = host.try_lock_exclusive(&path).await;
+        assert!(
+            matches!(&result, Err(VaultError::Filesystem { permission, .. }) if permission == "lock"),
+            "{:?}",
+            result.as_ref().map(Option::is_some)
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"untouched");
+    }
+
+    /// Issue #459 residual, closed among native writers: a writer that holds
+    /// the OS lock but whose `keys.enc.lock` is gone (a mistaken taker moved
+    /// it aside while it was between its fence and its publication) still
+    /// excludes every other native writer. The waiter neither creates the
+    /// marker lock nor touches `keys.enc` until the OS lock is released.
+    /// Without the OS lock the waiter would acquire at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_writer_waits_for_the_os_lock_even_without_a_marker_lock() {
+        use std::sync::Arc;
+        use vaultkeeper_core::keys::{
+            KeyMaterial, KeyStateSnapshot, load_revocation_for_validation, mutate_revocation_state,
+            save_key_state,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(NativeHostPlatform::new(dir.path().to_path_buf()));
+        save_key_state(
+            host.as_ref(),
+            &KeyStateSnapshot {
+                current: KeyMaterial {
+                    id: "k-seed".to_string(),
+                    key: vec![0x06; 32],
+                    created_at: 1_705_314_600,
+                },
+                previous: None,
+                grace_period_expires_at_ms: None,
+            },
+        )
+        .await
+        .unwrap();
+        let state_path = dir.path().join("keys.enc");
+        let before = fs::read(&state_path).unwrap();
+
+        // Another native writer, as a separate handle on the same file.
+        let holder = NativeHostPlatform::new(dir.path().to_path_buf())
+            .try_lock_exclusive(&dir.path().join("keys.enc.oslock"))
+            .await
+            .unwrap()
+            .expect("the OS lock is free");
+
+        let task_host = Arc::clone(&host);
+        let writer = tokio::spawn(async move {
+            mutate_revocation_state(task_host.as_ref(), |state| {
+                state.revoke_jti("queued-jti", 9_999_999_999);
+            })
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !writer.is_finished(),
+            "a native writer ran under another's OS lock"
+        );
+        assert!(!dir.path().join("keys.enc.lock").exists());
+        assert_eq!(fs::read(&state_path).unwrap(), before);
+
+        drop(holder);
+        writer.await.unwrap().unwrap();
+        let revocation = load_revocation_for_validation(host.as_ref(), 0)
+            .await
+            .unwrap();
+        assert!(revocation.is_jti_revoked("queued-jti"));
+    }
+
     // `try_create_lock_file` (issue #322) — real `O_EXCL` semantics, and
     // the genuinely-concurrent revocation-state guarantee it's built to
     // support.
@@ -3410,7 +3623,12 @@ mod tests {
     /// action on the lock, which is where the issue #459 race lives, so the
     /// stress test below exercises it in tens of iterations rather than
     /// thousands.
-    struct SlowLockIo(NativeHostPlatform);
+    ///
+    /// The second field says whether it forwards the native OS-level lock
+    /// ([`HostPlatform::try_lock_exclusive`]). Without it the host runs the
+    /// `keys.enc.lock` marker protocol alone, as the TypeScript library and
+    /// the WASM SDK do.
+    struct SlowLockIo(NativeHostPlatform, bool);
 
     impl SlowLockIo {
         async fn pause_if_lock(path: &Path) {
@@ -3496,6 +3714,18 @@ mod tests {
         async fn file_modified_ms(&self, path: &Path) -> Result<Option<u64>, VaultError> {
             self.0.file_modified_ms(path).await
         }
+        async fn try_lock_exclusive(
+            &self,
+            path: &Path,
+        ) -> Result<Option<Box<dyn Send>>, VaultError> {
+            if self.1 {
+                self.0.try_lock_exclusive(path).await
+            } else {
+                Err(VaultError::LockingNotSupported {
+                    message: "this test host runs the marker protocol alone".to_string(),
+                })
+            }
+        }
         fn supports_atomic_rename(&self) -> bool {
             self.0.supports_atomic_rename()
         }
@@ -3517,37 +3747,77 @@ mod tests {
     /// that reports success must be on disk afterwards. The native host runs
     /// behind [`SlowLockIo`], which widens the race windows.
     ///
+    /// The native host holds its OS-level lock (`keys.enc.oslock`) around
+    /// the marker protocol, so these 48 writers never run the protocol at
+    /// the same time and no revocation can be lost, not even in the residual
+    /// fence-to-rename window documented on `LockFence` (before the OS lock,
+    /// this shape lost one revocation in about 1,540 iterations). The default
+    /// 25 iterations therefore cannot fail on that window. Set
+    /// `VAULTKEEPER_LOCK_STRESS_ITERATIONS` to run it longer.
+    ///
     /// It also checks that every iteration lets at least one writer through
     /// and leaves no lock and no `.stale`/`.rel` aside file behind (a phantom
     /// lock put back after its holder left would block writers until it went
     /// stale; tombstones, `.gone`, are expected and swept later).
-    ///
-    /// The default iteration count keeps this test fast, so it is a smoke
-    /// test; the deterministic interleaving tests in `keys::storage` are the
-    /// regression guarantee. Set `VAULTKEEPER_LOCK_STRESS_ITERATIONS` to run
-    /// it longer. After the #480 review fixes, about 1,500 iterations left no
-    /// lock behind (the previous revision left a phantom lock about once in
-    /// 70) and lost one revocation once: the residual fence-to-rename window
-    /// documented on `LockFence`, which this widened-window shape provokes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
     async fn stale_lock_takeover_under_many_writers_never_loses_a_revocation() {
+        let iterations = stress_iterations().unwrap_or(25);
+        stale_lock_stress(48, iterations, true).await;
+    }
+
+    /// The same shape with the OS-level lock hidden, so the writers run the
+    /// `keys.enc.lock` marker protocol alone, as TypeScript and WASM SDK
+    /// writers do. The deterministic interleaving tests in `keys::storage`
+    /// are its regression guarantee; this is a smoke test of the protocol
+    /// against the real filesystem.
+    ///
+    /// By default it runs two writers, which cannot hit the residual
+    /// window: a second holder needs the holder's lock to be moved aside by
+    /// a mistaken taker and a third writer to create the lock before the
+    /// taker puts it back, and with two writers the taker is the only other
+    /// writer, busy putting it back. So the default run cannot flake on the
+    /// documented residual. It still runs concurrent stale-lock takeover
+    /// against the real filesystem and checks for lost revocations and
+    /// leftover lock files, but two writers rarely provoke a race, so it is
+    /// a smoke test, not a regression guarantee.
+    ///
+    /// With `VAULTKEEPER_LOCK_STRESS_ITERATIONS` set it runs 48 writers for
+    /// that many iterations. There a lost revocation is possible (about once
+    /// in 1,500 iterations of this widened-window shape), which is the
+    /// residual for writers without an OS lock, documented on `LockFence`;
+    /// a failure in that mode reports it rather than a regression.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn marker_protocol_alone_never_loses_a_revocation_with_two_writers() {
+        match stress_iterations() {
+            Some(iterations) => stale_lock_stress(48, iterations, false).await,
+            None => stale_lock_stress(2, 50, false).await,
+        }
+    }
+
+    /// `VAULTKEEPER_LOCK_STRESS_ITERATIONS`, when set to a number.
+    fn stress_iterations() -> Option<usize> {
+        std::env::var("VAULTKEEPER_LOCK_STRESS_ITERATIONS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+    }
+
+    /// Run `iterations` rounds of `writers` concurrent revokers queued on a
+    /// lock left by a crashed holder that turns stale while they wait (see
+    /// the tests above), on a [`SlowLockIo`] native host with or without
+    /// its OS-level lock.
+    async fn stale_lock_stress(writers: usize, iterations: usize, os_lock: bool) {
         use std::sync::Arc;
         use vaultkeeper_core::keys::{
             KeyMaterial, KeyStateSnapshot, load_revocation_for_validation, mutate_revocation_state,
             save_key_state,
         };
 
-        const WRITERS: usize = 48;
-        let iterations: usize = std::env::var("VAULTKEEPER_LOCK_STRESS_ITERATIONS")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(25);
-
         for iteration in 0..iterations {
             let dir = tempfile::tempdir().unwrap();
-            let host = Arc::new(SlowLockIo(NativeHostPlatform::new(
-                dir.path().to_path_buf(),
-            )));
+            let host = Arc::new(SlowLockIo(
+                NativeHostPlatform::new(dir.path().to_path_buf()),
+                os_lock,
+            ));
             save_key_state(
                 host.as_ref(),
                 &KeyStateSnapshot {
@@ -3572,9 +3842,9 @@ mod tests {
             let marker = (now_ms - 30_000 + 5).to_string();
             fs::write(dir.path().join("keys.enc.lock"), marker).unwrap();
 
-            let start = Arc::new(tokio::sync::Barrier::new(WRITERS));
-            let mut tasks = Vec::with_capacity(WRITERS);
-            for writer in 0..WRITERS {
+            let start = Arc::new(tokio::sync::Barrier::new(writers));
+            let mut tasks = Vec::with_capacity(writers);
+            for writer in 0..writers {
                 let task_host = Arc::clone(&host);
                 let start = Arc::clone(&start);
                 tasks.push(tokio::spawn(async move {
@@ -3607,7 +3877,7 @@ mod tests {
                 assert!(
                     revocation.is_jti_revoked(jti),
                     "iteration {iteration}: {jti} was reported revoked but is not on disk \
-                     ({} of {WRITERS} writers succeeded)",
+                     ({} of {writers} writers succeeded)",
                     succeeded.len()
                 );
             }

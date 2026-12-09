@@ -349,14 +349,28 @@ SHA-384 hex digest (96 characters); Dev-tier leases retain the `dev` sentinel.
   (`LockingNotSupportedError`). The native CLI host and `createNodeHost()` implement both.
   Limits: an instance that is already open keeps honouring a key another process revoked until it
   mutates key state itself or is reopened. TypeScript and WASM key changes do not take the native
-  CLI's `.token-admission.lock`, so they are not ordered against native token admissions. Issue #459
-  is narrowed, not closed: the pre-publication check and the `keys.enc` rename are two host calls.
-  A lost update does not need a long stall, only ordinary preemption in that gap coinciding with a
-  mistaken move-aside of the holder's lock that lets a second writer acquire, for example when a
-  lock is recreated between a taker's confirmation read and its rename (a crashed holder and three
-  or more waiters) and the taker's put-back loses to a new creator, or lands after its holder lost
-  the lock. Closing it needs an OS lock held across the rename or a compare-and-publish primitive,
-  which the WASM host contract cannot offer today. Availability residual: a put-back that lands
+  CLI's `.token-admission.lock`, so they are not ordered against native token admissions.
+  OS-level lock (issue #459): a Rust host that implements `HostPlatform::try_lock_exclusive(path)`
+  (non-blocking; `Ok(Some(guard))` holds the lock until the guard is dropped, `Ok(None)` means
+  another holder has it, and the default `Err(LockingNotSupported)` means the host has none) holds
+  an OS exclusive lock on `keys.enc.oslock`, beside `keys.enc`, from before it creates
+  `keys.enc.lock` until after it has released it, waiting within the same 10-second budget. The
+  file is created owner-only (`0600`), never through a symbolic link, and is never deleted; the OS
+  releases the lock when its holder exits or crashes. Any other `try_lock_exclusive` error fails the
+  write closed. `NativeHostPlatform` implements it with `File::try_lock` (`flock` on Unix,
+  `LockFileEx` on Windows) and reports `LockingNotSupported` on a filesystem without such locks
+  (`ENOLCK`, `EOPNOTSUPP`, `ENOSYS`), falling back to the marker protocol alone. The WASM bridge and
+  the TypeScript library have no OS lock and run the marker protocol alone; they still exclude, and
+  are excluded by, native writers through `keys.enc.lock`. Issue #459 is closed among writers that
+  hold the OS lock and narrowed for the rest: the pre-publication check and the `keys.enc` rename
+  are two host calls. A lost update does not need a long stall, only ordinary preemption in that
+  gap coinciding with a mistaken move-aside of the holder's lock that lets a second writer acquire,
+  for example when a lock is recreated between a taker's confirmation read and its rename (a crashed
+  holder and three or more waiters) and the taker's put-back loses to a new creator, or lands after
+  its holder lost the lock. Writers holding the OS lock never overlap, so this cannot happen between
+  two of them; it remains possible when a TypeScript or WASM writer is involved (between two such
+  writers, or between one and a native writer). Closing it there needs an OS lock in those runtimes
+  or a compare-and-publish primitive, which the WASM host contract cannot offer today. Availability residual: a put-back that lands
   after its holder has gone, when the tombstone write failed, blocks writers until the lock is 30
   seconds old. The guarantees hold only once every writer sharing the config directory runs this
   protocol; an earlier release still deletes by path.

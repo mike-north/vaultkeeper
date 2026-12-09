@@ -38,18 +38,23 @@
  *   never removes the lock of the writer that took over from it (issue #473);
  * - stale aside files and tombstones are swept after each acquisition.
  *
- * Issue #459 is narrowed, not closed. The fence check and the rename of
- * `keys.enc` are two filesystem calls, and a lost update needs no long stall:
- * ordinary preemption in that gap is enough if it coincides with a mistaken
- * move-aside of the holder's lock that lets a second writer acquire (for
- * example, a lock recreated between a taker's confirmation read and its
- * rename, with a crashed holder and three or more waiters, where the put-back
- * loses to a new creator). Closing it needs an OS lock held across the rename
- * or a compare-and-publish primitive, which not every host can provide. A
- * put-back that lands after its holder left, when that holder's tombstone
- * could not be written, blocks writers until it is stale (30 seconds). The
- * guarantees hold only while every writer sharing the directory runs this
- * protocol.
+ * Issue #459 is closed among native CLI writers and narrowed for everyone
+ * else. The fence check and the rename of `keys.enc` are two filesystem
+ * calls, and a lost update needs no long stall: ordinary preemption in that
+ * gap is enough if it coincides with a mistaken move-aside of the holder's
+ * lock that lets a second writer acquire (for example, a lock recreated
+ * between a taker's confirmation read and its rename, with a crashed holder
+ * and three or more waiters, where the put-back loses to a new creator). The
+ * native CLI also holds an OS lock (`flock`/`LockFileEx` on
+ * `keys.enc.oslock`) around this whole protocol, so native writers never
+ * overlap one another and cannot lose updates to each other. This library
+ * cannot take an OS lock from Node.js, so it runs this protocol alone: the
+ * window remains between TypeScript writers, and between a TypeScript writer
+ * and a native one. Closing it there needs an OS lock in this runtime or a
+ * compare-and-publish primitive. A put-back that lands after its holder left,
+ * when that holder's tombstone could not be written, blocks writers until it
+ * is stale (30 seconds). The guarantees hold only while every writer sharing
+ * the directory runs this protocol.
  *
  * @internal
  */

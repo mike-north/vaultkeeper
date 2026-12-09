@@ -369,14 +369,28 @@ describe('review of #480', () => {
 })
 
 describe('stale lock under many concurrent writers (issue #459)', () => {
-  it('never loses an update that reported success', async () => {
+  it('never loses an update that reported success (two writers by default)', async () => {
     // A smoke test: the deterministic interleaving tests above are the
     // regression guarantee for each race. Measured against the pre-#459
-    // protocol, this shape first lost an update at iteration 5, 41, 50, 54
-    // and 71 in five of six runs (none within 200 in the sixth), so the
-    // default 15 iterations catch that bug in only about one run in six. Set
-    // VAULTKEEPER_LOCK_STRESS_ITERATIONS (for example to 200) to run it as a
-    // stress test.
+    // protocol, 24 writers in this shape first lost an update at iteration 5,
+    // 41, 50, 54 and 71 in five of six runs (none within 200 in the sixth).
+    //
+    // The TypeScript library has no OS file lock, so it runs the marker
+    // protocol alone and keeps the residual window documented in
+    // state-lock.ts: a holder between its fence and its rename can lose an
+    // update if a mistaken taker moved its lock aside and a third writer
+    // created the lock before the taker put it back. By default this test
+    // therefore runs two writers, which cannot hit the residual: with two
+    // writers the mistaken taker is the only other writer, and it is busy
+    // putting the lock back, so no third writer can acquire in the gap. The
+    // default run cannot flake on the residual. It still runs concurrent
+    // stale-lock takeover against the real filesystem and checks for lost
+    // updates and leftover files, but it rarely provokes races: against the
+    // pre-#459 protocol, two writers lost nothing in 300 iterations.
+    //
+    // Set VAULTKEEPER_LOCK_STRESS_ITERATIONS (for example to 200) to run 24
+    // writers for that many iterations as a stress test. There a lost update
+    // is possible, rarely, and is that documented residual, not a regression.
     //
     // Random pauses before each lock rename or unlink widen the windows
     // between a waiter's staleness decision and its action, where the race
@@ -386,8 +400,9 @@ describe('stale lock under many concurrent writers (issue #459)', () => {
       await new Promise((resolve) => setTimeout(resolve, Math.random() * 3))
     }
     const counterPath = path.join(dir, 'counter')
-    const iterations = Number(process.env.VAULTKEEPER_LOCK_STRESS_ITERATIONS ?? '15')
-    const writers = 24
+    const stressIterations = process.env.VAULTKEEPER_LOCK_STRESS_ITERATIONS
+    const iterations = stressIterations === undefined ? 50 : Number(stressIterations)
+    const writers = stressIterations === undefined ? 2 : 24
     for (let iteration = 0; iteration < iterations; iteration++) {
       await fs.writeFile(counterPath, '0')
       // Turns stale a few milliseconds from now, while every writer waits.

@@ -410,6 +410,14 @@ pub async fn load_revocation_for_validation(
 /// config directory.
 const REVOCATION_LOCK_FILE: &str = "keys.enc.lock";
 
+/// Filename of the OS-level lock file (see
+/// [`HostPlatform::try_lock_exclusive`]) that hosts able to take one hold
+/// around the whole `keys.enc.lock` protocol and critical section. Created
+/// once and never deleted, so every writer locks the same file. Its name
+/// does not start with `keys.enc.lock.`, so the aside-file sweep never
+/// touches it.
+const OS_LOCK_FILE: &str = "keys.enc.oslock";
+
 /// How long (ms) an unrenewed lock file is treated as abandoned and eligible
 /// for takeover by another acquirer — recovers a lock left behind by a
 /// process that crashed or panicked mid-critical-section, at the cost of a
@@ -452,7 +460,7 @@ const LOCK_WAIT_BUDGET_MS: u64 = 10_000;
 // takeover much later.
 const _: () = assert!((LOCK_WAIT_BUDGET_MS as u128) < LOCK_STALE_AFTER_MS);
 
-/// RAII guard for the key-state lock, returned by [`acquire_lock`].
+/// RAII guard for the key-state lock, returned by [`acquire_lock_within`].
 ///
 /// Release the lock via the explicit async [`LockGuard::release`] — every
 /// caller in this module goes through [`with_revocation_lock`], which
@@ -608,12 +616,24 @@ impl LockGuard<'_> {
 /// [`take_over_if_stale`]'s confirmation read and its rename (a crashed
 /// holder plus three or more waiters), where the mistaken taker's restore
 /// loses to a new creator. The second writer then publishes while this
-/// holder, already past its check, publishes too. The protocol makes that
-/// combination rare, but #459 is narrowed, not closed: closing it needs an
-/// OS lock held across the rename (`flock`, `LockFileEx`) or a
-/// compare-and-publish primitive, which the WASM host contract cannot offer
-/// today. The check runs after the replacement file is fully written,
-/// immediately before the rename, to keep the gap as small as it can be.
+/// holder, already past its check, publishes too.
+///
+/// **Closed among writers with an OS lock.** Hosts that implement
+/// [`HostPlatform::try_lock_exclusive`] (the native CLI host) hold an OS
+/// lock on `keys.enc.oslock` around the whole marker protocol and critical
+/// section (see [`acquire_os_lock`]). Two such writers are never inside it
+/// at once, so neither can move the other's marker lock aside or acquire it
+/// while the other is in this gap: among them no update can be lost.
+///
+/// **Narrowed for mixed fleets.** The TypeScript library and the WASM SDK
+/// cannot take an OS lock, so they use the marker protocol alone. When such
+/// writers share a directory with each other or with native writers, at
+/// most one native writer is inside the protocol at a time, but the window
+/// above remains between it and them, and among them. Closing it there
+/// needs an OS lock in those runtimes or a compare-and-publish primitive,
+/// which the WASM host contract cannot offer today. The check runs after the
+/// replacement file is fully written, immediately before the rename, to keep
+/// the gap as small as it can be.
 struct LockFence {
     lock_path: std::path::PathBuf,
     marker: Vec<u8>,
@@ -1307,18 +1327,22 @@ impl LockWait {
     }
 }
 
-/// Acquire the key-state lock, with a bounded wait and stale-lock takeover.
-///
-/// A host that cannot create the lock file exclusively
-/// ([`VaultError::LockingNotSupported`]) fails the write: proceeding unlocked
-/// could lose a concurrent writer's revocation.
+/// Acquire the `keys.enc.lock` marker lock alone (without the OS-level lock
+/// [`with_revocation_lock_outcome`] also takes), with the production wait
+/// budget. Tests use it to play a holder.
+#[cfg(test)]
 async fn acquire_lock(host: &dyn HostPlatform) -> Result<LockGuard<'_>, VaultError> {
     acquire_lock_within(host, LockWait::start(LOCK_WAIT_BUDGET_MS)).await
 }
 
-/// [`acquire_lock`] with the wait bound supplied by the caller, so tests can
-/// exercise the timeout path with a short budget instead of the production
-/// [`LOCK_WAIT_BUDGET_MS`].
+/// Acquire the `keys.enc.lock` marker lock, with a bounded wait and
+/// stale-lock takeover, within the wait bound supplied by the caller (the
+/// production [`LOCK_WAIT_BUDGET_MS`], less any time spent on the OS-level
+/// lock; tests pass a short budget to exercise the timeout path).
+///
+/// A host that cannot create the lock file exclusively
+/// ([`VaultError::LockingNotSupported`]) fails the write: proceeding unlocked
+/// could lose a concurrent writer's revocation.
 ///
 /// **Adopting our own earlier lock.** Every marker this call writes is
 /// remembered. A taker that moved one of them aside by mistake can put it
@@ -1493,14 +1517,78 @@ where
     F: FnOnce(LockFence) -> Fut,
     Fut: std::future::Future<Output = Result<T, VaultError>>,
 {
-    let guard = acquire_lock(host).await?;
+    let mut wait = LockWait::start(LOCK_WAIT_BUDGET_MS);
+    // Taken first and released last, so the whole marker protocol, the
+    // read-modify-write and the publication run under it (see
+    // `acquire_os_lock`).
+    let os_lock = acquire_os_lock(host, &mut wait).await?;
+    let guard = acquire_lock_within(host, wait).await?;
     let lock_path = guard.lock_path.clone();
     let result = critical_section(guard.fence()).await;
     let released = guard
         .release()
         .await
         .map_err(|err| release_failure(&lock_path, &err));
+    drop(os_lock);
     Ok((result, released))
+}
+
+/// Take the OS-level exclusive lock on [`OS_LOCK_FILE`] when the host can
+/// (see [`HostPlatform::try_lock_exclusive`]), waiting within `wait`'s
+/// budget, which the `keys.enc.lock` acquisition that follows then shares.
+///
+/// Returns `None` when the host has no OS lock: the marker protocol alone
+/// then excludes writers, as it does for the TypeScript library and the
+/// WASM SDK. Any other host failure is returned, so a write never proceeds
+/// without a lock the host claims to support.
+///
+/// Why both locks: the marker protocol has a residual window between
+/// [`LockFence::confirm`] and the `keys.enc` rename (issue #459). Writers
+/// that hold the OS lock never overlap, so no other writer of that kind can
+/// take the marker lock over, move it aside, or acquire it while one of them
+/// is in that window. The OS lock is released by the OS when its holder
+/// exits or crashes, so it never needs takeover. The marker lock stays
+/// inside it so that writers without an OS lock still exclude, and are
+/// excluded by, these writers.
+async fn acquire_os_lock(
+    host: &dyn HostPlatform,
+    wait: &mut LockWait,
+) -> Result<Option<Box<dyn Send>>, VaultError> {
+    let os_lock_path = host.config_dir().join(OS_LOCK_FILE);
+    loop {
+        let attempt = wait.attempts;
+        match host.try_lock_exclusive(&os_lock_path).await {
+            Ok(Some(guard)) => return Ok(Some(guard)),
+            Ok(None) => {
+                wait.record_attempt();
+                if wait.exhausted() {
+                    return Err(os_lock_timeout(&os_lock_path, wait));
+                }
+                pause_before_retry(attempt).await;
+            }
+            Err(VaultError::LockingNotSupported { .. }) => return Ok(None),
+            Err(other) => return Err(other),
+        }
+    }
+}
+
+/// The error for a waiter that ran out of [`LOCK_WAIT_BUDGET_MS`] waiting
+/// for the OS-level lock. Same shape as [`lock_timeout`], so callers treat
+/// both alike.
+fn os_lock_timeout(os_lock_path: &Path, wait: &LockWait) -> VaultError {
+    VaultError::Filesystem {
+        message: format!(
+            "Timed out waiting for the key-state lock at {} after {}. Another \
+             vaultkeeper process is updating key state; retry the operation. This \
+             lock is released by the operating system when its holder exits, so do \
+             not delete it",
+            os_lock_path.display(),
+            wait.describe(),
+        ),
+        path: os_lock_path.display().to_string(),
+        permission: "lock".to_string(),
+        code: Some("EEXIST".to_string()),
+    }
 }
 
 /// The error for a lock that could not be released after a saved update. It
@@ -2118,6 +2206,27 @@ mod tests {
         /// Modification times (epoch ms), set to now on every write and
         /// back-dated by tests.
         modified: Mutex<HashMap<PathBuf, u64>>,
+        /// An in-memory OS-level lock (see
+        /// [`HostPlatform::try_lock_exclusive`]): `None` (the default) means
+        /// the host has none, like the WASM bridge; `Some(held)` is set while
+        /// a guard is alive.
+        os_lock: Option<Arc<std::sync::atomic::AtomicBool>>,
+        /// Fail `try_lock_exclusive` with a genuine (not "unsupported")
+        /// error.
+        fail_os_lock: std::sync::atomic::AtomicBool,
+        /// For each rename of `keys.enc.lock` itself, whether the OS lock
+        /// was held at that moment.
+        os_lock_held_at_lock_moves: Mutex<Vec<bool>>,
+    }
+
+    /// The guard [`TestHost::try_lock_exclusive`] returns: clears the held
+    /// flag on drop, like closing a `flock`ed file.
+    struct TestOsLockGuard(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for TestOsLockGuard {
+        fn drop(&mut self) {
+            self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     impl TestHost {
@@ -2133,7 +2242,20 @@ mod tests {
                 fail_rename: std::sync::atomic::AtomicBool::new(false),
                 fail_lock_create: std::sync::atomic::AtomicBool::new(false),
                 modified: Mutex::new(HashMap::new()),
+                os_lock: None,
+                fail_os_lock: std::sync::atomic::AtomicBool::new(false),
+                os_lock_held_at_lock_moves: Mutex::new(Vec::new()),
             }
+        }
+
+        /// A host with an in-memory OS-level lock, and its held flag.
+        fn with_os_lock() -> (Self, Arc<std::sync::atomic::AtomicBool>) {
+            let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let host = Self {
+                os_lock: Some(Arc::clone(&held)),
+                ..Self::new()
+            };
+            (host, held)
         }
 
         fn touch(&self, path: &Path) {
@@ -2263,6 +2385,14 @@ mod tests {
                     code: Some("EIO".to_string()),
                 });
             }
+            if from.file_name() == Some(std::ffi::OsStr::new(REVOCATION_LOCK_FILE))
+                && let Some(held) = &self.os_lock
+            {
+                self.os_lock_held_at_lock_moves
+                    .lock()
+                    .unwrap()
+                    .push(held.load(std::sync::atomic::Ordering::SeqCst));
+            }
             if self.hang_rename.load(std::sync::atomic::Ordering::SeqCst) {
                 std::future::pending::<()>().await;
             }
@@ -2298,6 +2428,34 @@ mod tests {
                 .filter(|file| file.parent() == Some(path))
                 .filter_map(|file| file.file_name()?.to_str().map(String::from))
                 .collect())
+        }
+        async fn try_lock_exclusive(
+            &self,
+            path: &Path,
+        ) -> Result<Option<Box<dyn Send>>, VaultError> {
+            let Some(held) = &self.os_lock else {
+                return Err(VaultError::LockingNotSupported {
+                    message: format!("no OS lock for {}", path.display()),
+                });
+            };
+            if self.fail_os_lock.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(VaultError::Filesystem {
+                    message: "simulated OS lock failure".to_string(),
+                    path: path.display().to_string(),
+                    permission: "lock".to_string(),
+                    code: Some("EIO".to_string()),
+                });
+            }
+            assert_eq!(path, self.config_dir.join(OS_LOCK_FILE));
+            let acquired = held
+                .compare_exchange(
+                    false,
+                    true,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                )
+                .is_ok();
+            Ok(acquired.then(|| -> Box<dyn Send> { Box::new(TestOsLockGuard(Arc::clone(held))) }))
         }
         /// Real locking support (issue #322), simulating `O_EXCL` via a
         /// single `Mutex` critical section spanning the existence check and
@@ -5137,5 +5295,179 @@ mod tests {
                 "revocation of jti-{i} was lost to a concurrent writer"
             );
         }
+    }
+
+    // -------------------------------------------------------------------
+    // OS-level lock around the marker protocol (issue #459 residual).
+    // -------------------------------------------------------------------
+
+    /// A host with an OS-level lock holds it from before it creates
+    /// `keys.enc.lock` until after it has released it, so the critical
+    /// section, the fence and the publication all run under it.
+    #[tokio::test]
+    async fn os_lock_is_held_around_the_marker_lock_and_the_critical_section() {
+        let (host, held) = TestHost::with_os_lock();
+        seed_key_state(&host).await;
+        let lock_path = host.config_dir.join(REVOCATION_LOCK_FILE);
+
+        let observed = Arc::new(Mutex::new(None));
+        let seen = Arc::clone(&observed);
+        let seen_held = Arc::clone(&held);
+        let marker_present = host.files.lock().unwrap().contains_key(&lock_path);
+        assert!(!marker_present);
+        mutate_revocation_state(&host, move |state| {
+            *seen.lock().unwrap() = Some(seen_held.load(std::sync::atomic::Ordering::SeqCst));
+            state.revoke_jti("os-locked-jti", 9_999_999_999);
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(*observed.lock().unwrap(), Some(true));
+        assert!(!held.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!host.files.lock().unwrap().contains_key(&lock_path));
+        // Release moved the marker lock aside while the OS lock was held.
+        let moves = host.os_lock_held_at_lock_moves.lock().unwrap().clone();
+        assert!(!moves.is_empty());
+        assert!(moves.iter().all(|held| *held), "{moves:?}");
+        let revocation = load_revocation_for_validation(&host, 0).await.unwrap();
+        assert!(revocation.is_jti_revoked("os-locked-jti"));
+    }
+
+    /// The residual window of issue #459, among writers with an OS lock: a
+    /// holder's `keys.enc.lock` was moved aside by mistake (here: it is
+    /// simply missing) while that holder is between its fence and its
+    /// publication. Another writer on such a host must still wait, because
+    /// the holder keeps the OS lock until it has released, and must not
+    /// read or write `keys.enc` meanwhile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn os_lock_excludes_a_writer_even_when_the_marker_lock_is_gone() {
+        let (host, held) = TestHost::with_os_lock();
+        seed_key_state(&host).await;
+        let host = Arc::new(host);
+        let before = host
+            .files
+            .lock()
+            .unwrap()
+            .get(&host.config_dir.join(KEY_STATE_FILE))
+            .cloned();
+
+        // The "holder": owns the OS lock, has no marker on disk.
+        let holder = host
+            .try_lock_exclusive(&host.config_dir.join(OS_LOCK_FILE))
+            .await
+            .unwrap()
+            .expect("OS lock is free");
+        assert!(held.load(std::sync::atomic::Ordering::SeqCst));
+
+        let task_host = Arc::clone(&host);
+        let writer = tokio::spawn(async move {
+            mutate_revocation_state(task_host.as_ref(), |state| {
+                state.revoke_jti("waiting-jti", 9_999_999_999);
+            })
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            !writer.is_finished(),
+            "a writer ran while another held the OS lock"
+        );
+        let during = host
+            .files
+            .lock()
+            .unwrap()
+            .get(&host.config_dir.join(KEY_STATE_FILE))
+            .cloned();
+        assert_eq!(
+            during, before,
+            "keys.enc changed under another holder's OS lock"
+        );
+        assert!(
+            !host
+                .files
+                .lock()
+                .unwrap()
+                .contains_key(&host.config_dir.join(REVOCATION_LOCK_FILE)),
+            "the waiter created keys.enc.lock while another holder had the OS lock"
+        );
+
+        drop(holder);
+        writer.await.unwrap().unwrap();
+        let revocation = load_revocation_for_validation(host.as_ref(), 0)
+            .await
+            .unwrap();
+        assert!(revocation.is_jti_revoked("waiting-jti"));
+    }
+
+    /// A waiter that cannot get the OS lock within its budget reports a
+    /// lock timeout (`permission: "lock"`) naming the OS lock file.
+    #[tokio::test]
+    async fn os_lock_wait_is_bounded_by_the_lock_budget() {
+        let (host, _held) = TestHost::with_os_lock();
+        let os_lock_path = host.config_dir.join(OS_LOCK_FILE);
+        let _holder = host
+            .try_lock_exclusive(&os_lock_path)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut wait = LockWait::start(50);
+        match acquire_os_lock(&host, &mut wait).await {
+            Err(VaultError::Filesystem {
+                permission, path, ..
+            }) => {
+                assert_eq!(permission, "lock");
+                assert_eq!(path, os_lock_path.display().to_string());
+            }
+            Err(other) => panic!("expected a lock timeout, got {other:?}"),
+            Ok(_) => panic!("expected a lock timeout, got the lock"),
+        }
+        assert!(wait.attempts >= 1);
+    }
+
+    /// A host without an OS-level lock (the default, like the WASM bridge)
+    /// runs the marker protocol alone, as before.
+    #[tokio::test]
+    async fn host_without_os_lock_uses_the_marker_lock_alone() {
+        let host = TestHost::new();
+        let mut wait = LockWait::start(LOCK_WAIT_BUDGET_MS);
+        assert!(acquire_os_lock(&host, &mut wait).await.unwrap().is_none());
+
+        seed_key_state(&host).await;
+        mutate_revocation_state(&host, |state| {
+            state.revoke_jti("marker-only-jti", 9_999_999_999);
+        })
+        .await
+        .unwrap();
+        let revocation = load_revocation_for_validation(&host, 0).await.unwrap();
+        assert!(revocation.is_jti_revoked("marker-only-jti"));
+    }
+
+    /// A genuine OS-lock failure (not "unsupported") fails the write
+    /// closed: no marker lock is created and `keys.enc` is untouched.
+    #[tokio::test]
+    async fn os_lock_failure_fails_the_write_closed() {
+        let (host, _held) = TestHost::with_os_lock();
+        seed_key_state(&host).await;
+        let state_path = host.config_dir.join(KEY_STATE_FILE);
+        let before = host.files.lock().unwrap().get(&state_path).cloned();
+        host.fail_os_lock
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let result = mutate_revocation_state(&host, |state| {
+            state.revoke_jti("never-written", 9_999_999_999);
+        })
+        .await;
+        assert!(
+            matches!(&result, Err(VaultError::Filesystem { message, .. }) if message.contains("simulated OS lock failure")),
+            "{result:?}"
+        );
+        assert_eq!(host.files.lock().unwrap().get(&state_path).cloned(), before);
+        assert!(
+            !host
+                .files
+                .lock()
+                .unwrap()
+                .contains_key(&host.config_dir.join(REVOCATION_LOCK_FILE))
+        );
     }
 }
