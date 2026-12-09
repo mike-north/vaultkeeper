@@ -1273,6 +1273,113 @@ describe('@vaultkeeper/wasm SDK', () => {
     })
   })
 
+  describe('unusable key state matches the TypeScript library (#476)', () => {
+    const rawKey = (id: string, byte: number): Record<string, string> => ({
+      id,
+      key: Buffer.alloc(32, byte).toString('base64'),
+      createdAt: '2024-01-15T10:30:00.000Z',
+    })
+
+    /** Seal `state` as `keys.enc` under a fresh `.keys.wrap`, as the TS library writes it. */
+    async function writeKeyState(dir: string, state: unknown): Promise<void> {
+      const wrap = randomBytes(32)
+      const iv = randomBytes(12)
+      const cipher = createCipheriv('aes-256-gcm', wrap, iv)
+      const ciphertext = Buffer.concat([cipher.update(JSON.stringify(state)), cipher.final()])
+      await writeFile(join(dir, '.keys.wrap'), wrap, { mode: 0o600 })
+      wrap.fill(0)
+      const envelope = [iv, cipher.getAuthTag(), ciphertext]
+        .map((part) => part.toString('base64'))
+        .join(':')
+      await writeFile(join(dir, 'keys.enc'), envelope, { mode: 0o600 })
+    }
+
+    const graceRunning = Date.now() + 60 * 60 * 1000
+
+    it('refuses an invalid previous key while its grace period runs', async () => {
+      await withTempDir(async (dir) => {
+        await writeKeyState(dir, {
+          version: 1,
+          current: rawKey('k-1-current', 0x11),
+          previous: { ...rawKey('k-0-previous', 0x22), key: 'AQID' },
+          gracePeriodExpiresAt: graceRunning,
+        })
+        const before = await readFile(join(dir, 'keys.enc'))
+        await assert.rejects(createTestVault(dir), (error: unknown) => {
+          assert.ok(error instanceof DecryptionError)
+          assert.match(error.message, /^Invalid previous token key\. .*will not replace it/)
+          return true
+        })
+        assert.deepEqual(await readFile(join(dir, 'keys.enc')), before)
+      })
+    })
+
+    it('refuses a previous key or grace expiry that appears without the other', async () => {
+      for (const state of [
+        { version: 1, current: rawKey('k-1-current', 0x11), previous: rawKey('k-0', 0x22) },
+        { version: 1, current: rawKey('k-1-current', 0x11), gracePeriodExpiresAt: graceRunning },
+      ]) {
+        await withTempDir(async (dir) => {
+          await writeKeyState(dir, state)
+          await assert.rejects(createTestVault(dir), (error: unknown) => {
+            assert.ok(error instanceof DecryptionError)
+            assert.match(
+              error.message,
+              /^Invalid key state: previous and gracePeriodExpiresAt must appear together\. /,
+            )
+            return true
+          })
+        })
+      }
+    })
+
+    it('accepts a fractional grace expiry written by older TypeScript', async () => {
+      await withTempDir(async (dir) => {
+        await writeKeyState(dir, {
+          version: 1,
+          current: rawKey('k-1-current', 0x11),
+          previous: rawKey('k-0-previous', 0x22),
+          gracePeriodExpiresAt: graceRunning + 0.5,
+        })
+        const vault = await createTestVault(dir)
+        try {
+          // Rotation is refused only because the loaded previous key is still
+          // in its grace period.
+          await assert.rejects(vault.rotateKey(), RotationInProgressError)
+        } finally {
+          vault.dispose()
+        }
+      })
+    })
+
+    it('reports a directory at keys.enc with recovery steps', async () => {
+      await withTempDir(async (dir) => {
+        await mkdir(join(dir, 'keys.enc'))
+        await assert.rejects(createTestVault(dir), (error: unknown) => {
+          assert.ok(error instanceof DecryptionError)
+          assert.match(error.message, /keys\.enc is not a regular file, so vaultkeeper will not/)
+          return true
+        })
+      })
+    })
+
+    it('reports a directory at .keys.wrap with recovery steps', async () => {
+      await withTempDir(async (dir) => {
+        await writeKeyState(dir, { version: 1, current: rawKey('k-1-current', 0x11) })
+        await rm(join(dir, '.keys.wrap'))
+        await mkdir(join(dir, '.keys.wrap'))
+        await assert.rejects(createTestVault(dir), (error: unknown) => {
+          assert.ok(error instanceof DecryptionError)
+          assert.match(
+            error.message,
+            /^Refusing to use wrapping key file at .*\.keys\.wrap: it is not a regular file.*keys\.enc exists but cannot be authenticated/s,
+          )
+          return true
+        })
+      })
+    })
+  })
+
   it('store and retrieve a secret', async () => {
     await withTempDir(async (dir) => {
       const vault = await createTestVault(dir)

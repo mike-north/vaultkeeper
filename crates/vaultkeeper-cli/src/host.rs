@@ -256,6 +256,21 @@ fn io_error_code(error: &std::io::Error) -> Option<String> {
     too_long.then(|| "ENAMETOOLONG".to_string())
 }
 
+/// [`io_error_code`] for a failed read, plus `EISDIR` when the path is a
+/// directory (as Node's `readFile` reports it), so callers can tell a
+/// directory where a file belongs from other I/O failures (issue #476).
+/// Windows reports reading a directory as access denied, so the path is
+/// inspected rather than the error kind alone.
+fn read_error_code(path: &Path, error: &std::io::Error) -> Option<String> {
+    if error.kind() == std::io::ErrorKind::IsADirectory
+        || (error.kind() != std::io::ErrorKind::NotFound
+            && std::fs::metadata(path).is_ok_and(|meta| meta.is_dir()))
+    {
+        return Some("EISDIR".to_string());
+    }
+    io_error_code(error)
+}
+
 /// What [`read_regular_file_no_follow`] found at a path.
 enum RegularRead {
     /// A regular file within the size cap, read through the checked handle.
@@ -808,7 +823,7 @@ fn read_settled_file(path: &Path) -> Result<Vec<u8>, VaultError> {
             message: format!("Failed to read {}: {e}", path.display()),
             path: path.display().to_string(),
             permission: "read".to_string(),
-            code: io_error_code(&e),
+            code: read_error_code(path, &e),
         })
     })
 }
@@ -2524,6 +2539,32 @@ mod tests {
         fs::remove_file(&key).unwrap();
         assert!(rename_no_replace(&stage, &key).unwrap());
         assert_eq!(fs::read(&key).unwrap(), b"second");
+    }
+
+    /// Issue #476: the core tells a directory at `keys.enc`/`.keys.wrap`
+    /// from other read failures by `EISDIR`. Unix reports it as
+    /// `IsADirectory`, Windows as access denied, so both paths must map to
+    /// the same code; a missing file still reports `ENOENT`.
+    #[tokio::test]
+    async fn read_file_reports_eisdir_for_a_directory_and_enoent_for_a_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = NativeHostPlatform::new(dir.path().to_path_buf());
+
+        let subdir = dir.path().join("keys.enc");
+        fs::create_dir(&subdir).unwrap();
+        let err = host.read_file(&subdir).await.unwrap_err();
+        assert!(
+            matches!(&err, VaultError::Filesystem { code: Some(code), permission, .. }
+                if code == "EISDIR" && permission == "read"),
+            "{err:?}"
+        );
+
+        let missing = dir.path().join("missing");
+        let err = host.read_file(&missing).await.unwrap_err();
+        assert!(
+            matches!(&err, VaultError::Filesystem { code: Some(code), .. } if code == "ENOENT"),
+            "{err:?}"
+        );
     }
 
     /// Regression test for PR #135 review feedback: `file_exists` must map a

@@ -157,7 +157,9 @@ impl KeyManager {
         {
             let expires_at = rotated_at + u128::from(grace_ms);
             result.previous = Some(previous.clone());
-            result.grace_period_expires_at_ms = Some(expires_at as u64);
+            // Saturate rather than wrap: the store writer rejects an expiry
+            // past `Number.MAX_SAFE_INTEGER`, so an overflow fails closed.
+            result.grace_period_expires_at_ms = Some(u64::try_from(expires_at).unwrap_or(u64::MAX));
         }
 
         Ok(result)

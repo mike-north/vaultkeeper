@@ -124,9 +124,17 @@ impl From<&JtiEntry> for RawJtiEntry {
 struct RawKeyState {
     version: u32,
     current: RawKeyMaterial,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_previous"
+    )]
     previous: Option<RawKeyMaterial>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "grace_expiry::deserialize"
+    )]
     grace_period_expires_at: Option<u64>,
     #[serde(default)]
     rev_state_gen: u64,
@@ -134,6 +142,89 @@ struct RawKeyState {
     jti: Vec<RawJtiEntry>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     key_generations: HashMap<String, u64>,
+}
+
+/// Reader for a `previous` field that is present: it must be a key object.
+/// An absent field is `None` via `#[serde(default)]`, but an explicit `null`
+/// is invalid state, as the TS `isRawKeyState` treats it, not "no previous
+/// key" (issue #476).
+fn present_previous<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<RawKeyMaterial>, D::Error> {
+    RawKeyMaterial::deserialize(deserializer).map(Some)
+}
+
+/// Lenient reader for `gracePeriodExpiresAt` (issue #476).
+///
+/// Older TypeScript versions wrote the expiry as `Date.now() + graceMs`
+/// without rounding, so a store they rotated can hold a fractional number of
+/// milliseconds. A finite, non-negative number is accepted and rounded up (a
+/// grace period never ends early); a negative number, one that rounds up
+/// past `Number.MAX_SAFE_INTEGER` (2^53 - 1, the largest JSON-safe integer;
+/// spec 001 L8), or any value that is not a number (including `null`), is
+/// invalid state. JSON cannot encode NaN or an infinity, and a literal too
+/// large for an `f64` fails to parse, so those never reach the visitor; the
+/// finiteness check is defence in depth. Values are always written back as
+/// integers.
+mod grace_expiry {
+    use serde::Deserializer;
+    use serde::de::{self, Visitor};
+    use std::fmt;
+
+    struct ExpiryVisitor;
+
+    impl Visitor<'_> for ExpiryVisitor {
+        type Value = u64;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a finite, non-negative number of milliseconds")
+        }
+
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<u64, E> {
+            if v > MAX_SAFE_INTEGER {
+                return Err(E::custom(
+                    "gracePeriodExpiresAt is above Number.MAX_SAFE_INTEGER",
+                ));
+            }
+            Ok(v)
+        }
+
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<u64, E> {
+            let v = u64::try_from(v).map_err(|_| E::custom("gracePeriodExpiresAt is negative"))?;
+            self.visit_u64(v)
+        }
+
+        fn visit_f64<E: de::Error>(self, v: f64) -> Result<u64, E> {
+            from_f64(v).ok_or_else(|| {
+                E::custom("gracePeriodExpiresAt must be a finite, non-negative number")
+            })
+        }
+    }
+
+    /// `Number.MAX_SAFE_INTEGER`: the largest expiry accepted (2^53 - 1).
+    pub(super) const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+    /// Round a finite, non-negative millisecond count up to an integer no
+    /// greater than [`MAX_SAFE_INTEGER`].
+    pub(super) fn from_f64(v: f64) -> Option<u64> {
+        // Exactly representable: 2^53 - 1 is below 2^53.
+        const LIMIT: f64 = 9_007_199_254_740_991.0;
+        if !v.is_finite() || v < 0.0 {
+            return None;
+        }
+        let ceil = v.ceil();
+        if ceil > LIMIT {
+            return None;
+        }
+        // Exact: `ceil` is a non-negative integer no greater than 2^53 - 1.
+        Some(ceil as u64)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<u64>, D::Error> {
+        deserializer.deserialize_any(ExpiryVisitor).map(Some)
+    }
 }
 
 fn serialize_key(key: &KeyMaterial) -> RawKeyMaterial {
@@ -244,15 +335,40 @@ enum RawLoad {
 async fn try_load_raw(host: &dyn HostPlatform) -> Result<RawLoad, VaultError> {
     let state_path = host.config_dir().join(KEY_STATE_FILE);
 
-    let Some(envelope_bytes) = read_if_present(host, &state_path).await? else {
+    let read = read_if_present(host, &state_path).await.map_err(|err| {
+        if is_not_regular_file(&err) {
+            not_regular_state_file(&state_path)
+        } else {
+            err
+        }
+    })?;
+    let Some(envelope_bytes) = read else {
         return Ok(RawLoad::Absent);
     };
     let Ok(envelope) = String::from_utf8(envelope_bytes) else {
         return Ok(RawLoad::Corrupt);
     };
 
+    // A missing, malformed or non-regular `.keys.wrap` beside an existing
+    // `keys.enc` is the same unusable state as a mismatched one (issues #383,
+    // #476): say how to recover, as the TS library does.
     let wrap_path = host.config_dir().join(KEY_WRAP_FILE);
-    let wrap_key = read_key(host, &wrap_path).await?;
+    let wrap_key = read_key(host, &wrap_path).await.map_err(|err| match err {
+        VaultError::Decryption { message, path } => {
+            unusable_key_state(&format!("{message} at {path}"), &state_path)
+        }
+        err if is_not_regular_file(&err) => unusable_key_state(
+            &format!(
+                "Refusing to use wrapping key file at {}: it is not a regular file, so \
+                 vaultkeeper will not read or replace it. Move it aside and restore the \
+                 original 32-byte key file from a backup; the records sealed under it cannot \
+                 be decrypted without it",
+                wrap_path.display()
+            ),
+            &state_path,
+        ),
+        err => err,
+    })?;
 
     let json = decrypt_gcm(&wrap_key, &envelope);
     drop(wrap_key);
@@ -293,13 +409,25 @@ pub async fn load_key_state(
         RawLoad::Absent | RawLoad::Corrupt => return Ok(None),
     };
 
-    Ok(snapshot_from_raw(*parsed))
+    Ok(snapshot_from_raw(*parsed).ok())
 }
 
-/// The usable key material in a decoded store: `None` when the current key is
-/// malformed; an expired or malformed previous key is dropped.
-fn snapshot_from_raw(parsed: RawKeyState) -> Option<KeyStateSnapshot> {
-    let current = deserialize_key(parsed.current)?;
+/// The usable key material in a decoded store, or why the store is unusable.
+///
+/// Mirrors the TS `readKeyState` (issues #383, #476): a malformed current key,
+/// a previous key or grace expiry that appears without the other, and a
+/// malformed previous key whose grace period is still running are all invalid
+/// state, never "no previous key": dropping a previous key that tokens may
+/// still need would let the next update erase it. An expired previous key can
+/// no longer verify anything, so it is dropped unparsed.
+fn snapshot_from_raw(parsed: RawKeyState) -> Result<KeyStateSnapshot, &'static str> {
+    let current = deserialize_key(parsed.current).ok_or("Invalid current token key")?;
+
+    // The previous key and its grace expiry are written together or not at
+    // all; one without the other is invalid state.
+    if parsed.previous.is_some() != parsed.grace_period_expires_at.is_some() {
+        return Err("Invalid key state: previous and gracePeriodExpiresAt must appear together");
+    }
 
     let mut snapshot = KeyStateSnapshot {
         current,
@@ -308,16 +436,18 @@ fn snapshot_from_raw(parsed: RawKeyState) -> Option<KeyStateSnapshot> {
     };
 
     if let (Some(prev_raw), Some(expires_at)) = (parsed.previous, parsed.grace_period_expires_at)
-        && let Some(previous) = deserialize_key(prev_raw)
         // Only surface the previous key while its grace period is still
         // active; an expired grace period is equivalent to no previous key.
         && time::now_millis() < u128::from(expires_at)
     {
+        // `snapshot` (and with it the current key) is dropped, and zeroized,
+        // on the error path.
+        let previous = deserialize_key(prev_raw).ok_or("Invalid previous token key")?;
         snapshot.previous = Some(previous);
         snapshot.grace_period_expires_at_ms = Some(expires_at);
     }
 
-    Some(snapshot)
+    Ok(snapshot)
 }
 
 /// Load the persisted revocation state for **lease validation** (issue #298).
@@ -1784,10 +1914,8 @@ pub(crate) async fn mutate_key_state(
         let (parsed, envelope) = load_existing_raw(host, "update the token keys").await?;
         let mut revocation = revocation_from_raw(&parsed);
         let state_path = host.config_dir().join(KEY_STATE_FILE);
-        let snapshot = snapshot_from_raw(*parsed).ok_or_else(|| VaultError::Decryption {
-            message: unusable_key_state_message(&state_path),
-            path: state_path.display().to_string(),
-        })?;
+        let snapshot =
+            snapshot_from_raw(*parsed).map_err(|reason| unusable_key_state(reason, &state_path))?;
         let mut manager = KeyManager::new();
         manager.hydrate(snapshot);
         mutate(&mut manager)?;
@@ -1860,13 +1988,54 @@ pub async fn save_key_state(
 /// replacing it would discard its revocation state. Say how to recover.
 fn unusable_key_state_message(state_path: &Path) -> String {
     format!(
-        "Cannot load published key state: {} exists but cannot be authenticated or parsed \
-         with .keys.wrap, so vaultkeeper will not replace it. Restore keys.enc and .keys.wrap, \
-         together with the signing/ identities sealed under .keys.wrap, from the same backup, \
-         or delete keys.enc to start a fresh key state; every token issued so far then stops \
-         working",
+        "Cannot load published key state: {}",
+        unusable_key_state_guidance(state_path)
+    )
+}
+
+fn unusable_key_state_guidance(state_path: &Path) -> String {
+    format!(
+        "{} exists but cannot be authenticated or parsed with .keys.wrap, so vaultkeeper \
+         will not replace it. Restore keys.enc and .keys.wrap, together with the signing/ \
+         identities sealed under .keys.wrap, from the same backup, or delete keys.enc to start \
+         a fresh key state; every token issued so far then stops working",
         state_path.display()
     )
+}
+
+/// [`unusable_key_state_message`] with the specific reason first, worded as
+/// the TS library's `unusableKeyState`.
+fn unusable_key_state(reason: &str, state_path: &Path) -> VaultError {
+    VaultError::Decryption {
+        message: format!("{reason}. {}", unusable_key_state_guidance(state_path)),
+        path: state_path.display().to_string(),
+    }
+}
+
+/// Whether a host read failed because the path is not a regular file: a
+/// directory (`EISDIR`), or a link or special file a no-follow read refused
+/// (`ELOOP`).
+fn is_not_regular_file(err: &VaultError) -> bool {
+    matches!(
+        err,
+        VaultError::Filesystem { code: Some(code), .. } if code == "EISDIR" || code == "ELOOP"
+    )
+}
+
+/// A directory (or other non-regular file) at `keys.enc` is not a key store,
+/// but it is not an absent one either: it must neither be read as one nor
+/// replaced (issues #383, #476). Worded as the TS library's `readStateFile`.
+fn not_regular_state_file(state_path: &Path) -> VaultError {
+    VaultError::Decryption {
+        message: format!(
+            "{} is not a regular file, so vaultkeeper will not read or replace it. Move it \
+             aside and restore keys.enc and .keys.wrap, together with the signing/ identities \
+             sealed under .keys.wrap, from the same backup, or remove it to start a fresh key \
+             state; every token issued so far then stops working",
+            state_path.display()
+        ),
+        path: state_path.display().to_string(),
+    }
 }
 
 pub(crate) async fn initialize_key_state(
@@ -1876,23 +2045,36 @@ pub(crate) async fn initialize_key_state(
     // An existing unreadable record is not an invitation to create a new wrap key.
     // A concurrent winner may have appeared since the caller's initial read.
     let state_path = host.config_dir().join(KEY_STATE_FILE);
-    if read_if_present(host, &state_path).await?.is_some() {
-        return load_key_state(host)
-            .await?
-            .ok_or_else(|| VaultError::Decryption {
-                message: unusable_key_state_message(&state_path),
-                path: state_path.display().to_string(),
-            });
+    let present = read_if_present(host, &state_path).await.map_err(|err| {
+        if is_not_regular_file(&err) {
+            not_regular_state_file(&state_path)
+        } else {
+            err
+        }
+    })?;
+    if present.is_some() {
+        return load_published_key_state(host).await;
     }
     if write_snapshot(host, &snapshot, &RevocationState::default(), None).await? {
         return Ok(snapshot);
     }
-    load_key_state(host)
-        .await?
-        .ok_or_else(|| VaultError::Decryption {
+    load_published_key_state(host).await
+}
+
+/// Load a key state that is known to have been published, failing closed
+/// with recovery guidance (and the specific reason, when there is one) if it
+/// is unusable.
+async fn load_published_key_state(host: &dyn HostPlatform) -> Result<KeyStateSnapshot, VaultError> {
+    let state_path = host.config_dir().join(KEY_STATE_FILE);
+    match try_load_raw(host).await? {
+        RawLoad::Present(parsed, _) => {
+            snapshot_from_raw(*parsed).map_err(|reason| unusable_key_state(reason, &state_path))
+        }
+        RawLoad::Absent | RawLoad::Corrupt => Err(VaultError::Decryption {
             message: unusable_key_state_message(&state_path),
-            path: host.config_dir().join(KEY_STATE_FILE).display().to_string(),
-        })
+            path: state_path.display().to_string(),
+        }),
+    }
 }
 
 /// How [`write_raw_state`] replaces an existing `keys.enc`: only while the
@@ -1935,6 +2117,15 @@ async fn write_raw_state(
     revocation: &RevocationState,
     replace: Option<&Replace<'_>>,
 ) -> Result<bool, VaultError> {
+    // Never write an expiry the reader rejects (spec 001 L8): such a store
+    // would fail every later load.
+    if grace_period_expires_at.is_some_and(|expiry| expiry > grace_expiry::MAX_SAFE_INTEGER) {
+        return Err(VaultError::Other(
+            "Refusing to write key state: gracePeriodExpiresAt would exceed Number.MAX_SAFE_INTEGER"
+                .to_string(),
+        ));
+    }
+
     let wrap_path = host.config_dir().join(KEY_WRAP_FILE);
     let wrap_key = if replace.is_some() {
         read_key(host, &wrap_path).await?
@@ -2249,6 +2440,9 @@ mod tests {
         /// Modification times (epoch ms), set to now on every write and
         /// back-dated by tests.
         modified: Mutex<HashMap<PathBuf, u64>>,
+        /// Paths that exist as directories: reading one fails with
+        /// `EISDIR`, as the native and Node hosts report it.
+        directories: Mutex<HashSet<PathBuf>>,
         /// An in-memory OS-level lock (see
         /// [`HostPlatform::try_lock_exclusive`]): `None` (the default) means
         /// the host has none, like the WASM bridge; `Some(held)` is set while
@@ -2285,6 +2479,7 @@ mod tests {
                 fail_rename: std::sync::atomic::AtomicBool::new(false),
                 fail_lock_create: std::sync::atomic::AtomicBool::new(false),
                 modified: Mutex::new(HashMap::new()),
+                directories: Mutex::new(HashSet::new()),
                 os_lock: None,
                 fail_os_lock: std::sync::atomic::AtomicBool::new(false),
                 os_lock_held_at_lock_moves: Mutex::new(Vec::new()),
@@ -2343,6 +2538,14 @@ mod tests {
             self.read_file(path).await
         }
         async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
+            if self.directories.lock().unwrap().contains(path) {
+                return Err(VaultError::Filesystem {
+                    message: format!("Failed to read {}: Is a directory", path.display()),
+                    path: path.display().to_string(),
+                    permission: "read".to_string(),
+                    code: Some("EISDIR".to_string()),
+                });
+            }
             if self.deny_read.lock().unwrap().contains(path) {
                 return Err(VaultError::Filesystem {
                     message: format!("Permission denied reading {}", path.display()),
@@ -2393,7 +2596,8 @@ mod tests {
             }
         }
         async fn file_exists(&self, path: &Path) -> Result<bool, VaultError> {
-            let exists = self.files.lock().unwrap().contains_key(path);
+            let exists = self.files.lock().unwrap().contains_key(path)
+                || self.directories.lock().unwrap().contains(path);
             if !exists && path.file_name().is_some_and(|name| name == KEY_WRAP_FILE) {
                 if let Some((arrived, bytes)) = self.arrives_with_wrap_check.lock().unwrap().take()
                 {
@@ -2657,6 +2861,43 @@ mod tests {
             Some("k-1-aaaa")
         );
         assert_eq!(loaded.grace_period_expires_at_ms, Some(expires_at));
+    }
+
+    /// The writer never persists a grace expiry the reader would reject
+    /// (spec 001 L8): saving one past `Number.MAX_SAFE_INTEGER` fails and
+    /// writes nothing.
+    #[tokio::test]
+    async fn save_refuses_grace_expiry_above_max_safe_integer() {
+        let host = TestHost::new();
+        let err = save_key_state(
+            &host,
+            &KeyStateSnapshot {
+                current: make_key("k-2-bbbb", 0x22, 1_705_314_600),
+                previous: Some(make_key("k-1-aaaa", 0x11, 1_705_300_000)),
+                grace_period_expires_at_ms: Some(grace_expiry::MAX_SAFE_INTEGER + 1),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("Number.MAX_SAFE_INTEGER"), "{err}");
+        assert!(load_key_state(&host).await.unwrap().is_none());
+
+        // The bound itself is written and loads again.
+        save_key_state(
+            &host,
+            &KeyStateSnapshot {
+                current: make_key("k-2-bbbb", 0x22, 1_705_314_600),
+                previous: Some(make_key("k-1-aaaa", 0x11, 1_705_300_000)),
+                grace_period_expires_at_ms: Some(grace_expiry::MAX_SAFE_INTEGER),
+            },
+        )
+        .await
+        .unwrap();
+        let loaded = load_key_state(&host).await.unwrap().unwrap();
+        assert_eq!(
+            loaded.grace_period_expires_at_ms,
+            Some(grace_expiry::MAX_SAFE_INTEGER)
+        );
     }
 
     #[tokio::test]
@@ -3157,6 +3398,397 @@ mod tests {
     // -------------------------------------------------------------------
     // Issue #298 — lease revocation store.
     // -------------------------------------------------------------------
+
+    // -------------------------------------------------------------------
+    // Issue #476: unusable key state parity with the TS library (PR #413)
+    // -------------------------------------------------------------------
+
+    /// Seal `json` as `keys.enc` under the host's established `.keys.wrap`.
+    async fn write_sealed_state(host: &TestHost, json: &str) {
+        let wrap = host
+            .read_file(&host.config_dir().join(KEY_WRAP_FILE))
+            .await
+            .unwrap();
+        let envelope = encrypt_gcm(&wrap, json).unwrap();
+        host.write_file(
+            &host.config_dir().join(KEY_STATE_FILE),
+            envelope.as_bytes(),
+            0o600,
+        )
+        .await
+        .unwrap();
+    }
+
+    fn raw_key_json(id: &str, byte: u8) -> String {
+        format!(
+            r#"{{"id":"{id}","key":"{}","createdAt":"2024-01-15T10:30:00.000Z"}}"#,
+            Base64::encode_string(&[byte; GCM_KEY_BYTES])
+        )
+    }
+
+    /// A far-future grace expiry, so the grace period is running.
+    const FUTURE_MS: u64 = 4_102_444_800_000;
+
+    fn assert_unusable(err: &VaultError, reason: &str, state_path: &Path) {
+        assert!(
+            matches!(err, VaultError::Decryption { message, path }
+                if message.starts_with(reason)
+                    && message.contains("will not replace it")
+                    && message.contains("delete keys.enc to start a fresh key state")
+                    && *path == state_path.display().to_string()),
+            "{err:?}"
+        );
+    }
+
+    /// Every path that opens or updates the store refuses it with `reason`,
+    /// and none of them rewrites it.
+    async fn assert_store_refused(host: &TestHost, reason: &str) {
+        let state_path = host.config_dir().join(KEY_STATE_FILE);
+        let before = host.read_file(&state_path).await.unwrap();
+
+        assert!(load_key_state(host).await.unwrap().is_none());
+        let err = initialize_key_state(
+            host,
+            KeyStateSnapshot {
+                current: make_key("k-new-bbbb", 0x22, 1_705_314_600),
+                previous: None,
+                grace_period_expires_at_ms: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_unusable(&err, reason, &state_path);
+
+        let err = match mutate_key_state(host, |_| Ok(())).await {
+            Ok(_) => panic!("an unusable store must not be updated"),
+            Err(err) => err,
+        };
+        assert_unusable(&err, reason, &state_path);
+
+        assert_eq!(host.read_file(&state_path).await.unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn invalid_previous_key_in_grace_fails_closed() {
+        let host = TestHost::new();
+        seed_key_state(&host).await;
+        // A previous key of the wrong length, still in its grace period.
+        let json = format!(
+            r#"{{"version":1,"current":{},"previous":{{"id":"k-0-prev","key":"AQID","createdAt":"2024-01-15T10:30:00.000Z"}},"gracePeriodExpiresAt":{FUTURE_MS}}}"#,
+            raw_key_json("k-1-aaaa", 0x11)
+        );
+        write_sealed_state(&host, &json).await;
+
+        assert_store_refused(&host, "Invalid previous token key").await;
+
+        // Lease revocation never touches key material, so it still works over
+        // the unusable previous key and writes it back verbatim.
+        let revoked = mutate_revocation_state(&host, |state| {
+            state.jti.push(JtiEntry {
+                jti: "lease-1".into(),
+                exp: u64::MAX,
+            });
+        })
+        .await
+        .unwrap();
+        assert_eq!(revoked.jti.len(), 1);
+        let wrap = host
+            .read_file(&host.config_dir().join(KEY_WRAP_FILE))
+            .await
+            .unwrap();
+        let envelope = host
+            .read_file(&host.config_dir().join(KEY_STATE_FILE))
+            .await
+            .unwrap();
+        let plaintext = decrypt_gcm(&wrap, std::str::from_utf8(&envelope).unwrap()).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&plaintext).unwrap();
+        assert_eq!(
+            value["previous"],
+            serde_json::json!({
+                "id": "k-0-prev",
+                "key": "AQID",
+                "createdAt": "2024-01-15T10:30:00.000Z",
+            })
+        );
+        assert_eq!(value["gracePeriodExpiresAt"], serde_json::json!(FUTURE_MS));
+        assert_eq!(value["jti"][0]["jti"], "lease-1");
+        // ...and the store is still refused for token-key use.
+        assert_store_refused(&host, "Invalid previous token key").await;
+    }
+
+    /// An explicit `null` previous key is invalid state, as the TS reader
+    /// treats it, not an absent one.
+    #[test]
+    fn previous_reader_refuses_null() {
+        fn parse(previous: Option<&str>) -> Option<Option<String>> {
+            let current = raw_key_json("k-1-aaaa", 0x11);
+            let json = match previous {
+                Some(value) => format!(r#"{{"version":1,"current":{current},"previous":{value}}}"#),
+                None => format!(r#"{{"version":1,"current":{current}}}"#),
+            };
+            serde_json::from_str::<RawKeyState>(&json)
+                .ok()
+                .map(|state| state.previous.map(|key| key.id))
+        }
+        assert_eq!(parse(None), Some(None));
+        assert_eq!(
+            parse(Some(&raw_key_json("k-0-prev", 0x22))),
+            Some(Some("k-0-prev".into()))
+        );
+        assert_eq!(parse(Some("null")), None);
+        assert_eq!(parse(Some(r#""k-0-prev""#)), None);
+        assert_eq!(parse(Some("{}")), None);
+    }
+
+    #[tokio::test]
+    async fn null_previous_key_fails_closed() {
+        let host = TestHost::new();
+        seed_key_state(&host).await;
+        let json = format!(
+            r#"{{"version":1,"current":{},"previous":null}}"#,
+            raw_key_json("k-1-aaaa", 0x11)
+        );
+        write_sealed_state(&host, &json).await;
+        let state_path = host.config_dir().join(KEY_STATE_FILE);
+        let before = host.read_file(&state_path).await.unwrap();
+
+        assert!(load_key_state(&host).await.unwrap().is_none());
+        let err = match mutate_key_state(&host, |_| Ok(())).await {
+            Ok(_) => panic!("a store with a null previous key must not be updated"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(&err, VaultError::Decryption { message, .. } if message.contains("failed to authenticate or parse")),
+            "{err:?}"
+        );
+        assert!(mutate_revocation_state(&host, |_| {}).await.is_err());
+        assert_eq!(host.read_file(&state_path).await.unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn invalid_previous_key_after_grace_is_dropped() {
+        let host = TestHost::new();
+        seed_key_state(&host).await;
+        let json = format!(
+            r#"{{"version":1,"current":{},"previous":{{"id":"k-0-prev","key":"AQID","createdAt":"bad"}},"gracePeriodExpiresAt":1000}}"#,
+            raw_key_json("k-1-aaaa", 0x11)
+        );
+        write_sealed_state(&host, &json).await;
+
+        let loaded = load_key_state(&host).await.unwrap().unwrap();
+        assert_eq!(loaded.current.id, "k-1-aaaa");
+        assert!(loaded.previous.is_none());
+        assert!(loaded.grace_period_expires_at_ms.is_none());
+    }
+
+    #[tokio::test]
+    async fn previous_key_without_grace_expiry_fails_closed() {
+        let host = TestHost::new();
+        seed_key_state(&host).await;
+        let json = format!(
+            r#"{{"version":1,"current":{},"previous":{}}}"#,
+            raw_key_json("k-1-aaaa", 0x11),
+            raw_key_json("k-0-prev", 0x22)
+        );
+        write_sealed_state(&host, &json).await;
+
+        assert_store_refused(
+            &host,
+            "Invalid key state: previous and gracePeriodExpiresAt must appear together",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn grace_expiry_without_previous_key_fails_closed() {
+        let host = TestHost::new();
+        seed_key_state(&host).await;
+        let json = format!(
+            r#"{{"version":1,"current":{},"gracePeriodExpiresAt":{FUTURE_MS}}}"#,
+            raw_key_json("k-1-aaaa", 0x11)
+        );
+        write_sealed_state(&host, &json).await;
+
+        assert_store_refused(
+            &host,
+            "Invalid key state: previous and gracePeriodExpiresAt must appear together",
+        )
+        .await;
+    }
+
+    /// Older TS versions wrote `Date.now() + graceMs` unrounded.
+    #[tokio::test]
+    async fn fractional_grace_expiry_is_rounded_up() {
+        let host = TestHost::new();
+        seed_key_state(&host).await;
+        let json = format!(
+            r#"{{"version":1,"current":{},"previous":{},"gracePeriodExpiresAt":{FUTURE_MS}.25}}"#,
+            raw_key_json("k-1-aaaa", 0x11),
+            raw_key_json("k-0-prev", 0x22)
+        );
+        write_sealed_state(&host, &json).await;
+
+        let loaded = load_key_state(&host).await.unwrap().unwrap();
+        assert_eq!(loaded.previous.as_ref().unwrap().id, "k-0-prev");
+        assert_eq!(loaded.grace_period_expires_at_ms, Some(FUTURE_MS + 1));
+
+        // An update rewrites it as an integer that the TS reader accepts.
+        let (_, released) = mutate_key_state(&host, |_| Ok(())).await.unwrap();
+        released.unwrap();
+        let loaded = load_key_state(&host).await.unwrap().unwrap();
+        assert_eq!(loaded.grace_period_expires_at_ms, Some(FUTURE_MS + 1));
+    }
+
+    #[test]
+    fn grace_expiry_reader_accepts_only_finite_non_negative_numbers() {
+        fn parse(value: &str) -> Option<Option<u64>> {
+            #[derive(Deserialize)]
+            struct Probe {
+                #[serde(default, deserialize_with = "grace_expiry::deserialize")]
+                g: Option<u64>,
+            }
+            serde_json::from_str::<Probe>(&format!(r#"{{"g":{value}}}"#))
+                .ok()
+                .map(|probe| probe.g)
+        }
+        assert_eq!(parse("0"), Some(Some(0)));
+        assert_eq!(parse("1700000000000"), Some(Some(1_700_000_000_000)));
+        assert_eq!(parse("1700000000000.25"), Some(Some(1_700_000_000_001)));
+        assert_eq!(parse("0.5"), Some(Some(1)));
+        assert_eq!(parse("1.5e3"), Some(Some(1500)));
+        assert_eq!(parse("-1"), None);
+        assert_eq!(parse("-0.5"), None);
+        assert_eq!(parse("1e400"), None);
+        assert_eq!(parse("1e30"), None);
+        // Bounded to Number.MAX_SAFE_INTEGER (spec 001 L8: a JSON-safe integer).
+        assert_eq!(parse("9007199254740991"), Some(Some(9_007_199_254_740_991)));
+        assert_eq!(parse("9007199254740992"), None);
+        assert_eq!(parse("9007199254740992.0"), None);
+        assert_eq!(parse("10000000000000000000"), None);
+        assert_eq!(parse("1e19"), None);
+        assert_eq!(parse("18446744073709551615"), None);
+        assert_eq!(parse("null"), None);
+        assert_eq!(parse(r#""1700000000000""#), None);
+        assert_eq!(parse("true"), None);
+
+        assert_eq!(grace_expiry::from_f64(f64::NAN), None);
+        assert_eq!(grace_expiry::from_f64(f64::INFINITY), None);
+        assert_eq!(grace_expiry::from_f64(f64::NEG_INFINITY), None);
+        assert_eq!(grace_expiry::from_f64(-0.0), Some(0));
+        assert_eq!(
+            grace_expiry::from_f64(9_007_199_254_740_991.0),
+            Some(9_007_199_254_740_991)
+        );
+        assert_eq!(grace_expiry::from_f64(9_007_199_254_740_992.0), None);
+        assert_eq!(grace_expiry::from_f64(1e19), None);
+    }
+
+    #[tokio::test]
+    async fn negative_grace_expiry_fails_closed() {
+        let host = TestHost::new();
+        seed_key_state(&host).await;
+        let json = format!(
+            r#"{{"version":1,"current":{},"previous":{},"gracePeriodExpiresAt":-5}}"#,
+            raw_key_json("k-1-aaaa", 0x11),
+            raw_key_json("k-0-prev", 0x22)
+        );
+        write_sealed_state(&host, &json).await;
+        let state_path = host.config_dir().join(KEY_STATE_FILE);
+
+        assert!(load_key_state(&host).await.unwrap().is_none());
+        let err = match mutate_key_state(&host, |_| Ok(())).await {
+            Ok(_) => panic!("an unparseable store must not be updated"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, VaultError::Decryption { .. }), "{err:?}");
+        let err = initialize_key_state(
+            &host,
+            KeyStateSnapshot {
+                current: make_key("k-new-bbbb", 0x22, 1_705_314_600),
+                previous: None,
+                grace_period_expires_at_ms: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, VaultError::Decryption { message, .. } if message.contains("will not replace it")),
+            "{err:?}"
+        );
+        assert!(host.read_file(&state_path).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn directory_at_state_file_is_reported_with_recovery_steps() {
+        let host = TestHost::new();
+        let state_path = host.config_dir().join(KEY_STATE_FILE);
+        host.directories.lock().unwrap().insert(state_path.clone());
+
+        let expected = |err: &VaultError| {
+            matches!(err, VaultError::Decryption { message, path }
+                if message.contains("is not a regular file, so vaultkeeper will not read or replace it")
+                    && message.contains("from the same backup")
+                    && *path == state_path.display().to_string())
+        };
+        let err = load_key_state(&host).await.unwrap_err();
+        assert!(expected(&err), "{err:?}");
+        let err = initialize_key_state(
+            &host,
+            KeyStateSnapshot {
+                current: make_key("k-new-bbbb", 0x22, 1_705_314_600),
+                previous: None,
+                grace_period_expires_at_ms: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(expected(&err), "{err:?}");
+        // No wrapping key is created beside it.
+        assert!(
+            !host
+                .file_exists(&host.config_dir().join(KEY_WRAP_FILE))
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn directory_at_wrap_file_is_reported_with_recovery_steps() {
+        let host = TestHost::new();
+        seed_key_state(&host).await;
+        let wrap_path = host.config_dir().join(KEY_WRAP_FILE);
+        host.files.lock().unwrap().remove(&wrap_path);
+        host.directories.lock().unwrap().insert(wrap_path.clone());
+        let state_path = host.config_dir().join(KEY_STATE_FILE);
+
+        let err = load_key_state(&host).await.unwrap_err();
+        assert!(
+            matches!(&err, VaultError::Decryption { message, path }
+                if message.starts_with(&format!(
+                    "Refusing to use wrapping key file at {}: it is not a regular file",
+                    wrap_path.display()
+                ))
+                    && message.contains("will not replace it")
+                    && *path == state_path.display().to_string()),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_wrap_file_is_reported_with_recovery_steps() {
+        let host = TestHost::new();
+        seed_key_state(&host).await;
+        let wrap_path = host.config_dir().join(KEY_WRAP_FILE);
+        host.delete_file(&wrap_path).await.unwrap();
+        let state_path = host.config_dir().join(KEY_STATE_FILE);
+
+        let err = load_key_state(&host).await.unwrap_err();
+        assert_unusable(
+            &err,
+            &format!("Missing key material at {}", wrap_path.display()),
+            &state_path,
+        );
+    }
 
     async fn seed_key_state(host: &TestHost) {
         save_key_state(
