@@ -23,7 +23,8 @@ import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { mock, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { createNodeHost } from '../node-host.js'
+import { createNodeHost, readBounded } from '../node-host.js'
+import type { BoundedReadSource } from '../node-host.js'
 
 const unixOnly = { skip: process.platform === 'win32' }
 
@@ -650,3 +651,47 @@ await test(
     })
   },
 )
+
+await test('readBounded returns exactly the bytes read when reads come back short', async () => {
+  const content = Buffer.from(Array.from({ length: 200 * 1024 + 7 }, (_, i) => (i * 31 + 7) % 251))
+  let offset = 0
+  let calls = 0
+  // A source that returns at most 1000 bytes per read, fewer than asked.
+  const source: BoundedReadSource = {
+    read(buffer, at, length) {
+      calls++
+      const bytesRead = Math.min(length, 1000, content.byteLength - offset)
+      content.copy(buffer, at, offset, offset + bytesRead)
+      offset += bytesRead
+      return Promise.resolve({ bytesRead })
+    },
+  }
+  const read = await readBounded(source, 'short', 16 * 1024 * 1024, content.byteLength)
+  assert.ok(calls > 1)
+  assert.equal(Buffer.compare(read, content), 0)
+
+  // A file that grew past the size `fstat` reported is still read whole
+  // within the cap, and refused past it.
+  offset = 0
+  const grown = await readBounded(source, 'grown', 16 * 1024 * 1024, 10)
+  assert.equal(Buffer.compare(grown, content), 0)
+  offset = 0
+  await assert.rejects(readBounded(source, 'capped', content.byteLength - 1, 10), {
+    name: 'HostFilesystemError',
+    code: 'EFBIG',
+  })
+})
+
+await test('readRegularFile round-trips an entry larger than 64 KiB', async () => {
+  await withStorage(async (directory) => {
+    const host = createNodeHost(directory)
+    if (host.readRegularFile === undefined) {
+      throw new Error('createNodeHost must implement readRegularFile')
+    }
+    const content = Buffer.from(Array.from({ length: 300 * 1024 + 3 }, (_, i) => (i * 17) % 256))
+    const path = join(directory, 'large')
+    await writeFile(path, content)
+    const read = await host.readRegularFile(path, 16 * 1024 * 1024)
+    assert.equal(Buffer.compare(Buffer.from(read), content), 0)
+  })
+})

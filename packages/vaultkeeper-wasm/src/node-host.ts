@@ -251,23 +251,57 @@ async function openFailedOnNonRegularFile(err: unknown, path: string): Promise<b
   }
 }
 
-/** Read at most `maxBytes + 1` bytes, so a file that grew past the cap is still refused. */
-async function readBounded(handle: FileHandle, path: string, maxBytes: number): Promise<Buffer> {
-  const chunks: Buffer[] = []
+/**
+ * The part of a `FileHandle` that {@link readBounded} uses.
+ * @internal
+ */
+export interface BoundedReadSource {
+  read(
+    buffer: Buffer,
+    offset: number,
+    length: number,
+    position: null,
+  ): Promise<{ readonly bytesRead: number }>
+}
+
+/**
+ * Read at most `maxBytes + 1` bytes into one buffer sized from `sizeHint`
+ * (the handle's `fstat` size), so a file that grew past the cap is still
+ * refused. A short read only advances the offset, so the bytes returned are
+ * exactly the bytes read. The buffer grows, within the cap, only if the file
+ * grew after `fstat`. The returned `Buffer` views the buffer that was read
+ * into; every other buffer, and the read buffer on any failure, is zeroed.
+ * @internal
+ */
+export async function readBounded(
+  handle: BoundedReadSource,
+  path: string,
+  maxBytes: number,
+  sizeHint: number,
+): Promise<Buffer> {
+  // One byte past the expected size detects a file that grew.
+  let buffer = Buffer.alloc(Math.min(Math.max(sizeHint, 0), maxBytes) + 1)
   let total = 0
+  let returned = false
   try {
     for (;;) {
-      const chunk = Buffer.alloc(Math.min(64 * 1024, maxBytes + 1 - total))
-      chunks.push(chunk)
-      const { bytesRead } = await handle.read(chunk, 0, chunk.byteLength, null)
+      if (total === buffer.byteLength) {
+        if (total > maxBytes) throw fileTooLarge(path, maxBytes)
+        const grown = Buffer.alloc(Math.min(buffer.byteLength * 2, maxBytes + 1))
+        buffer.copy(grown, 0, 0, total)
+        buffer.fill(0)
+        buffer = grown
+      }
+      const { bytesRead } = await handle.read(buffer, total, buffer.byteLength - total, null)
       if (bytesRead === 0) break
       total += bytesRead
-      if (total > maxBytes) throw fileTooLarge(path, maxBytes)
     }
-    return Buffer.concat(chunks, total)
+    if (total > maxBytes) throw fileTooLarge(path, maxBytes)
+    returned = true
+    return buffer.subarray(0, total)
   } finally {
-    // The chunks may hold key bytes; only the concatenated copy is returned.
-    for (const chunk of chunks) chunk.fill(0)
+    // The buffer may hold key bytes; on failure nothing else references it.
+    if (!returned) buffer.fill(0)
   }
 }
 
@@ -308,7 +342,7 @@ async function readRegularFileOnce(path: string, maxBytes: number): Promise<Buff
     // Refused from the handle's size before anything is read, so a planted
     // (for example sparse) oversized file is never buffered.
     if (opened.size > BigInt(maxBytes)) throw fileTooLarge(path, maxBytes)
-    return await readBounded(handle, path, maxBytes)
+    return await readBounded(handle, path, maxBytes, Number(opened.size))
   } finally {
     await handle.close().catch(() => undefined)
   }

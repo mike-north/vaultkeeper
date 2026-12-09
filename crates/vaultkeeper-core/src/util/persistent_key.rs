@@ -48,6 +48,12 @@ impl Links {
     }
 }
 
+/// Whether `err` reports a host that cannot read without following links
+/// (code `ENOTSUP`, see [`HostPlatform::read_regular_file`]).
+pub(crate) fn is_unsupported_read(err: &VaultError) -> bool {
+    matches!(err, VaultError::Filesystem { code: Some(code), .. } if code == "ENOTSUP")
+}
+
 /// Resolve a missing read without treating an occupied directory entry as absent.
 pub(crate) async fn read_if_present(
     host: &dyn HostPlatform,
@@ -257,16 +263,21 @@ impl SealedRecords<'_> {
     /// config directory's `signing/`), so a writer of it could otherwise plant
     /// a link or FIFO there. A link or special file cannot be read, so it
     /// counts as a dependent record and the key is not created or repaired.
-    async fn first(&self, host: &dyn HostPlatform) -> Option<String> {
+    ///
+    /// The one error returned is a host that cannot read without following
+    /// links (code `ENOTSUP`, see [`HostPlatform::read_regular_file`]): it
+    /// could not inspect any record, so it is reported as itself rather than
+    /// as a record that blocks the key.
+    async fn first(&self, host: &dyn HostPlatform) -> Result<Option<String>, VaultError> {
         for file in self.files {
             match host.file_exists(file).await {
                 Ok(false) => {}
-                Ok(true) => return Some(file.display().to_string()),
+                Ok(true) => return Ok(Some(file.display().to_string())),
                 Err(err) => {
-                    return Some(format!(
+                    return Ok(Some(format!(
                         "{} (could not be inspected: {err})",
                         file.display()
-                    ));
+                    )));
                 }
             }
         }
@@ -274,10 +285,10 @@ impl SealedRecords<'_> {
             let names = match host.list_dir(dir.path).await {
                 Ok(names) => names,
                 Err(err) => {
-                    return Some(format!(
+                    return Ok(Some(format!(
                         "{} (could not be listed: {err})",
                         dir.path.display()
-                    ));
+                    )));
                 }
             };
             for name in names {
@@ -292,6 +303,7 @@ impl SealedRecords<'_> {
                     Ok(Some(bytes)) if !crate::backend::file::is_encrypted_entry(&bytes) => {
                         continue;
                     }
+                    Err(err) if is_unsupported_read(&err) => return Err(err),
                     Ok(Some(_)) | Err(_) => {}
                 }
                 if let Some(foreign) = dir.foreign
@@ -299,10 +311,10 @@ impl SealedRecords<'_> {
                 {
                     continue;
                 }
-                return Some(path.display().to_string());
+                return Ok(Some(path.display().to_string()));
             }
         }
-        None
+        Ok(None)
     }
 
     /// Every location named for abandonment: each file, and each record
@@ -345,7 +357,7 @@ pub(crate) async fn open_key_for_write_unless_sealed(
         Err(VaultError::Decryption { message, .. }) => (message, true),
         Err(err) => return Err(err),
     };
-    let Some(record) = sealed.first(host).await else {
+    let Some(record) = sealed.first(host).await? else {
         let repair = malformed.then_some(repair_path);
         return open_key_for_write_with(host, path, repair, publication, links).await;
     };
@@ -473,6 +485,8 @@ mod tests {
     struct UnreadableOnRecheck {
         reads: Mutex<usize>,
         config_dir: PathBuf,
+        /// The code the sealed record's read fails with.
+        record_code: &'static str,
     }
 
     fn fs_error(path: &Path, code: &str) -> VaultError {
@@ -505,7 +519,7 @@ mod tests {
         async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
             // The sealed record itself is unreadable, so it still counts.
             if path.ends_with("record.enc") {
-                return Err(fs_error(path, "EACCES"));
+                return Err(fs_error(path, self.record_code));
             }
             let mut reads = self.reads.lock().unwrap();
             *reads += 1;
@@ -542,6 +556,7 @@ mod tests {
         let host = UnreadableOnRecheck {
             reads: Mutex::new(0),
             config_dir: PathBuf::from("/vault"),
+            record_code: "EACCES",
         };
         let dir = Path::new("/vault/file");
         let err = open_key_for_write_unless_sealed(
@@ -566,6 +581,42 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(*host.reads.lock().unwrap(), 2);
+    }
+
+    /// A host that cannot read a record without following links (`ENOTSUP`)
+    /// inspected nothing: the scan reports that error as itself instead of
+    /// as a dependent record that advises deleting records.
+    #[tokio::test]
+    async fn unsupported_record_read_propagates_from_the_sealed_record_scan() {
+        let host = UnreadableOnRecheck {
+            reads: Mutex::new(0),
+            config_dir: PathBuf::from("/vault"),
+            record_code: "ENOTSUP",
+        };
+        let dir = Path::new("/vault/file");
+        let err = open_key_for_write_unless_sealed(
+            &host,
+            &dir.join(".key"),
+            &dir.join(".k.r"),
+            Publication::Ordinary,
+            SealedRecords {
+                files: &[],
+                dirs: &[SealedDir {
+                    path: dir,
+                    suffixes: &[".enc"],
+                    foreign: None,
+                }],
+            },
+            Links::Follow,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, VaultError::Filesystem { code: Some(code), .. } if code == "ENOTSUP"),
+            "{err:?}"
+        );
+        // The key is read once; no confirming re-read follows the scan.
+        assert_eq!(*host.reads.lock().unwrap(), 1);
     }
 
     /// The replacement stage must fit anywhere `.key`, the shortest active

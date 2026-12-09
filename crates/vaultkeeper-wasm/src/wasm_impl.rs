@@ -558,8 +558,15 @@ impl HostPlatform for JsHostPlatform {
             .await
             .map_err(|e| fs_rejection_to_vault_error(&e, path, "read"))?;
         if is_uint8_array(&result) {
-            let array = Uint8Array::new(&result);
-            if u64::from(array.length()) > max_len {
+            // The host's own array, not a copy (`Uint8Array::new` would
+            // construct a copy and leave the original unzeroed).
+            let array: Uint8Array = result.unchecked_into();
+            // The JS array may hold key bytes. Zero it once its bytes are
+            // copied out, or once it is refused, so the only remaining copy
+            // is the one the core owns (and zeroes).
+            let length = array.length();
+            if u64::from(length) > max_len {
+                array.fill(0, 0, length);
                 return Err(VaultError::Filesystem {
                     message: format!(
                         "readRegularFile() returned more than {max_len} bytes for {}",
@@ -570,7 +577,9 @@ impl HostPlatform for JsHostPlatform {
                     code: Some("EFBIG".to_string()),
                 });
             }
-            Ok(array.to_vec())
+            let bytes = array.to_vec();
+            array.fill(0, 0, length);
+            Ok(bytes)
         } else {
             Err(VaultError::Filesystem {
                 message: "readRegularFile() result is not a Uint8Array".to_string(),

@@ -1435,14 +1435,17 @@ describe('@vaultkeeper/wasm SDK', () => {
         }
         return nodeHost.readRegularFile(path, maxBytes)
       }
-      // Each cap the core passes, by file name.
+      // Each cap the core passes, by file name, and every array returned.
       const caps = new Map<string, number>()
+      const returned: Uint8Array[] = []
       const vault = await createVaultKeeper(
         {
           ...nodeHost,
-          readRegularFile: (path: string, maxBytes: number) => {
+          readRegularFile: async (path: string, maxBytes: number) => {
             caps.set(basename(path), maxBytes)
-            return readRegularFile(path, maxBytes)
+            const bytes = await readRegularFile(path, maxBytes)
+            returned.push(bytes)
+            return bytes
           },
         },
         { skipDoctor: true },
@@ -1453,16 +1456,30 @@ describe('@vaultkeeper/wasm SDK', () => {
       } finally {
         vault.free()
       }
+      // The bridge zeroes each JS array once it has copied the bytes out, so
+      // no key or entry bytes linger in JS memory.
+      assert.ok(returned.some((bytes) => bytes.byteLength > 0))
+      for (const bytes of returned) {
+        assert.ok(
+          bytes.every((byte) => byte === 0),
+          'readRegularFile results must be zeroed',
+        )
+      }
       // A `.key` is read with the key-file cap, an entry with the entry cap.
       assert.equal(caps.get('.key'), 1024)
       assert.equal(caps.get('61.enc'), 16 * 1024 * 1024)
 
-      // A host result over the cap is refused by the bridge as well.
+      // A host result over the cap is refused by the bridge as well, and
+      // zeroed.
+      const refused: Uint8Array[] = []
       const oversized = await createVaultKeeper(
         {
           ...nodeHost,
-          readRegularFile: (_path: string, maxBytes: number) =>
-            Promise.resolve(new Uint8Array(maxBytes + 1)),
+          readRegularFile: (_path: string, maxBytes: number) => {
+            const bytes = new Uint8Array(maxBytes + 1).fill(0xff)
+            refused.push(bytes)
+            return Promise.resolve(bytes)
+          },
         },
         { skipDoctor: true },
       )
@@ -1473,6 +1490,13 @@ describe('@vaultkeeper/wasm SDK', () => {
         })
       } finally {
         oversized.free()
+      }
+      assert.ok(refused.length > 0)
+      for (const bytes of refused) {
+        assert.ok(
+          bytes.every((byte) => byte === 0),
+          'a refused readRegularFile result must be zeroed',
+        )
       }
 
       // A host without readRegularFile never falls back to a link-following read.
