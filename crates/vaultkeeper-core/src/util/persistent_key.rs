@@ -67,6 +67,11 @@ pub(crate) enum Publication {
 }
 
 /// Permit explicitly requested repair only while opening for a write.
+///
+/// An already-present key is returned from [`HostPlatform::read_file`], which
+/// settles any pending rename-fallback publication of a key file before it
+/// returns (issue #469), so a record is never sealed under a key that a
+/// renamer holding `.vkl` is about to replace.
 pub(crate) async fn open_key_for_write(
     host: &dyn HostPlatform,
     path: &Path,

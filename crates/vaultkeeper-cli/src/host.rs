@@ -353,6 +353,49 @@ fn after_rename_fallback_settles<T>(
     decide()
 }
 
+/// Key files, repair candidates and initial token state whose reads settle a
+/// pending rename-fallback publication. Matches the WASM Node host's
+/// `SETTLED_KEY_FILES`.
+const SETTLED_KEY_FILES: [&str; 5] = [".key", ".k.r", ".keys.wrap", ".keys.wrap.r", "keys.enc"];
+
+/// Read a file, settling any pending rename-fallback publication first when
+/// it is key material (issue #469).
+///
+/// The core opens an existing key for a write with a plain read. A linker's
+/// file can appear after a rename-fallback writer (another runtime's, or one
+/// on a platform or filesystem without a no-replace rename) found it absent
+/// under `.vkl`; that writer then renames over it. Handing back the linker's
+/// bytes would let a record be sealed under a key that is about to be
+/// replaced, and so become undecryptable. While `.vkl` is held, wait for it
+/// and read again inside it; a lock that stays held past the wait budget
+/// fails with its typed lock error rather than returning the provisional key.
+///
+/// The first read is always discarded: a renamer may have replaced the file
+/// and released `.vkl` between it and the lock check, so only a read made
+/// after `.vkl` is seen free (or inside it) is returned. Only key files wait:
+/// a `.vkl` that cannot be reclaimed must not stall every other read.
+fn read_settled_file(path: &Path) -> Result<Vec<u8>, VaultError> {
+    let error = |e: std::io::Error| VaultError::Filesystem {
+        message: format!("Failed to read {}: {e}", path.display()),
+        path: path.display().to_string(),
+        permission: "read".to_string(),
+        code: io_error_code(&e),
+    };
+    let first = std::fs::read(path).map_err(error)?;
+    let settles = path
+        .file_name()
+        .is_some_and(|name| SETTLED_KEY_FILES.iter().any(|key| name == *key));
+    if !settles {
+        return Ok(first);
+    }
+    drop(zeroize::Zeroizing::new(first));
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    after_rename_fallback_settles(parent, error, || std::fs::read(path).map_err(error))
+}
+
 /// Rename `from` to `to` unless `to` exists, reporting `false` when it does.
 /// The `.vkl` lock already serializes vaultkeeper's own renamers; refusing to
 /// replace also protects a linker's file published without the lock. Where
@@ -956,12 +999,7 @@ impl HostPlatform for NativeHostPlatform {
     }
 
     async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
-        std::fs::read(path).map_err(|e| VaultError::Filesystem {
-            message: format!("Failed to read {}: {e}", path.display()),
-            path: path.display().to_string(),
-            permission: "read".to_string(),
-            code: io_error_code(&e),
-        })
+        read_settled_file(path)
     }
 
     async fn publish_file_if_absent(
@@ -1691,6 +1729,102 @@ mod tests {
         let (adopted, read) = adopter.join().unwrap();
         assert!(!adopted.unwrap());
         assert_eq!(read.unwrap(), b"renamer");
+    }
+
+    /// Issue #469, at the host: a key read while a renamer holds `.vkl` must
+    /// not return the linker's provisional key. The renamer releases only
+    /// after the reader has had ample time to return, so an unsettled read
+    /// fails the first assertion; a settled one returns the renamer's key.
+    #[test]
+    fn a_key_read_waits_for_a_pending_rename_and_returns_the_renamed_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join(".key");
+        // 1. A renamer finds the key absent and takes `.vkl`.
+        let lock =
+            PublicationLock::acquire(dir.path(), |err| VaultError::Other(err.to_string())).unwrap();
+        // 2. A linker then publishes its key.
+        fs::write(&key, b"linker").unwrap();
+        // 3. A writer reads the key it is about to seal a record under.
+        let (sent, read) = std::sync::mpsc::channel();
+        let reader = {
+            let key = key.clone();
+            std::thread::spawn(move || sent.send(read_settled_file(&key)).unwrap())
+        };
+        if let Ok(early) = read.recv_timeout(std::time::Duration::from_millis(300)) {
+            panic!("key read returned while `.vkl` was held: {early:?}");
+        }
+        // 4. The rename installs the renamer's key and releases `.vkl`.
+        fs::write(dir.path().join("renamed"), b"renamer").unwrap();
+        fs::rename(dir.path().join("renamed"), &key).unwrap();
+        drop(lock);
+
+        assert_eq!(read.recv().unwrap().unwrap(), b"renamer");
+        reader.join().unwrap();
+    }
+
+    /// Only key material waits for `.vkl`; other reads in the directory
+    /// return at once, so a held lock cannot stall them.
+    #[test]
+    fn a_non_key_read_does_not_wait_for_a_held_publication_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("entry.enc");
+        fs::write(&entry, b"entry").unwrap();
+        let _lock =
+            PublicationLock::acquire(dir.path(), |err| VaultError::Other(err.to_string())).unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(read_settled_file(&entry).unwrap(), b"entry");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// With `.vkl` free, a key read returns the current file without waiting,
+    /// and a missing key still reports `ENOENT`.
+    #[test]
+    fn a_key_read_without_a_publication_lock_returns_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join(".key");
+        match read_settled_file(&key) {
+            Err(VaultError::Filesystem { code, .. }) => assert_eq!(code.as_deref(), Some("ENOENT")),
+            other => panic!("expected ENOENT, got {other:?}"),
+        }
+        fs::write(&key, b"key").unwrap();
+        assert_eq!(read_settled_file(&key).unwrap(), b"key");
+    }
+
+    /// Issue #469, end to end: a native file-store write that opens a key a
+    /// linker published while a renamer held `.vkl` must seal under the key
+    /// the renamer installs, so the record stays decryptable after reopening.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_store_racing_a_pending_key_rename_seals_under_the_renamed_key() {
+        use std::sync::Arc;
+        use vaultkeeper_core::backend::{FileBackend, SecretBackend};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().to_path_buf();
+        let store = config_dir.join("file");
+        create_dir_all_secure(&store).unwrap();
+        fs::write(store.join(".keep"), b"").unwrap();
+        let open = || FileBackend::new(Arc::new(NativeHostPlatform::new(config_dir.clone())));
+
+        // 1. A renamer finds the key absent and takes `.vkl`.
+        let lock =
+            PublicationLock::acquire(&store, |err| VaultError::Other(err.to_string())).unwrap();
+        // 2. A linker then publishes K_L.
+        let key = store.join(".key");
+        fs::write(&key, [1u8; 32]).unwrap();
+        // 3. A native writer opens the key and seals a record.
+        let writer = {
+            let backend = open();
+            tokio::spawn(async move { backend.store("secret", "value").await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // 4. The rename installs K_R and releases `.vkl`.
+        fs::write(store.join("renamed"), [2u8; 32]).unwrap();
+        fs::rename(store.join("renamed"), &key).unwrap();
+        drop(lock);
+
+        writer.await.unwrap().unwrap();
+        assert_eq!(fs::read(&key).unwrap(), [2u8; 32]);
+        assert_eq!(open().retrieve("secret").await.unwrap(), "value");
     }
 
     /// The native fallback refuses to replace an existing destination.

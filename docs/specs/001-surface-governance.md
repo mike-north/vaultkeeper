@@ -587,11 +587,13 @@ destination present returns only after any such pending rename has landed, so
 it never reads a file that is about to be replaced. In the TS library and the
 WASM Node host, a writer that reads an existing key before sealing a record
 under it likewise reads that key again after `.vkl` is seen free, or inside
-it while held, and never keeps a read made before that check (the WASM host
-does this for every read of the key and repair-candidate files `.key`, `.k.r`,
-`.keys.wrap` and `.keys.wrap.r`, including reads for retrieval; other reads
-never wait); the Rust core's read-first path does not yet wait (a known
-limit, tracked as #469).
+it while held, and never keeps a read made before that check. The Rust core's
+read-first path (`open_key_for_write`) relies on `HostPlatform::read_file` for
+this (issue #469): the native CLI host and the WASM Node host do it for every
+read of the key and repair-candidate files `.key`, `.k.r`, `.keys.wrap` and
+`.keys.wrap.r`, and of `keys.enc`, including reads for retrieval; other reads
+never wait. A custom host whose publication can rename over an existing file
+must do the same.
 Seeing `.vkl` free after the link attempt makes this final: a renamer that checked before the
 destination appeared held `.vkl` until it renamed, and a renamer that checks
 later finds the destination present. A writer that times out waiting for a
