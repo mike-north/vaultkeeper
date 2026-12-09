@@ -33,7 +33,7 @@ import {
 } from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { lockTrustManifest } from '../../host/trust-lock.js'
 import {
@@ -1425,6 +1425,218 @@ describe('@vaultkeeper/wasm SDK', () => {
       await vault.delete('isolated')
       await assert.rejects(() => vault.retrieve('isolated'), SecretNotFoundError)
       vault.dispose()
+    })
+  })
+
+  it(
+    'refuses a file-store entry or .key swapped for a link after the alias check',
+    { skip: process.platform === 'win32' },
+    async () => {
+      await withTempDir(async (dir) => {
+        const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+        // Two vaults, each with its own configured store.
+        const store = async (name: string): Promise<{ configDir: string; storage: string }> => {
+          const configDir = join(dir, `${name}-config`)
+          const storage = join(dir, name)
+          await mkdir(configDir)
+          const config = {
+            version: 1,
+            backends: [{ type: 'file', enabled: true, path: storage }],
+            keyRotation: { gracePeriodDays: 7 },
+            defaults: { ttlMinutes: 60, trustTier: 3 },
+          }
+          await writeFile(join(configDir, 'config.json'), JSON.stringify(config))
+          const vault = await VaultKeeper.create({ skipDoctor: true }, configDir)
+          try {
+            await vault.store('a', name)
+          } finally {
+            vault.dispose()
+          }
+          return { configDir, storage }
+        }
+        const victim = await store('victim')
+        const other = await store('other')
+        // `<hex("a")>` is `61`; a store apart from signing uses `.enc`.
+        const entry = (storage: string): string => join(storage, '61.enc')
+        // The alias check passes, as it does when the swap happens after it.
+        const swapped = () =>
+          createVaultKeeper(
+            {
+              ...createNodeHost(victim.configDir),
+              canonicalizePath: (path: string) => Promise.resolve(path),
+            },
+            { skipDoctor: true },
+          )
+
+        // Only `.key` is a link: following it would decrypt the copied entry
+        // with the other store's key and return its secret.
+        await writeFile(entry(victim.storage), await readFile(entry(other.storage)))
+        await unlink(join(victim.storage, '.key'))
+        await symlink(join(other.storage, '.key'), join(victim.storage, '.key'))
+        const keyVault = await swapped()
+        try {
+          await assert.rejects(keyVault.retrieve('a'), {
+            vaultErrorCode: 'filesystem',
+            code: 'ELOOP',
+            path: join(victim.storage, '.key'),
+          })
+        } finally {
+          keyVault.free()
+        }
+
+        // Now the entry is a link to the other store's entry too.
+        await unlink(entry(victim.storage))
+        await symlink(entry(other.storage), entry(victim.storage))
+        const entryVault = await swapped()
+        try {
+          await assert.rejects(entryVault.retrieve('a'), {
+            vaultErrorCode: 'filesystem',
+            code: 'ELOOP',
+            path: entry(victim.storage),
+          })
+        } finally {
+          entryVault.free()
+        }
+      })
+    },
+  )
+
+  it(
+    'fails promptly instead of blocking on a FIFO planted as a file-store entry',
+    { skip: process.platform === 'win32', timeout: 10_000 },
+    async () => {
+      await withTempDir(async (dir) => {
+        const storage = join(dir, 'isolated')
+        const config = {
+          version: 1,
+          backends: [{ type: 'file', enabled: true, path: storage }],
+          keyRotation: { gracePeriodDays: 7 },
+          defaults: { ttlMinutes: 60, trustTier: 3 },
+        }
+        await writeFile(join(dir, 'config.json'), JSON.stringify(config))
+        const vault = await VaultKeeper.create({ skipDoctor: true }, dir)
+        try {
+          await vault.store('kept', 'value')
+          // `<hex("a")>.sec` and `<hex("b")>.enc`.
+          for (const name of ['61.sec', '62.enc']) {
+            await new Promise<void>((resolve, reject) => {
+              spawn('mkfifo', [join(storage, name)], { stdio: 'ignore' })
+                .on('error', reject)
+                .on('exit', (code) => {
+                  if (code === 0) resolve()
+                  else reject(new Error(`mkfifo exited ${String(code)}`))
+                })
+            })
+          }
+          for (const id of ['a', 'b']) {
+            await assert.rejects(vault.retrieve(id), (error: unknown) => {
+              assert.ok(error instanceof FilesystemError, String(error))
+              assert.match(error.message, /not a regular file/)
+              return true
+            })
+          }
+          assert.equal(await vault.retrieve('kept'), 'value')
+        } finally {
+          vault.dispose()
+        }
+      })
+    },
+  )
+
+  it('reads file-store entries and keys with a size cap and fails closed without readRegularFile', async () => {
+    await withTempDir(async (dir) => {
+      const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+      const storage = join(dir, 'isolated')
+      const config = {
+        version: 1,
+        backends: [{ type: 'file', enabled: true, path: storage }],
+        keyRotation: { gracePeriodDays: 7 },
+        defaults: { ttlMinutes: 60, trustTier: 3 },
+      }
+      await writeFile(join(dir, 'config.json'), JSON.stringify(config))
+      const nodeHost = createNodeHost(dir)
+      const readRegularFile = (path: string, maxBytes: number): Promise<Uint8Array> => {
+        if (nodeHost.readRegularFile === undefined) {
+          throw new Error('createNodeHost must implement readRegularFile')
+        }
+        return nodeHost.readRegularFile(path, maxBytes)
+      }
+      // Each cap the core passes, by file name, and every array returned.
+      const caps = new Map<string, number>()
+      const returned: Uint8Array[] = []
+      const vault = await createVaultKeeper(
+        {
+          ...nodeHost,
+          readRegularFile: async (path: string, maxBytes: number) => {
+            caps.set(basename(path), maxBytes)
+            const bytes = await readRegularFile(path, maxBytes)
+            returned.push(bytes)
+            return bytes
+          },
+        },
+        { skipDoctor: true },
+      )
+      try {
+        await vault.store('a', 'value')
+        assert.equal(await vault.retrieve('a'), 'value')
+      } finally {
+        vault.free()
+      }
+      // The bridge zeroes each JS array once it has copied the bytes out, so
+      // no key or entry bytes linger in JS memory.
+      assert.ok(returned.some((bytes) => bytes.byteLength > 0))
+      for (const bytes of returned) {
+        assert.ok(
+          bytes.every((byte) => byte === 0),
+          'readRegularFile results must be zeroed',
+        )
+      }
+      // A `.key` is read with the key-file cap, an entry with the entry cap.
+      assert.equal(caps.get('.key'), 1024)
+      assert.equal(caps.get('61.enc'), 16 * 1024 * 1024)
+
+      // A host result over the cap is refused by the bridge as well, and
+      // zeroed.
+      const refused: Uint8Array[] = []
+      const oversized = await createVaultKeeper(
+        {
+          ...nodeHost,
+          readRegularFile: (_path: string, maxBytes: number) => {
+            const bytes = new Uint8Array(maxBytes + 1).fill(0xff)
+            refused.push(bytes)
+            return Promise.resolve(bytes)
+          },
+        },
+        { skipDoctor: true },
+      )
+      try {
+        await assert.rejects(oversized.retrieve('a'), {
+          vaultErrorCode: 'filesystem',
+          code: 'EFBIG',
+        })
+      } finally {
+        oversized.free()
+      }
+      assert.ok(refused.length > 0)
+      for (const bytes of refused) {
+        assert.ok(
+          bytes.every((byte) => byte === 0),
+          'a refused readRegularFile result must be zeroed',
+        )
+      }
+
+      // A host without readRegularFile never falls back to a link-following read.
+      const legacyHost = createNodeHost(dir)
+      delete legacyHost.readRegularFile
+      const legacy = await createVaultKeeper(legacyHost, { skipDoctor: true })
+      try {
+        await assert.rejects(legacy.retrieve('a'), {
+          vaultErrorCode: 'filesystem',
+          code: 'ENOTSUP',
+        })
+      } finally {
+        legacy.free()
+      }
     })
   })
 

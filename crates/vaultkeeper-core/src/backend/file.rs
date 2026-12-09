@@ -14,8 +14,8 @@ use crate::backend::types::{
 use crate::errors::VaultError;
 use crate::types::{SigningAlgorithm, SigningPublicKey};
 use crate::util::persistent_key::{
-    self, ForeignRecords, Publication, SealedDir, SealedRecords, open_key_for_write_unless_sealed,
-    read_key,
+    self, ForeignRecords, KEY_FILE_MAX_BYTES, Links, Publication, RECORD_MAX_BYTES, SealedDir,
+    SealedRecords, open_key_for_write_unless_sealed, read_key_with,
 };
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
@@ -492,11 +492,9 @@ impl FileBackend {
             return Ok(false);
         }
         // Settled read: a concurrent first writer may be publishing the key.
-        let Some(key) = persistent_key::read_if_present(self.host.as_ref(), &key_path).await?
-        else {
+        let Some(key) = read_proving_key(self.host.as_ref(), &key_path).await? else {
             return Ok(false);
         };
-        let key = Zeroizing::new(key);
         Ok(entry.decrypt(&key).is_ok())
     }
 
@@ -559,6 +557,7 @@ impl FileBackend {
                     },
                 ],
             },
+            Links::Refuse,
         )
         .await?;
         // A concurrent publisher's key is read rather than replaced. Confirm
@@ -572,7 +571,7 @@ impl FileBackend {
     async fn read_store_key(&self, entry_path: &Path) -> Result<Zeroizing<Vec<u8>>, VaultError> {
         let key_path = entry_path.with_file_name(KEY_FILE);
         self.ensure_unaliased(&key_path).await?;
-        read_key(self.host.as_ref(), &key_path).await
+        read_key_with(self.host.as_ref(), &key_path, Links::Refuse).await
     }
 
     /// Refuse an entry whose final component resolves somewhere else.
@@ -733,8 +732,13 @@ impl FileBackend {
 
     /// An existence probe can establish absence. If it fails, the original
     /// read error remains the most relevant diagnostic.
+    ///
+    /// The read never follows a link and never blocks on a special file
+    /// (see [`HostPlatform::read_regular_file`]): the alias check before it
+    /// cannot stop a writer of the directory from swapping in a link or FIFO
+    /// afterward, so the entry is checked again through the opened handle.
     async fn read_if_present(&self, path: &Path) -> Result<Option<Vec<u8>>, VaultError> {
-        match self.host.read_file(path).await {
+        match self.host.read_regular_file(path, RECORD_MAX_BYTES).await {
             Ok(data) => Ok(Some(data)),
             Err(read_err) => match self.host.file_exists(path).await {
                 Ok(false) => Ok(None),
@@ -909,7 +913,9 @@ impl ForeignRecords for StoreOwnership<'_> {
         if self.backend.ensure_unaliased(path).await.is_err() {
             return false;
         }
-        let Ok(Some(data)) = persistent_key::read_if_present(host, path).await else {
+        let Ok(Some(data)) =
+            persistent_key::read_if_present_with(host, path, Links::Refuse, RECORD_MAX_BYTES).await
+        else {
             return false;
         };
         let Ok(envelope) = std::str::from_utf8(&data) else {
@@ -943,15 +949,41 @@ pub(crate) async fn authenticates_secret_envelope(
         return Ok(false);
     }
     // Settled read: a concurrent first writer may be publishing the key.
-    let Some(key) = persistent_key::read_if_present(host, &key_path).await? else {
+    let Some(key) = read_proving_key(host, &key_path).await? else {
         return Ok(false);
     };
-    let key = Zeroizing::new(key);
     if key.len() != GCM_KEY_BYTES {
         return Ok(false);
     }
     Ok(entry.decrypt(&key).is_ok())
 }
+
+/// Read a store `.key` only to prove an entry's ownership, never through a
+/// link. A missing key, or one too large to be key material, proves nothing
+/// (`None`); any other failure propagates.
+async fn read_proving_key(
+    host: &dyn HostPlatform,
+    key_path: &Path,
+) -> Result<Option<Zeroizing<Vec<u8>>>, VaultError> {
+    match persistent_key::read_if_present_with(host, key_path, Links::Refuse, KEY_FILE_MAX_BYTES)
+        .await
+    {
+        Ok(key) => Ok(key.map(Zeroizing::new)),
+        Err(err) if has_fs_code(&err, "EFBIG") => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Whether `err` is a [`VaultError::Filesystem`] with `code`.
+fn has_fs_code(err: &VaultError, code: &str) -> bool {
+    matches!(err, VaultError::Filesystem { code: Some(actual), .. } if actual == code)
+}
+
+// A host that cannot read without following links (code `ENOTSUP`, see
+// `HostPlatform::read_regular_file`) cannot list the store at all: such an
+// error is propagated rather than treated as one unreadable entry, which
+// would silently omit every entry from `list`.
+use persistent_key::is_unsupported_read;
 
 fn encrypt_gcm(key: &[u8], plaintext: &str) -> Result<String, VaultError> {
     let cipher = Aes256Gcm::new_from_slice(key)
@@ -1270,17 +1302,32 @@ impl SigningBackend for FileBackend {
 }
 
 impl FileBackend {
-    /// Whether a secret-only entry names a secret. Only a dangling link or
-    /// an entry that is gone is omitted. One that exists but cannot be read
-    /// (for example, permission denied) is still listed, as the TypeScript
-    /// backend lists it, so its retrieval reports the real failure; a
-    /// failure to probe its existence propagates.
+    /// Whether a secret-only entry names a secret. An entry that is gone, a
+    /// link (dangling or not) and a special file such as a FIFO or socket
+    /// are omitted, as the TypeScript backend omits them; the entry is read
+    /// without following a link or blocking (see
+    /// [`HostPlatform::read_regular_file`]). One that exists but cannot be
+    /// read (for example, permission denied, or larger than the entry cap)
+    /// is still listed, as the TypeScript backend lists it, so its retrieval
+    /// reports the real failure. A host that cannot read without following
+    /// links (`ENOTSUP`) fails the listing, as does a failure to probe the
+    /// entry's existence.
+    ///
+    /// Only presence matters here, so the read is capped at zero bytes: a
+    /// conforming host opens the entry without following a link, checks the
+    /// opened handle with `fstat`, and refuses any non-empty regular file
+    /// with `EFBIG` before reading it. `EFBIG` therefore means a regular file
+    /// is present, and listing never reads an entry's contents.
     async fn secret_only_entry_present(&self, path: &Path) -> Result<bool, VaultError> {
-        match self.host.read_file(path).await {
+        match self.host.read_regular_file(path, 0).await {
             Ok(_) => Ok(true),
             Err(VaultError::Filesystem {
                 code: Some(code), ..
-            }) if code == "ENOENT" => Ok(false),
+            }) if code == "EFBIG" => Ok(true),
+            Err(VaultError::Filesystem {
+                code: Some(code), ..
+            }) if code == "ENOENT" || code == "ELOOP" => Ok(false),
+            Err(err) if is_unsupported_read(&err) => Err(err),
             Err(_) => self.host.file_exists(path).await,
         }
     }
@@ -1288,21 +1335,31 @@ impl FileBackend {
     /// Whether a listed established-name entry is a secret. Listing is
     /// best-effort per entry: an entry that disappears or cannot be read
     /// during traversal is skipped instead of failing the whole listing.
-    async fn lists_legacy_entry(&self, filename: &str, layout: &StorageLayout) -> bool {
+    /// A host that cannot read without following links (`ENOTSUP`) is not
+    /// one unreadable entry, so that error fails the listing instead.
+    async fn lists_legacy_entry(
+        &self,
+        filename: &str,
+        layout: &StorageLayout,
+    ) -> Result<bool, VaultError> {
         if layout.legacy_ownership == LegacyOwnership::SecretOnly {
-            return true;
+            return Ok(true);
         }
         let path = layout.directory.join(filename);
-        let Ok(data) = self.host.read_file(&path).await else {
-            return false;
+        // Never through a link, and never blocking on a FIFO.
+        let data = match self.host.read_regular_file(&path, RECORD_MAX_BYTES).await {
+            Ok(data) => data,
+            Err(err) if is_unsupported_read(&err) => return Err(err),
+            Err(_) => return Ok(false),
         };
         // An entry whose ownership cannot be decided, for example because
         // the signing wrapping key is unreadable, stays reserved: listing
         // omits it, while store and delete still fail closed.
-        matches!(
-            self.classify_legacy(&path, &data, layout).await,
-            Ok(LegacyEntry::Secret)
-        )
+        match self.classify_legacy(&path, &data, layout).await {
+            Ok(entry) => Ok(entry == LegacyEntry::Secret),
+            Err(err) if is_unsupported_read(&err) => Err(err),
+            Err(_) => Ok(false),
+        }
     }
 }
 
@@ -1329,7 +1386,7 @@ impl ListableBackend for FileBackend {
                 // A dangling link resolves to itself and is an occupied
                 // directory entry; established entries are read below.
                 && (legacy || self.secret_only_entry_present(&path).await?)
-                && (!legacy || self.lists_legacy_entry(filename, &layout).await)
+                && (!legacy || self.lists_legacy_entry(filename, &layout).await?)
             {
                 seen.insert(name.clone());
                 names.push(name);
@@ -1464,6 +1521,10 @@ mod tests {
         vanish_stage_writes: Mutex<usize>,
         /// Refuse to read stages back, without an errno code.
         deny_stage_reads: Mutex<bool>,
+        /// Model a host that cannot read without following links.
+        regular_reads_unsupported: Mutex<bool>,
+        /// Every `read_regular_file` call's path and cap.
+        regular_read_caps: Mutex<Vec<(PathBuf, u64)>>,
     }
 
     /// Publication stages are `.<hex>.t` siblings of their target, or the
@@ -1551,6 +1612,53 @@ mod tests {
                 }),
                 None => Err(VaultError::Other(format!("Not found: {}", path.display()))),
             }
+        }
+        /// As the real hosts do, a link (dangling or not) is refused rather
+        /// than followed, and a file over `max_len` is refused; anything else
+        /// reads as `read_file` does.
+        async fn read_regular_file(
+            &self,
+            path: &Path,
+            max_len: u64,
+        ) -> Result<Vec<u8>, VaultError> {
+            self.regular_read_caps
+                .lock()
+                .unwrap()
+                .push((path.to_path_buf(), max_len));
+            if *self.regular_reads_unsupported.lock().unwrap() {
+                return Err(VaultError::Filesystem {
+                    message: format!("Cannot read {} without following links", path.display()),
+                    path: path.display().to_string(),
+                    permission: "read".to_string(),
+                    code: Some("ENOTSUP".to_string()),
+                });
+            }
+            if self.dangling.lock().unwrap().contains(path)
+                || self.aliases.lock().unwrap().contains_key(path)
+            {
+                if path.file_name().is_some_and(|name| {
+                    let name = name.to_string_lossy();
+                    name.ends_with(SECRET_SUFFIX) || name.ends_with(SECRET_ONLY_SUFFIX)
+                }) {
+                    *self.entry_read_count.lock().unwrap() += 1;
+                }
+                return Err(VaultError::Filesystem {
+                    message: format!("Not a regular file: {}", path.display()),
+                    path: path.display().to_string(),
+                    permission: "read".to_string(),
+                    code: Some("ELOOP".to_string()),
+                });
+            }
+            let bytes = self.read_file(path).await?;
+            if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_len {
+                return Err(VaultError::Filesystem {
+                    message: format!("Too large: {}", path.display()),
+                    path: path.display().to_string(),
+                    permission: "read".to_string(),
+                    code: Some("EFBIG".to_string()),
+                });
+            }
+            Ok(bytes)
         }
         async fn write_file(
             &self,
@@ -1805,6 +1913,8 @@ mod tests {
             clobber_stage_writes: Mutex::new(0),
             vanish_stage_writes: Mutex::new(0),
             deny_stage_reads: Mutex::new(false),
+            regular_reads_unsupported: Mutex::new(false),
+            regular_read_caps: Mutex::new(Vec::new()),
         }
     }
 
@@ -3223,6 +3333,103 @@ mod tests {
         let mut names = backend.list().await.unwrap();
         names.sort();
         assert_eq!(names, ["alpha", "locked"]);
+    }
+
+    /// A host that cannot read without following links cannot list the
+    /// store: `list` fails with its `ENOTSUP` instead of silently omitting
+    /// every established-name (`.enc`) entry as unreadable.
+    #[tokio::test]
+    async fn list_propagates_an_unsupported_regular_file_read_for_established_entries() {
+        let host = make_test_host();
+        let storage = host.config_dir.join("isolated");
+        let mut config = crate::config::default_config();
+        config.backends[0].path = Some(storage.display().to_string());
+        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        backend.store("alpha", "value").await.unwrap();
+        assert!(
+            host.files
+                .lock()
+                .unwrap()
+                .contains_key(&storage.join(format!("{}{SECRET_SUFFIX}", hex_encode(b"alpha"))))
+        );
+        *host.regular_reads_unsupported.lock().unwrap() = true;
+
+        let result = backend.list().await;
+        assert!(
+            matches!(&result, Err(err) if has_fs_code(err, "ENOTSUP")),
+            "list must report the unsupported read, got {result:?}"
+        );
+    }
+
+    /// As above for a secret-only (`.sec`) entry: an unsupported read is not
+    /// one unreadable entry, so it is reported rather than listed blindly.
+    #[tokio::test]
+    async fn list_propagates_an_unsupported_regular_file_read_for_secret_only_entries() {
+        let host = make_test_host();
+        let storage = host.config_dir.join("isolated");
+        let mut config = crate::config::default_config();
+        config.backends[0].path = Some(storage.display().to_string());
+        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        backend.store("alpha", "value").await.unwrap();
+        let only = storage.join(format!("{}{SECRET_ONLY_SUFFIX}", hex_encode(b"only")));
+        host.write_file(&only, b"opaque", 0o600).await.unwrap();
+        *host.regular_reads_unsupported.lock().unwrap() = true;
+
+        let result = backend.list().await;
+        assert!(
+            matches!(&result, Err(err) if has_fs_code(err, "ENOTSUP")),
+            "list must report the unsupported read, got {result:?}"
+        );
+    }
+
+    /// `list` only needs to know a secret-only (`.sec`) entry is a regular
+    /// file, so it reads it with a zero-byte cap: a non-empty entry is
+    /// listed from its `EFBIG` refusal and its contents are never read.
+    #[tokio::test]
+    async fn list_checks_secret_only_entries_without_reading_them() {
+        let host = make_test_host();
+        let storage = host.config_dir.join("isolated");
+        let mut config = crate::config::default_config();
+        config.backends[0].path = Some(storage.display().to_string());
+        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        backend.store("alpha", "value").await.unwrap();
+        let only = storage.join(format!("{}{SECRET_ONLY_SUFFIX}", hex_encode(b"only")));
+        host.write_file(&only, b"opaque", 0o600).await.unwrap();
+        host.regular_read_caps.lock().unwrap().clear();
+
+        let mut names = backend.list().await.unwrap();
+        names.sort();
+        assert_eq!(names, ["alpha", "only"]);
+        let caps: Vec<u64> = host
+            .regular_read_caps
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| path == &only)
+            .map(|(_, cap)| *cap)
+            .collect();
+        assert_eq!(caps, [0], "the .sec entry must be probed, never read");
+    }
+
+    /// An entry larger than the read cap is refused through the bounded
+    /// read (`EFBIG`) instead of being buffered whole.
+    #[tokio::test]
+    async fn retrieve_refuses_an_entry_larger_than_the_read_cap() {
+        let host = make_test_host();
+        let storage = host.config_dir.join("isolated");
+        let mut config = crate::config::default_config();
+        config.backends[0].path = Some(storage.display().to_string());
+        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        backend.store("alpha", "value").await.unwrap();
+        let entry = storage.join(format!("{}{SECRET_SUFFIX}", hex_encode(b"alpha")));
+        let oversized = vec![b'x'; usize::try_from(RECORD_MAX_BYTES).unwrap() + 1];
+        host.files.lock().unwrap().insert(entry, oversized);
+
+        let result = backend.retrieve("alpha").await;
+        assert!(
+            matches!(&result, Err(err) if has_fs_code(err, "EFBIG")),
+            "an oversized entry must be refused, got {result:?}"
+        );
     }
 
     // -----------------------------------------------------------------

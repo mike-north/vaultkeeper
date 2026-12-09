@@ -44,6 +44,8 @@ fn is_uint8_array(value: &JsValue) -> bool {
 /// - `exec(cmd, args, options?)` → `Promise<{stdout, stderr, exitCode}>`, where
 ///   `options` is `{ stdin?, env?, cwd? }` (issue #239)
 /// - `readFile(path)` → `Promise<Uint8Array>`
+/// - `readRegularFile?(path, maxBytes)` → `Promise<Uint8Array>` (see below;
+///   the file store fails closed without it)
 /// - `writeFile(path, content, mode)` → `Promise<void>`
 /// - `writeFileIfAbsent?(path, content, mode)` → `Promise<boolean>`
 /// - `fileExists(path)` → `Promise<boolean>`
@@ -95,6 +97,20 @@ fn is_uint8_array(value: &JsValue) -> bool {
 /// unique name, so only one writer ever acts on a given lock file (issue
 /// #459). A lock restored after a mistaken move goes back through
 /// `tryCreateLockFile`, so that must never replace an existing file.
+///
+/// # Regular-file reads (issues #467, #471)
+///
+/// `HostPlatform::read_regular_file` forwards to the optional JS
+/// `readRegularFile(path, maxBytes)`, which must open `path` once without
+/// following a link at its final component and without blocking (`O_NOFOLLOW
+/// | O_NONBLOCK | O_NOCTTY`; on Windows, require the opened handle to be the
+/// file `lstat` inspected), check that the opened handle is a regular file of
+/// at most `maxBytes` bytes, and read it through that handle. It rejects with
+/// `code: 'ENOENT'` for a missing path, `code: 'ELOOP'` for a link or any
+/// non-regular file, and `code: 'EFBIG'` for a file over `maxBytes`. The file store
+/// reads every entry and its `.key` this way. A host without it gets a
+/// `FilesystemError` with code `ENOTSUP` from those reads rather than a read
+/// that follows links. `createNodeHost()` implements it.
 ///
 /// # No-reentrancy contract
 ///
@@ -508,6 +524,72 @@ impl HostPlatform for JsHostPlatform {
         } else {
             Err(VaultError::Filesystem {
                 message: "readFile() result is not a Uint8Array".to_string(),
+                path: path.display().to_string(),
+                permission: "read".to_string(),
+                code: Some("EINVAL".to_string()),
+            })
+        }
+    }
+
+    /// Forward to the host's optional `readRegularFile`. Without it the read
+    /// fails closed instead of falling back to `readFile`, which follows
+    /// links and can block on a FIFO. The cap is passed as `maxBytes` and
+    /// checked again on the result.
+    async fn read_regular_file(&self, path: &Path, max_len: u64) -> Result<Vec<u8>, VaultError> {
+        let read_fn = Reflect::get(&self.host, &JsValue::from_str("readRegularFile"))
+            .map_err(|e| fs_rejection_to_vault_error(&e, path, "read"))?;
+        if read_fn.is_undefined() {
+            return Err(VaultError::Filesystem {
+                message: format!(
+                    "Cannot read {} without following links: the host does not implement \
+                     readRegularFile",
+                    path.display()
+                ),
+                path: path.display().to_string(),
+                permission: "read".to_string(),
+                code: Some("ENOTSUP".to_string()),
+            });
+        }
+        let read_fn = read_fn
+            .dyn_into::<Function>()
+            .map_err(|_| js_err("readRegularFile is not a function"))?;
+        let js_path = JsValue::from_str(&path.to_string_lossy());
+        // Every cap the core passes fits in a `u32`; a larger one is clamped,
+        // and the result's length is checked against `max_len` below.
+        let js_max =
+            JsValue::from_f64(u32::try_from(max_len).map_or(f64::from(u32::MAX), f64::from));
+        let promise = read_fn
+            .call2(&self.host, &js_path, &js_max)
+            .map_err(|e| fs_rejection_to_vault_error(&e, path, "read"))?;
+        let result = JsFuture::from(Promise::from(promise))
+            .await
+            .map_err(|e| fs_rejection_to_vault_error(&e, path, "read"))?;
+        if is_uint8_array(&result) {
+            // The host's own array, not a copy (`Uint8Array::new` would
+            // construct a copy and leave the original unzeroed).
+            let array: Uint8Array = result.unchecked_into();
+            // The JS array may hold key bytes. Zero it once its bytes are
+            // copied out, or once it is refused, so the only remaining copy
+            // is the one the core owns (and zeroes).
+            let length = array.length();
+            if u64::from(length) > max_len {
+                array.fill(0, 0, length);
+                return Err(VaultError::Filesystem {
+                    message: format!(
+                        "readRegularFile() returned more than {max_len} bytes for {}",
+                        path.display()
+                    ),
+                    path: path.display().to_string(),
+                    permission: "read".to_string(),
+                    code: Some("EFBIG".to_string()),
+                });
+            }
+            let bytes = array.to_vec();
+            array.fill(0, 0, length);
+            Ok(bytes)
+        } else {
+            Err(VaultError::Filesystem {
+                message: "readRegularFile() result is not a Uint8Array".to_string(),
                 path: path.display().to_string(),
                 permission: "read".to_string(),
                 code: Some("EINVAL".to_string()),
