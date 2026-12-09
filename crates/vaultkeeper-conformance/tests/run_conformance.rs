@@ -7,8 +7,10 @@
 //! `VAULTKEEPER_CONFIG_DIR`.
 
 use std::fs;
-use std::io::Write;
-use std::process::Command;
+use std::io::{Read, Write};
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use vaultkeeper_conformance::{ConformanceCase, all_cases, matches_output};
 
@@ -137,32 +139,111 @@ fn run_case(case: &ConformanceCase, bin: &std::path::Path) -> Result<(), String>
     cmd.env("HOME", dir.path());
     cmd.env("USERPROFILE", dir.path());
 
-    if let Some(ref stdin_data) = case.stdin {
-        cmd.stdin(std::process::Stdio::piped());
-        let mut child = cmd
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("failed to spawn: {e}"))?;
+    let output = run_command(
+        &mut cmd,
+        case.stdin.as_deref(),
+        &case.name,
+        Duration::from_secs(15),
+        case.name == "store requires --name" && case.expected_exit_code == 2,
+    )?;
+    check_output(case, &output, &config_path)
+}
 
-        if let Some(ref mut stdin) = child.stdin {
-            stdin
-                .write_all(stdin_data.as_bytes())
-                .map_err(|e| format!("failed to write stdin: {e}"))?;
-        }
-        // Drop stdin to close it
-        drop(child.stdin.take());
-
-        let output = child
-            .wait_with_output()
-            .map_err(|e| format!("failed to wait: {e}"))?;
-
-        check_output(case, &output, &config_path)
-    } else {
-        cmd.stdin(std::process::Stdio::null());
-        let output = cmd.output().map_err(|e| format!("failed to run: {e}"))?;
-        check_output(case, &output, &config_path)
+/// Drain both output pipes and write stdin concurrently while enforcing one deadline.
+fn run_command(
+    cmd: &mut Command,
+    input: Option<&str>,
+    case_name: &str,
+    timeout: Duration,
+    allow_broken_pipe: bool,
+) -> Result<Output, String> {
+    let mut child = cmd
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("case '{case_name}': failed to spawn: {e}"))?;
+    let deadline = Instant::now() + timeout;
+    let (tx, rx) = mpsc::channel();
+    for (is_stdout, mut pipe) in [
+        (
+            true,
+            Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>,
+        ),
+        (
+            false,
+            Box::new(child.stderr.take().unwrap()) as Box<dyn Read + Send>,
+        ),
+    ] {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let result = pipe.read_to_end(&mut bytes).map(|_| bytes);
+            let _ = tx.send((is_stdout, result));
+        });
     }
+    let writer = child.stdin.take().map(|mut stdin| {
+        let bytes = input.unwrap().as_bytes().to_vec();
+        std::thread::spawn(move || stdin.write_all(&bytes))
+    });
+    let mut status = None;
+    let mut stdout = None;
+    let mut stderr = None;
+    loop {
+        if status.is_none() {
+            status = child
+                .try_wait()
+                .map_err(|e| format!("case '{case_name}': failed to wait: {e}"))?;
+        }
+        while let Ok((is_stdout, result)) = rx.try_recv() {
+            let bytes =
+                result.map_err(|e| format!("case '{case_name}': failed to read output: {e}"))?;
+            if is_stdout {
+                stdout = Some(bytes);
+            } else {
+                stderr = Some(bytes);
+            }
+        }
+        if status.is_some()
+            && stdout.is_some()
+            && stderr.is_some()
+            && writer.as_ref().is_none_or(|thread| thread.is_finished())
+        {
+            break;
+        }
+        if Instant::now() >= deadline {
+            if status.is_none() {
+                child.kill().map_err(|e| {
+                    format!("case '{case_name}': failed to kill timed-out child: {e}")
+                })?;
+                child.wait().map_err(|e| {
+                    format!("case '{case_name}': failed to reap timed-out child: {e}")
+                })?;
+            }
+            return Err(format!("case '{case_name}' timed out after {timeout:?}"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if let Some(writer) = writer {
+        match writer
+            .join()
+            .map_err(|_| format!("case '{case_name}': stdin writer panicked"))?
+        {
+            Err(e) if !allow_broken_pipe || e.kind() != std::io::ErrorKind::BrokenPipe => {
+                return Err(format!("case '{case_name}': failed to write stdin: {e}"));
+            }
+            _ => {}
+        }
+    }
+    Ok(Output {
+        status: status.unwrap(),
+        stdout: stdout.unwrap(),
+        stderr: stderr.unwrap(),
+    })
 }
 
 fn check_output(
@@ -227,6 +308,64 @@ fn check_output(
             stderr.chars().take(300).collect::<String>(),
             exit_code
         ))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod subprocess_tests {
+    use super::*;
+
+    #[test]
+    fn deadline_covers_both_stdin_paths() {
+        for input in [None, Some("input")] {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "exec sleep 10"]);
+            let error = run_command(
+                &mut cmd,
+                input,
+                "hanging case",
+                Duration::from_millis(100),
+                false,
+            )
+            .unwrap_err();
+            assert!(
+                error.contains("hanging case") && error.contains("timed out"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn early_stdin_close_still_checks_output() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exec 0<&-; printf expected; exit 2"]);
+        let input = "x".repeat(1_000_000);
+        let output = run_command(
+            &mut cmd,
+            Some(&input),
+            "early close",
+            Duration::from_secs(5),
+            true,
+        )
+        .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(output.stdout, b"expected");
+    }
+
+    #[test]
+    fn early_stdin_close_fails_successful_case() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exec 0<&-; printf expected; exit 0"]);
+        let input = "x".repeat(1_000_000);
+        let error = run_command(
+            &mut cmd,
+            Some(&input),
+            "early close",
+            Duration::from_secs(5),
+            false,
+        )
+        .unwrap_err();
+        assert!(error.contains("failed to write stdin"), "{error}");
     }
 }
 
