@@ -4097,6 +4097,36 @@ mod tests {
     // protocol (issue #459).
     // ---------------------------------------------------------------------
 
+    /// Take the OS lock at `path` again after its only guard in this test
+    /// was dropped, retrying for up to two seconds.
+    ///
+    /// An `flock` lock belongs to the open file description, not to the
+    /// handle: it is released only once every descriptor for it is closed.
+    /// Other tests in this binary spawn child processes concurrently, and
+    /// `std::process::Command` (`posix_spawn`, a `clone` with `CLONE_VFORK`
+    /// but without `CLONE_FILES`, or `fork` when `pre_exec` is set) gives
+    /// each child a copy of the whole descriptor table until it reaches
+    /// `exec`, where `O_CLOEXEC` closes it. A guard dropped in that window
+    /// keeps its lock held by the child for a few microseconds, so the very
+    /// next attempt may still see it taken (issue #497). The production
+    /// waiter (`acquire_os_lock` in `vaultkeeper-core`) already retries
+    /// within its budget; this does the same, while the exclusion
+    /// assertions in the callers stay immediate and strict.
+    async fn retake_after_release(host: &NativeHostPlatform, path: &Path) -> Box<dyn Send> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if let Some(guard) = host.try_lock_exclusive(path).await.unwrap() {
+                return guard;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the OS lock at {} was still held 2s after its guard was dropped",
+                path.display()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
     /// A second handle, in the same process, cannot take the lock while
     /// the first guard is alive, and can once it is dropped. The lock file
     /// and a missing parent are created owner-only and the file is never
@@ -4122,8 +4152,7 @@ mod tests {
 
         drop(first);
         assert!(path.is_file(), "the OS lock file must never be deleted");
-        let again = host.try_lock_exclusive(&path).await.unwrap();
-        assert!(again.is_some());
+        let again = retake_after_release(&host, &path).await;
         drop(again);
         assert!(path.is_file());
         assert_eq!(fs::read(&path).unwrap(), b"");
@@ -4216,7 +4245,7 @@ mod tests {
             assert!(first.is_some(), "mode {mode:o}");
             assert!(host.try_lock_exclusive(&path).await.unwrap().is_none());
             drop(first);
-            assert!(host.try_lock_exclusive(&path).await.unwrap().is_some());
+            drop(retake_after_release(&host, &path).await);
             assert_eq!(
                 fs::metadata(&path).unwrap().permissions().mode() & 0o777,
                 0o600,
