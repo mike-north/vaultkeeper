@@ -269,23 +269,33 @@ function sanitizeResponse(
   )
 }
 
-/** Characters the URL parser silently removes from inside a URL. */
-const URL_STRIPPED = /[\t\n\r]/
+/** Characters the URL parser removes wherever they appear in a URL. */
+const URL_REMOVED = /[\t\n\r]/g
 
 /**
- * Reject a resolved URL containing a tab or line break before dispatch. The
- * URL parser removes those characters, so a secret holding them would go on
- * the wire in a form that differs from the injected value, and a server
- * reflecting that form could escape metadata redaction. The message names
- * only the template, never the resolved URL.
+ * `text` without the leading and trailing C0 controls and spaces (U+0000 to
+ * U+0020) that the URL parser strips from both ends of a URL. A secret at the
+ * start or end of the URL loses them on the wire.
  */
-function validateRequestUrl(resolved: string, urlTemplate: string): void {
-  if (URL_STRIPPED.test(resolved)) {
-    throw new FetchError(
-      `Fetch failed for ${urlTemplate}: the request URL contains a tab or line break`,
-      urlTemplate,
-    )
-  }
+function stripUrlEdges(text: string): string {
+  let from = 0
+  let to = text.length
+  while (from < to && text.charCodeAt(from) <= 0x20) from++
+  while (to > from && text.charCodeAt(to - 1) <= 0x20) to--
+  return text.slice(from, to)
+}
+
+/**
+ * The forms a secret takes after URL parsing, when they differ from the
+ * secret: the secret with every tab, CR, and LF removed, and that form with
+ * leading and trailing C0 controls and spaces stripped. The URL parser applies
+ * both before the request is sent, so a server that reflects a secret placed
+ * in the URL, or a transport error that quotes the URL, sees these forms.
+ * They are added to the redaction set, which also adds their trimmed forms.
+ */
+function urlWireForms(secret: string): string[] {
+  const removed = secret.replace(URL_REMOVED, '')
+  return [removed, stripUrlEdges(removed)].filter((form) => form !== secret)
 }
 
 /**
@@ -322,8 +332,7 @@ function validateRequestHeaders(resolved: Record<string, string>, urlTemplate: s
  * @returns A detached response carrying the body stream, status, redirect flag,
  *   and response headers, with secrets redacted from its metadata.
  * @throws {FetchError} If the URL or a request header is malformed, the
- *   resolved URL contains a tab or line break, the server sends a Fetch
- *   redirect, or the underlying network request fails.
+ *   server sends a Fetch redirect, or the underlying network request fails.
  * @internal
  */
 export async function delegatedFetch(
@@ -334,7 +343,6 @@ export async function delegatedFetch(
   // Keep this call's template for diagnostics if the caller reuses the request.
   const { url: urlTemplate, headers, body, method } = request
   const url = resolvePlaceholders(urlTemplate, secrets)
-  validateRequestUrl(url, urlTemplate)
 
   // Delegation covers the initial destination. Reject redirects in the
   // transport and keep redirect response metadata out of the return value.
@@ -354,7 +362,10 @@ export async function delegatedFetch(
   const secretValues = typeof secrets === 'string' ? [secrets] : Object.values(secrets)
   // Prepare everything that sanitizes the response before the request is
   // sent, so a failure here cannot happen after the secret has left.
-  const redactor = createMetadataRedactor(secretValues)
+  // The URL parser removes tab/CR/LF and strips C0 controls and spaces at the
+  // URL's ends, so a secret in the URL can go on the wire in a normalized
+  // form. Those forms are redacted too.
+  const redactor = createMetadataRedactor([...secretValues, ...secretValues.flatMap(urlWireForms)])
   const responseUrl = redactedResponseUrl(urlTemplate, secrets)
 
   /** Keep fetch lookup and transport failures on the same redacted error path. */

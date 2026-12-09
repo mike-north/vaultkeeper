@@ -1,10 +1,12 @@
 /** Secret redaction for buffered text output. */
 
 /**
- * Whitespace that some runtime's "strip" removes but ECMAScript's `trim()`
- * keeps: NUL, the C0 information separators U+001C–U+001F (Python's
- * `str.strip()` and Rust's `trim()` treat these as whitespace), and NEXT LINE
- * U+0085 (Python, Rust, and Go strip it).
+ * Characters added to ECMAScript whitespace for the wider strip class. The
+ * class is a deliberate superset of what common runtimes strip: Python's
+ * `str.strip()` also strips the C0 information separators U+001C–U+001F and
+ * NEXT LINE U+0085, Rust's `trim()` and Go's `strings.TrimSpace` strip U+0085
+ * (but neither strips U+001C–U+001F), and NUL is included defensively,
+ * although none of these strips it (NUL padding is common in C-style output).
  */
 const EXTRA_STRIPPED = new Set([0x00, 0x1c, 0x1d, 0x1e, 0x1f, 0x85])
 
@@ -31,7 +33,9 @@ function wideTrim(text: string, start: boolean, end: boolean): string {
  * strings: the `trim()`, `trimStart()`, and `trimEnd()` forms, and the same
  * three forms stripped with a wider class (ECMAScript whitespace plus NUL,
  * U+001C–U+001F, and U+0085), because Python, Rust, and Go strip some
- * characters that ECMAScript's `trim()` keeps.
+ * characters that ECMAScript's `trim()` keeps. The class is a deliberate
+ * superset: Python strips U+001C–U+001F and U+0085, Rust and Go strip only
+ * U+0085 of these, and none strips NUL.
  *
  * Consumers routinely strip surrounding whitespace before echoing a value:
  * a child process may print the trimmed secret, and Fetch trims a header
@@ -77,8 +81,10 @@ export const REDACTED = '[REDACTED]'
  *
  * - **Whitespace-stripped forms are added.** For each secret, its `trim()`,
  *   `trimStart()`, and `trimEnd()` forms are redacted too, and the same forms
- *   stripped with a wider class (adding NUL, U+001C–U+001F, and U+0085, which
- *   Python, Rust, or Go strip but ECMAScript does not), because a program
+ *   stripped with a wider class (adding NUL, U+001C–U+001F, and U+0085, a
+ *   deliberate superset: Python's `str.strip()` strips U+001C–U+001F and
+ *   U+0085, Rust's `trim()` and Go's `strings.TrimSpace` strip U+0085, and NUL
+ *   is added defensively), because a program
  *   that echoes a secret often strips its surrounding whitespace or newlines.
  *   A secret whose stripped core is very short makes that core a pattern of
  *   its own, which over-redacts broadly but fails safe.

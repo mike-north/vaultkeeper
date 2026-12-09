@@ -707,27 +707,30 @@ describe('VaultKeeper.fetch request validation with native Fetch', () => {
     expect(message).not.toContain('line1')
   })
 
-  it('rejects a secret with a tab or line break in the URL and sends nothing', async () => {
-    // Premise: the URL parser drops interior tab/CR/LF, so the wire form of
-    // the secret would differ from the injected value.
+  it('sends a secret with a trailing CRLF in the query and redacts its wire form', async () => {
+    // Premise: the URL parser drops tab/CR/LF, so the wire form of the secret
+    // differs from the injected value. `vaultkeeper store --raw` keeps a
+    // final newline, so such secrets occur in practice.
     expect(new URL('http://127.0.0.1/a\nb\tc\rd').pathname).toBe('/abcd')
 
-    const secret = 'line1\nline2'
-    let requests = 0
-    const server = createServer((_request, response) => {
-      requests++
-      response.setHeader('X-Echo', 'line1line2')
+    const secret = 'sk-line1\nline2\r\n'
+    const wire = 'sk-line1line2'
+    let received: string | undefined
+    const server = createServer((request, response) => {
+      received = new URL(request.url ?? '/', 'http://localhost').searchParams.get('key') ?? ''
+      // Reflect the wire form back in a header and the reason phrase.
+      response.setHeader('X-Echo', `key=${received}`)
+      response.statusMessage = `bad key ${received}`
       response.end('ok')
     })
     const endpoint = await listen(server)
     try {
       const { vault, token } = await authorizeFixture(secret)
-      const url = `${endpoint}/k/{{secret}}`
-      await expect(vault.fetch(token, { url })).rejects.toMatchObject({
-        name: 'FetchError',
-        message: `Fetch failed for ${url}: the request URL contains a tab or line break`,
-      })
-      expect(requests).toBe(0)
+      const { response } = await vault.fetch(token, { url: `${endpoint}/k?key={{secret}}` })
+      expect(received).toBe(wire)
+      expect(response.headers.get('X-Echo')).toBe('key=[REDACTED]')
+      expect(response.statusText).toBe('bad key [REDACTED]')
+      expect(await response.text()).toBe('ok')
     } finally {
       await close(server)
     }

@@ -323,7 +323,7 @@ describe('delegatedExec', () => {
     )
 
     // Review follow-up on #460: Python's str.strip() removes U+0085 and
-    // U+001C-U+001F, which ECMAScript's trim() keeps.
+    // U+001C-U+001F (Rust/Go remove U+0085 only), which ECMAScript's trim() keeps.
     it('redacts a secret core printed after a wider strip than trim()', async () => {
       const secret = '\u001ctok-abc123\u0085'
       const request: ExecRequest = {

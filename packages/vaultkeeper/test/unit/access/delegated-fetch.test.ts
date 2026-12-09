@@ -600,28 +600,53 @@ describe('delegatedFetch', () => {
       expect(mockFetch).not.toHaveBeenCalled()
     })
 
-    // Review follow-up on #460: the URL parser removes interior tab/CR/LF, so
-    // the wire form of such a secret would escape the metadata redactor.
-    it.each(['line1\nline2', 'a\tb', 'a\rb'])(
-      'rejects a resolved URL containing a tab or line break (%j)',
+    // Review follow-up on #460: a secret with a tab or line break in the URL
+    // (for example one stored with a trailing newline) must still be sent, as
+    // before this PR. The URL parser removes tab/CR/LF, so the redactor also
+    // covers that wire form.
+    it.each(['line1\nline2', 'a-token\tb', 'tok-abc\r\n', 'tok-abc\n'])(
+      'dispatches a resolved URL containing a tab or line break (%j)',
       async (secret) => {
+        mockFetch.mockResolvedValueOnce(makeOkResponse())
         const beforeDispatch = vi.fn()
-        const request: FetchRequest = { url: 'https://example.com/k/{{secret}}' }
-        let caught: unknown
-        try {
-          await delegatedFetch(secret, request, beforeDispatch)
-        } catch (error) {
-          caught = error
-        }
-        expect(caught).toBeInstanceOf(FetchError)
-        expect(caught).toMatchObject({
+        await delegatedFetch(
+          secret,
+          { url: 'https://example.com/k?key={{secret}}' },
+          beforeDispatch,
+        )
+        expect(beforeDispatch).toHaveBeenCalledOnce()
+        expect(mockFetch).toHaveBeenCalledWith(
+          `https://example.com/k?key=${secret}`,
+          expect.any(Object),
+        )
+      },
+    )
+
+    it.each([
+      // Interior tab/CR/LF are removed anywhere in the URL.
+      ['line1\nline2-tok', 'line1line2-tok'],
+      ['sk\tlive\r\nabc', 'sklive' + 'abc'],
+      // C0 controls and spaces are stripped at the URL's end.
+      ['sk-live-abc\u0001', 'sk-live-abc'],
+      ['sk-live-abc\u0002\r\n', 'sk-live-abc'],
+    ])(
+      'redacts the URL-parser wire form of %j reflected in a header or error',
+      async (secret, wire) => {
+        // Premise: the URL parser sends exactly `wire` for this secret.
+        expect(new URL(`https://example.com/k?key=${secret}`).searchParams.get('key')).toBe(wire)
+
+        const request: FetchRequest = { url: 'https://example.com/k?key={{secret}}' }
+        mockFetch.mockResolvedValueOnce(
+          new Response('', { status: 200, headers: { 'X-Echo': `key=${wire}` } }),
+        )
+        const response = await delegatedFetch(secret, request)
+        expect(response.headers.get('X-Echo')).toBe('key=[REDACTED]')
+
+        mockFetch.mockRejectedValueOnce(new TypeError(`connect failed for key=${wire}`))
+        await expect(delegatedFetch(secret, request)).rejects.toMatchObject({
           message:
-            'Fetch failed for https://example.com/k/{{secret}}: the request URL contains a tab or line break',
-          url: 'https://example.com/k/{{secret}}',
+            'Fetch failed for https://example.com/k?key={{secret}}: connect failed for key=[REDACTED]',
         })
-        expect(caught).not.toHaveProperty('cause')
-        expect(beforeDispatch).not.toHaveBeenCalled()
-        expect(mockFetch).not.toHaveBeenCalled()
       },
     )
 

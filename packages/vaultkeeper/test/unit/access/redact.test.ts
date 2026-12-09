@@ -121,8 +121,9 @@ describe('redactSecrets', () => {
       expect(redactSecrets('a \n b', [' \n '])).toBe('a \n b')
     })
 
-    // Review follow-up: Python's str.strip(), Rust's trim(), and Go strip
-    // characters that ECMAScript's trim() keeps.
+    // Review follow-up: Python's str.strip() (U+001C-U+001F, U+0085) and
+    // Rust's trim()/Go's TrimSpace (U+0085) strip characters that ECMAScript's
+    // trim() keeps; NUL is added defensively.
     it.each([
       ['U+0085', 'tok-abc123\u0085'],
       ['U+001C', '\u001ctok-abc123'],

@@ -797,9 +797,12 @@ export class VaultKeeper {
    * Basic credentials), hex, JSON string escapes, and the value with
    * surrounding HTTP whitespace trimmed. Each form is also built from the
    * value's `trim()`, `trimStart()`, and `trimEnd()` forms and from the same
-   * forms stripped with a wider class (adding NUL, U+001C–U+001F, and
-   * U+0085). A secret whose stripped core is very short causes broad
-   * over-redaction, which fails safe. A base64 token whose decoded bytes
+   * forms stripped with a wider class (ECMAScript whitespace plus NUL,
+   * U+001C–U+001F, and U+0085, a deliberate superset of what common runtimes
+   * strip). Because the URL parser removes tab, CR, and LF from a URL and
+   * strips C0 controls and spaces at its ends, the secret's form with those
+   * removed is redacted too. A secret whose stripped core is very short
+   * causes broad over-redaction, which fails safe. A base64 token whose decoded bytes
    * contain the secret, and an IDNA (punycode) hostname label whose Unicode
    * form contains it, are replaced whole. A server that transforms or
    * truncates the secret, or splits it across headers, is not covered. A
@@ -820,8 +823,6 @@ export class VaultKeeper {
    * @throws {VaultError} If a named placeholder references an unknown
    *   secret name.
    * @throws {FetchError} If the URL or a request header is malformed, the
-   *   resolved URL contains a tab or line break (the URL parser would drop
-   *   it, so the secret would go on the wire in a different form), the
    *   server sends a Fetch redirect, or the underlying network request fails.
    *   The message never quotes a rejected header value, and the same secret
    *   forms are redacted from any underlying error text it includes.

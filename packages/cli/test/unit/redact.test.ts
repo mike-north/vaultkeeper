@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { PassThrough } from 'node:stream'
+import { redactSecrets } from 'vaultkeeper'
 import { RedactingStream, pipeRedacted, redactionPatterns } from '../../src/redact.js'
 
 async function collectStream(stream: RedactingStream, chunks: Buffer[]): Promise<string> {
@@ -187,8 +188,8 @@ describe('pipeRedacted', () => {
     expect(await pipeChunks(secret, ['a\n', ' b \n'])).toBe('a\n b \n')
   })
 
-  // Review follow-up on #460: Python's str.strip() (and Rust/Go) strip U+0085
-  // and U+001C-U+001F, which ECMAScript's trim() keeps.
+  // Review follow-up on #460: Python's str.strip() strips U+0085 and
+  // U+001C-U+001F (Rust/Go strip U+0085 only), which ECMAScript's trim() keeps.
   it.each([
     ['U+0085', 'tok-abc123\u0085'],
     ['U+001C', '\u001ctok-abc123'],
@@ -253,5 +254,110 @@ describe('redactionPatterns', () => {
   it('keeps a whitespace-only secret but never an empty pattern', () => {
     expect(redactionPatterns(' \n')).toEqual([' \n'])
     expect(redactionPatterns('')).toEqual([])
+  })
+})
+
+/** Deterministic PRNG (mulberry32) so a failing case reproduces exactly. */
+function prng(seed: number): () => number {
+  let state = seed >>> 0
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0
+    let t = state
+    t = Math.imul(t ^ (t >>> 15), t | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+
+/** Split `bytes` at the given sorted byte offsets. */
+function splitAt(bytes: Buffer, offsets: readonly number[]): Buffer[] {
+  const chunks: Buffer[] = []
+  let from = 0
+  for (const offset of offsets) {
+    chunks.push(bytes.subarray(from, offset))
+    from = offset
+  }
+  chunks.push(bytes.subarray(from))
+  return chunks
+}
+
+async function streamRedact(secret: string, chunks: Buffer[]): Promise<string> {
+  return collectStream(new RedactingStream(redactionPatterns(secret)), chunks)
+}
+
+// Review follow-up on #460: a merged match that reaches into the held-back
+// tail must not hide a longer, self-overlapping occurrence that starts inside
+// it and completes in the next chunk.
+describe('RedactingStream chunked output matches whole-text redaction', () => {
+  it.each([
+    ['bb\t\u0085', ['bb\tbbbb', '\t\u0085']],
+    ['éé\u0085', ['ééé', 'é\u0085']],
+    ['aba ', ['ab', 'aba', 'ba ']],
+  ])('secret %j split as %j', async (secret, parts) => {
+    const text = parts.join('')
+    const chunks = parts.map((part) => Buffer.from(part))
+    expect(await streamRedact(secret, chunks)).toBe(redactSecrets(text, [secret]))
+  })
+
+  it('a run of a multibyte character split inside a character leaks nothing', async () => {
+    const secret = ' éé '
+    const bytes = Buffer.from('xééééééx')
+    const expected = redactSecrets(bytes.toString(), [secret])
+    for (let split = 1; split < bytes.length; split++) {
+      expect(await streamRedact(secret, splitAt(bytes, [split]))).toBe(expected)
+    }
+  })
+
+  it('agrees with redactSecrets for random secrets, texts, and splits (seed 460)', async () => {
+    const random = prng(460)
+    const alphabet: [string, ...string[]] = [
+      'a',
+      'b',
+      'é',
+      '€',
+      ' ',
+      '\t',
+      '\n',
+      '\u0085',
+      '\u001c',
+      '\u0000',
+    ]
+    const core: [string, ...string[]] = ['a', 'b', 'é', '€']
+    const pick = <T>(items: readonly [T, ...T[]]): T =>
+      items[Math.floor(random() * items.length)] ?? items[0]
+    const word = (min: number, max: number): string =>
+      Array.from({ length: min + Math.floor(random() * (max - min + 1)) }, () =>
+        pick(alphabet),
+      ).join('')
+
+    for (let round = 0; round < 1500; round++) {
+      const secret = word(0, 3) + pick(core) + word(0, 3)
+      // Plant the secret and its stripped core among random filler.
+      const pieces = Array.from({ length: 1 + Math.floor(random() * 5) }, () =>
+        pick([word(0, 6), secret, secret.trim(), secret.repeat(2)]),
+      )
+      const text = pieces.join('')
+      const bytes = Buffer.from(text)
+      const expected = redactSecrets(text, [secret])
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const offsets = [
+          ...new Set(
+            Array.from({ length: Math.floor(random() * 6) }, () =>
+              Math.floor(random() * (bytes.length + 1)),
+            ),
+          ),
+        ].sort((a, b) => a - b)
+        const actual = await streamRedact(secret, splitAt(bytes, offsets))
+        if (actual !== expected) {
+          // Report the failing case in full so it can be reproduced.
+          expect({ secret, text, offsets, actual }).toEqual({
+            secret,
+            text,
+            offsets,
+            actual: expected,
+          })
+        }
+      }
+    }
   })
 })

@@ -3,9 +3,11 @@ import type { Readable, TransformCallback, Writable } from 'node:stream'
 import { REDACTED } from 'vaultkeeper'
 
 /**
- * Whitespace that some runtime's "strip" removes but ECMAScript's `trim()`
- * keeps: NUL, U+001C–U+001F (Python's `str.strip()`, Rust's `trim()`), and
- * NEXT LINE U+0085 (Python, Rust, Go).
+ * Characters added to ECMAScript whitespace for the wider strip class, a
+ * deliberate superset of what common runtimes strip: Python's `str.strip()`
+ * also strips U+001C–U+001F and NEXT LINE U+0085, Rust's `trim()` and Go's
+ * `strings.TrimSpace` strip U+0085 (not U+001C–U+001F), and NUL is included
+ * defensively although none of them strips it.
  */
 const EXTRA_STRIPPED = new Set([0x00, 0x1c, 0x1d, 0x1e, 0x1f, 0x85])
 
@@ -32,7 +34,8 @@ function wideTrim(text: string, start: boolean, end: boolean): string {
  * and U+0085), without duplicates or empty strings, longest first.
  *
  * A child process that echoes a secret often strips surrounding whitespace or
- * newlines first (Python, Rust, and Go strip some characters ECMAScript keeps),
+ * newlines first (Python, Rust, and Go strip some characters ECMAScript keeps;
+ * the wider class is a deliberate superset of theirs),
  * so masking only the exact value would leave the trimmed value visible. A
  * secret whose stripped core is very short makes that core a pattern of its
  * own, which over-redacts broadly but fails safe.
@@ -110,7 +113,10 @@ function mergeRanges(ranges: [number, number][]): [number, number][] {
  * merged, and each merged range is replaced once, so replacement text is never
  * rescanned. Only the longest trailing prefix of any pattern (at most the
  * longest pattern's length minus one byte) is retained across chunk
- * boundaries.
+ * boundaries, together with how many of its leading bytes a match ending in
+ * it has already replaced, so a self-overlapping occurrence that starts there
+ * extends that replacement instead of leaking. Chunked output equals the
+ * whole-text result of `redactSecrets` for the same patterns.
  *
  * @internal
  */
@@ -119,6 +125,8 @@ export class RedactingStream extends Transform {
   readonly #longest: number
   readonly #replacement: Buffer
   #tail: Buffer
+  /** Leading bytes of `#tail` already represented by a pushed replacement. */
+  #covered = 0
 
   constructor(secret: string | readonly string[], replacement = REDACTED) {
     super()
@@ -156,28 +164,44 @@ export class RedactingStream extends Transform {
   }
 
   /**
-   * Push `bytes` with every merged match replaced. Unless `final`, a trailing
-   * partial match is kept as the new tail. Returns false if the stream was
-   * destroyed while pushing.
+   * Push `bytes` with every merged match replaced. The first `covered` bytes
+   * of `bytes` (the start of the previous tail) belong to a range whose
+   * replacement was already pushed: a match that starts inside them extends
+   * that range without another replacement. Unless `final`, a trailing partial
+   * match is kept as the new tail, together with how much of it is already
+   * covered. Returns false if the stream was destroyed while pushing.
    */
-  #redact(bytes: Buffer, final: boolean): boolean {
-    const ranges: [number, number][] = []
+  #redact(bytes: Buffer, covered: number, final: boolean): boolean {
+    const ranges: [number, number][] = covered > 0 ? [[0, covered]] : []
     for (const { bytes: pattern } of this.#patterns) {
       for (let at = bytes.indexOf(pattern); at !== -1; at = bytes.indexOf(pattern, at + 1)) {
         ranges.push([at, at + pattern.length])
       }
     }
     const merged = mergeRanges(ranges)
-    let boundary = final ? bytes.length : bytes.length - this.#partialLength(bytes)
+    // The earliest start of a pattern occurrence that may continue in the
+    // next chunk. Every occurrence starting before it is complete here.
+    const boundary = final ? bytes.length : bytes.length - this.#partialLength(bytes)
+    // How much of the new tail is covered by a range whose replacement is
+    // pushed now (or was pushed before, for the carried-over range). Keeping
+    // those bytes in the tail lets a longer occurrence that starts inside the
+    // range, and ends in the next chunk, extend it instead of leaking.
+    let coveredThrough = 0
+    const emitted: [number, number, boolean][] = []
     for (const [start, end] of merged) {
+      const carried = covered > 0 && start === 0
       // A match starting in the held-back tail is found again with the next
       // chunk, possibly as part of a longer pattern.
-      if (start >= boundary) break
-      // A complete match that reaches into the tail is emitted whole.
-      boundary = Math.max(boundary, end)
+      if (start >= boundary && !carried) break
+      emitted.push([start, Math.min(end, boundary), carried])
+      if (end > boundary) {
+        coveredThrough = end - boundary
+        break
+      }
     }
     this.#tail = Buffer.alloc(bytes.length - boundary)
     bytes.copy(this.#tail, 0, boundary)
+    this.#covered = coveredThrough
 
     // Bound each downstream write without accumulating the entire redacted
     // output, including when replacements are much larger than the secret.
@@ -201,11 +225,10 @@ export class RedactingStream extends Transform {
 
     try {
       let cursor = 0
-      for (const [start, end] of merged) {
-        if (start >= boundary) break
-        if (!append(bytes.subarray(cursor, start)) || !append(this.#replacement)) {
-          return false
-        }
+      for (const [start, end, carried] of emitted) {
+        if (!append(bytes.subarray(cursor, start))) return false
+        // The carried-over range's replacement was pushed with the last chunk.
+        if (!carried && !append(this.#replacement)) return false
         cursor = end
       }
       if (!append(bytes.subarray(cursor, boundary))) return false
@@ -229,7 +252,7 @@ export class RedactingStream extends Transform {
     chunk.copy(bytes, this.#tail.length)
     this.#tail.fill(0)
     try {
-      this.#redact(bytes, false)
+      this.#redact(bytes, this.#covered, false)
     } finally {
       bytes.fill(0)
     }
@@ -238,9 +261,11 @@ export class RedactingStream extends Transform {
 
   override _flush(callback: TransformCallback): void {
     const tail = this.#tail
+    const covered = this.#covered
     this.#tail = Buffer.alloc(0)
+    this.#covered = 0
     try {
-      if (tail.length > 0) this.#redact(tail, true)
+      if (tail.length > 0) this.#redact(tail, covered, true)
     } finally {
       tail.fill(0)
     }
