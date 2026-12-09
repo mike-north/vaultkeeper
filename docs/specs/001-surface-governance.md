@@ -89,9 +89,15 @@ invocations reserve uses atomically, and exhaustion is a typed operational failu
 the persisted key state and token expiry after acquiring the per-token usage lock. Native `rotate-key`
 and `revoke-key` are ordered against the key-state check and durable usage commit. If the token's
 encryption key was revoked before that check, the launcher refuses the token without spending a use.
+TypeScript and WASM key changes cannot take the native admission lock, so the launcher re-reads the
+key state after the durable commit: a key change from any runtime that lands during admission and
+leaves the token's key ineligible refuses the token (`KeyRevoked`), and the use stays spent. A filesystem error on that re-read is retried once,
+then fails closed the same way; absent key state also refuses the token.
 A key still in rotation grace remains eligible for tokens that name it in their protected header.
-Unlimited tokens and `--dry-run` do not use the ledger. Keep the ledger with the keys in a trusted
-config tree.
+Unlimited tokens and `--dry-run` do not use the ledger. An unlimited token's key is still checked
+against one fresh read of the persisted key state, without the lock or ledger, so a key revoked (or
+rotated out of grace) after the CLI loaded its keys is refused. Keep the ledger with the keys in a
+trusted config tree.
 The TypeScript CLI uses the SDK's process-local accounting. Each TypeScript invocation starts with
 the full token budget, including when it shares key material with the native CLI.
 
@@ -329,7 +335,9 @@ SHA-384 hex digest (96 characters); Dev-tier leases retain the `dev` sentinel.
   after durably committing a finite-use reservation and fails closed (`KeyRevoked`, the use stays
   spent) if the authenticating key is no longer eligible. A key change from any runtime published
   before that re-read refuses the admission; one published after it is ordered after the admission
-  (issue #474). Native key changes additionally wait for in-flight native admissions. Residual
+  (issue #474); a filesystem error on that re-read is retried once before failing closed. Unlimited
+  tokens get one fresh key-state read at admission, unordered against key changes. Native key changes
+  additionally wait for in-flight native admissions. Residual
   races, each in the gap between two consecutive host calls: two waiters taking over the same stale
   lock can both hold it if one recreates the lock between the other's confirmation read and delete
   (the pre-publication check then stops the later writer unless both pass it before either renames);
