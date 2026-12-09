@@ -183,7 +183,10 @@ jobs:
           # Pin and update this intentionally. Trusted publishing currently
           # requires Node >=22.14.0 and npm >=11.5.1.
           node-version: '24.14.0'
-          registry-url: https://registry.npmjs.org
+          # No registry-url: it makes setup-node write an .npmrc that references
+          # ${NODE_AUTH_TOKEN}, which is deliberately unset under OIDC trusted
+          # publishing and produces a misleading warning (#302). npm publishes
+          # to registry.npmjs.org by default.
           package-manager-cache: false
 
       - name: Show release toolchain

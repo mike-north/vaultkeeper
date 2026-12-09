@@ -38,6 +38,21 @@
 
 - [#359](https://github.com/mike-north/vaultkeeper/pull/359) [`1bb8abb`](https://github.com/mike-north/vaultkeeper/commit/1bb8abb0f289d2037a5e23766e7e15e64984c9ad) Thanks [@mike-north](https://github.com/mike-north)! - Require verified executable identity at the requested trust tier when resolving elevated-trust profile secrets and leases.
 
+### Also in this release
+
+These changes shipped in 0.5.0 without changelog entries (added afterwards, #361):
+
+- [#353](https://github.com/mike-north/vaultkeeper/pull/353) Add `LockingNotSupportedError`, raised when a host cannot create an exclusive lock file.
+
+The Rust crates share this version. The 0.5.0 crates were not published to crates.io (the release stopped at an npm publish failure), so these Rust changes are not on crates.io until the 0.5.0 crates are published. The core changes (#330, #335) are also in this package's rebuilt `.wasm`:
+
+- [#335](https://github.com/mike-north/vaultkeeper/pull/335) The native CLI gains the `run` verb with full stdio and signal pass-through.
+- [#350](https://github.com/mike-north/vaultkeeper/pull/350) Native `exec` is folded into `run --token` / `--as` and deprecated.
+- [#330](https://github.com/mike-north/vaultkeeper/pull/330) Session signing leases are redeemed through the core handle table.
+- [#347](https://github.com/mike-north/vaultkeeper/pull/347) The public `HandleTable::insert_signing` path can no longer bypass the signing-handle gate.
+- [#351](https://github.com/mike-north/vaultkeeper/pull/351) A presence-per-use `delete` on a touch-configured YubiKey is refused instead of succeeding without a touch.
+- [#353](https://github.com/mike-north/vaultkeeper/pull/353) The native CLI locks the revocation state's read-modify-write, so concurrent revocations no longer lose updates.
+
 ## 0.4.0
 
 ### Minor Changes

@@ -48,6 +48,13 @@
 
   Reject non-integer numeric tier spellings consistently and avoid recording executable trust when token creation fails.
 
+### Also in this release
+
+These changes shipped in 0.9.0 without changelog entries (added afterwards, #361):
+
+- [#352](https://github.com/mike-north/vaultkeeper/pull/352) Add `UnreachableError`, a typed error for exhaustive checks over `never`, used by claims validation.
+- [#351](https://github.com/mike-north/vaultkeeper/pull/351) The YubiKey backend no longer reports `delete` as presence-enforced: a touch-configured YubiKey's `delete` never performs the challenge-response that needs a touch. A delete that requires presence per use (`--require-presence-per-use`) used to succeed without a touch and is now refused as not supported.
+
 ## 0.8.0
 
 ### Minor Changes
