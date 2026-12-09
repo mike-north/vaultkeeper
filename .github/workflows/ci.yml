@@ -319,6 +319,8 @@ jobs:
 
       - run: pnpm test:api-cache
 
+      - run: pnpm test:wasm-build-cache
+
       - name: Download Rust binary
         uses: actions/download-artifact@v4
         with:
