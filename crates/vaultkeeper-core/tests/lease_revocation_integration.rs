@@ -129,6 +129,9 @@ impl HostPlatform for TestHost {
     async fn list_dir(&self, _path: &Path) -> Result<Vec<String>, VaultError> {
         Ok(Vec::new())
     }
+    fn supports_atomic_rename(&self) -> bool {
+        true
+    }
     fn platform(&self) -> Platform {
         Platform::Linux
     }

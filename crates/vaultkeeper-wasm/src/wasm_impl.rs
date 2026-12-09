@@ -91,6 +91,13 @@ fn is_uint8_array(value: &JsValue) -> bool {
 /// once the file is older than the stale threshold. `createNodeHost()`
 /// implements both.
 ///
+/// The lock also relies on `renameFile(from, to)` being an atomic rename
+/// that rejects when `from` does not exist (Node's `fs.rename`): a stale lock
+/// is taken over, and a holder's own lock is released, by moving it to a
+/// unique name, so only one writer ever acts on a given lock file (issue
+/// #459). A lock restored after a mistaken move goes back through
+/// `tryCreateLockFile`, so that must never replace an existing file.
+///
 /// # Regular-file reads (issues #467, #471)
 ///
 /// `HostPlatform::read_regular_file` forwards to the optional JS
@@ -777,7 +784,8 @@ impl HostPlatform for JsHostPlatform {
 
     /// Forwards to the optional JS `fileModifiedMs(path)`, which resolves to
     /// the file's modification time in epoch milliseconds, or `undefined`
-    /// when the file does not exist. A host without it reports `None`, so a
+    /// when the file does not exist or is not a regular file (judged without
+    /// following a symbolic link). A host without it reports `None`, so a
     /// key-state lock with an empty marker is never reclaimed by age.
     async fn file_modified_ms(&self, path: &Path) -> Result<Option<u64>, VaultError> {
         let callback = Reflect::get(&self.host, &JsValue::from_str("fileModifiedMs"))
@@ -921,6 +929,14 @@ impl HostPlatform for JsHostPlatform {
                 })
             })
             .collect()
+    }
+
+    /// `true` when the JS host provides a `renameFile` function, whose
+    /// contract (see `WasmHostPlatform.renameFile`) is an atomic rename that
+    /// rejects when the source is missing.
+    fn supports_atomic_rename(&self) -> bool {
+        Reflect::get(&self.host, &JsValue::from_str("renameFile"))
+            .is_ok_and(|rename| rename.is_function())
     }
 
     fn platform(&self) -> Platform {

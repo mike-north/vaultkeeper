@@ -906,7 +906,10 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
 
     async fileModifiedMs(path: string): Promise<number | undefined> {
       try {
-        return (await stat(path)).mtimeMs
+        // The entry itself: a symbolic link, FIFO or directory reports
+        // `undefined`, so the core never reads through or opens one.
+        const entry = await lstat(path)
+        return entry.isFile() ? entry.mtimeMs : undefined
       } catch (err) {
         if (isErrnoException(err) && err.code === 'ENOENT') return undefined
         throw toHostFilesystemError(err, path)

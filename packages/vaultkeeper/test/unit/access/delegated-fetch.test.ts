@@ -548,6 +548,161 @@ describe('delegatedFetch', () => {
       await expect(delegatedFetch('s', request)).rejects.toThrow('network error')
     })
 
+    // Issue #460: Fetch trims a header value before rejecting it and quotes
+    // the trimmed value in its error, so the exact secret does not match it.
+    it.each(['line1\nline2 \n', ' line1\nline2', '\tline1\rline2\n'])(
+      'reports an invalid secret header value with a fixed message (%j)',
+      async (secret) => {
+        // Prove the premise: the native error quotes a trimmed form of the secret.
+        let nativeMessage = ''
+        try {
+          new Headers().append('Authorization', `Bearer ${secret}`)
+        } catch (error) {
+          nativeMessage = error instanceof Error ? error.message : String(error)
+        }
+        expect(nativeMessage).toContain('line1')
+
+        const request: FetchRequest = {
+          url: 'https://example.com',
+          headers: { Authorization: 'Bearer {{secret}}' },
+        }
+        let caught: unknown
+        try {
+          await delegatedFetch(secret, request)
+        } catch (error) {
+          caught = error
+        }
+
+        expect(caught).toBeInstanceOf(FetchError)
+        const message = caught instanceof Error ? caught.message : ''
+        expect(message).toBe(
+          'Fetch failed for https://example.com: request header "Authorization" has an invalid name or value',
+        )
+        expect(message).not.toContain('line1')
+        expect(message).not.toContain('line2')
+        expect(caught).not.toHaveProperty('cause')
+        expect(mockFetch).not.toHaveBeenCalled()
+      },
+    )
+
+    // Review follow-up on #460: header validation must run before the lease
+    // recheck (beforeDispatch) and before fetch, so nothing is dispatched.
+    it('rejects an invalid header before beforeDispatch and fetch run', async () => {
+      const beforeDispatch = vi.fn()
+      const request: FetchRequest = {
+        url: 'https://example.com',
+        headers: { Authorization: 'Bearer {{secret}}' },
+      }
+      await expect(delegatedFetch('line1\nline2', request, beforeDispatch)).rejects.toThrow(
+        'request header "Authorization" has an invalid name or value',
+      )
+      expect(beforeDispatch).not.toHaveBeenCalled()
+      expect(mockFetch).not.toHaveBeenCalled()
+    })
+
+    // Review follow-up on #460: a secret with a tab or line break in the URL
+    // (for example one stored with a trailing newline) must still be sent, as
+    // before this PR. The URL parser removes tab/CR/LF, so the redactor also
+    // covers that wire form.
+    it.each(['line1\nline2', 'a-token\tb', 'tok-abc\r\n', 'tok-abc\n'])(
+      'dispatches a resolved URL containing a tab or line break (%j)',
+      async (secret) => {
+        mockFetch.mockResolvedValueOnce(makeOkResponse())
+        const beforeDispatch = vi.fn()
+        await delegatedFetch(
+          secret,
+          { url: 'https://example.com/k?key={{secret}}' },
+          beforeDispatch,
+        )
+        expect(beforeDispatch).toHaveBeenCalledOnce()
+        expect(mockFetch).toHaveBeenCalledWith(
+          `https://example.com/k?key=${secret}`,
+          expect.any(Object),
+        )
+      },
+    )
+
+    it.each([
+      // Interior tab/CR/LF are removed anywhere in the URL.
+      ['line1\nline2-tok', 'line1line2-tok'],
+      ['sk\tlive\r\nabc', 'sklive' + 'abc'],
+      // C0 controls and spaces are stripped at the URL's end.
+      ['sk-live-abc\u0001', 'sk-live-abc'],
+      ['sk-live-abc\u0002\r\n', 'sk-live-abc'],
+    ])(
+      'redacts the URL-parser wire form of %j reflected in a header or error',
+      async (secret, wire) => {
+        // Premise: the URL parser sends exactly `wire` for this secret.
+        expect(new URL(`https://example.com/k?key=${secret}`).searchParams.get('key')).toBe(wire)
+
+        const request: FetchRequest = { url: 'https://example.com/k?key={{secret}}' }
+        mockFetch.mockResolvedValueOnce(
+          new Response('', { status: 200, headers: { 'X-Echo': `key=${wire}` } }),
+        )
+        const response = await delegatedFetch(secret, request)
+        expect(response.headers.get('X-Echo')).toBe('key=[REDACTED]')
+
+        mockFetch.mockRejectedValueOnce(new TypeError(`connect failed for key=${wire}`))
+        await expect(delegatedFetch(secret, request)).rejects.toMatchObject({
+          message:
+            'Fetch failed for https://example.com/k?key={{secret}}: connect failed for key=[REDACTED]',
+        })
+      },
+    )
+
+    // Review follow-up on #460: in a special-scheme (http/https) URL the
+    // parser turns `\` in the path into `/`, so the wire form differs from
+    // the secret and must be redacted when reflected.
+    it.each([
+      ['sk\\live\\abc123', 'sk/live/abc123'],
+      ['sk\\live\tabc\n', 'sk/liveabc'],
+    ])('redacts the backslash-to-slash wire form of %j in a path', async (secret, wire) => {
+      // Premise: the URL parser sends exactly `wire` for this secret.
+      expect(new URL(`https://example.com/p/${secret}`).pathname).toBe(`/p/${wire}`)
+
+      const request: FetchRequest = { url: 'https://example.com/p/{{secret}}' }
+      mockFetch.mockResolvedValueOnce(
+        new Response('', {
+          status: 404,
+          statusText: `no /p/${wire}`,
+          headers: { 'X-Echo': `path=/p/${wire}` },
+        }),
+      )
+      const response = await delegatedFetch(secret, request)
+      expect(response.headers.get('X-Echo')).toBe('path=/p/[REDACTED]')
+      expect(response.statusText).toBe('no /p/[REDACTED]')
+
+      mockFetch.mockRejectedValueOnce(new TypeError(`connect failed for /p/${wire}`))
+      await expect(delegatedFetch(secret, request)).rejects.toMatchObject({
+        message:
+          'Fetch failed for https://example.com/p/{{secret}}: connect failed for /p/[REDACTED]',
+      })
+    })
+
+    it('still accepts a secret with a tab in a header-free body', async () => {
+      mockFetch.mockResolvedValueOnce(makeOkResponse())
+      const request: FetchRequest = { url: 'https://example.com', body: '{{secret}}' }
+      await delegatedFetch('a\tb', request)
+      expect(mockFetch).toHaveBeenCalledOnce()
+    })
+
+    it.each([
+      ['trim()', (value: string) => value.trim()],
+      ['trimStart()', (value: string) => value.trimStart()],
+      ['trimEnd()', (value: string) => value.trimEnd()],
+    ])(
+      'redacts the %s form of a secret from a transport error (issue #460)',
+      async (_label, form) => {
+        const secret = '\nsk_synthetic\nline2 \n'
+        mockFetch.mockRejectedValueOnce(new TypeError(`rejected "${form(secret)}"`))
+        const request: FetchRequest = { url: 'https://example.com', body: '{{secret}}' }
+
+        await expect(delegatedFetch(secret, request)).rejects.toMatchObject({
+          message: 'Fetch failed for https://example.com: rejected "[REDACTED]"',
+        })
+      },
+    )
+
     it('FetchError is an instance of VaultError', async () => {
       mockFetch.mockRejectedValueOnce(new Error('network error'))
       const request: FetchRequest = { url: 'https://example.com' }

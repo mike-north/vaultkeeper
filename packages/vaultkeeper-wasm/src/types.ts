@@ -157,12 +157,19 @@ export interface WasmHostPlatform {
    * which create the same file the same way. Without this method those
    * updates fail with `LockingNotSupportedError`; opening a vault and reading
    * key state do not need it. {@link createNodeHost} implements it.
+   *
+   * It must never replace an existing file: the core also uses it to put back
+   * a lock it moved aside by mistake (see {@link WasmHostPlatform.renameFile}),
+   * and that restore must lose to any lock created in the meantime.
    */
   tryCreateLockFile?(path: string, content: Uint8Array): Promise<void>
   /**
    * Resolve to the modification time of `path` in milliseconds since the
-   * Unix epoch (for example Node's `stat(path).mtimeMs`), or `undefined` when
-   * it does not exist.
+   * Unix epoch (for example Node's `lstat(path).mtimeMs`), or `undefined` when
+   * it does not exist or is not a regular file. Judge the entry itself,
+   * without following a symbolic link: the core reads a stale aside file of
+   * the key-state lock only after this reports a time for it, so it never
+   * reads through a link or opens a FIFO.
    *
    * @remarks
    * The core uses it to reclaim a `keys.enc.lock` whose marker is empty or not
@@ -185,6 +192,20 @@ export interface WasmHostPlatform {
    * A host without this capability cannot publish new trust approvals.
    */
   lockTrustManifest?(lockPath: string): Promise<{ directory: string; release: () => void }>
+  /**
+   * Rename `from` to `to`, replacing `to` if it exists, as one atomic
+   * filesystem operation (POSIX `rename(2)`, Node's `fs.rename`). Reject when
+   * `from` does not exist.
+   *
+   * @remarks
+   * Key-state writes publish `keys.enc` with this method, so a reader never
+   * sees a half-written file. The `keys.enc.lock` protocol also depends on it:
+   * a stale lock is taken over, and a holder's own lock is released, by
+   * renaming it to a unique name, so that only one writer ever acts on a given
+   * lock file. A copy-then-delete implementation would let two writers both
+   * "move" the same lock and admit two holders. {@link createNodeHost}
+   * implements it with `fs.rename`.
+   */
   renameFile(from: string, to: string): Promise<void>
   listDir(path: string): Promise<string[]>
   /**
