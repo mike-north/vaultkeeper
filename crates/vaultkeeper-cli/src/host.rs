@@ -256,6 +256,21 @@ fn io_error_code(error: &std::io::Error) -> Option<String> {
     too_long.then(|| "ENAMETOOLONG".to_string())
 }
 
+/// [`io_error_code`] for a failed read, plus `EISDIR` when the path is a
+/// directory (as Node's `readFile` reports it), so callers can tell a
+/// directory where a file belongs from other I/O failures (issue #476).
+/// Windows reports reading a directory as access denied, so the path is
+/// inspected rather than the error kind alone.
+fn read_error_code(path: &Path, error: &std::io::Error) -> Option<String> {
+    if error.kind() == std::io::ErrorKind::IsADirectory
+        || (error.kind() != std::io::ErrorKind::NotFound
+            && std::fs::metadata(path).is_ok_and(|meta| meta.is_dir()))
+    {
+        return Some("EISDIR".to_string());
+    }
+    io_error_code(error)
+}
+
 /// Number of distinct four-byte names reserved for native publication stages.
 const PUBLICATION_STAGE_NAMES: u64 = 62 * 62;
 
@@ -960,7 +975,7 @@ impl HostPlatform for NativeHostPlatform {
             message: format!("Failed to read {}: {e}", path.display()),
             path: path.display().to_string(),
             permission: "read".to_string(),
-            code: io_error_code(&e),
+            code: read_error_code(path, &e),
         })
     }
 

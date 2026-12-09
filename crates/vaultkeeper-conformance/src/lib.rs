@@ -888,6 +888,119 @@ fn revoke_key_cases() -> Vec<ConformanceCase> {
     }]
 }
 
+// ─── Unusable key state cases (issue #476) ───────────────────────
+//
+// Parity with the TypeScript library's handling of unusable key state
+// (PR #413). Each case seeds a `.keys.wrap` and a `keys.enc` sealed under it.
+// The wrapping key is the 32 ASCII bytes of [`KEY_STATE_WRAP`]; each
+// envelope is AES-256-GCM (`iv:authTag:ciphertext`, base64) with a fixed IV,
+// over the plaintext JSON quoted above it. They were generated with Node's
+// `crypto.createCipheriv('aes-256-gcm', ...)`, the same cipher the TS library
+// writes `keys.enc` with.
+
+/// The 32-byte wrapping key shared by every unusable-key-state fixture.
+const KEY_STATE_WRAP: &str = "vaultkeeper-conformance-wrap-key";
+
+/// `{"version":1,"current":{<valid key k-1-current>},"previous":{"id":"k-0-previous","key":"AQID",...},"gracePeriodExpiresAt":4102444800000}`
+/// — a malformed (3-byte) previous key whose grace period runs until 2100.
+const KEY_STATE_INVALID_PREVIOUS_IN_GRACE: &str = "AQEBAQEBAQEBAQEB:uCVIH9vHLoVDaMYZupw5Kw==:6Fc5dUQOxTeMN4f68sunwB9UhhXNGIqecg95Egqaxy5KkW4ykLf0kKocqa8fVvs9MRSPunCHW0nKxrYIhm6CuTchtjA9AkVcCTGc+ZuDSZ3GmyfRGg+bop8sAGMTrHbHIOrSfCsEXN80qAmRP470UBJs7ORve6Gq8eKW4F5HojZuF/MUjRVsgW2NPnfSaxg4LjzvQXvDC3PyYNtCth/keLzEIESl4EE3UAa2sXMwL940vde1G5wDaZZQoJal3KxmtUSohsu70uInCBnojaLNk2Dhp96A+rTeXXXV2pCSTN8hXiBA7roEiPkjPA4yTENYvyh0e9kTyTO2066pFYfOBkaQ";
+
+/// `{"version":1,"current":{<valid key>},"previous":{<valid key>}}` — a
+/// previous key with no grace expiry.
+const KEY_STATE_PREVIOUS_WITHOUT_GRACE: &str = "AgICAgICAgICAgIC:ZrQUEapRnPKzXL2jO53WoA==:9Ob+gEKJxUkuCND/DDQJj6tl9lNOAnNnOTezacNePg8ESH1onMaAu4sTY9lOAVQIMyIIQt4CJuaVtyVJtjING0noq4ygpAI1xp+WSsfJcpwjB+d0leR420rbGSZA1nt3qPn7CcGT49WjRvoFM1UcbzxSode5/b5MnsxFl4ZjRIei3ZdBZFAUffIqtcj2ZkTvwkw3jOiPKM69hEdmNFj05ERrzTg71B1jSt7hue39Gt4jcgM1IRrP0BUV06rlkIboHJSvKLsPQGDiXT/Qodd7v97J1YWkyBQbI1XQ/QEqWNhZPHfNCdIiTvG2J/VHzyPzEegaz3Y59Pzy162MioZU9dxxd0UC";
+
+/// `{"version":1,"current":{<valid key>},"gracePeriodExpiresAt":4102444800000}`
+/// — a grace expiry with no previous key.
+const KEY_STATE_GRACE_WITHOUT_PREVIOUS: &str = "AwMDAwMDAwMDAwMD:V9Q4bmwebYKQk+QhP7+yCQ==:/+sb0NXAcQs1Tz5dwGgt5fP+4YYmWd58KmaPi05nPOMIuQuYlaSAfhbwps1yBktjTyj/DfY8CrmnUpyy/Y6qvtutMJ+4rUkhfs6oYbLN/n4Pq9cjUNDeh5y9SgHkQ7OUbj8viQ3zGrRvM+5Bi3YEyd8ibwKY51LGWhRox9MZGg9ByDqq82LL3m9jRGrjVDCfz7/8vrM9UNOBQ0bsUDsXhs6BlW6H9HpN+bEtMlw=";
+
+/// `{"version":1,"current":{<valid key>},"previous":{<valid key>},"gracePeriodExpiresAt":4102444800000.5}`
+/// — a fractional grace expiry, as older TypeScript versions wrote it.
+const KEY_STATE_FRACTIONAL_GRACE: &str = "BAQEBAQEBAQEBAQE:erhuJ82iyIeD0MBgYkY+Yw==:GjYDLl6uyA1zwOFQNKdEzSbrl/i5397eSauNGIdHJGbfwpyZY5sc1Zr2mZHAeY7cMsIZ1Uu5MzrqBP1ug5q9qTcPlrcQbnKwzoKGnenyg+pWihVOfhmIM4MtJ4LRqPuScZ8os480fSvc9zB/nyTTdcUscnifCp8yHcMVn/PhaFmEJGN7kiURFu+0rNPmobDDU8cbQ9pZ0eF6twfeu1m/wnHQuFQJ8Lp+tFeBLVj19+thPZVJ7IFj1HWcPhZF777l1Gq9sZCrLT/aHMjjXmAdAXCYrsrVRIvweiYVHBjCLEsmtgytuh6NS0Gkn5MI+a0QSgpN2cgrDTknwe4fPwndTwornMfaJ/vrVtMNREgFiA1rZ9cwPnyeuTRojA4UbcqDfnAt5RQUDOK9uIYx";
+
+/// Recovery guidance every unusable `keys.enc` error carries.
+const UNUSABLE_KEY_STATE_GUIDANCE: &str = "exists but cannot be authenticated or parsed with .keys.wrap, so vaultkeeper will not replace it";
+
+fn key_state_files(envelope: &str) -> Vec<(String, String)> {
+    vec![
+        (".keys.wrap".into(), KEY_STATE_WRAP.into()),
+        ("keys.enc".into(), envelope.into()),
+    ]
+}
+
+fn unusable_key_state_case(
+    name: &str,
+    extra_files: Vec<(String, String)>,
+    stderr_regex: &str,
+) -> ConformanceCase {
+    ConformanceCase {
+        name: name.into(),
+        command: vec!["revoke-key".into()],
+        stdin: None,
+        needs_config: true,
+        expected_exit_code: 1,
+        expected_stdout: OutputMatcher::Exact(String::new()),
+        expected_stderr: OutputMatcher::Regex(stderr_regex.into()),
+        expected_config_file: None,
+        extra_files,
+        stub_scenario: None,
+    }
+}
+
+fn unusable_key_state_cases() -> Vec<ConformanceCase> {
+    let guidance = regex::escape(UNUSABLE_KEY_STATE_GUIDANCE);
+    vec![
+        unusable_key_state_case(
+            "invalid previous key in its grace period fails closed",
+            key_state_files(KEY_STATE_INVALID_PREVIOUS_IN_GRACE),
+            &format!(r"Invalid previous token key\. \S*keys\.enc {guidance}"),
+        ),
+        unusable_key_state_case(
+            "previous key without a grace expiry fails closed",
+            key_state_files(KEY_STATE_PREVIOUS_WITHOUT_GRACE),
+            &format!(
+                r"Invalid key state: previous and gracePeriodExpiresAt must appear together\. \S*keys\.enc {guidance}"
+            ),
+        ),
+        unusable_key_state_case(
+            "grace expiry without a previous key fails closed",
+            key_state_files(KEY_STATE_GRACE_WITHOUT_PREVIOUS),
+            &format!(
+                r"Invalid key state: previous and gracePeriodExpiresAt must appear together\. \S*keys\.enc {guidance}"
+            ),
+        ),
+        unusable_key_state_case(
+            "a directory at keys.enc is reported with recovery steps",
+            // A file inside it makes the runner create `keys.enc` as a directory.
+            vec![("keys.enc/placeholder".into(), String::new())],
+            r"keys\.enc is not a regular file, so vaultkeeper will not read or replace it\. Move it aside and restore keys\.enc and \.keys\.wrap",
+        ),
+        unusable_key_state_case(
+            "a directory at .keys.wrap is reported with recovery steps",
+            vec![
+                (".keys.wrap/placeholder".into(), String::new()),
+                ("keys.enc".into(), KEY_STATE_FRACTIONAL_GRACE.into()),
+            ],
+            &format!(
+                r"Refusing to use wrapping key file at \S*\.keys\.wrap: it is not a regular file, so vaultkeeper will not read or replace it\.(.|\n)*keys\.enc {guidance}"
+            ),
+        ),
+        ConformanceCase {
+            name: "a fractional grace expiry written by older TypeScript is accepted".into(),
+            // Emergency revocation succeeds only once the store, including
+            // its previous key and grace expiry, has loaded.
+            command: vec!["revoke-key".into()],
+            stdin: None,
+            needs_config: true,
+            expected_exit_code: 0,
+            expected_stdout: OutputMatcher::Contains("revoked successfully".into()),
+            expected_stderr: OutputMatcher::Any,
+            expected_config_file: None,
+            extra_files: key_state_files(KEY_STATE_FRACTIONAL_GRACE),
+            stub_scenario: None,
+        },
+    ]
+}
+
 /// Return all built-in conformance test cases.
 pub fn all_cases() -> Vec<ConformanceCase> {
     let mut cases = Vec::new();
@@ -903,6 +1016,7 @@ pub fn all_cases() -> Vec<ConformanceCase> {
     cases.extend(dev_mode_cases());
     cases.extend(backend_capabilities_cases());
     cases.extend(run_cases());
+    cases.extend(unusable_key_state_cases());
     cases
 }
 

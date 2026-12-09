@@ -923,5 +923,174 @@
     "expectedConfigFile": null,
     "extraFiles": [],
     "stubScenario": null
+  },
+  {
+    "name": "invalid previous key in its grace period fails closed",
+    "command": [
+      "revoke-key"
+    ],
+    "stdin": null,
+    "needsConfig": true,
+    "expectedExitCode": 1,
+    "expectedStdout": {
+      "type": "Exact",
+      "value": ""
+    },
+    "expectedStderr": {
+      "type": "Regex",
+      "value": "Invalid previous token key\\. \\S*keys\\.enc exists but cannot be authenticated or parsed with \\.keys\\.wrap, so vaultkeeper will not replace it"
+    },
+    "expectedConfigFile": null,
+    "extraFiles": [
+      [
+        ".keys.wrap",
+        "vaultkeeper-conformance-wrap-key"
+      ],
+      [
+        "keys.enc",
+        "AQEBAQEBAQEBAQEB:uCVIH9vHLoVDaMYZupw5Kw==:6Fc5dUQOxTeMN4f68sunwB9UhhXNGIqecg95Egqaxy5KkW4ykLf0kKocqa8fVvs9MRSPunCHW0nKxrYIhm6CuTchtjA9AkVcCTGc+ZuDSZ3GmyfRGg+bop8sAGMTrHbHIOrSfCsEXN80qAmRP470UBJs7ORve6Gq8eKW4F5HojZuF/MUjRVsgW2NPnfSaxg4LjzvQXvDC3PyYNtCth/keLzEIESl4EE3UAa2sXMwL940vde1G5wDaZZQoJal3KxmtUSohsu70uInCBnojaLNk2Dhp96A+rTeXXXV2pCSTN8hXiBA7roEiPkjPA4yTENYvyh0e9kTyTO2066pFYfOBkaQ"
+      ]
+    ],
+    "stubScenario": null
+  },
+  {
+    "name": "previous key without a grace expiry fails closed",
+    "command": [
+      "revoke-key"
+    ],
+    "stdin": null,
+    "needsConfig": true,
+    "expectedExitCode": 1,
+    "expectedStdout": {
+      "type": "Exact",
+      "value": ""
+    },
+    "expectedStderr": {
+      "type": "Regex",
+      "value": "Invalid key state: previous and gracePeriodExpiresAt must appear together\\. \\S*keys\\.enc exists but cannot be authenticated or parsed with \\.keys\\.wrap, so vaultkeeper will not replace it"
+    },
+    "expectedConfigFile": null,
+    "extraFiles": [
+      [
+        ".keys.wrap",
+        "vaultkeeper-conformance-wrap-key"
+      ],
+      [
+        "keys.enc",
+        "AgICAgICAgICAgIC:ZrQUEapRnPKzXL2jO53WoA==:9Ob+gEKJxUkuCND/DDQJj6tl9lNOAnNnOTezacNePg8ESH1onMaAu4sTY9lOAVQIMyIIQt4CJuaVtyVJtjING0noq4ygpAI1xp+WSsfJcpwjB+d0leR420rbGSZA1nt3qPn7CcGT49WjRvoFM1UcbzxSode5/b5MnsxFl4ZjRIei3ZdBZFAUffIqtcj2ZkTvwkw3jOiPKM69hEdmNFj05ERrzTg71B1jSt7hue39Gt4jcgM1IRrP0BUV06rlkIboHJSvKLsPQGDiXT/Qodd7v97J1YWkyBQbI1XQ/QEqWNhZPHfNCdIiTvG2J/VHzyPzEegaz3Y59Pzy162MioZU9dxxd0UC"
+      ]
+    ],
+    "stubScenario": null
+  },
+  {
+    "name": "grace expiry without a previous key fails closed",
+    "command": [
+      "revoke-key"
+    ],
+    "stdin": null,
+    "needsConfig": true,
+    "expectedExitCode": 1,
+    "expectedStdout": {
+      "type": "Exact",
+      "value": ""
+    },
+    "expectedStderr": {
+      "type": "Regex",
+      "value": "Invalid key state: previous and gracePeriodExpiresAt must appear together\\. \\S*keys\\.enc exists but cannot be authenticated or parsed with \\.keys\\.wrap, so vaultkeeper will not replace it"
+    },
+    "expectedConfigFile": null,
+    "extraFiles": [
+      [
+        ".keys.wrap",
+        "vaultkeeper-conformance-wrap-key"
+      ],
+      [
+        "keys.enc",
+        "AwMDAwMDAwMDAwMD:V9Q4bmwebYKQk+QhP7+yCQ==:/+sb0NXAcQs1Tz5dwGgt5fP+4YYmWd58KmaPi05nPOMIuQuYlaSAfhbwps1yBktjTyj/DfY8CrmnUpyy/Y6qvtutMJ+4rUkhfs6oYbLN/n4Pq9cjUNDeh5y9SgHkQ7OUbj8viQ3zGrRvM+5Bi3YEyd8ibwKY51LGWhRox9MZGg9ByDqq82LL3m9jRGrjVDCfz7/8vrM9UNOBQ0bsUDsXhs6BlW6H9HpN+bEtMlw="
+      ]
+    ],
+    "stubScenario": null
+  },
+  {
+    "name": "a directory at keys.enc is reported with recovery steps",
+    "command": [
+      "revoke-key"
+    ],
+    "stdin": null,
+    "needsConfig": true,
+    "expectedExitCode": 1,
+    "expectedStdout": {
+      "type": "Exact",
+      "value": ""
+    },
+    "expectedStderr": {
+      "type": "Regex",
+      "value": "keys\\.enc is not a regular file, so vaultkeeper will not read or replace it\\. Move it aside and restore keys\\.enc and \\.keys\\.wrap"
+    },
+    "expectedConfigFile": null,
+    "extraFiles": [
+      [
+        "keys.enc/placeholder",
+        ""
+      ]
+    ],
+    "stubScenario": null
+  },
+  {
+    "name": "a directory at .keys.wrap is reported with recovery steps",
+    "command": [
+      "revoke-key"
+    ],
+    "stdin": null,
+    "needsConfig": true,
+    "expectedExitCode": 1,
+    "expectedStdout": {
+      "type": "Exact",
+      "value": ""
+    },
+    "expectedStderr": {
+      "type": "Regex",
+      "value": "Refusing to use wrapping key file at \\S*\\.keys\\.wrap: it is not a regular file, so vaultkeeper will not read or replace it\\.(.|\\n)*keys\\.enc exists but cannot be authenticated or parsed with \\.keys\\.wrap, so vaultkeeper will not replace it"
+    },
+    "expectedConfigFile": null,
+    "extraFiles": [
+      [
+        ".keys.wrap/placeholder",
+        ""
+      ],
+      [
+        "keys.enc",
+        "BAQEBAQEBAQEBAQE:erhuJ82iyIeD0MBgYkY+Yw==:GjYDLl6uyA1zwOFQNKdEzSbrl/i5397eSauNGIdHJGbfwpyZY5sc1Zr2mZHAeY7cMsIZ1Uu5MzrqBP1ug5q9qTcPlrcQbnKwzoKGnenyg+pWihVOfhmIM4MtJ4LRqPuScZ8os480fSvc9zB/nyTTdcUscnifCp8yHcMVn/PhaFmEJGN7kiURFu+0rNPmobDDU8cbQ9pZ0eF6twfeu1m/wnHQuFQJ8Lp+tFeBLVj19+thPZVJ7IFj1HWcPhZF777l1Gq9sZCrLT/aHMjjXmAdAXCYrsrVRIvweiYVHBjCLEsmtgytuh6NS0Gkn5MI+a0QSgpN2cgrDTknwe4fPwndTwornMfaJ/vrVtMNREgFiA1rZ9cwPnyeuTRojA4UbcqDfnAt5RQUDOK9uIYx"
+      ]
+    ],
+    "stubScenario": null
+  },
+  {
+    "name": "a fractional grace expiry written by older TypeScript is accepted",
+    "command": [
+      "revoke-key"
+    ],
+    "stdin": null,
+    "needsConfig": true,
+    "expectedExitCode": 0,
+    "expectedStdout": {
+      "type": "Contains",
+      "value": "revoked successfully"
+    },
+    "expectedStderr": {
+      "type": "Any"
+    },
+    "expectedConfigFile": null,
+    "extraFiles": [
+      [
+        ".keys.wrap",
+        "vaultkeeper-conformance-wrap-key"
+      ],
+      [
+        "keys.enc",
+        "BAQEBAQEBAQEBAQE:erhuJ82iyIeD0MBgYkY+Yw==:GjYDLl6uyA1zwOFQNKdEzSbrl/i5397eSauNGIdHJGbfwpyZY5sc1Zr2mZHAeY7cMsIZ1Uu5MzrqBP1ug5q9qTcPlrcQbnKwzoKGnenyg+pWihVOfhmIM4MtJ4LRqPuScZ8os480fSvc9zB/nyTTdcUscnifCp8yHcMVn/PhaFmEJGN7kiURFu+0rNPmobDDU8cbQ9pZ0eF6twfeu1m/wnHQuFQJ8Lp+tFeBLVj19+thPZVJ7IFj1HWcPhZF777l1Gq9sZCrLT/aHMjjXmAdAXCYrsrVRIvweiYVHBjCLEsmtgytuh6NS0Gkn5MI+a0QSgpN2cgrDTknwe4fPwndTwornMfaJ/vrVtMNREgFiA1rZ9cwPnyeuTRojA4UbcqDfnAt5RQUDOK9uIYx"
+      ]
+    ],
+    "stubScenario": null
   }
 ]
