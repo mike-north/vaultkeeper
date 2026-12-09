@@ -1,5 +1,163 @@
 # @vaultkeeper/wasm
 
+## 0.6.0
+
+### Minor Changes
+
+- [#428](https://github.com/mike-north/vaultkeeper/pull/428) [`2abfe54`](https://github.com/mike-north/vaultkeeper/commit/2abfe5403e2998113d51fb8331a29e0b733eeb41) Thanks [@mike-north](https://github.com/mike-north)! - Honor the configured file backend storage path for secret operations.
+  Propagate inaccessible configuration errors instead of silently using the default store.
+  Keep signing entries separate when a configured directory resolves to the vault's signing store.
+  Keep existing credentials accessible when the signing directory moves or becomes inaccessible,
+  while preserving authenticated signing envelopes left in configured or implicit file stores.
+  Read, list, update, and delete the secret-only filenames emitted by the Rust file backend so
+  configured stores remain interoperable between the WASM and TypeScript packages without exposing
+  or deleting same-name native signing identities.
+  File-store entries and the file store's own key files that are symbolic links are now refused
+  instead of followed (the config directory's `.keys.wrap` is still followed, as before), and entries
+  are written by renaming a new file into place, so a link planted in a configured directory
+  cannot redirect a secret write onto signing state elsewhere.
+  Native CLI and WASM users who had `backends[].path` set were previously storing secrets in the
+  default `<configDir>/file` directory, which is no longer read for them. To keep them while the
+  configured directory has no `.key` of its own, copy `.key` from `<configDir>/file` into it, then
+  move each `<hex-id>.enc` there under the secret-only name `<hex-id>.sec`, never replacing an
+  existing file (for example with `mv -n`): a configured directory can hold native signing identities
+  under the `.enc` name. Alternatively, remove `path` to keep using the default store.
+  Listing now keeps a leading U+FEFF in secret IDs, and when the signing wrapping key cannot be read,
+  secrets that authenticate under the store's own key remain usable.
+  Custom WASM hosts that do not implement `canonicalizePath` now fail with `ENOTSUP` for an explicit
+  `backends[].path`, and once `.keys.wrap` exists they write new entries in the implicit default store
+  with the `.sec` suffix, which older releases cannot read.
+
+- [#412](https://github.com/mike-north/vaultkeeper/pull/412) [`94e980c`](https://github.com/mike-north/vaultkeeper/commit/94e980cb17c1e4933a1c3ff985d88d64e3389633) Thanks [@mike-north](https://github.com/mike-north)! - Prevent deleting a current file-backed credential from exposing its retired legacy value.
+  Preserve replacements stored while deleting legacy-only credentials, and apply the same legacy
+  deletion semantics (for both `.enc` and `.sec` entries) to the WASM SDK and native Rust backend.
+  The `<hex id>.del` suppression marker holds no ciphertext and never blocks creating the store's key.
+
+  **Behaviour change:** the fallback to the pre-0.x `$HOME/.vaultkeeper/file` store now applies only
+  when vaultkeeper uses the machine-default config directory (matched by identity, so a trailing
+  slash or a symlink to it, or to a parent of a not-yet-created default, still counts; an empty
+  `HOME` disables the fallback). With a custom config directory (`VAULTKEEPER_CONFIG_DIR`
+  or `configDir`), secrets that exist only at the old location are no longer read, listed or
+  deleted. Move them into `<configDir>/file`, or set the file backend's `path` to the old directory.
+
+  If the old location cannot be probed or unlinked (for example `EACCES`), `delete` now still removes
+  the current entry and records a suppression marker so the retired copy cannot resurface, then
+  reports the legacy error. Released TypeScript versions before this one ignore `.del` markers, so
+  when `delete` reports that the old-location copy could not be unlinked, remove it by hand. A
+  current entry that is a link is still refused (`ELOOP`) and left untouched, but the old-location
+  copy is suppressed and removed first; remove the link, then run delete again. While that fallback is active, `list` reports a failure to read the
+  current file store (other than the directory not existing) instead of returning legacy IDs whose
+  suppression markers it could not read.
+
+  The native Rust file backend (used by the WASM SDK) now reserves its staging file exclusively, so
+  concurrent writes cannot publish one another's ciphertext, and removes the staging file when a
+  write fails.
+
+  **Host changes:** the native CLI's fallback when `HOME` is unset now uses the account's home
+  directory from the password database instead of `/tmp`.
+
+  **WASM host:** `createNodeHost()` defines `legacyFileStoreDir` as a non-enumerable property, so a
+  spread host with an overridden `configDir()` no longer inherits the legacy store.
+
+- [#419](https://github.com/mike-north/vaultkeeper/pull/419) [`a154b98`](https://github.com/mike-north/vaultkeeper/commit/a154b98d1cfc6a214306420e0c808004be2e8dc1) Thanks [@mike-north](https://github.com/mike-north)! - Serialize trust-manifest updates across processes so independent approvals survive and conflicting first-use approvals require explicit reapproval.
+  Resolve WASM manifest locks and wrapping-key publication through filesystem aliases, and create native approval directories with owner-only permissions.
+  Use the same trust manifest and lock from TypeScript when the config path traverses a symlink.
+  Merge batches of explicit trust approvals with the latest manifest so stale snapshots preserve existing hashes and trust tiers.
+  Keep each trust update in the resolved directory protected by its lock, even if the config symlink is retargeted. Custom WASM hosts return that directory with their lock release callback.
+  The native CLI creates owner-only trust locks on Unix and recovers locks held by exited Windows processes even when their process handles are still open.
+
+  **Behaviour changes for custom hosts and mixed versions:**
+  - A custom Rust `HostPlatform`, or a custom `WasmHostPlatform` without `lockTrustManifest`, now fails first-use trust approval with `LockingNotSupported` instead of writing the manifest without a lock.
+  - `save_manifest` (Rust) now merges approvals into the latest manifest rather than replacing it, so it can no longer remove trusted hashes or change an existing trust tier.
+  - Older SDKs and CLIs that share the same config directory still write the manifest without the lock.
+
+- [#409](https://github.com/mike-north/vaultkeeper/pull/409) [`3e1f3f5`](https://github.com/mike-north/vaultkeeper/commit/3e1f3f53293eb6aaa6cb5b15ce28cb4670a604a8) Thanks [@mike-north](https://github.com/mike-north)! - Stop an already-open vault from restoring a revoked token key (#382). Rotating or revoking the token key now applies the change to the key state on disk, under the cross-process `keys.enc.lock` lock shared by the native CLI, the TypeScript library and the WASM SDK, instead of writing back the instance's in-memory copy. A vault opened before another process revoked or rotated the key can no longer bring the revoked key back or overwrite newer lease revocations, and it now sees another process's rotation and fails with `RotationInProgressError` while that rotation's grace period is active. The TypeScript library now keeps the native CLI's lease-revocation data (`session revoke`) when it rotates or revokes, including 64-bit values exactly; before, a TypeScript rotation dropped it. Each rotation or revocation also advances the revocation generation (`revStateGen`), so a lease check that saw the update rejects a restored older copy of `keys.enc`.
+
+  The lock now behaves the same in every runtime: writers wait up to 10 seconds with jittered back-off (the WASM SDK now really pauses between attempts instead of retrying at once). A lock is taken over automatically, with no manual cleanup, when its timestamp is more than 30 seconds old or more than 30 seconds in the future (a clock stepped back), or when it is empty or unreadable — left by a process killed between creating the lock and writing it, or by power loss — and the file itself was last modified more than 30 seconds ago. Where the filesystem supports hard links, the lock is now written to a temporary file and linked into place, so it never exists empty. Just before saving, a writer checks that it still holds the lock and that `keys.enc` has not changed since it read it; if either check fails it writes nothing and fails with a `FilesystemError` (`permission: 'lock'`). A writer only removes the lock if it still holds it. The timeout message no longer suggests deleting the lock by hand. If removing the lock fails after a successful update, the call now reports an error that says the update was saved, instead of ignoring the failure, and the vault already uses the saved keys.
+
+  **Limits:** a vault that is already open keeps accepting tokens sealed with a key that another process has since revoked, until it rotates or revokes a key itself or is reopened; key changes only reach other processes through `keys.enc`. Key changes made through the TypeScript library or the WASM SDK do not take the native CLI's `.token-admission.lock`, so they are not ordered against native token admissions the way native key changes are.
+
+  **Breaking for custom hosts:** a custom Rust `HostPlatform` that does not implement `try_create_lock_file`, or a custom WASM host object without the new optional `tryCreateLockFile(path, content)` method, can still open a vault and read key state, but `rotateKey`/`revokeKey` (`rotate_key`/`revoke_key`) and lease revocations now fail with `LockingNotSupported` (`LockingNotSupportedError`) instead of writing without a lock. `tryCreateLockFile` must create the file exclusively (for example by hard-linking a temporary file into place, or Node's `open(path, 'wx', 0o600)`) and reject with `code: 'EEXIST'` when it already exists. Hosts can also add the optional `fileModifiedMs(path)` (Rust: `HostPlatform::file_modified_ms`), which returns the file's modification time in epoch milliseconds; without it an empty or unreadable lock is never taken over automatically. The native CLI host and `createNodeHost()` implement both.
+
+  **Behaviour change:** the Rust `keys::save_key_state` only creates key state. When `keys.enc` already exists it now fails with a `Filesystem` error (`code: EEXIST`) instead of replacing the store from the snapshot; update an existing store with `VaultKeeper::rotate_key` or `revoke_key`.
+
+- [#410](https://github.com/mike-north/vaultkeeper/pull/410) [`0cf407f`](https://github.com/mike-north/vaultkeeper/commit/0cf407f846d18341de5e225ee540b2a0e163d9d1) Thanks [@mike-north](https://github.com/mike-north)! - On Unix, the Node/WASM SDK and the native CLI now create new persistent key files with owner-only (`0600`) mode bits, verified before any key bytes are written. ACL handling differs by operation, as described below. Both hosts' `write_file` (used for the file backend's `file/.key`, and also for config, profiles, the trust manifest, YubiKey metadata and secret entries) now writes a fresh staging file, flushes it to disk, and atomically renames it over the destination. A failed or interrupted write preserves the previous file, and readers holding an older permissive file descriptor can only see its original bytes.
+
+  On macOS, files published by `write_file`, including `file/.key`, are created without inheriting ACL grants from the storage directory. The wrapping key (`.keys.wrap`) and signing keys are published without replacing an existing file. They get the same verified `0600` mode, but their ACLs are not cleared, so on macOS they can still inherit an ACL entry from the storage directory.
+
+  **Behaviour changes (native CLI and Node/WASM SDK):**
+  - Because `write_file` now replaces the destination by rename, an existing file owned by another user is replaced by one owned by the writing user.
+  - A symlinked destination (for example a dotfile-managed `config.json`) is still written through: the file at the link's target is replaced and the link is kept. As with Linux's `fs.protected_symlinks`, a link inside a sticky, world-writable directory such as `/tmp` is refused with `FilesystemError` naming the link unless it is owned by the writing user, by root, or by the directory's owner. As on Linux, a chain of up to 40 links resolves.
+  - Replacing by rename breaks hard links: other names for the old file keep the old contents.
+  - A destination that is a single-file bind mount (for example a `config.json` mounted into a Docker container) can no longer be written; the rename fails with `EBUSY`. Mount its directory instead.
+  - On macOS, every `write_file` (not only key writes) runs `/bin/chmod -N` to clear inherited ACLs from its private staging directory. Under Node's `--permission` model, the SDK therefore needs `--allow-child-process` on macOS, or all of these writes fail with `FilesystemError`.
+
+  With Node's permission model enabled, the SDK applies the required mode through the vault's filesystem write grant when Node disables descriptor-based `chmod`. Node's permission model also disables `fsync`, so under `--permission` staged files are renamed into place without being flushed first. Both hosts do the same on filesystems that reject `fsync` (`EINVAL`, `ENOSYS`, `ENOTSUP`).
+
+- [#411](https://github.com/mike-north/vaultkeeper/pull/411) [`6e93461`](https://github.com/mike-north/vaultkeeper/commit/6e93461947d1ed0033b172ee59efcf5a1c8d5c87) Thanks [@mike-north](https://github.com/mike-north)! - Keep the first published wrapping key, file-store master key, and token state when multiple vaults initialize concurrently. Diagnose missing key material on read without generating a replacement.
+
+  Preserve owner access under restrictive umasks in the native and WASM hosts, and accept cross-realm byte arrays in the WASM host bridge.
+
+  **Breaking for custom hosts:** a custom Rust `HostPlatform` or WASM host object that implements neither `write_file_if_absent` / `writeFileIfAbsent` nor `publish_file_if_absent` / `publishFileIfAbsent` now fails on first use, including the first file-store write, with `LockingNotSupported` (`LockingNotSupportedError` in the WASM SDK), because the first key can no longer be published without a create-if-absent primitive: the earlier last-writer-wins fallback, which let concurrent first writers seal records under different keys, has been removed. The built-in native CLI host and `createNodeHost()` implement both and are unaffected. A WASM host whose `fileExists` resolves to anything other than a boolean is now an error rather than being treated as "absent".
+
+  **Behaviour change:** a `keys.enc` that exists but cannot be authenticated or parsed with `.keys.wrap` now fails closed with a `DecryptionError` instead of being silently regenerated, which would have discarded its revocation state. The error names the file and how to recover: restore `keys.enc` and `.keys.wrap` from a backup, or delete `keys.enc` to start a fresh key state (every token issued so far then stops working).
+
+  On filesystems without hard links, publication falls back to a rename guarded by a `.vkl` lock directory in the vault. A writer that publishes by hard link confirms afterwards that the destination is still its own file (same inode), so it does not report its link as the winner when a rename-fallback writer from another process or runtime has replaced it, even one that has already released the lock; a writer whose link finds the file already present waits for any such pending rename before adopting it. In the TypeScript library and the WASM SDK's Node host, a writer that reads an existing key before sealing a record under it, and a process that loads existing token state (`keys.enc`), also waits for a pending rename and re-reads, so it never issues tokens under state that is about to be replaced; reads of secret entries never wait on `.vkl`. The WASM Node host cannot tell a read for a write from any other read, so in the WASM SDK every read of a key or token-state file (`.key`, `.k.r`, `.keys.wrap`, `.keys.wrap.r`, `keys.enc`), including the one behind retrieving a secret, waits while `.vkl` is held. The `.vkl` check follows the vault path as the kernel resolves it, so a path spelled through a symlink and `..` finds the same lock. The native CLI does not yet do this: its read of an existing key does not wait, so in a narrow race it can seal a record under a key that a pending rename then replaces. Native renamers on Linux and macOS refuse to replace an existing file, so this can only happen when the renamer is the TypeScript library, or the native CLI on another platform or on a filesystem without a no-replace rename. If such a writer finds `.vkl` held and the lock stays held past the 10-second wait (for example, an abandoned lock from a crashed process on another boot), it fails with a lock error naming `.vkl` even though its own file may already be in place. To recover, make sure no vaultkeeper process is using the directory, delete the `.vkl` directory, and retry; the retry uses whichever file is in place.
+
+- [#431](https://github.com/mike-north/vaultkeeper/pull/431) [`c5257af`](https://github.com/mike-north/vaultkeeper/commit/c5257af350baf7d40abe9155c5d8e298c6ee9202) Thanks [@mike-north](https://github.com/mike-north)! - **Behaviour change:** `vaultkeeper store` (both the npm CLI and the native CLI) now stores stdin exactly as given, except that one final line ending (`\n` or `\r\n`) is removed. Use the new `--raw` flag to keep that final line ending too. Input that is empty or whitespace-only is rejected without overwriting an existing value, and the npm CLI rejects stdin that is not valid UTF-8.
+
+  Earlier versions trimmed all trailing whitespace (leading whitespace was already kept). The same input can therefore now store a different value. Check scripts that re-provision secrets after upgrading, in particular when:
+  - the input has trailing spaces or tabs;
+  - a file ends in a blank line (`store < token.txt` with `tok\n\n` now stores `tok\n`);
+  - on Windows `cmd.exe`, `echo tok | vaultkeeper store` keeps the space before the pipe (`tok `). Use `echo tok| vaultkeeper store` instead.
+
+  **Secret Service (Linux):** retrieving a credential no longer drops a final newline from the stored value. Items whose stored value ends in `\n` (for example written through the library with `vault.store(id, "x\n")`, or by hand with `echo x | secret-tool store …`) are now returned with that newline. Items stored through either CLI before this release were trimmed when stored and are unaffected.
+
+- [#430](https://github.com/mike-north/vaultkeeper/pull/430) [`9319867`](https://github.com/mike-north/vaultkeeper/commit/93198677309b36f4417ead2ae1183d7ba8b75ae4) Thanks [@mike-north](https://github.com/mike-north)! - Derive the YubiKey inventory from the record files, so it stays consistent after concurrent stores or a failed `metadata.json` update. The index is still rewritten as a best-effort hint for older readers, but it is never read for membership. A record is recognized by its envelope version marker, so a truncated `2:` or `3:` record is still listed and can be deleted. Retired `1:` records are listed so cleanup can find them, but reads still refuse them.
+
+  IDs whose UTF-8 filename could have several JavaScript spellings (they contain U+FFFD, or in TypeScript an unpaired surrogate) are now stored in a version `3` envelope that authenticates the exact UTF-16LE ID. The file is named `<hex>.vk3`, or `id-<SHA-384 hex>.enc` for long IDs. Older readers must upgrade to read version `3` records. Rust reports a TypeScript-only unpaired-surrogate record instead of dropping it. Upgrade every writer together for IDs that contain U+FFFD or unpaired surrogates. If an older client rewrites the legacy record after a newer one has upgraded the ID, reads and stores of that ID refuse with a `DecryptionError` naming the ambiguous generations, because neither copy is known to be current. Deleting the ID removes both copies.
+
+  When a record cannot be read or identified, `list()` finishes the scan and then throws the new `InventoryIncompleteError` (code `inventory-incomplete`). The error carries the identified `ids` and the unreadable `paths`. Record-named files that cannot be attributed are reported this way too: a file shorter than a version marker, a hashed file whose ID belongs at a compact name, and a compact-shaped name that is not the canonical spelling of its ID. Delete can remove a legacy record whose spelling is ambiguous.
+
+  Records and the `metadata.json` hint are staged in owner-only (`0600`) files, flushed, and published by atomic rename. Volumes that do not support flushing still publish atomically: Windows `ERROR_INVALID_FUNCTION` and `ERROR_NOT_SUPPORTED` in the native CLI, and the `EISDIR` that libuv reports for `ERROR_INVALID_FUNCTION` in Node, are tolerated alongside the existing unix codes.
+
+  `@vaultkeeper/wasm`: custom hosts gain an optional `listDirForLowercaseLookup(path, include)`. YubiKey inventory requires it, and a host without it fails closed with a `FilesystemError` of code `ENOTSUP`. The Node host implements it. The native CLI's directory listing now reports per-entry errors instead of skipping them.
+
+### Patch Changes
+
+- [#414](https://github.com/mike-north/vaultkeeper/pull/414) [`35970d4`](https://github.com/mike-north/vaultkeeper/commit/35970d409d8261528ee5dbed4f9b3a94551f4744) Thanks [@mike-north](https://github.com/mike-north)! - Preserve the prior macOS Keychain credential when a replacement is rejected. Replace credentials only in their owning keychain and confirm absence across the search list before creating an item. Credentials are sent over stdin, never in command-line arguments.
+
+  **Behaviour changes:**
+  - Creating a new Keychain item now goes through one `security -i` command line, so a new value is limited to about 3 KB (4094 bytes after base64 encoding and the command itself). Larger new values fail with an `ExecError` before anything is written. Replacing an existing item has no such limit. The TypeScript backend previously accepted larger new values; the Rust backend previously split them silently.
+  - New items require an ID without line breaks or NUL. In the TypeScript backend, existing IDs with line breaks, or longer than the input limit, can still be rotated. The Rust backend (`@vaultkeeper/wasm` and the native CLI) rejects such IDs for every store, including replacements.
+  - Creating a secret now fails, instead of succeeding, when any keychain in the search list cannot be read.
+
+- [#411](https://github.com/mike-north/vaultkeeper/pull/411) [`6e93461`](https://github.com/mike-north/vaultkeeper/commit/6e93461947d1ed0033b172ee59efcf5a1c8d5c87) Thanks [@mike-north](https://github.com/mike-north)! - Preserve single-winner initialization of persistent keys and token state on filesystems without hard links. Continue to publish signing identities atomically and report missing or malformed key material when opening existing sealed state.
+
+  The TypeScript library, native CLI and WASM SDK no longer replace a malformed file-store master key (`file/.key`) or wrapping key (`.keys.wrap`), and no longer create a fresh one in place of a missing key, while sealed records depend on it (`*.enc` and `*.sec` secrets and `signing-keys/*.enc` in the file store's directory, which is `file/` or the configured `backends[].path`; `keys.enc`; or `signing/*.enc` and `signing/*.sig`). Storing a secret, enrolling a signing key, or writing first token state then fails with a `DecryptionError` naming the key file, instead of making those records permanently undecryptable. Restore the original key file from a backup. A record directory that cannot be listed counts as holding records, so it also blocks repair; the WASM host's `listDir` now reports only a missing directory as empty and surfaces other failures as filesystem errors. A malformed or missing key with nothing sealed under it is still repaired or created. A directory entry that is not an encrypted envelope at all is not counted (in the TypeScript library, an entry still counts if its decryptor would accept it, such as one with a trailing newline or unpadded base64), and neither is an entry proven to be sealed under the other key: a file-store `.enc` secret that authenticates under its own `.key` (read only if that `.key` is not a link elsewhere) when the file store shares `signing/`, or a file-store `.enc` entry that authenticates as a native signing identity under the seal key derived from `.keys.wrap` or a pending `.keys.wrap.r`. Failing to authenticate under the missing or malformed key being opened is not such proof, so any other `.enc` entry, including one in the live signing directory or one present while a stale `.keys.wrap.r` exists, still blocks creating or repairing the key; a `signing/*.sig` entry is never excluded.
+
+- [#411](https://github.com/mike-north/vaultkeeper/pull/411) [`6e93461`](https://github.com/mike-north/vaultkeeper/commit/6e93461947d1ed0033b172ee59efcf5a1c8d5c87) Thanks [@mike-north](https://github.com/mike-north)! - Initialize owner-only persistent keys under Node's permission model, including with a restrictive umask and long vault paths that fit the publication lock. Keep application preloads out of the filesystem helper when a lock path requires relative I/O.
+
+- [#411](https://github.com/mike-north/vaultkeeper/pull/411) [`6e93461`](https://github.com/mike-north/vaultkeeper/commit/6e93461947d1ed0033b172ee59efcf5a1c8d5c87) Thanks [@mike-north](https://github.com/mike-north)! - Publish persistent keys by hard link without taking the `.vkl` publication lock, since a hard link is already an atomic create-if-absent. The lock now only serializes the rename fallback on filesystems without hard links. A linker that finds the lock held waits for it and then keeps its key only if the destination still holds it, so a writer that renamed over it in the meantime wins for both. The native CLI's rename fallback also refuses to replace an existing file on Linux (`renameat2`) and macOS (`renamex_np`).
+
+  Recover that lock from a writer that has exited (including one not yet reaped) or whose PID Linux or macOS has reused, in the same boot: on Linux the same boot ID and PID namespace, on macOS the same machine and boot session (`kern.bootsessionuuid`). A lock recorded under another boot or PID namespace is never reclaimed automatically, even on a machine with the same machine ID, because cloned VMs and container images share one. Locks written by earlier versions on macOS, which recorded no boot session, are likewise never reclaimed automatically. On Windows the owner scope is the `MachineGuid` alone, so two cloned Windows VMs sharing one volume without hard links are not told apart: one can reclaim a lock the other still holds when no process with that PID runs locally.
+
+  Waiting for the lock now uses a 10-second wall-clock budget with jittered backoff, like the revocation-state lock. A lock that stays held fails with a typed filesystem error (`permission: 'lock'`, code `EEXIST`) that names the `.vkl` path and the owner's PID and scope, and says the lock can be deleted when no vaultkeeper process is using that directory. Lock markers are read without following symlinks or blocking on a FIFO or other special file, and are capped at 256 bytes.
+
+  Preserve first-time file storage at the macOS path limit and keep built-in WASM rename fallback writes within the bridge's key-byte lifetime.
+
+- [#458](https://github.com/mike-north/vaultkeeper/pull/458) [`766b596`](https://github.com/mike-north/vaultkeeper/commit/766b596e383d47b35325c21115e68b951fe1462b) Thanks [@mike-north](https://github.com/mike-north)! - Native CLI (`vaultkeeper-core` hosts that implement file locking): writers waiting for the revocation-state lock now back off with jitter and give up after 10 seconds of waiting, not after a fixed number of attempts. Many concurrent `session revoke` or key-rotation calls on a slow or busy machine no longer fail with a lock timeout while the holder is still making progress. The timeout message now reports how long the writer waited.
+
+- [#411](https://github.com/mike-north/vaultkeeper/pull/411) [`6e93461`](https://github.com/mike-north/vaultkeeper/commit/6e93461947d1ed0033b172ee59efcf5a1c8d5c87) Thanks [@mike-north](https://github.com/mike-north)! - Preserve owner access under restrictive umasks and fail closed on dangling persistent-state symlinks. Clarify the WASM host publisher's borrowed buffer lifetime.
+
+  Directories that the TypeScript library and the WASM SDK's Node host create for a vault (the config directory, `file/`, and `file/signing-keys/`) get owner access back after a restrictive umask such as `0o400` removes it. Before, the first store into a new `file/` directory failed with `EACCES` because the sealed-record check could not list it. Directories that already exist keep their permissions, so an existing directory that cannot be listed still blocks key creation. On macOS, the native CLI and the WASM SDK's Node host now stage new file-store master keys and wrapping keys in an ACL-free private directory, as they already did for replaced files, so a key published into a directory that grants inherited read ACLs does not inherit them. When a re-read of a missing key fails with a filesystem or lock error after sealed records are found, the native CLI and the WASM SDK now report that error, not a missing-key refusal that advises deleting records. The native CLI and WASM SDK now list a file-store secret-only (`.sec`) entry that exists but cannot be read, as the TypeScript library does, instead of silently omitting it; only a dangling link or a vanished entry is omitted.
+
+- [#402](https://github.com/mike-north/vaultkeeper/pull/402) [`53d9bee`](https://github.com/mike-north/vaultkeeper/commit/53d9beebd15c79e9dc384f5458b8fe4d5a5f7271) Thanks [@mike-north](https://github.com/mike-north)! - Enforce finite-use token budgets across restarted and concurrent native CLI invocations. Order usage commits against native key rotation and revocation, and refuse queued launches without spending a use if their token's key was revoked while waiting.
+
+  Clear transient plaintext key-state buffers after loading persisted keys.
+
+  Finite-use tokens are now refused by the native CLI when the config directory is not owned by the current user or is writable by group or others (for example `0775` under umask `002`). Run `chmod 700` on the config directory to fix this. Tokens without a use limit are unaffected. The budget is enforced by the native CLI only; the TypeScript CLI and the WASM SDK still count uses per process.
+
 ## 0.5.0
 
 ### Minor Changes
