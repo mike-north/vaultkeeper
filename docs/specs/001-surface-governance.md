@@ -448,7 +448,9 @@ whether membership is intentional.
   whitespace trimmed; each also built from the value's `trim()`, `trimStart()`, and `trimEnd()` forms
   and from the same forms stripped with a wider class adding NUL, U+001C–U+001F, and U+0085, a
   deliberate superset of what Python, Rust, and Go strip; plus the secret with tab/CR/LF removed and
-  with C0 controls and spaces stripped from its ends, the forms the URL parser sends)
+  with C0 controls and spaces stripped from its ends, and those forms with each `\` replaced by `/`,
+  the forms the URL parser sends; other URL-parser rewrites such as `.`/`..` path-segment
+  resolution and host lowercasing are not covered)
   in a header value or `statusText` are replaced with `[REDACTED]` on a best-effort
   basis, as is the whole of any base64 token whose decoded bytes contain the secret and any IDNA
   (punycode) hostname label whose Unicode form contains it, and a header whose name contains a secret is dropped. A server that transforms or truncates

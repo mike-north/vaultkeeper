@@ -735,4 +735,33 @@ describe('VaultKeeper.fetch request validation with native Fetch', () => {
       await close(server)
     }
   })
+
+  it('sends a secret with backslashes in the path and redacts its slash wire form', async () => {
+    // Premise: for http(s) the URL parser turns `\` in the path into `/`.
+    expect(new URL('http://127.0.0.1/p/a\\b').pathname).toBe('/p/a/b')
+
+    const secret = 'sk\\live\\abc123'
+    const wire = 'sk/live/abc123'
+    let received: string | undefined
+    const server = createServer((request, response) => {
+      received = request.url ?? ''
+      // Reflect the path back in a header and the reason phrase.
+      response.setHeader('X-Echo', `path=${received}`)
+      response.statusMessage = `not found ${received}`
+      response.statusCode = 404
+      response.end('missing')
+    })
+    const endpoint = await listen(server)
+    try {
+      const { vault, token } = await authorizeFixture(secret)
+      const { response } = await vault.fetch(token, { url: `${endpoint}/p/{{secret}}` })
+      expect(received).toBe(`/p/${wire}`)
+      expect(response.status).toBe(404)
+      expect(response.headers.get('X-Echo')).toBe('path=/p/[REDACTED]')
+      expect(response.statusText).toBe('not found /p/[REDACTED]')
+      expect(await response.text()).toBe('missing')
+    } finally {
+      await close(server)
+    }
+  })
 })

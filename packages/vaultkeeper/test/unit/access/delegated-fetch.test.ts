@@ -650,6 +650,35 @@ describe('delegatedFetch', () => {
       },
     )
 
+    // Review follow-up on #460: in a special-scheme (http/https) URL the
+    // parser turns `\` in the path into `/`, so the wire form differs from
+    // the secret and must be redacted when reflected.
+    it.each([
+      ['sk\\live\\abc123', 'sk/live/abc123'],
+      ['sk\\live\tabc\n', 'sk/liveabc'],
+    ])('redacts the backslash-to-slash wire form of %j in a path', async (secret, wire) => {
+      // Premise: the URL parser sends exactly `wire` for this secret.
+      expect(new URL(`https://example.com/p/${secret}`).pathname).toBe(`/p/${wire}`)
+
+      const request: FetchRequest = { url: 'https://example.com/p/{{secret}}' }
+      mockFetch.mockResolvedValueOnce(
+        new Response('', {
+          status: 404,
+          statusText: `no /p/${wire}`,
+          headers: { 'X-Echo': `path=/p/${wire}` },
+        }),
+      )
+      const response = await delegatedFetch(secret, request)
+      expect(response.headers.get('X-Echo')).toBe('path=/p/[REDACTED]')
+      expect(response.statusText).toBe('no /p/[REDACTED]')
+
+      mockFetch.mockRejectedValueOnce(new TypeError(`connect failed for /p/${wire}`))
+      await expect(delegatedFetch(secret, request)).rejects.toMatchObject({
+        message:
+          'Fetch failed for https://example.com/p/{{secret}}: connect failed for /p/[REDACTED]',
+      })
+    })
+
     it('still accepts a secret with a tab in a header-free body', async () => {
       mockFetch.mockResolvedValueOnce(makeOkResponse())
       const request: FetchRequest = { url: 'https://example.com', body: '{{secret}}' }

@@ -16,9 +16,12 @@
  *   because a server or client often strips surrounding whitespace and
  *   newlines before reflecting a value. A secret whose stripped core is very
  *   short over-redacts broadly, which fails safe;
- * - for a delegated fetch, the secret with tab, CR, and LF removed and with
- *   C0 controls and spaces stripped from its ends, because the URL parser
- *   applies both before a URL-borne secret is sent (added by the caller);
+ * - for a delegated fetch, the secret with tab, CR, and LF removed, that form
+ *   with each `\` replaced by `/`, and each with C0 controls and spaces
+ *   stripped from its ends, because the URL parser applies these before a
+ *   URL-borne secret is sent (added by the caller). Other URL-parser rewrites,
+ *   such as `.`/`..` path-segment resolution and host lowercasing, are not
+ *   covered;
  * - any percent-encoding of the value (for example `encodeURIComponent`, form
  *   encoding with `+` for spaces, or a fully percent-encoded value), matched by
  *   decoding `%XX` escapes in the text; only the escape hex is case-insensitive.

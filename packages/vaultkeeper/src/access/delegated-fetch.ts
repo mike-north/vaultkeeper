@@ -287,15 +287,26 @@ function stripUrlEdges(text: string): string {
 
 /**
  * The forms a secret takes after URL parsing, when they differ from the
- * secret: the secret with every tab, CR, and LF removed, and that form with
- * leading and trailing C0 controls and spaces stripped. The URL parser applies
- * both before the request is sent, so a server that reflects a secret placed
- * in the URL, or a transport error that quotes the URL, sees these forms.
- * They are added to the redaction set, which also adds their trimmed forms.
+ * secret: the secret with every tab, CR, and LF removed; that form with every
+ * `\` replaced by `/` (in an http, https, ws, wss, ftp, or file URL the
+ * parser treats a backslash in the path as a path separator and sends `/`);
+ * and each of those with leading and trailing C0 controls and spaces stripped.
+ * The URL parser applies these before the request is sent, so a server that
+ * reflects a secret placed in the URL, or a transport error that quotes the
+ * URL, sees these forms. The backslash form is added for every scheme and
+ * URL component: over-matching only redacts more, which fails safe. They are
+ * added to the redaction set, which also adds their trimmed forms.
+ *
+ * Not covered: other rewrites the URL parser makes, such as resolving `.` and
+ * `..` path segments (a secret that is, or contains, such a segment is
+ * rewritten or dropped) and lowercasing (and IDNA-encoding) the host.
  */
 function urlWireForms(secret: string): string[] {
   const removed = secret.replace(URL_REMOVED, '')
-  return [removed, stripUrlEdges(removed)].filter((form) => form !== secret)
+  const slashed = removed.replaceAll('\\', '/')
+  return [removed, stripUrlEdges(removed), slashed, stripUrlEdges(slashed)].filter(
+    (form) => form !== secret,
+  )
 }
 
 /**

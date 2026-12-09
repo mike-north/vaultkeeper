@@ -801,7 +801,10 @@ export class VaultKeeper {
    * U+001C–U+001F, and U+0085, a deliberate superset of what common runtimes
    * strip). Because the URL parser removes tab, CR, and LF from a URL and
    * strips C0 controls and spaces at its ends, the secret's form with those
-   * removed is redacted too. A secret whose stripped core is very short
+   * removed is redacted too, as is that form with each `\` replaced by `/`
+   * (an http(s) URL path sends `\` as `/`). Other URL-parser rewrites, such
+   * as resolving `.` and `..` path segments and lowercasing the host, are not
+   * covered. A secret whose stripped core is very short
    * causes broad over-redaction, which fails safe. A base64 token whose decoded bytes
    * contain the secret, and an IDNA (punycode) hostname label whose Unicode
    * form contains it, are replaced whole. A server that transforms or
