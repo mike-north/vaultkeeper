@@ -127,6 +127,21 @@ pub trait HostPlatform: Send + Sync {
     }
 
     /// Read a file.
+    ///
+    /// The core opens an existing key for a write with this read and then
+    /// seals records under the bytes it returns. A host whose publication can
+    /// fall back to check-then-rename under a lock (the built-in hosts' `.vkl`
+    /// fallback) must not return key material that a pending rename is about
+    /// to replace: for key files it waits for that lock and reads again inside
+    /// it, failing (never returning the provisional bytes) if the wait times
+    /// out. The native and WASM Node hosts do this for `.key`, `.k.r`,
+    /// `.keys.wrap`, `.keys.wrap.r` and `keys.enc` (issue #469).
+    ///
+    /// This settle contract belongs to the key files, not to this method: any
+    /// host method the core uses to read one of those files (this one, or any
+    /// other read method added for them) must honour it the same way. A
+    /// `.vkl` that is never released and cannot be reclaimed therefore makes
+    /// key reads fail after the wait, not only writes.
     async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError>;
 
     /// Read a regular file of at most `max_len` bytes through one handle,

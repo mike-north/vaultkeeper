@@ -89,9 +89,15 @@ invocations reserve uses atomically, and exhaustion is a typed operational failu
 the persisted key state and token expiry after acquiring the per-token usage lock. Native `rotate-key`
 and `revoke-key` are ordered against the key-state check and durable usage commit. If the token's
 encryption key was revoked before that check, the launcher refuses the token without spending a use.
+TypeScript and WASM key changes cannot take the native admission lock, so the launcher re-reads the
+key state after the durable commit: a key change from any runtime that lands during admission and
+leaves the token's key ineligible refuses the token (`KeyRevoked`), and the use stays spent. A filesystem error on that re-read is retried once,
+then fails closed the same way; absent key state also refuses the token.
 A key still in rotation grace remains eligible for tokens that name it in their protected header.
-Unlimited tokens and `--dry-run` do not use the ledger. Keep the ledger with the keys in a trusted
-config tree.
+Unlimited tokens and `--dry-run` do not use the ledger. An unlimited token's key is still checked
+against one fresh read of the persisted key state, without the lock or ledger, so a key revoked (or
+rotated out of grace) after the CLI loaded its keys is refused. Keep the ledger with the keys in a
+trusted config tree.
 The TypeScript CLI uses the SDK's process-local accounting. Each TypeScript invocation starts with
 the full token budget, including when it shares key material with the native CLI.
 
@@ -352,8 +358,15 @@ SHA-384 hex digest (96 characters); Dev-tier leases retain the `dev` sentinel.
   state, but rotation, revocation, and lease revocation fail with `LockingNotSupported`
   (`LockingNotSupportedError`). The native CLI host and `createNodeHost()` implement both.
   Limits: an instance that is already open keeps honouring a key another process revoked until it
-  mutates key state itself or is reopened. TypeScript and WASM key changes do not take the native
-  CLI's `.token-admission.lock`, so they are not ordered against native token admissions.
+  mutates key state itself or is reopened. The native CLI's `.token-admission.lock` is an OS
+  advisory lock (`flock`/`LockFileEx`), which Node.js and WASM hosts cannot take, so TypeScript and
+  WASM key changes take only `keys.enc.lock`. Native token admission therefore re-reads `keys.enc`
+  after durably committing a finite-use reservation and fails closed (`KeyRevoked`, the use stays
+  spent) if the authenticating key is no longer eligible. A key change from any runtime published
+  before that re-read refuses the admission; one published after it is ordered after the admission
+  (issue #474); a filesystem error on that re-read is retried once before failing closed. Unlimited
+  tokens get one fresh key-state read at admission, unordered against key changes. Native key changes
+  additionally wait for in-flight native admissions.
   OS-level lock (issue #459): a Rust host that implements `HostPlatform::try_lock_exclusive(path)`
   (non-blocking; `Ok(Some(guard))` holds the lock until the guard is dropped, `Ok(None)` means
   another holder has it, and the default `Err(LockingNotSupported)` means the host has none) holds
@@ -696,11 +709,18 @@ destination present returns only after any such pending rename has landed, so
 it never reads a file that is about to be replaced. In the TS library and the
 WASM Node host, a writer that reads an existing key before sealing a record
 under it likewise reads that key again after `.vkl` is seen free, or inside
-it while held, and never keeps a read made before that check (the WASM host
-does this for every read of the key and repair-candidate files `.key`, `.k.r`,
-`.keys.wrap` and `.keys.wrap.r`, including reads for retrieval; other reads
-never wait); the Rust core's read-first path does not yet wait (a known
-limit, tracked as #469).
+it while held, and never keeps a read made before that check. The Rust core's
+read-first path (`open_key_for_write`) relies on `HostPlatform::read_file` for
+this (issue #469): the native CLI host and the WASM Node host do it for every
+read of the key and repair-candidate files `.key`, `.k.r`, `.keys.wrap` and
+`.keys.wrap.r`, and of `keys.enc`, including reads for retrieval; other reads
+never wait. A custom host whose publication can rename over an existing file
+must do the same, in every host method it uses to read those files. Because
+key reads wait on `.vkl`, a lock that is never released and cannot be
+reclaimed makes key reads (retrieval, signing, token-state loads) fail after
+the wait budget with the typed lock error naming `.vkl`, not only writes; the
+recovery is the same as for writes: once no writer is active, delete the
+`.vkl` lock directory.
 Seeing `.vkl` free after the link attempt makes this final: a renamer that checked before the
 destination appeared held `.vkl` until it renamed, and a renamer that checks
 later finds the destination present. A writer that times out waiting for a
