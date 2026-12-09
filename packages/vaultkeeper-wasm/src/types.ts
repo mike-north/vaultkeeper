@@ -179,6 +179,15 @@ export interface WasmHostPlatform {
    * {@link createNodeHost} implements it.
    */
   fileModifiedMs?(path: string): Promise<number | undefined>
+
+  /**
+   * Sample the target's device, inode, byte length and nanosecond mtime in one
+   * metadata query, following links like {@link WasmHostPlatform.readFile}.
+   * Encode those integers as decimal strings joined by colons. Resolve to
+   * undefined only for an absent target. Persisted token authorization and
+   * issuance require this method. {@link createNodeHost} implements it.
+   */
+  fileFingerprint?(path: string): Promise<string | undefined>
   /**
    * Acquire exclusive access to the trust manifest at the supplied lock path.
    * Return the resolved directory containing the acquired lock and a

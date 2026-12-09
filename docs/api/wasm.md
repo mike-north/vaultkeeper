@@ -17,12 +17,12 @@ import { createVaultKeeper } from '@vaultkeeper/wasm';
 const vault = await createVaultKeeper({ skipDoctor: true });
 // setup() requires an explicit executable-trust choice. Bind the token to
 // the calling executable (the safe, production choice):
-const token = vault.setup('my-secret', 'secret-value', {
+const token = await vault.setup('my-secret', 'secret-value', {
   executablePath: process.argv[1],
 });
 // In tests/development you may instead deliberately skip the binding with
 // `{ skipTrust: true }`.
-const { claims, secret } = vault.authorize(token);
+const { claims, secret } = await vault.authorize(token);
 // `claims` never contains the raw secret; read it once via the accessor:
 const first4 = secret.read((value) => value.slice(0, 4));
 ```

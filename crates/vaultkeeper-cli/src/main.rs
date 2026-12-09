@@ -778,7 +778,7 @@ async fn cmd_run_token(
     };
 
     // Decrypt and validate the JWE token.
-    let (handle, claims, _response) = match vault.authorize(token) {
+    let (handle, claims, _response) = match vault.authorize(host.as_ref(), token).await {
         Ok(r) => r,
         Err(e) => {
             stderr_diag(&format!("Error: Failed to authorize token: {e}"));

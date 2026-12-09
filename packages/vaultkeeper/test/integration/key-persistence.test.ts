@@ -22,7 +22,12 @@ import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import { VaultKeeper } from '../../src/vault.js'
 import { registerBuiltinBackends } from '../../src/backend/register-builtins.js'
-import { DecryptionError, KeyRevokedError, RotationInProgressError } from '../../src/errors.js'
+import {
+  DecryptionError,
+  FilesystemError,
+  KeyRevokedError,
+  RotationInProgressError,
+} from '../../src/errors.js'
 import { publishFile } from '../../src/util/publish-file.js'
 import { createToken } from '../../src/jwe/token.js'
 import type { VaultClaims } from '../../src/types.js'
@@ -233,6 +238,97 @@ describe('revoked-key error accuracy (criterion 4)', () => {
     // A third process cannot resolve the revoked kid — the error is specific.
     const authorizer = await newProcess()
     await expect(authorizer.authorize(jwe)).rejects.toBeInstanceOf(KeyRevokedError)
+  })
+})
+
+describe('token keys in an open vault', () => {
+  /** Seed the shared store and return a reader already using the original key. */
+  async function openReader() {
+    const writer = await newProcess()
+    await writer.store(SECRET_NAME, SECRET_VALUE)
+    const reader = await newProcess()
+    const mint = () => reader.setup(SECRET_NAME, { skipTrust: true })
+    return { reader, writer, mint, original: await mint() }
+  }
+
+  it('adopts a revocation on the first mint and refuses the revoked token', async () => {
+    const { reader, writer, mint, original } = await openReader()
+    await writer.revokeKey()
+
+    const replacement = await mint()
+    expect(decodeProtectedHeader(replacement).kid).not.toBe(decodeProtectedHeader(original).kid)
+    await expect(writer.authorize(replacement)).resolves.toMatchObject({
+      vaultResponse: { keyStatus: 'current' },
+    })
+    await expect(reader.authorize(original)).rejects.toThrow(/key.*revoked.*new token/i)
+  })
+
+  it('recognizes an atomic replacement with the same size and mtime and honors grace', async () => {
+    const { writer } = await openReader()
+    await writer.revokeKey()
+    const original = await writer.setup(SECRET_NAME, { skipTrust: true })
+    const state = path.join(configDir, 'keys.enc')
+    // Successive revocations each hold one key and a single-digit generation.
+    // Give both files the same mtime so only file identity distinguishes them.
+    const fixedTime = new Date('2025-01-01T00:00:00Z')
+    await fs.utimes(state, fixedTime, fixedTime)
+    const reader = await newProcess()
+    const before = await fs.stat(state)
+    await writer.revokeKey()
+    await fs.utimes(state, fixedTime, fixedTime)
+    const after = await fs.stat(state)
+    expect(after.size).toBe(before.size)
+    expect(after.mtimeMs).toBe(before.mtimeMs)
+    await expect(reader.authorize(original)).rejects.toBeInstanceOf(KeyRevokedError)
+
+    const graceToken = await writer.setup(SECRET_NAME, { skipTrust: true })
+    await writer.rotateKey()
+    const { vaultResponse } = await reader.authorize(graceToken)
+    expect(vaultResponse.keyStatus).toBe('previous')
+    expect(vaultResponse.rotatedJwt).toBeTypeOf('string')
+    expect(decodeProtectedHeader(vaultResponse.rotatedJwt ?? '').kid).toBe(
+      decodeProtectedHeader(await writer.setup(SECRET_NAME, { skipTrust: true })).kid,
+    )
+  })
+
+  it('refuses both operations when checking or loading the store fails', async () => {
+    const { reader, mint, original } = await openReader()
+    const state = path.join(configDir, 'keys.enc')
+    await fs.rename(state, `${state}.saved`)
+    for (const operation of [() => reader.authorize(original), mint]) {
+      const failure = await operation().catch((error: unknown) => error)
+      expect(failure).toBeInstanceOf(FilesystemError)
+      expect(failure).toHaveProperty('message', expect.stringMatching(/keys\.enc.*restore.*retry/i))
+    }
+    await fs.writeFile(state, 'damaged key state')
+    for (const operation of [() => reader.authorize(original), mint]) {
+      const failure = await operation().catch((error: unknown) => error)
+      expect(failure).toBeInstanceOf(DecryptionError)
+      expect(failure).toHaveProperty('message', expect.stringMatching(/keys\.enc.*restore/is))
+    }
+  })
+
+  it('stats the unchanged store once per operation and does not reopen it', async () => {
+    const { reader, mint, original } = await openReader()
+    const state = path.join(configDir, 'keys.enc')
+    const stat = vi.spyOn(fs, 'stat')
+    const open = vi.spyOn(fs, 'open')
+    await reader.authorize(original)
+    await mint()
+    expect(stat.mock.calls.filter(([file]) => file === state)).toHaveLength(2)
+    expect(open.mock.calls.filter(([file]) => file === state)).toHaveLength(0)
+  })
+
+  it('keeps the verified snapshot when a mutation is refused before publishing', async () => {
+    const { reader, writer, mint } = await openReader()
+    await writer.rotateKey()
+    await mint()
+    await expect(reader.rotateKey()).rejects.toBeInstanceOf(RotationInProgressError)
+
+    const state = path.join(configDir, 'keys.enc')
+    const open = vi.spyOn(fs, 'open')
+    await mint()
+    expect(open.mock.calls.filter(([file]) => file === state)).toHaveLength(0)
   })
 })
 

@@ -412,7 +412,7 @@ export class VaultError extends Error {
 
 // @public
 export class VaultKeeper {
-    authorize(jwe: string): AuthorizeResult;
+    authorize(jwe: string): Promise<AuthorizeResult>;
     config(): VaultConfig;
     static create(options?: VaultKeeperOptions, configDir?: string): Promise<VaultKeeper>;
     delete(id: string): Promise<void>;
@@ -453,6 +453,7 @@ export interface WasmHostPlatform {
         exitCode: number;
     }>;
     fileExists(path: string): Promise<boolean>;
+    fileFingerprint?(path: string): Promise<string | undefined>;
     fileModifiedMs?(path: string): Promise<number | undefined>;
     httpFetch(request: HttpFetchRequest): Promise<HttpFetchResponse>;
     legacyFileStoreDir?(): string;

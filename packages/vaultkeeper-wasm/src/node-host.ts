@@ -930,6 +930,18 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
       }
     },
 
+    async fileFingerprint(path: string): Promise<string | undefined> {
+      try {
+        // This follows links just as the settled key-state read does. Keep
+        // inode and nanosecond time exact across the JS/WASM boundary.
+        const { dev, ino, size, mtimeNs } = await stat(path, { bigint: true })
+        return `${String(dev)}:${String(ino)}:${String(size)}:${String(mtimeNs)}`
+      } catch (err) {
+        if (isErrnoException(err) && err.code === 'ENOENT') return undefined
+        throw toHostFilesystemError(err, path)
+      }
+    },
+
     async publishFileIfAbsent(path: string, content: Uint8Array): Promise<boolean> {
       try {
         if (this.writeFileIfAbsent !== undefined) {

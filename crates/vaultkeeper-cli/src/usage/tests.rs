@@ -102,7 +102,7 @@ async fn revoke_key_cannot_finish_between_snapshot_read_and_usage_commit() {
         )
         .await
         .unwrap();
-    let (handle, claims, _) = vault.authorize(&token).unwrap();
+    let (handle, claims, _) = vault.authorize(&native, &token).await.unwrap();
     vault.release_handle(&handle);
     let fingerprint = vaultkeeper_core::identity::hash::hash_bytes(claims.jti.as_bytes());
     let counter = dir
@@ -181,7 +181,7 @@ async fn revoke_without_admission_lock_during_admission_refuses_token() {
         )
         .await
         .unwrap();
-    let (handle, claims, _) = vault.authorize(&token).unwrap();
+    let (handle, claims, _) = vault.authorize(&native, &token).await.unwrap();
     vault.release_handle(&handle);
     let fingerprint = vaultkeeper_core::identity::hash::hash_bytes(claims.jti.as_bytes());
     let counter = dir
@@ -317,7 +317,7 @@ async fn fixture(
         )
         .await
         .unwrap();
-    let (handle, claims, _) = vault.authorize(&token).unwrap();
+    let (handle, claims, _) = vault.authorize(native, &token).await.unwrap();
     vault.release_handle(&handle);
     let fingerprint = vaultkeeper_core::identity::hash::hash_bytes(claims.jti.as_bytes());
     let counter = native

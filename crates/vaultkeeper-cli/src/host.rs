@@ -3,7 +3,7 @@
 mod trust_lock;
 
 use std::path::{Path, PathBuf};
-use vaultkeeper_core::backend::{ExecOptions, ExecOutput, HostPlatform, Platform};
+use vaultkeeper_core::backend::{ExecOptions, ExecOutput, FileFingerprint, HostPlatform, Platform};
 use vaultkeeper_core::errors::VaultError;
 
 use crate::publication_lock::PublicationLock;
@@ -437,6 +437,7 @@ fn open_no_follow(path: &Path) -> std::io::Result<NoFollowOpen> {
 /// Win32 file-information queries for [`open_no_follow`].
 #[cfg(windows)]
 mod windows {
+    use super::{FileFingerprint, Path};
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
 
@@ -613,6 +614,51 @@ mod windows {
             index,
         }))
     }
+
+    /// Query identity and attributes on the same metadata-only handle. On
+    /// ReFS the 128-bit identity is needed to distinguish two publications.
+    pub(super) fn file_fingerprint(path: &Path) -> std::io::Result<FileFingerprint> {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        // FILE_READ_ATTRIBUTES and FILE_FLAG_BACKUP_SEMANTICS allow a metadata
+        // inquiry even if the current path points to a directory.
+        let file = std::fs::OpenOptions::new()
+            .access_mode(0x0080)
+            .custom_flags(0x0200_0000)
+            .open(path)?;
+        let (device, inode) = match file_identity(&file)? {
+            Some(FileIdentity::Id128 { volume, id }) => (volume, u128::from_le_bytes(id)),
+            Some(FileIdentity::Index { volume, index }) => (u64::from(volume), u128::from(index)),
+            None => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "file system reports no file identity",
+                ));
+            }
+        };
+        let metadata = file.metadata()?;
+        // FILETIME is in 100 ns units since 1601-01-01.
+        let modified_ns = (i128::from(metadata.last_write_time()) - 116_444_736_000_000_000) * 100;
+        Ok(FileFingerprint {
+            device,
+            inode,
+            size: metadata.len(),
+            modified_ns,
+        })
+    }
+}
+
+/// The stat follows links to match the settled token-key reader's target.
+#[cfg(unix)]
+fn file_fingerprint(path: &Path) -> std::io::Result<FileFingerprint> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path)?;
+    Ok(FileFingerprint {
+        device: metadata.dev(),
+        inode: u128::from(metadata.ino()),
+        size: metadata.len(),
+        modified_ns: i128::from(metadata.mtime()) * 1_000_000_000
+            + i128::from(metadata.mtime_nsec()),
+    })
 }
 
 /// An open failed with `error`: report a path that `lstat` shows is not a
@@ -1737,6 +1783,29 @@ impl HostPlatform for NativeHostPlatform {
             .duration_since(std::time::UNIX_EPOCH)
             .ok()
             .and_then(|since| u64::try_from(since.as_millis()).ok()))
+    }
+
+    /// Query the published target without opening it for data reads.
+    async fn file_fingerprint(&self, path: &Path) -> Result<Option<FileFingerprint>, VaultError> {
+        #[cfg(windows)]
+        let result = windows::file_fingerprint(path);
+        #[cfg(unix)]
+        let result = file_fingerprint(path);
+        #[cfg(not(any(unix, windows)))]
+        let result = Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "file identity is not supported on this platform",
+        ));
+        match result {
+            Ok(metadata) => Ok(Some(metadata)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(VaultError::Filesystem {
+                message: format!("Could not read file metadata: {err}"),
+                path: path.display().to_string(),
+                permission: "read".into(),
+                code: io_error_code(&err),
+            }),
+        }
     }
 
     /// `std::fs::rename` is atomic and fails when `from` is missing.
@@ -4511,6 +4580,91 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    /// Mint an unbound token so the tests exercise key publication without TOFU.
+    async fn mint_shared_token(
+        vault: &mut vaultkeeper_core::VaultKeeper,
+        host: &NativeHostPlatform,
+    ) -> Result<String, VaultError> {
+        vault
+            .setup(
+                host,
+                "token-key-test",
+                "value",
+                Some(&vaultkeeper_core::vault::SetupOptions {
+                    skip_trust: Some(true),
+                    ..Default::default()
+                }),
+            )
+            .await
+    }
+
+    /// A caller that was already open uses the published key on its next mint
+    /// and sees the configured grace period on its next authorization.
+    #[tokio::test]
+    async fn open_vaults_follow_published_revocation_and_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = NativeHostPlatform::new(dir.path().to_path_buf());
+        let mut reader = open_vault(&host).await;
+        let mut writer = open_vault(&host).await;
+        let original = mint_shared_token(&mut reader, &host).await.unwrap();
+
+        writer.revoke_key(&host).await.unwrap();
+        let replacement = mint_shared_token(&mut reader, &host).await.unwrap();
+        assert_eq!(
+            writer
+                .authorize(&host, &replacement)
+                .await
+                .unwrap()
+                .2
+                .key_status,
+            vaultkeeper_core::KeyStatus::Current
+        );
+        assert!(
+            matches!(reader.authorize(&host, &original).await, Err(VaultError::KeyRevoked { message }) if message.contains("new token"))
+        );
+
+        writer.rotate_key(&host).await.unwrap();
+        let (_, _, response) = reader.authorize(&host, &replacement).await.unwrap();
+        assert_eq!(response.key_status, vaultkeeper_core::KeyStatus::Previous);
+        let refreshed = response
+            .rotated_jwt
+            .expect("a token sealed with the current key");
+        assert_eq!(
+            writer
+                .authorize(&host, &refreshed)
+                .await
+                .unwrap()
+                .2
+                .key_status,
+            vaultkeeper_core::KeyStatus::Current
+        );
+    }
+
+    /// Neither checking nor decrypting the store may fail over to cached keys.
+    #[tokio::test]
+    async fn open_vault_refuses_tokens_when_metadata_or_reload_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = NativeHostPlatform::new(dir.path().to_path_buf());
+        let mut vault = open_vault(&host).await;
+        let original = mint_shared_token(&mut vault, &host).await.unwrap();
+        let path = dir.path().join("keys.enc");
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            matches!(vault.authorize(&host, &original).await, Err(VaultError::Filesystem { message, .. }) if message.contains("Restore") && message.contains("retry"))
+        );
+        assert!(
+            matches!(mint_shared_token(&mut vault, &host).await, Err(VaultError::Filesystem { message, .. }) if message.contains("Restore") && message.contains("retry"))
+        );
+
+        std::fs::write(path, b"damaged key state").unwrap();
+        assert!(
+            matches!(vault.authorize(&host, &original).await, Err(VaultError::Decryption { message, .. }) if message.contains("keys.enc") && message.contains("Restore"))
+        );
+        assert!(
+            matches!(mint_shared_token(&mut vault, &host).await, Err(VaultError::Decryption { message, .. }) if message.contains("keys.enc") && message.contains("Restore"))
+        );
     }
 
     /// Issue #382: a vault opened before an operator revoked the token key

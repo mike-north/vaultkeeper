@@ -91,6 +91,23 @@ struct RealFsHost {
 
 #[async_trait::async_trait]
 impl HostPlatform for RealFsHost {
+    /// These fixtures are only used for minting in an isolated directory
+    /// before the CLI starts. No fixture replaces an initialized key store.
+    async fn file_fingerprint(
+        &self,
+        path: &Path,
+    ) -> Result<Option<vaultkeeper_core::backend::FileFingerprint>, VaultError> {
+        match std::fs::metadata(path) {
+            Ok(stat) => Ok(Some(vaultkeeper_core::backend::FileFingerprint {
+                device: 1,
+                inode: 1,
+                size: stat.len(),
+                modified_ns: 0,
+            })),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(VaultError::Other(err.to_string())),
+        }
+    }
     async fn exec(
         &self,
         _cmd: &str,
@@ -244,7 +261,8 @@ async fn mint_token_with_limit(
         .await
         .expect("failed to mint token");
     let (handle, claims, _) = vault
-        .authorize(&token)
+        .authorize(host.as_ref(), &token)
+        .await
         .expect("minted token must authorize");
     vault.release_handle(&handle);
     let fingerprint = vaultkeeper_core::identity::hash::hash_bytes(claims.jti.as_bytes());

@@ -302,13 +302,22 @@ async fn ac5_lease_without_kgen_is_rejected_not_defaulted_to_zero() {
     assert_revoked(vault.validate_lease_revocation(&host, &claims).await);
 }
 
-/// AC8 (deletion): a missing revocation store fails closed for lease
-/// validation, but ordinary secret authorization is entirely unaffected —
-/// a corrupted/missing revocation store must not brick the MCP wrapper.
+/// A deleted store refuses lease validation. In-memory secret keys, whose
+/// lifecycle deliberately does not depend on that store, remain usable.
 #[tokio::test]
 async fn ac8_missing_store_fails_closed_for_leases_only_not_secret_authorization() {
     let host = TestHost::new();
-    let mut vault = init_vault(&host).await;
+    // Initialize the revocation store before opening an in-memory token vault.
+    init_vault(&host).await;
+    let mut vault = VaultKeeper::init(
+        &host,
+        Some(VaultKeeperOptions {
+            config: Some(vaultkeeper_core::config::default_config()),
+            skip_doctor: true,
+        }),
+    )
+    .await
+    .unwrap();
 
     // Mint an ordinary secret token and confirm it authorizes normally.
     let token = vault
@@ -335,11 +344,11 @@ async fn ac8_missing_store_fails_closed_for_leases_only_not_secret_authorization
     let lease = signing_lease_claims("jti-x", "release-signer", 0, FAR_FUTURE);
     assert_revoked(vault.validate_lease_revocation(&host, &lease).await);
 
-    // Ordinary secret authorization must be entirely unaffected — `authorize`
-    // resolves purely from the in-memory key manager it already holds, never
-    // touching the revocation store.
+    // This vault was configured with in-memory keys, so secret authorization
+    // does not need the revocation store to read its token keys.
     let (_, claims, _) = vault
-        .authorize(&token)
+        .authorize(&host, &token)
+        .await
         .expect("secret authorization must be unaffected by a missing revocation store");
     assert_eq!(claims.sub, "my-secret");
 }

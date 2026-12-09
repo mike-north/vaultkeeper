@@ -70,6 +70,22 @@ pub struct ApprovalContext<'a> {
     pub detail: &'a str,
 }
 
+/// Metadata that identifies one published version of a file.
+///
+/// Device and inode distinguish atomic replacements even when size and
+/// modification time coincide. Precision must come from the host filesystem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileFingerprint {
+    /// Device or volume on which the file identity is unique.
+    pub device: u64,
+    /// File identity on the device (up to 128 bits on Windows).
+    pub inode: u128,
+    /// File length in bytes.
+    pub size: u64,
+    /// Modification time in nanoseconds since the Unix epoch.
+    pub modified_ns: i128,
+}
+
 /// Host platform abstraction for OS interactions.
 ///
 /// In native mode, implementations use `std::process::Command` and `std::fs`.
@@ -423,6 +439,19 @@ pub trait HostPlatform: Send + Sync {
     async fn file_modified_ms(&self, path: &Path) -> Result<Option<u64>, VaultError> {
         let _ = path;
         Ok(None)
+    }
+
+    /// Sample one file's metadata without reading its contents, following
+    /// links like [`HostPlatform::read_file`]. Return `None` only if the
+    /// target is absent. Persisted token authorization and issuance require
+    /// this capability and refuse to use cached keys if it is unavailable.
+    async fn file_fingerprint(&self, path: &Path) -> Result<Option<FileFingerprint>, VaultError> {
+        Err(VaultError::Filesystem {
+            message: "The host does not support checking file identity".into(),
+            path: path.display().to_string(),
+            permission: "read".into(),
+            code: Some("ENOTSUP".into()),
+        })
     }
 
     /// Acquire the exclusive trust-manifest lock for this config directory.

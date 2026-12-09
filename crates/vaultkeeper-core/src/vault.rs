@@ -3,8 +3,8 @@
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::backend::{
-    ApprovalContext, HostPlatform, PresenceOperation, SecretBackend, SigningBackend,
-    get_backend_capabilities,
+    ApprovalContext, FileFingerprint, HostPlatform, PresenceOperation, SecretBackend,
+    SigningBackend, get_backend_capabilities,
 };
 use crate::config;
 use crate::errors::{ExecutableTrustRequiredReason, VaultError};
@@ -12,7 +12,7 @@ use crate::identity::handles::{HandleId, HandleTable};
 use crate::jwe::{
     CreateTokenOptions, block_token, create_token, decrypt_token, extract_kid, validate_claims_at,
 };
-use crate::keys::KeyManager;
+use crate::keys::{KeyManager, RevocationState, storage};
 use crate::types::{
     ClaimsKind, KeyStatus, LeasePresence, PreflightResult, SigningClaims, TrustTier, VaultClaims,
     VaultConfig, VaultResponse,
@@ -330,6 +330,9 @@ pub struct VaultKeeper {
     /// stay in memory only and never touch the config dir — mirroring the TS
     /// `VaultKeeper.init`'s `persistKeys` flag.
     persist_keys: bool,
+    /// Metadata sampled before the last load and the lease data authenticated
+    /// alongside the manager's token keys. Unset after a local publication.
+    token_store: Option<(FileFingerprint, RevocationState)>,
     /// The highest lease-revocation-store `revStateGen` this instance has
     /// itself observed (issue #298). The anti-rollback anchor for
     /// [`VaultKeeper::validate_lease_revocation`]: `0` on a fresh instance
@@ -369,14 +372,27 @@ impl VaultKeeper {
         }
 
         let mut key_manager = KeyManager::new();
+        let mut token_store = None;
         if persist_keys {
-            match crate::keys::load_key_state(host).await? {
-                Some(snapshot) => key_manager.hydrate(snapshot),
+            // Opening remains available to hosts used solely for non-token
+            // work. Token operations always require a successful stat.
+            let fingerprint = storage::stat_key_state(host).await.ok().flatten();
+            match storage::load_token_store(host).await? {
+                Some((snapshot, revocations)) => {
+                    key_manager.hydrate(snapshot);
+                    token_store = fingerprint.map(|file| (file, revocations));
+                }
                 None => {
                     key_manager.init()?;
                     let snapshot = key_manager.snapshot()?;
-                    let winner = crate::keys::storage::initialize_key_state(host, snapshot).await?;
+                    let winner = storage::initialize_key_state(host, snapshot).await?;
                     key_manager.hydrate(winner);
+                    // Capture metadata before reading the published winner.
+                    if let Ok(file) = storage::check_key_state(host).await {
+                        let (snapshot, revocations) = storage::reload_key_state(host).await?;
+                        key_manager.hydrate(snapshot);
+                        token_store = Some((file, revocations));
+                    }
                 }
             }
         } else {
@@ -389,6 +405,7 @@ impl VaultKeeper {
             _backend: None,
             handle_table: HandleTable::new(),
             persist_keys,
+            token_store,
             revocation_high_water_mark: 0,
         })
     }
@@ -414,6 +431,9 @@ impl VaultKeeper {
 
     /// Get a mutable reference to the key manager.
     pub fn key_manager_mut(&mut self) -> &mut KeyManager {
+        // An externally modified manager can no longer represent the last
+        // authenticated snapshot. Disk-backed operations reload it before use.
+        self.token_store = None;
         &mut self.key_manager
     }
 
@@ -468,7 +488,30 @@ impl VaultKeeper {
         // The update was published even if releasing the lock failed: adopt
         // it first, so this instance never keeps using a key it just revoked.
         self.key_manager = manager;
+        self.token_store = None;
         released
+    }
+
+    /// Check the backing file before using any token keys. Only authenticated
+    /// state replaces the cache, and a failed check or load aborts the call.
+    async fn refresh_token_keys(&mut self, host: &dyn HostPlatform) -> Result<(), VaultError> {
+        if !self.persist_keys {
+            return Ok(());
+        }
+        let fingerprint = storage::check_key_state(host).await?;
+        if self
+            .token_store
+            .as_ref()
+            .is_some_and(|(cached, _)| *cached == fingerprint)
+        {
+            return Ok(());
+        }
+        let (snapshot, revocations) = storage::reload_key_state(host).await?;
+        self.key_manager.hydrate(snapshot);
+        // A rename racing the read may cause an extra reload next time. The
+        // pre-read sample cannot label older content as a newer publication.
+        self.token_store = Some((fingerprint, revocations));
+        Ok(())
     }
 
     // --- Lease revocation store (issue #298) -------------------------------
@@ -521,10 +564,9 @@ impl VaultKeeper {
     /// persisted revocation store (issue #298).
     ///
     /// Distinct from [`VaultKeeper::authorize`] by design: only the
-    /// signing-key-lease (`kty: SigningKey`) path calls this. Ordinary secret
-    /// authorization (`authorize`/rung-2 resolution) is entirely unaffected
-    /// by revocation-store health — a corrupted or missing revocation store
-    /// must not brick secret resolution (AC8).
+    /// signing-key-lease (`kty: SigningKey`) path applies lease-specific
+    /// revocations. Persisted secret tokens still need authentic token keys
+    /// from the same envelope.
     ///
     /// `claims` is expected to have already passed
     /// [`crate::jwe::validate_claims`] (so `jti`/`sub` are non-empty and
@@ -552,6 +594,13 @@ impl VaultKeeper {
         host: &dyn HostPlatform,
         claims: &VaultClaims,
     ) -> Result<(), VaultError> {
+        let kgen = Self::require_lease_generation(claims)?;
+        let state = self.read_lease_revocations(host).await?;
+        Self::check_lease_revocation(&state, claims, kgen)
+    }
+
+    /// Reject claims outside the scope of the lease-specific revocation policy.
+    fn require_lease_generation(claims: &VaultClaims) -> Result<u64, VaultError> {
         if claims.kty != Some(ClaimsKind::SigningKey) {
             return Err(VaultError::Other(
                 "validate_lease_revocation() called on claims that are not a signing-key lease"
@@ -572,11 +621,47 @@ impl VaultKeeper {
             });
         };
 
-        let state =
-            crate::keys::load_revocation_for_validation(host, self.revocation_high_water_mark)
-                .await?;
-        self.revocation_high_water_mark = self.revocation_high_water_mark.max(state.rev_state_gen);
+        Ok(kgen)
+    }
 
+    /// Read lease revocations for a caller that has not checked token keys,
+    /// or for an in-memory token vault that uses the separate lease policy.
+    async fn read_lease_revocations(
+        &mut self,
+        host: &dyn HostPlatform,
+    ) -> Result<RevocationState, VaultError> {
+        let state =
+            storage::load_revocation_for_validation(host, self.revocation_high_water_mark).await?;
+        self.revocation_high_water_mark = self.revocation_high_water_mark.max(state.rev_state_gen);
+        Ok(state)
+    }
+
+    /// Only called after refreshing token keys within the same operation. The
+    /// cached lease data and encryption keys came from the same authenticated read.
+    fn token_lease_state(
+        &mut self,
+        host: &dyn HostPlatform,
+    ) -> Result<&RevocationState, VaultError> {
+        let Some((_, state)) = &self.token_store else {
+            // In-memory token keys intentionally have no file fingerprint.
+            return Err(VaultError::TokenRevoked {
+                message: format!(
+                    "Lease refused: this vault has no verified token store at {}. Open the vault with its persisted configuration and retry.",
+                    host.config_dir().display()
+                ),
+            });
+        };
+        storage::require_revocation_generation(state, self.revocation_high_water_mark)?;
+        self.revocation_high_water_mark = state.rev_state_gen;
+        Ok(state)
+    }
+
+    /// Enforce both independent axes of signing-lease revocation.
+    fn check_lease_revocation(
+        state: &RevocationState,
+        claims: &VaultClaims,
+        kgen: u64,
+    ) -> Result<(), VaultError> {
         if state.is_jti_revoked(&claims.jti) {
             return Err(VaultError::TokenRevoked {
                 message: format!("Lease {} has been revoked (jti)", claims.jti),
@@ -601,6 +686,8 @@ impl VaultKeeper {
     ///
     /// The returned compact JWE string can be passed to `authorize()` or
     /// the CLI `exec` command to retrieve the secret.
+    /// Persisted vaults check for token-key changes before minting. Use the
+    /// same host configuration directory as when opening the vault.
     ///
     /// The caller must make an explicit executable-trust decision via
     /// [`SetupOptions`]: supply exactly one of
@@ -621,7 +708,7 @@ impl VaultKeeper {
     /// the token has successfully minted — so a failed `setup()` never leaves a
     /// premature trust record behind.
     pub async fn setup(
-        &self,
+        &mut self,
         host: &dyn HostPlatform,
         secret_name: &str,
         secret_value: &str,
@@ -642,6 +729,7 @@ impl VaultKeeper {
             .unwrap_or("file")
             .to_string();
 
+        self.refresh_token_keys(host).await?;
         let now = self.handle_table.expiry_time();
 
         let token = build_and_mint_claims(
@@ -819,10 +907,8 @@ impl VaultKeeper {
     /// caller, not only ones that happen to pre-filter identically. Returns
     /// [`VaultError::SigningKeyNotFound`] if the resolved key name has no
     /// enrolled signing key. Returns [`VaultError::NotCapable`] if presence is
-    /// required but unprovable (see above). Returns [`VaultError::TokenRevoked`]
-    /// if the persisted revocation store cannot be read (see
-    /// [`crate::keys::load_revocation_for_validation`]'s fail-closed
-    /// contract).
+    /// required but unprovable (see above). An unavailable or invalid token
+    /// store prevents minting, as does a rolled-back lease revocation generation.
     pub async fn mint_signing_lease(
         &mut self,
         host: &dyn HostPlatform,
@@ -863,19 +949,14 @@ impl VaultKeeper {
             None
         };
 
-        // Fresh on every mint (issue #298): never cached, so a revocation
-        // recorded after the last mint is always reflected here. Anchored to
-        // this instance's own high-water mark (never a hardcoded `0`) so a
-        // rolled-back revocation store is refused exactly as
-        // `validate_lease_revocation` refuses one — see
-        // `crate::keys::storage::load_revocation_for_validation`.
-        let revocation =
-            crate::keys::load_revocation_for_validation(host, self.revocation_high_water_mark)
-                .await?;
-        self.revocation_high_water_mark = self
-            .revocation_high_water_mark
-            .max(revocation.rev_state_gen);
-        let kgen = revocation.min_generation_for(key_name);
+        self.refresh_token_keys(host).await?;
+        let kgen = if self.persist_keys {
+            self.token_lease_state(host)?.min_generation_for(key_name)
+        } else {
+            self.read_lease_revocations(host)
+                .await?
+                .min_generation_for(key_name)
+        };
 
         let now = self.handle_table.expiry_time();
         let ttl_seconds = options
@@ -1013,7 +1094,7 @@ impl VaultKeeper {
                 self.key_manager
                     .find_key_by_id(k)
                     .ok_or_else(|| VaultError::KeyRevoked {
-                        message: format!("Unknown key ID: {k}"),
+                        message: format!("Token key {k} is unavailable because it was revoked, expired, or belongs to another vault. Mint a new token with this vault."),
                     })?
             }
             None => {
@@ -1105,6 +1186,9 @@ impl VaultKeeper {
     /// capability [`HandleId`] together with the (secret-redacted) claims and
     /// key status. Tracks per-JTI usage counts and blocks tokens that exceed
     /// their use limit.
+    /// Persisted vaults check for token-key changes through `host` before
+    /// resolving the token's key. Use the same configuration directory as
+    /// when opening the vault.
     ///
     /// **The returned [`VaultClaims::val`] is always empty (issue #241 AC1)**
     /// — the raw secret never leaves core memory through this return value.
@@ -1121,10 +1205,12 @@ impl VaultKeeper {
     /// secret was always absent, so `read_secret` returned a misleading
     /// [`VaultError::AccessorConsumed`] instead of a typed wrong-kind error.
     /// Use [`VaultKeeper::redeem_signing_lease`] for a signing-key lease.
-    pub fn authorize(
+    pub async fn authorize(
         &mut self,
+        host: &dyn HostPlatform,
         jwe: &str,
     ) -> Result<(HandleId, VaultClaims, VaultResponse), VaultError> {
+        self.refresh_token_keys(host).await?;
         let (mut claims, is_current) = self.decrypt_claims(jwe)?;
 
         // A refusal skips the handoff to zeroizing handle storage. Scrub the
@@ -1245,6 +1331,7 @@ impl VaultKeeper {
         host: &dyn HostPlatform,
         jwe: &str,
     ) -> Result<(HandleId, SigningClaims, VaultResponse), VaultError> {
+        self.refresh_token_keys(host).await?;
         let (claims, is_current) = self.decrypt_claims(jwe)?;
 
         if claims.kty != Some(ClaimsKind::SigningKey) {
@@ -1255,7 +1342,12 @@ impl VaultKeeper {
         let current_usage = self.handle_table.finite_usage(&claims.jti);
         validate_claims_at(&claims, current_usage, now)?;
 
-        self.validate_lease_revocation(host, &claims).await?;
+        if self.persist_keys {
+            let kgen = Self::require_lease_generation(&claims)?;
+            Self::check_lease_revocation(self.token_lease_state(host)?, &claims, kgen)?;
+        } else {
+            self.validate_lease_revocation(host, &claims).await?;
+        }
 
         let response = self.prepare_response(&claims, is_current)?;
 
@@ -1388,6 +1480,7 @@ mod register_signing_handle_tests {
             _backend: None,
             handle_table: HandleTable::new(),
             persist_keys: false,
+            token_store: None,
             revocation_high_water_mark: 0,
         }
     }
@@ -1471,6 +1564,10 @@ mod mint_signing_lease_tests {
         /// like a release that cannot remove the lock after the update was
         /// published.
         fail_lock_delete: std::sync::atomic::AtomicBool,
+        /// Counts actual reads of the encrypted store, independently of metadata probes.
+        key_state_reads: AtomicUsize,
+        /// Counts metadata-only checks of the simulated store.
+        key_state_stats: AtomicUsize,
     }
 
     impl TestHost {
@@ -1481,12 +1578,37 @@ mod mint_signing_lease_tests {
                 approve,
                 prompt_calls: AtomicUsize::new(0),
                 fail_lock_delete: std::sync::atomic::AtomicBool::new(false),
+                key_state_reads: AtomicUsize::new(0),
+                key_state_stats: AtomicUsize::new(0),
             }
         }
     }
 
     #[async_trait::async_trait]
     impl HostPlatform for TestHost {
+        /// Envelopes in this map have no filesystem identity. Hash the bytes
+        /// to give the fake metadata a distinct identity when they change.
+        async fn file_fingerprint(
+            &self,
+            path: &Path,
+        ) -> Result<Option<FileFingerprint>, VaultError> {
+            self.key_state_stats.fetch_add(1, Ordering::SeqCst);
+            Ok(self
+                .files
+                .lock()
+                .unwrap()
+                .get(path)
+                .map(|bytes| FileFingerprint {
+                    device: 1,
+                    inode: u128::from(std::hash::BuildHasher::hash_one(
+                        &std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default(),
+                        bytes,
+                    )),
+                    size: bytes.len() as u64,
+                    modified_ns: 0,
+                }))
+        }
+
         async fn exec(
             &self,
             _cmd: &str,
@@ -1512,6 +1634,9 @@ mod mint_signing_lease_tests {
             self.read_file(path).await
         }
         async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
+            if path.ends_with("keys.enc") {
+                self.key_state_reads.fetch_add(1, Ordering::SeqCst);
+            }
             self.files
                 .lock()
                 .unwrap()
@@ -1713,6 +1838,27 @@ mod mint_signing_lease_tests {
         )
         .await
         .expect("vault init")
+    }
+
+    /// Authorization and issuance share the authenticated key cache while the
+    /// store is unchanged, including the lease-revocation data in that file.
+    #[tokio::test]
+    async fn persisted_token_operations_do_not_reread_unchanged_key_state() {
+        let host = TestHost::new(false);
+        let mut vault = init_vault(&host).await;
+        let backend = MockSigningBackend {
+            capabilities: MockCapabilitiesResponse::Report(BackendCapabilities::none()),
+        };
+        let options = base_options(false, false);
+        let reads = host.key_state_reads.load(Ordering::SeqCst);
+        let stats = host.key_state_stats.load(Ordering::SeqCst);
+        let lease = vault
+            .mint_signing_lease(&host, &backend, &options)
+            .await
+            .unwrap();
+        vault.redeem_signing_lease(&host, &lease).await.unwrap();
+        assert_eq!(host.key_state_reads.load(Ordering::SeqCst), reads);
+        assert_eq!(host.key_state_stats.load(Ordering::SeqCst), stats + 2);
     }
 
     /// A key change that was published but whose lock could not be released
@@ -2503,7 +2649,8 @@ mod mint_signing_lease_tests {
             .expect("mint must succeed");
 
         let err = vault
-            .authorize(&jwe)
+            .authorize(&host, &jwe)
+            .await
             .expect_err("a signing-key lease must not authorize as a secret token");
 
         assert!(
