@@ -445,6 +445,7 @@ pub trait HostPlatform: Send + Sync {
     /// links like [`HostPlatform::read_file`]. Return `None` only if the
     /// target is absent. Persisted token authorization and issuance require
     /// this capability and refuse to use cached keys if it is unavailable.
+    /// The default reports a filesystem error with code `ENOTSUP`.
     async fn file_fingerprint(&self, path: &Path) -> Result<Option<FileFingerprint>, VaultError> {
         Err(VaultError::Filesystem {
             message: "The host does not support checking file identity".into(),

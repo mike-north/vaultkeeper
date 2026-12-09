@@ -430,6 +430,9 @@ impl VaultKeeper {
     }
 
     /// Get a mutable reference to the key manager.
+    ///
+    /// On a persisted vault, the next token operation reloads the published
+    /// store and discards any unpublished changes made through this reference.
     pub fn key_manager_mut(&mut self) -> &mut KeyManager {
         // An externally modified manager can no longer represent the last
         // authenticated snapshot. Disk-backed operations reload it before use.

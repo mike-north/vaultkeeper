@@ -433,7 +433,12 @@ pub(crate) async fn stat_key_state(
     let fingerprint = host
         .file_fingerprint(&path)
         .await
-        .map_err(|err| key_state_io_failure("check", &path, Some(err)))?;
+        .map_err(|err| match err {
+            // A malformed host response already identifies what the host
+            // must fix. Restoring the file cannot repair that contract.
+            VaultError::ConfigValidation { .. } => err,
+            err => key_state_io_failure("check", &path, Some(err)),
+        })?;
     if fingerprint.is_some_and(|file| file.inode == 0) {
         return Err(VaultError::Filesystem {
             message: format!(
@@ -469,10 +474,15 @@ fn key_state_io_failure(action: &str, path: &Path, cause: Option<VaultError>) ->
         || "the key state file is missing".into(),
         |err| err.to_string(),
     );
+    let recovery = if action == "check" && code.as_deref() == Some("ENOTSUP") {
+        "Implement HostPlatform::file_fingerprint in Rust or WasmHostPlatform.fileFingerprint \
+         in JavaScript. The Node host returned by createNodeHost() provides it."
+    } else {
+        "Restore access to keys.enc and .keys.wrap, or restore both from the same backup, then retry."
+    };
     VaultError::Filesystem {
         message: format!(
-            "Cannot {action} token keys at {}: {detail}. Restore access to keys.enc and \
-             .keys.wrap, or restore both from the same backup, then retry.",
+            "Cannot {action} token keys at {}: {detail}. {recovery}",
             path.display()
         ),
         path: path.display().to_string(),
@@ -1433,6 +1443,7 @@ fn jitter_random() -> u64 {
 async fn pause_before_retry(attempt: u32) {
     let pause_ms = retry_pause_ms(attempt, jitter_random());
     use std::sync::{Arc, Mutex};
+
     use std::task::Waker;
 
     struct SleepState {
@@ -2439,6 +2450,37 @@ mod tests {
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
+
+    /// A host inheriting the default metadata capability needs a host fix,
+    /// even when the token store has already been successfully published.
+    #[tokio::test]
+    async fn unsupported_fingerprint_names_the_missing_host_capability() {
+        let host = TestHost::new();
+        let mut vault = crate::VaultKeeper::init(
+            &host,
+            Some(crate::vault::VaultKeeperOptions {
+                skip_doctor: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let options = crate::vault::SetupOptions {
+            skip_trust: Some(true),
+            ..Default::default()
+        };
+        let err = vault
+            .setup(&host, "secret", "value", Some(&options))
+            .await
+            .unwrap_err();
+        let VaultError::Filesystem { code, message, .. } = err else {
+            panic!("expected a typed filesystem error, got {err:?}");
+        };
+        assert_eq!(code.as_deref(), Some("ENOTSUP"));
+        assert!(message.contains("keys.enc") && message.contains("HostPlatform::file_fingerprint"));
+        assert!(message.contains("Implement"));
+        assert!(!message.to_lowercase().contains("restore"));
+    }
 
     /// Decrypted state remains in a zeroizing owner even on parse failures.
     #[test]

@@ -32,7 +32,13 @@ import { promisify } from 'node:util'
 import { lockTrustManifest } from '../host/trust-lock.js'
 import { LockingNotSupportedError, VaultError } from './errors.js'
 import { PublicationLockTimeoutError, withPublicationLock } from './publication-lock.js'
-import type { ExecOptions, HttpFetchRequest, HttpFetchResponse, WasmHostPlatform } from './types.js'
+import type {
+  ExecOptions,
+  FileFingerprint,
+  HttpFetchRequest,
+  HttpFetchResponse,
+  WasmHostPlatform,
+} from './types.js'
 
 /**
  * The structured failure contract `readFile`/`writeFile`/`deleteFile`/
@@ -930,12 +936,12 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
       }
     },
 
-    async fileFingerprint(path: string): Promise<string | undefined> {
+    async fileFingerprint(path: string): Promise<FileFingerprint | undefined> {
       try {
         // This follows links just as the settled key-state read does. Keep
         // inode and nanosecond time exact across the JS/WASM boundary.
         const { dev, ino, size, mtimeNs } = await stat(path, { bigint: true })
-        return `${String(dev)}:${String(ino)}:${String(size)}:${String(mtimeNs)}`
+        return { dev, ino, size, mtimeNs }
       } catch (err) {
         if (isErrnoException(err) && err.code === 'ENOENT') return undefined
         throw toHostFilesystemError(err, path)

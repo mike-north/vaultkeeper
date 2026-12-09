@@ -27,6 +27,7 @@
 // Re-export types
 export type {
   WasmHostPlatform,
+  FileFingerprint,
   ExecOptions,
   HttpFetchRequest,
   HttpFetchResponse,

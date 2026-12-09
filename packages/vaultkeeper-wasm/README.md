@@ -100,6 +100,10 @@ un-awaited `setup()` promise passed to `authorize()`.
 | `revokeKey()`                             | **async** | Emergency key revocation                                  |
 | `dispose()`                               | sync      | Release the underlying WASM resources                     |
 
+Custom `WasmHostPlatform` implementations supply `fileFingerprint(path)`. Resolve with
+`{ dev, ino, size, mtimeNs }` as bigints, as returned by Node's `stat(path, { bigint: true })`,
+or resolve with `undefined` when the target is absent. `createNodeHost()` already provides this method.
+
 `setup()`'s `options` argument is **required** — it must carry exactly one executable-trust choice,
 either `executablePath` (production) or `skipTrust: true` (development only). An options object with
 neither (or both), and a 2-argument `setup(name, value)` call, are compile-time type errors — the

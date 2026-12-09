@@ -54,6 +54,7 @@ import {
   TokenRevokedError,
   UsageLimitExceededError,
 } from '../index.js'
+import type { WasmHostPlatform } from '../index.js'
 import { canonicalProcessIdentityEnvironment, withPublicationLock } from '../publication-lock.js'
 
 /**
@@ -149,17 +150,15 @@ function fileEnvelope(key: Buffer, value: string): string {
 }
 
 /** Use the identity of each published array as the inode in a map-backed host. */
-function memoryFingerprints(
-  files: Map<string, Uint8Array>,
-): (file: string) => Promise<string | undefined> {
-  const inodes = new WeakMap<Uint8Array, number>()
-  let nextInode = 1
+function memoryFingerprints(files: Map<string, Uint8Array>): WasmHostPlatform['fileFingerprint'] {
+  const inodes = new WeakMap<Uint8Array, bigint>()
+  let nextInode = 1n
   return (file) => {
     const bytes = files.get(file)
     if (bytes === undefined) return Promise.resolve(undefined)
     const inode = inodes.get(bytes) ?? nextInode++
     inodes.set(bytes, inode)
-    return Promise.resolve(`1:${String(inode)}:${String(bytes.length)}:0`)
+    return Promise.resolve({ dev: 1n, ino: inode, size: BigInt(bytes.length), mtimeNs: 0n })
   }
 }
 
@@ -2475,8 +2474,7 @@ describe('@vaultkeeper/wasm SDK', () => {
       const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
       const host = createNodeHost(dir)
       const reads = t.mock.method(host, 'readFile')
-      const fileFingerprint = host.fileFingerprint?.bind(host)
-      assert.ok(fileFingerprint)
+      const fileFingerprint = host.fileFingerprint.bind(host)
       let stats = 0
       host.fileFingerprint = (file) => {
         if (file === join(dir, 'keys.enc')) stats++
@@ -2497,6 +2495,76 @@ describe('@vaultkeeper/wasm SDK', () => {
           reads.mock.calls.filter(({ arguments: [file] }) => file === join(dir, 'keys.enc')).length,
           before,
         )
+      } finally {
+        vault.free()
+      }
+    })
+  })
+
+  it('tells untyped hosts to implement fileFingerprint when token operations require it', async () => {
+    await withTempDir(async (dir) => {
+      const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+      // The raw bindings also accept hosts supplied by untyped JavaScript.
+      const legacyHost: Partial<WasmHostPlatform> = createNodeHost(dir)
+      delete legacyHost.fileFingerprint
+      const vault = await createVaultKeeper(legacyHost, { skipDoctor: true })
+      try {
+        await assert.rejects(() => vault.setup('shared', 'value', { skipTrust: true }), {
+          vaultErrorCode: 'filesystem',
+          code: 'ENOTSUP',
+          message: /keys\.enc.*implement.*WasmHostPlatform\.fileFingerprint.*createNodeHost/i,
+        })
+        await assert.rejects(
+          () => vault.setup('shared', 'value', { skipTrust: true }),
+          (err: unknown) =>
+            typeof err === 'object' &&
+            err !== null &&
+            'message' in err &&
+            typeof err.message === 'string' &&
+            !/restore/i.test(err.message),
+        )
+      } finally {
+        vault.free()
+      }
+    })
+  })
+
+  it('uses structured BigInt metadata without losing high inode bits or signed mtime', async () => {
+    await withTempDir(async (dir) => {
+      const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+      let ino = 1n << 100n
+      const host = {
+        ...createNodeHost(dir),
+        fileFingerprint: () => Promise.resolve({ dev: 1n, ino, size: 128n, mtimeNs: -1n }),
+      }
+      const reader = await createVaultKeeper(host, { skipDoctor: true })
+      const writer = await createTestVault(dir)
+      try {
+        const token = await reader.setup('shared', 'value', { skipTrust: true })
+        await writer.revokeKey()
+        ino++
+        await assert.rejects(() => reader.authorize(token), { vaultErrorCode: 'key-revoked' })
+      } finally {
+        reader.free()
+        writer.dispose()
+      }
+    })
+  })
+
+  it('rejects malformed fingerprint fields as a host configuration error', async () => {
+    await withTempDir(async (dir) => {
+      const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+      const host = {
+        ...createNodeHost(dir),
+        fileFingerprint: () => Promise.resolve({ dev: 1, ino: 2n, size: 3n, mtimeNs: 4n }),
+      }
+      const vault = await createVaultKeeper(host, { skipDoctor: true })
+      try {
+        await assert.rejects(() => vault.setup('shared', 'value', { skipTrust: true }), {
+          vaultErrorCode: 'config-validation',
+          field: 'WasmHostPlatform.fileFingerprint',
+          message: /fileFingerprint.*return.*bigint/i,
+        })
       } finally {
         vault.free()
       }

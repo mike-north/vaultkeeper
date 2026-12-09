@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures_util::lock::Mutex;
-use js_sys::{Function, Object, Promise, Reflect, Symbol, Uint8Array};
+use js_sys::{BigInt, Function, Object, Promise, Reflect, Symbol, Uint8Array};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use zeroize::Zeroizing;
@@ -57,8 +57,8 @@ fn is_uint8_array(value: &JsValue) -> bool {
 /// - `deleteFile(path)` → `Promise<void>`
 /// - `tryCreateLockFile?(path, content)` → `Promise<void>` (see below)
 /// - `fileModifiedMs?(path)` → `Promise<number | undefined>` (see below)
-/// - `fileFingerprint?(path)` → `Promise<string | undefined>` (required to
-///   check persisted token keys, as device:inode:size:mtime in decimal)
+/// - `fileFingerprint(path)` → `Promise<{dev, ino, size, mtimeNs} | undefined>`
+///   (required for persisted tokens, with all four fields as JS bigints)
 /// - `publishFileIfAbsent(path, content)` → `Promise<boolean>`
 /// - `lockTrustManifest?(lockPath)` → `Promise<{ directory, release }>`, where
 ///   `directory` is the resolved directory holding the lock (used for all
@@ -300,6 +300,23 @@ fn fs_rejection_to_vault_error(rejected: &JsValue, path: &Path, permission: &str
         permission: permission.to_string(),
         code,
     }
+}
+
+/// Decode metadata without rounding through JS numbers or accepting values
+/// outside the core's integer ranges.
+fn file_fingerprint_from_js(value: &JsValue) -> Option<FileFingerprint> {
+    let bigint = |name: &str| {
+        Reflect::get(value, &JsValue::from_str(name))
+            .ok()?
+            .dyn_into::<BigInt>()
+            .ok()
+    };
+    Some(FileFingerprint {
+        device: u64::try_from(bigint("dev")?).ok()?,
+        inode: u128::try_from(bigint("ino")?).ok()?,
+        size: u64::try_from(bigint("size")?).ok()?,
+        modified_ns: i128::try_from(bigint("mtimeNs")?).ok()?,
+    })
 }
 
 /// Convert a [`VaultError`] into a thrown JS value carrying a stable
@@ -826,7 +843,12 @@ impl HostPlatform for JsHostPlatform {
         let callback = Reflect::get(&self.host, &JsValue::from_str("fileFingerprint"))
             .map_err(|e| fs_rejection_to_vault_error(&e, path, "read"))?
             .dyn_into::<Function>()
-            .map_err(|_| js_err("The host must implement fileFingerprint to check token keys"))?;
+            .map_err(|_| VaultError::Filesystem {
+                message: "The WASM host has no callable fileFingerprint method".into(),
+                path: path.display().to_string(),
+                permission: "read".into(),
+                code: Some("ENOTSUP".into()),
+            })?;
         let result = callback
             .call1(&self.host, &JsValue::from_str(&path.to_string_lossy()))
             .map_err(|e| fs_rejection_to_vault_error(&e, path, "read"))?;
@@ -836,17 +858,15 @@ impl HostPlatform for JsHostPlatform {
         if result.is_undefined() {
             return Ok(None);
         }
-        let parsed = result.as_string().and_then(|encoded| {
-            let mut fields = encoded.split(':');
-            let parsed = FileFingerprint {
-                device: fields.next()?.parse().ok()?,
-                inode: fields.next()?.parse().ok()?,
-                size: fields.next()?.parse().ok()?,
-                modified_ns: fields.next()?.parse().ok()?,
-            };
-            fields.next().is_none().then_some(parsed)
-        });
-        parsed.map(Some).ok_or_else(|| js_err("fileFingerprint must return device, inode, size and mtime as colon-separated decimal integers"))
+        file_fingerprint_from_js(&result).map(Some).ok_or_else(|| VaultError::ConfigValidation {
+            message: format!(
+                "Cannot check token keys at {}: the host's fileFingerprint returned invalid metadata. \
+                 Return dev, ino, size and mtimeNs as bigints that fit their respective ranges, or use createNodeHost().",
+                path.display(),
+            ),
+            field: "WasmHostPlatform.fileFingerprint".into(),
+            config_file_path: None,
+        })
     }
 
     async fn publish_file_if_absent(

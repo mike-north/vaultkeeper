@@ -548,6 +548,17 @@ Options for [WasmHostPlatform.exec()](./wasm.wasmhostplatform.exec.md) (issue \#
 </td></tr>
 <tr><td>
 
+[FileFingerprint](./wasm.filefingerprint.md)
+
+
+</td><td>
+
+Metadata identifying one published version of a file. Bigints preserve file identity and timestamp precision at the WASM boundary.
+
+
+</td></tr>
+<tr><td>
+
 [HostSecretBackend](./wasm.hostsecretbackend.md)
 
 

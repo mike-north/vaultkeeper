@@ -380,7 +380,10 @@ SHA-384 hex digest (96 characters); Dev-tier leases retain the `dev` sentinel.
   current key. Emergency revocation makes the retired key ineligible immediately on the next call.
   Rust `authorize` is async and takes the vault's `HostPlatform`; Rust `setup` takes a mutable vault
   reference to refresh its key cache. Persisted token operations require the Rust host's
-  `file_fingerprint` method or the WASM host's `fileFingerprint` callback. WASM `authorize` returns
+  `file_fingerprint` method or the WASM host's required `fileFingerprint` callback. That callback
+  resolves to `{ dev, ino, size, mtimeNs }` as bigints, or to `undefined` for an absent target.
+  A host missing the capability gets a filesystem error with code `ENOTSUP` and guidance to
+  implement the method. `createNodeHost()` supplies it. WASM `authorize` returns
   a promise. Vaults initialized with in-memory token keys do not access `keys.enc` for those keys.
   The native CLI's `.token-admission.lock` is an OS
   advisory lock (`flock`/`LockFileEx`), which Node.js and WASM hosts cannot take, so TypeScript and

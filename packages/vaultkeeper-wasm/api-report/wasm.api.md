@@ -104,6 +104,14 @@ export class FetchError extends VaultError {
 }
 
 // @public
+export interface FileFingerprint {
+    readonly dev: bigint;
+    readonly ino: bigint;
+    readonly mtimeNs: bigint;
+    readonly size: bigint;
+}
+
+// @public
 export class FilesystemError extends VaultError {
     constructor(message: string, path: string | undefined, permission: string | undefined, code: string | undefined);
     readonly code: string | undefined;
@@ -453,7 +461,7 @@ export interface WasmHostPlatform {
         exitCode: number;
     }>;
     fileExists(path: string): Promise<boolean>;
-    fileFingerprint?(path: string): Promise<string | undefined>;
+    fileFingerprint(path: string): Promise<FileFingerprint | undefined>;
     fileModifiedMs?(path: string): Promise<number | undefined>;
     httpFetch(request: HttpFetchRequest): Promise<HttpFetchResponse>;
     legacyFileStoreDir?(): string;

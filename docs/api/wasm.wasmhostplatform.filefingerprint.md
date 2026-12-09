@@ -4,12 +4,12 @@
 
 ## WasmHostPlatform.fileFingerprint() method
 
-Sample the target's device, inode, byte length and nanosecond mtime in one metadata query, following links like [WasmHostPlatform.readFile()](./wasm.wasmhostplatform.readfile.md)<!-- -->. Encode those integers as decimal strings joined by colons. Resolve to undefined only for an absent target. Persisted token authorization and issuance require this method. [createNodeHost()](./wasm.createnodehost.md) implements it.
+Sample the target's device, inode, byte length and nanosecond mtime in one metadata query, following links like [WasmHostPlatform.readFile()](./wasm.wasmhostplatform.readfile.md)<!-- -->. Resolve to undefined only when the target is absent. The result uses the same fields as a Node stat with bigint enabled. [createNodeHost()](./wasm.createnodehost.md) supplies this method for persisted token authorization and issuance.
 
 **Signature:**
 
 ```typescript
-fileFingerprint?(path: string): Promise<string | undefined>;
+fileFingerprint(path: string): Promise<FileFingerprint | undefined>;
 ```
 
 ## Parameters
@@ -48,5 +48,5 @@ string
 
 **Returns:**
 
-Promise&lt;string \| undefined&gt;
+Promise&lt;[FileFingerprint](./wasm.filefingerprint.md) \| undefined&gt;
 

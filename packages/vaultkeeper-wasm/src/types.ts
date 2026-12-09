@@ -46,6 +46,22 @@ export interface ApprovalContext {
 }
 
 /**
+ * Metadata identifying one published version of a file. Bigints preserve file
+ * identity and timestamp precision at the WASM boundary.
+ * @public
+ */
+export interface FileFingerprint {
+  /** Device or volume on which the file identity is unique, as an unsigned 64-bit value. */
+  readonly dev: bigint
+  /** File identity on that device or volume, as an unsigned 128-bit value. */
+  readonly ino: bigint
+  /** File length in bytes, as an unsigned 64-bit value. */
+  readonly size: bigint
+  /** Modification time in nanoseconds since the Unix epoch, as a signed 128-bit value. */
+  readonly mtimeNs: bigint
+}
+
+/**
  * Host platform interface that bridges Node.js OS calls to the WASM module.
  *
  * Implementations of this interface are passed to the WASM VaultKeeper
@@ -183,11 +199,11 @@ export interface WasmHostPlatform {
   /**
    * Sample the target's device, inode, byte length and nanosecond mtime in one
    * metadata query, following links like {@link WasmHostPlatform.readFile}.
-   * Encode those integers as decimal strings joined by colons. Resolve to
-   * undefined only for an absent target. Persisted token authorization and
-   * issuance require this method. {@link createNodeHost} implements it.
+   * Resolve to undefined only when the target is absent. The result uses the
+   * same fields as a Node stat with bigint enabled. {@link createNodeHost}
+   * supplies this method for persisted token authorization and issuance.
    */
-  fileFingerprint?(path: string): Promise<string | undefined>
+  fileFingerprint(path: string): Promise<FileFingerprint | undefined>
   /**
    * Acquire exclusive access to the trust manifest at the supplied lock path.
    * Return the resolved directory containing the acquired lock and a
