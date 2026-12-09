@@ -4517,6 +4517,81 @@ mod tests {
         assert!(!config_dir.join(".keys.wrap").exists());
     }
 
+    /// Issue #471: with `.keys.wrap` present, signing operations read the
+    /// target id's own records in `signing/` (which a configured file store
+    /// can share) without following links or blocking on a FIFO. Each
+    /// operation fails promptly with `ELOOP` instead of hanging in an open
+    /// that waits for a writer, or loading another identity through a link.
+    #[cfg(unix)]
+    #[test]
+    fn signing_operations_do_not_block_on_or_follow_their_own_planted_records() {
+        use std::os::unix::fs::symlink;
+        use std::sync::Arc;
+        use vaultkeeper_core::backend::{FileBackend, SigningBackend};
+        use vaultkeeper_core::types::SigningAlgorithm;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().to_path_buf();
+        let backend = {
+            let config_dir = config_dir.clone();
+            move || FileBackend::new(Arc::new(NativeHostPlatform::new(config_dir.clone())))
+        };
+        let run = |work: std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), VaultError>> + Send>,
+        >| {
+            finishes_promptly("signing operation", move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(work)
+            })
+        };
+        let enroll = |id: &'static str| {
+            let backend = backend.clone();
+            run(Box::pin(async move {
+                backend()
+                    .generate_signing_key(id, SigningAlgorithm::MlDsa87)
+                    .await
+            }))
+        };
+        let public_key = |id: &'static str| {
+            let backend = backend.clone();
+            run(Box::pin(async move {
+                backend().get_public_key(id).await.map(drop)
+            }))
+        };
+        let sign = |id: &'static str| {
+            let backend = backend.clone();
+            run(Box::pin(async move {
+                backend().sign_with_key(id, b"payload").await.map(drop)
+            }))
+        };
+        let assert_refused = |result: Result<(), VaultError>, what: &str| {
+            assert!(
+                matches!(&result, Err(VaultError::Filesystem { code: Some(code), .. }) if code == "ELOOP"),
+                "{what} must be refused as not a regular file, got {result:?}"
+            );
+        };
+
+        enroll("real").unwrap();
+        assert!(config_dir.join(".keys.wrap").is_file());
+        let signing = config_dir.join("signing");
+        // `<hex(id)>` is `62` for "b", `63` for "c", `64` for "d", `65` for "e".
+        mkfifo(&signing.join("62.enc"));
+        mkfifo(&signing.join("63.sig"));
+        symlink(signing.join("7265616c.enc"), signing.join("64.sig")).unwrap();
+        symlink(signing.join("7265616c.enc"), signing.join("65.enc")).unwrap();
+
+        assert_refused(enroll("b"), "enrolling over a FIFO at .enc");
+        assert_refused(enroll("e"), "enrolling over a link at .enc");
+        for id in ["b", "c", "d", "e"] {
+            assert_refused(public_key(id), id);
+            assert_refused(sign(id), id);
+        }
+        public_key("real").unwrap();
+    }
+
     /// A socket planted at an entry name is omitted from `list`, as a link
     /// or FIFO is, instead of being listed as an unreadable secret.
     #[cfg(unix)]
