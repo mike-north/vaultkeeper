@@ -593,7 +593,12 @@ this (issue #469): the native CLI host and the WASM Node host do it for every
 read of the key and repair-candidate files `.key`, `.k.r`, `.keys.wrap` and
 `.keys.wrap.r`, and of `keys.enc`, including reads for retrieval; other reads
 never wait. A custom host whose publication can rename over an existing file
-must do the same.
+must do the same, in every host method it uses to read those files. Because
+key reads wait on `.vkl`, a lock that is never released and cannot be
+reclaimed makes key reads (retrieval, signing, token-state loads) fail after
+the wait budget with the typed lock error naming `.vkl`, not only writes; the
+recovery is the same as for writes: once no writer is active, delete the
+`.vkl` lock directory.
 Seeing `.vkl` free after the link attempt makes this final: a renamer that checked before the
 destination appeared held `.vkl` until it renamed, and a renamer that checks
 later finds the destination present. A writer that times out waiting for a

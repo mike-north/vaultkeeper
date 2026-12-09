@@ -136,6 +136,12 @@ pub trait HostPlatform: Send + Sync {
     /// it, failing (never returning the provisional bytes) if the wait times
     /// out. The native and WASM Node hosts do this for `.key`, `.k.r`,
     /// `.keys.wrap`, `.keys.wrap.r` and `keys.enc` (issue #469).
+    ///
+    /// This settle contract belongs to the key files, not to this method: any
+    /// host method the core uses to read one of those files (this one, or any
+    /// other read method added for them) must honour it the same way. A
+    /// `.vkl` that is never released and cannot be reclaimed therefore makes
+    /// key reads fail after the wait, not only writes.
     async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError>;
 
     /// Write a file with the given Unix permission `mode` (e.g. `0o600`).

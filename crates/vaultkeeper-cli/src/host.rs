@@ -358,8 +358,33 @@ fn after_rename_fallback_settles<T>(
 /// `SETTLED_KEY_FILES`.
 const SETTLED_KEY_FILES: [&str; 5] = [".key", ".k.r", ".keys.wrap", ".keys.wrap.r", "keys.enc"];
 
-/// Read a file, settling any pending rename-fallback publication first when
-/// it is key material (issue #469).
+/// Whether reads of `path` must settle a pending rename-fallback
+/// publication first: key material, by file name (see [`SETTLED_KEY_FILES`]).
+fn is_settled_key_file(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| SETTLED_KEY_FILES.iter().any(|key| name == *key))
+}
+
+/// The error for a failure to take `.vkl` while settling a key read. It names
+/// the lock, not the key file, so a stuck or unusable lock is reported where
+/// it can be fixed.
+fn settle_lock_error(key: &Path, lock: &Path, e: std::io::Error) -> VaultError {
+    VaultError::Filesystem {
+        message: format!(
+            "Failed to take the publication lock {} before reading {}: {e}",
+            lock.display(),
+            key.display()
+        ),
+        path: lock.display().to_string(),
+        permission: "lock".to_string(),
+        code: io_error_code(&e),
+    }
+}
+
+/// Run a key-file `read` of `path`, settling any pending rename-fallback
+/// publication first (issue #469). Every host read method that can return the
+/// bytes of a key file must go through this helper; for any other path it
+/// runs `read` once and returns its result.
 ///
 /// The core opens an existing key for a write with a plain read. A linker's
 /// file can appear after a rename-fallback writer (another runtime's, or one
@@ -368,24 +393,20 @@ const SETTLED_KEY_FILES: [&str; 5] = [".key", ".k.r", ".keys.wrap", ".keys.wrap.
 /// bytes would let a record be sealed under a key that is about to be
 /// replaced, and so become undecryptable. While `.vkl` is held, wait for it
 /// and read again inside it; a lock that stays held past the wait budget
-/// fails with its typed lock error rather than returning the provisional key.
+/// fails with its typed lock error (naming `.vkl`) rather than returning the
+/// provisional key.
 ///
-/// The first read is always discarded: a renamer may have replaced the file
-/// and released `.vkl` between it and the lock check, so only a read made
-/// after `.vkl` is seen free (or inside it) is returned. Only key files wait:
-/// a `.vkl` that cannot be reclaimed must not stall every other read.
-fn read_settled_file(path: &Path) -> Result<Vec<u8>, VaultError> {
-    let error = |e: std::io::Error| VaultError::Filesystem {
-        message: format!("Failed to read {}: {e}", path.display()),
-        path: path.display().to_string(),
-        permission: "read".to_string(),
-        code: io_error_code(&e),
-    };
-    let first = std::fs::read(path).map_err(error)?;
-    let settles = path
-        .file_name()
-        .is_some_and(|name| SETTLED_KEY_FILES.iter().any(|key| name == *key));
-    if !settles {
+/// The first read is always discarded (and zeroed): a renamer may have
+/// replaced the file and released `.vkl` between it and the lock check, so
+/// only a read made after `.vkl` is seen free (or inside it) is returned. Only
+/// key files wait: a `.vkl` that cannot be reclaimed must not stall every
+/// other read.
+fn settle_key_read(
+    path: &Path,
+    read: impl Fn() -> Result<Vec<u8>, VaultError>,
+) -> Result<Vec<u8>, VaultError> {
+    let first = read()?;
+    if !is_settled_key_file(path) {
         return Ok(first);
     }
     drop(zeroize::Zeroizing::new(first));
@@ -393,7 +414,21 @@ fn read_settled_file(path: &Path) -> Result<Vec<u8>, VaultError> {
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    after_rename_fallback_settles(parent, error, || std::fs::read(path).map_err(error))
+    let lock = parent.join(".vkl");
+    after_rename_fallback_settles(parent, |e| settle_lock_error(path, &lock, e), read)
+}
+
+/// Read a file through [`settle_key_read`], so key material is never
+/// returned while a pending rename-fallback publication can still replace it.
+fn read_settled_file(path: &Path) -> Result<Vec<u8>, VaultError> {
+    settle_key_read(path, || {
+        std::fs::read(path).map_err(|e| VaultError::Filesystem {
+            message: format!("Failed to read {}: {e}", path.display()),
+            path: path.display().to_string(),
+            permission: "read".to_string(),
+            code: io_error_code(&e),
+        })
+    })
 }
 
 /// Rename `from` to `to` unless `to` exists, reporting `false` when it does.
@@ -1788,6 +1823,50 @@ mod tests {
         }
         fs::write(&key, b"key").unwrap();
         assert_eq!(read_settled_file(&key).unwrap(), b"key");
+    }
+
+    /// The reusable settle step runs the caller's read once for a non-key
+    /// path, and for a key path discards that read and returns a second one
+    /// made after `.vkl` is seen free, so any host read method can be wrapped
+    /// with one call.
+    #[test]
+    fn settle_key_read_rereads_key_files_through_the_given_read() {
+        use std::cell::Cell;
+        let dir = tempfile::tempdir().unwrap();
+        for (name, expected_reads) in [("entry.enc", 1), (".key", 2), ("keys.enc", 2)] {
+            let path = dir.path().join(name);
+            let reads = Cell::new(0u8);
+            let bytes = settle_key_read(&path, || {
+                reads.set(reads.get() + 1);
+                Ok(vec![reads.get()])
+            })
+            .unwrap();
+            assert_eq!(reads.get(), expected_reads, "{name}");
+            assert_eq!(bytes, vec![expected_reads], "{name}");
+        }
+    }
+
+    /// A failure to take `.vkl` during a settled key read names the lock,
+    /// where it can be fixed, not the key file.
+    #[test]
+    fn a_settle_lock_failure_names_the_publication_lock() {
+        let key = Path::new("/store/.key");
+        let lock = Path::new("/store/.vkl");
+        let error = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        match settle_lock_error(key, lock, error) {
+            VaultError::Filesystem {
+                message,
+                path,
+                permission,
+                ..
+            } => {
+                assert_eq!(path, lock.display().to_string());
+                assert_eq!(permission, "lock");
+                assert!(message.contains("/store/.vkl"), "{message}");
+                assert!(message.contains("/store/.key"), "{message}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 
     /// Issue #469, end to end: a native file-store write that opens a key a
