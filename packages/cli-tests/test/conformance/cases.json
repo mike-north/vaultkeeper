@@ -414,6 +414,30 @@
     "stubScenario": null
   },
   {
+    "name": "rotate-key rejects a gracePeriodDays above 100000000",
+    "command": [
+      "rotate-key"
+    ],
+    "stdin": null,
+    "needsConfig": true,
+    "expectedExitCode": 1,
+    "expectedStdout": {
+      "type": "Any"
+    },
+    "expectedStderr": {
+      "type": "Contains",
+      "value": "Config keyRotation.gracePeriodDays must be a positive, finite number no greater than 100000000"
+    },
+    "expectedConfigFile": null,
+    "extraFiles": [
+      [
+        "config.json",
+        "{\"version\":1,\"backends\":[{\"type\":\"file\",\"enabled\":true}],\"keyRotation\":{\"gracePeriodDays\":100000001},\"defaults\":{\"ttlMinutes\":60,\"trustTier\":3}}"
+      ]
+    ],
+    "stubScenario": null
+  },
+  {
     "name": "revoke-key succeeds with valid config",
     "command": [
       "revoke-key"

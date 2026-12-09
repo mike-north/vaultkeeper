@@ -431,8 +431,17 @@ impl VaultKeeper {
     /// [`HostPlatform::try_create_lock_file`]; otherwise it fails with
     /// [`VaultError::LockingNotSupported`].
     pub async fn rotate_key(&mut self, host: &dyn HostPlatform) -> Result<(), VaultError> {
-        let grace_period_ms =
-            u64::from(self.config.key_rotation.grace_period_days) * 24 * 60 * 60 * 1000;
+        // A config supplied through `VaultKeeperOptions` skips
+        // `validate_config`, so the grace bound is checked again here: a
+        // larger grace period would persist an expiry the next load rejects.
+        let grace_period_days = self.config.key_rotation.grace_period_days;
+        if grace_period_days > config::MAX_GRACE_PERIOD_DAYS {
+            return Err(VaultError::Other(format!(
+                "Config keyRotation.gracePeriodDays must be a positive, finite number no greater than {}",
+                config::MAX_GRACE_PERIOD_DAYS
+            )));
+        }
+        let grace_period_ms = u64::from(grace_period_days) * 24 * 60 * 60 * 1000;
         self.update_key_manager(host, |manager| manager.rotate_key(grace_period_ms))
             .await
     }
@@ -1720,6 +1729,98 @@ mod mint_signing_lease_tests {
         assert_eq!(
             vault.key_manager().get_current_key().unwrap().id,
             persisted.current.id
+        );
+    }
+
+    fn grace_days_config(grace_period_days: u32) -> VaultConfig {
+        let mut cfg = crate::config::default_config();
+        cfg.key_rotation.grace_period_days = grace_period_days;
+        cfg
+    }
+
+    /// The largest accepted grace period (spec 001 L8) rotates a persisted
+    /// store, and the store it writes loads again with the previous key
+    /// still in grace.
+    #[tokio::test]
+    async fn rotate_key_with_max_grace_period_writes_a_loadable_store() {
+        let host = TestHost::new(false);
+        let cfg =
+            serde_json::to_vec(&grace_days_config(crate::config::MAX_GRACE_PERIOD_DAYS)).unwrap();
+        host.files
+            .lock()
+            .unwrap()
+            .insert(host.config_dir.join("config.json"), cfg);
+        let mut vault = init_vault(&host).await;
+        let before = vault.key_manager().get_current_key().unwrap().id.clone();
+
+        vault.rotate_key(&host).await.unwrap();
+
+        let persisted = crate::keys::load_key_state(&host).await.unwrap().unwrap();
+        assert_eq!(
+            persisted.previous.as_ref().map(|k| k.id.as_str()),
+            Some(before.as_str())
+        );
+    }
+
+    /// A supplied config skips `validate_config`; a grace period past the
+    /// bound must still be refused before the keys change.
+    #[tokio::test]
+    async fn rotate_key_refuses_grace_period_above_the_bound() {
+        let host = TestHost::new(false);
+        let mut vault = VaultKeeper::init(
+            &host,
+            Some(VaultKeeperOptions {
+                config: Some(grace_days_config(crate::config::MAX_GRACE_PERIOD_DAYS + 1)),
+                skip_doctor: true,
+            }),
+        )
+        .await
+        .unwrap();
+        let before = vault.key_manager().get_current_key().unwrap().id.clone();
+
+        let err = vault.rotate_key(&host).await.unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "gracePeriodDays must be a positive, finite number no greater than 100000000"
+            ),
+            "{err}"
+        );
+        assert_eq!(vault.key_manager().get_current_key().unwrap().id, before);
+        assert!(vault.key_manager.get_previous_key().is_none());
+    }
+
+    /// A persisted store is never opened with a grace period past the bound:
+    /// the on-disk config is rejected at load.
+    #[tokio::test]
+    async fn init_rejects_on_disk_grace_period_above_the_bound() {
+        let host = TestHost::new(false);
+        let cfg = serde_json::to_vec(&grace_days_config(crate::config::MAX_GRACE_PERIOD_DAYS + 1))
+            .unwrap();
+        host.files
+            .lock()
+            .unwrap()
+            .insert(host.config_dir.join("config.json"), cfg);
+        let Err(err) = VaultKeeper::init(
+            &host,
+            Some(VaultKeeperOptions {
+                config: None,
+                skip_doctor: true,
+            }),
+        )
+        .await
+        else {
+            panic!("init must reject the config");
+        };
+        assert!(
+            err.to_string().contains("no greater than 100000000"),
+            "{err}"
+        );
+        assert!(
+            !host
+                .files
+                .lock()
+                .unwrap()
+                .contains_key(&host.config_dir.join("keys.enc"))
         );
     }
 

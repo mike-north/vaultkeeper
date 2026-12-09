@@ -27,6 +27,15 @@ pub fn default_backend_type_for_platform(_platform: Platform) -> &'static str {
     DEFAULT_BACKEND_TYPE
 }
 
+/// The largest accepted `keyRotation.gracePeriodDays` (spec 001 L8).
+///
+/// Mirrors `MAX_GRACE_PERIOD_DAYS` in `packages/vaultkeeper/src/keys/manager.ts`.
+/// The bound keeps a rotation's persisted grace expiry (now plus the grace
+/// period, in epoch milliseconds) at or below `Number.MAX_SAFE_INTEGER`,
+/// which is the largest `gracePeriodExpiresAt` either runtime loads: a larger
+/// grace period would make `rotate_key` write a store the next load rejects.
+pub(crate) const MAX_GRACE_PERIOD_DAYS: u32 = 100_000_000;
+
 /// Return the default configuration when no config file exists.
 ///
 /// The zero-config default backend is always [`DEFAULT_BACKEND_TYPE`]
@@ -88,10 +97,12 @@ pub fn validate_config(config: &VaultConfig) -> Result<(), VaultError> {
         }
     }
 
-    if config.key_rotation.grace_period_days == 0 {
-        return Err(VaultError::Other(
-            "Config keyRotation.gracePeriodDays must be a positive number".to_string(),
-        ));
+    if config.key_rotation.grace_period_days == 0
+        || config.key_rotation.grace_period_days > MAX_GRACE_PERIOD_DAYS
+    {
+        return Err(VaultError::Other(format!(
+            "Config keyRotation.gracePeriodDays must be a positive, finite number no greater than {MAX_GRACE_PERIOD_DAYS}"
+        )));
     }
 
     if config.defaults.ttl_minutes == 0 {

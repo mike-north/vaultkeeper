@@ -259,6 +259,35 @@ mod config_validation {
         assert_eq!(cfg.defaults.trust_tier, TrustTier::Sigstore);
     }
 
+    fn config_with_grace_days(days: u64) -> String {
+        format!(
+            r#"{{
+            "version": 1,
+            "backends": [{{"type": "file", "enabled": true}}],
+            "keyRotation": {{"gracePeriodDays": {days}}},
+            "defaults": {{"ttlMinutes": 60, "trustTier": 3}}
+        }}"#
+        )
+    }
+
+    // Spec 001 L8: the grace bound matches the TypeScript reader's
+    // MAX_GRACE_PERIOD_DAYS, so a rotation never persists an expiry past
+    // Number.MAX_SAFE_INTEGER that the next load would reject.
+    #[test]
+    fn load_config_accepts_max_grace_period_days() {
+        let cfg = load_config_from_str(&config_with_grace_days(100_000_000)).unwrap();
+        assert_eq!(cfg.key_rotation.grace_period_days, 100_000_000);
+    }
+
+    #[test]
+    fn load_config_rejects_grace_period_days_above_the_bound() {
+        let err = load_config_from_str(&config_with_grace_days(100_000_001)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Config keyRotation.gracePeriodDays must be a positive, finite number no greater than 100000000"
+        );
+    }
+
     #[test]
     fn load_config_rejects_out_of_range_trust_tier() {
         let json = r#"{

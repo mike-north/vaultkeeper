@@ -2117,6 +2117,15 @@ async fn write_raw_state(
     revocation: &RevocationState,
     replace: Option<&Replace<'_>>,
 ) -> Result<bool, VaultError> {
+    // Never write an expiry the reader rejects (spec 001 L8): such a store
+    // would fail every later load.
+    if grace_period_expires_at.is_some_and(|expiry| expiry > grace_expiry::MAX_SAFE_INTEGER) {
+        return Err(VaultError::Other(
+            "Refusing to write key state: gracePeriodExpiresAt would exceed Number.MAX_SAFE_INTEGER"
+                .to_string(),
+        ));
+    }
+
     let wrap_path = host.config_dir().join(KEY_WRAP_FILE);
     let wrap_key = if replace.is_some() {
         read_key(host, &wrap_path).await?
@@ -2840,6 +2849,43 @@ mod tests {
             Some("k-1-aaaa")
         );
         assert_eq!(loaded.grace_period_expires_at_ms, Some(expires_at));
+    }
+
+    /// The writer never persists a grace expiry the reader would reject
+    /// (spec 001 L8): saving one past `Number.MAX_SAFE_INTEGER` fails and
+    /// writes nothing.
+    #[tokio::test]
+    async fn save_refuses_grace_expiry_above_max_safe_integer() {
+        let host = TestHost::new();
+        let err = save_key_state(
+            &host,
+            &KeyStateSnapshot {
+                current: make_key("k-2-bbbb", 0x22, 1_705_314_600),
+                previous: Some(make_key("k-1-aaaa", 0x11, 1_705_300_000)),
+                grace_period_expires_at_ms: Some(grace_expiry::MAX_SAFE_INTEGER + 1),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("Number.MAX_SAFE_INTEGER"), "{err}");
+        assert!(load_key_state(&host).await.unwrap().is_none());
+
+        // The bound itself is written and loads again.
+        save_key_state(
+            &host,
+            &KeyStateSnapshot {
+                current: make_key("k-2-bbbb", 0x22, 1_705_314_600),
+                previous: Some(make_key("k-1-aaaa", 0x11, 1_705_300_000)),
+                grace_period_expires_at_ms: Some(grace_expiry::MAX_SAFE_INTEGER),
+            },
+        )
+        .await
+        .unwrap();
+        let loaded = load_key_state(&host).await.unwrap().unwrap();
+        assert_eq!(
+            loaded.grace_period_expires_at_ms,
+            Some(grace_expiry::MAX_SAFE_INTEGER)
+        );
     }
 
     #[tokio::test]

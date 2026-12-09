@@ -288,7 +288,9 @@ SHA-384 hex digest (96 characters); Dev-tier leases retain the `dev` sentinel.
   explicit `"previous": null`, which both runtimes treat as invalid state rather than an absent
   previous key), and report a directory at `keys.enc` or `.keys.wrap` (a host read failing with
   `EISDIR` or `ELOOP`), and a missing or malformed `.keys.wrap` beside an existing `keys.enc`, with
-  the same recovery steps (#476). They read a finite, non-negative fractional
+  the same recovery steps (#476). The Rust core rejects a `keyRotation.gracePeriodDays` above
+  100,000,000 at config load with the TypeScript wording, and never writes a `gracePeriodExpiresAt`
+  above `Number.MAX_SAFE_INTEGER`, so a rotation cannot persist an expiry the next load rejects. They read a finite, non-negative fractional
   `gracePeriodExpiresAt` (older TypeScript versions wrote one) by rounding it up. Deliberate
   divergences from the TypeScript reader: the Rust core and WASM SDK treat a negative
   `gracePeriodExpiresAt`, or one above `Number.MAX_SAFE_INTEGER` (2^53 - 1) once rounded up, as

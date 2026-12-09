@@ -1872,9 +1872,6 @@ mod tests {
         assert_eq!(fs::read(&key).unwrap(), b"second");
     }
 
-    /// Regression test for PR #135 review feedback: `file_exists` must map a
-    /// genuine "does not exist" (ENOENT) to `Ok(false)`, not lose that
-    /// distinction the way `Path::exists()` does.
     /// Issue #476: the core tells a directory at `keys.enc`/`.keys.wrap`
     /// from other read failures by `EISDIR`. Unix reports it as
     /// `IsADirectory`, Windows as access denied, so both paths must map to
@@ -1901,6 +1898,9 @@ mod tests {
         );
     }
 
+    /// Regression test for PR #135 review feedback: `file_exists` must map a
+    /// genuine "does not exist" (ENOENT) to `Ok(false)`, not lose that
+    /// distinction the way `Path::exists()` does.
     #[tokio::test]
     async fn file_exists_returns_false_for_missing_path() {
         let dir = tempfile::tempdir().unwrap();

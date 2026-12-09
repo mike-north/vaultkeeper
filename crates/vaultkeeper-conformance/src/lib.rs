@@ -410,18 +410,42 @@ fn doctor_cases() -> Vec<ConformanceCase> {
 // ─── Rotate-key cases ────────────────────────────────────────────
 
 fn rotate_key_cases() -> Vec<ConformanceCase> {
-    vec![ConformanceCase {
-        name: "rotate-key succeeds with valid config".into(),
-        command: vec!["rotate-key".into()],
-        stdin: None,
-        needs_config: true,
-        expected_exit_code: 0,
-        expected_stdout: OutputMatcher::Contains("rotated successfully".into()),
-        expected_stderr: OutputMatcher::Any,
-        expected_config_file: None,
-        extra_files: Vec::new(),
-        stub_scenario: None,
-    }]
+    vec![
+        ConformanceCase {
+            name: "rotate-key succeeds with valid config".into(),
+            command: vec!["rotate-key".into()],
+            stdin: None,
+            needs_config: true,
+            expected_exit_code: 0,
+            expected_stdout: OutputMatcher::Contains("rotated successfully".into()),
+            expected_stderr: OutputMatcher::Any,
+            expected_config_file: None,
+            extra_files: Vec::new(),
+            stub_scenario: None,
+        },
+        ConformanceCase {
+            // Spec 001 L8: the bound keeps a rotation's grace expiry at or
+            // below Number.MAX_SAFE_INTEGER, the largest the reader loads.
+            name: "rotate-key rejects a gracePeriodDays above 100000000".into(),
+            command: vec!["rotate-key".into()],
+            stdin: None,
+            needs_config: true,
+            expected_exit_code: 1,
+            expected_stdout: OutputMatcher::Any,
+            expected_stderr: OutputMatcher::Contains(
+                "Config keyRotation.gracePeriodDays must be a positive, finite number no greater than 100000000"
+                    .into(),
+            ),
+            expected_config_file: None,
+            // Replaces the runner's default config.json.
+            extra_files: vec![(
+                "config.json".into(),
+                r#"{"version":1,"backends":[{"type":"file","enabled":true}],"keyRotation":{"gracePeriodDays":100000001},"defaults":{"ttlMinutes":60,"trustTier":3}}"#
+                    .into(),
+            )],
+            stub_scenario: None,
+        },
+    ]
 }
 
 // ─── Approve cases ──────────────────────────────────────────────
