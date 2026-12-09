@@ -682,6 +682,53 @@ describe('BackendConfig.path plumbing (file backend)', () => {
     await expect(backend.list()).resolves.not.toContain('key')
   })
 
+  // Issue #470: two deletes classify the same linked current entry; one
+  // finishes, the link is removed and a replacement is stored before the other
+  // resumes. The stale delete must neither move nor unlink the replacement.
+  it('preserves a replacement stored while a concurrent delete of a linked current entry is in flight', async () => {
+    const legacyDir = path.join(fakeHome, '.vaultkeeper', 'file')
+    const legacyEntry = path.join(legacyDir, entryFile('key'))
+    const currentDir = path.join(defaultConfigDir, 'file')
+    const currentEntry = path.join(currentDir, entryFile('key'))
+    const deletionEntry = path.join(currentDir, `${Buffer.from('key').toString('hex')}.del`)
+    await new FileBackend(legacyDir).store('key', 'retired')
+    await fs.mkdir(currentDir, { recursive: true })
+    await fs.symlink(path.join(currentDir, 'missing'), currentEntry)
+    const actualFs = await vi.importActual<typeof fs>('node:fs/promises')
+
+    // The stale delete has already classified the link when it probes the
+    // marker; run the other delete, the link removal and the store there.
+    let interleave = true
+    vi.mocked(fs.lstat).mockImplementation(async (entryPath) => {
+      if (entryPath === deletionEntry && interleave) {
+        interleave = false
+        await expect(
+          new FileBackend(undefined, defaultConfigDir).delete('key'),
+        ).rejects.toMatchObject({ code: 'ELOOP' })
+        await actualFs.unlink(currentEntry)
+        await new FileBackend(undefined, defaultConfigDir).store('key', 'replacement')
+      }
+      return actualFs.lstat(entryPath)
+    })
+
+    await expect(new FileBackend(undefined, defaultConfigDir).delete('key')).rejects.toMatchObject({
+      code: 'ELOOP',
+      path: currentEntry,
+    })
+
+    expect(interleave).toBe(false)
+    expect(vi.mocked(fs.rename).mock.calls.map(([from]) => from)).not.toContain(currentEntry)
+    expect(vi.mocked(fs.unlink).mock.calls.map(([entryPath]) => entryPath)).not.toContain(
+      currentEntry,
+    )
+    expect((await fs.lstat(currentEntry)).isFile()).toBe(true)
+    await expect(fs.readFile(deletionEntry, 'utf8')).resolves.toBe('vaultkeeper:file-deleted:v1\n')
+    await expect(fs.lstat(legacyEntry)).rejects.toMatchObject({ code: 'ENOENT' })
+    await expect(new FileBackend(undefined, defaultConfigDir).retrieve('key')).resolves.toBe(
+      'replacement',
+    )
+  })
+
   it('treats an occupied non-file deletion marker as published', async () => {
     const legacyDir = path.join(fakeHome, '.vaultkeeper', 'file')
     const legacyEntry = path.join(legacyDir, entryFile('key'))
