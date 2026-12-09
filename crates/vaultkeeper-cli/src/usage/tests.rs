@@ -233,6 +233,9 @@ struct FlakyKeys<'a> {
 
 #[async_trait::async_trait]
 impl HostPlatform for FlakyKeys<'_> {
+    async fn read_regular_file(&self, path: &Path, max_len: u64) -> Result<Vec<u8>, VaultError> {
+        self.native.read_regular_file(path, max_len).await
+    }
     async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
         if path == self.config_dir().join("keys.enc") {
             let read = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
