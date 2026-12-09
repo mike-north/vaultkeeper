@@ -13,6 +13,8 @@ pub struct NativeHostPlatform {
     config_dir: PathBuf,
     /// Pre-#99 store still consulted by the TypeScript SDK.
     legacy_file_store_dir: Option<PathBuf>,
+    /// Whether this invocation accepts writes when macOS ACL removal fails.
+    dangerously_skip_acl_check: bool,
 }
 
 impl NativeHostPlatform {
@@ -29,7 +31,14 @@ impl NativeHostPlatform {
         Self {
             config_dir,
             legacy_file_store_dir,
+            dangerously_skip_acl_check: false,
         }
+    }
+
+    /// Set the invocation's ACL bypass independently of its vault configuration.
+    pub fn with_acl_bypass(mut self, dangerously_skip_acl_check: bool) -> Self {
+        self.dangerously_skip_acl_check = dangerously_skip_acl_check;
+        self
     }
 
     /// Get the platform-appropriate default config directory.
@@ -874,6 +883,7 @@ fn publish_local_file(
     content: &[u8],
     mode: u32,
     allow_rename: bool,
+    dangerously_skip_acl_check: bool,
 ) -> Result<bool, VaultError> {
     use std::io::ErrorKind;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -910,6 +920,8 @@ fn publish_local_file(
         options.mode(mode);
     }
     let _ = mode;
+    #[cfg(not(target_os = "macos"))]
+    let _ = dangerously_skip_acl_check;
     let mut attempts = 0;
     let (stage, mut file, stage_dir) = loop {
         if attempts == PUBLICATION_STAGE_NAMES {
@@ -936,13 +948,20 @@ fn publish_local_file(
         let (stage, stage_dir) = {
             use std::os::unix::fs::DirBuilderExt;
 
-            let dir = parent.join(macos_publication_stage_dir_name(ticket));
+            let name = macos_publication_stage_dir_name(ticket);
+            if path
+                .file_name()
+                .is_some_and(|target| target.eq_ignore_ascii_case(&name))
+            {
+                continue;
+            }
+            let dir = parent.join(name);
             match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
                 Ok(()) => {}
                 Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
                 Err(err) => return Err(unpublished_error(err)),
             }
-            if let Err(err) = make_staging_dir_private(&dir) {
+            if let Err(err) = make_staging_dir_private(&dir, path, dangerously_skip_acl_check) {
                 let _ = std::fs::remove_dir(&dir);
                 return Err(error(err));
             }
@@ -1091,37 +1110,55 @@ fn create_dir_all_secure_unix(path: &Path) -> std::io::Result<()> {
 /// Clearing an ACL on the key inode would be too late because readers could
 /// already have opened it. Only the newly created, empty directory is changed.
 #[cfg(target_os = "macos")]
-fn make_staging_dir_private(path: &Path) -> std::io::Result<()> {
+fn make_staging_dir_private(
+    path: &Path,
+    destination: &Path,
+    dangerously_skip_acl_check: bool,
+) -> std::io::Result<()> {
     use std::fs;
     use std::io::Error;
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
     let path = std::path::absolute(path)?;
-    let chmod = |mode| {
-        let output = Command::new("/bin/chmod")
-            .args(["-h", mode])
-            .arg(&path)
-            .output()?;
-        if !output.status.success() {
-            return Err(Error::other(format!(
-                "Could not secure staging directory: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            )));
-        }
-        Ok(())
-    };
-    // The ACL utility opens the directory, so restore any owner bits stripped
-    // by umask while the directory is still empty.
-    if fs::symlink_metadata(&path)?.permissions().mode() & 0o777 != 0o700 {
-        chmod("700")?;
+    // The bypass concerns ACL removal only. Restore any owner bits lost to
+    // umask and verify the fresh directory before creating a staging file.
+    let metadata = fs::symlink_metadata(&path)?;
+    if metadata.is_dir() && metadata.permissions().mode() & 0o777 != 0o700 {
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
     }
-    chmod("-N")?;
-    let metadata = fs::symlink_metadata(path)?;
+    let metadata = fs::symlink_metadata(&path)?;
     if !metadata.is_dir() || metadata.permissions().mode() & 0o777 != 0o700 {
-        return Err(Error::other("staging directory is not owner-only"));
+        return Err(Error::other(
+            "The staging directory is not owner-only. Check the vault directory permissions \
+             or move the vault to a folder you own.",
+        ));
     }
-    Ok(())
+    let cleared = Command::new("/bin/chmod")
+        .args(["-h", "-N"])
+        .arg(&path)
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if cleared {
+        return Ok(());
+    }
+    if dangerously_skip_acl_check {
+        eprintln!(
+            "Warning: Could not clear the staging ACL for {}. A key written there may be readable by other users.",
+            destination.display()
+        );
+        return Ok(());
+    }
+    let folder = destination
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    Err(Error::other(format!(
+        "An inherited ACL on the vault folder {} (possibly added by a sharing change) could expose \
+         key files to other users. Remove it with chmod -N <dir>, move the vault to a folder you own, \
+         or allow the process to run /bin/chmod (for example, use --allow-child-process with Node --permission).",
+        folder.display()
+    )))
 }
 
 /// The effective user that the symlink-ownership check trusts. Tests can
@@ -1293,7 +1330,12 @@ fn apply_staging_mode(file: &std::fs::File, mode: u32) -> std::io::Result<()> {
 
 /// Publish a complete file with its requested permissions already in effect.
 #[cfg(unix)]
-fn write_file_secure_unix(path: &Path, content: &[u8], mode: u32) -> std::io::Result<()> {
+fn write_file_secure_unix(
+    path: &Path,
+    content: &[u8],
+    mode: u32,
+    dangerously_skip_acl_check: bool,
+) -> std::io::Result<()> {
     use std::fs::{self, OpenOptions};
     use std::io::{Error, ErrorKind};
     use std::os::unix::fs::OpenOptionsExt;
@@ -1301,6 +1343,8 @@ fn write_file_secure_unix(path: &Path, content: &[u8], mode: u32) -> std::io::Re
 
     let path = resolve_write_target(path)?;
     let path = path.as_path();
+    #[cfg(not(target_os = "macos"))]
+    let _ = dangerously_skip_acl_check;
 
     // Rename checks directory access. Also require write access to any
     // existing regular file, without following links or blocking on a FIFO.
@@ -1324,8 +1368,31 @@ fn write_file_secure_unix(path: &Path, content: &[u8], mode: u32) -> std::io::Re
     // concurrent writers distinct inodes, including after PID reuse. A short
     // name keeps the stage within the path budget of short key filenames.
     static WRITE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let mut attempts = 0;
     let (staging, mut file, staging_dir) = loop {
+        if attempts == PUBLICATION_STAGE_NAMES {
+            return Err(Error::new(
+                ErrorKind::AlreadyExists,
+                "writing stage namespace is exhausted",
+            ));
+        }
+        attempts += 1;
         let sequence = WRITE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        #[cfg(target_os = "macos")]
+        let sibling = {
+            let ticket = u64::from(std::process::id())
+                .wrapping_mul(0x9e37_79b9)
+                .wrapping_add(sequence);
+            let name = macos_publication_stage_dir_name(ticket);
+            if path
+                .file_name()
+                .is_some_and(|target| target.eq_ignore_ascii_case(&name))
+            {
+                continue;
+            }
+            path.with_file_name(name)
+        };
+        #[cfg(not(target_os = "macos"))]
         let sibling = path.with_file_name(format!(".w{:x}-{sequence:x}", std::process::id()));
         if sibling == path {
             continue;
@@ -1339,7 +1406,7 @@ fn write_file_secure_unix(path: &Path, content: &[u8], mode: u32) -> std::io::Re
                 Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
                 Err(err) => return Err(err),
             }
-            if let Err(err) = make_staging_dir_private(&sibling) {
+            if let Err(err) = make_staging_dir_private(&sibling, path, dangerously_skip_acl_check) {
                 let _ = fs::remove_dir(sibling);
                 return Err(err);
             }
@@ -1486,7 +1553,7 @@ impl HostPlatform for NativeHostPlatform {
         path: &Path,
         content: &[u8],
     ) -> Result<bool, VaultError> {
-        publish_local_file(path, content, 0o600, true)
+        publish_local_file(path, content, 0o600, true, self.dangerously_skip_acl_check)
     }
 
     async fn write_file(&self, path: &Path, content: &[u8], mode: u32) -> Result<(), VaultError> {
@@ -1503,7 +1570,7 @@ impl HostPlatform for NativeHostPlatform {
         }
 
         #[cfg(unix)]
-        let result = write_file_secure_unix(path, content, mode);
+        let result = write_file_secure_unix(path, content, mode, self.dangerously_skip_acl_check);
         #[cfg(not(unix))]
         let result = {
             let _ = mode;
@@ -1523,7 +1590,7 @@ impl HostPlatform for NativeHostPlatform {
         content: &[u8],
         mode: u32,
     ) -> Result<bool, VaultError> {
-        publish_local_file(path, content, mode, false)
+        publish_local_file(path, content, mode, false, self.dangerously_skip_acl_check)
     }
 
     async fn file_exists(&self, path: &Path) -> Result<bool, VaultError> {
@@ -2239,7 +2306,7 @@ mod tests {
         assert!(!key.exists());
         let linker = {
             let key = key.clone();
-            std::thread::spawn(move || publish_local_file(&key, b"linker", 0o600, false))
+            std::thread::spawn(move || publish_local_file(&key, b"linker", 0o600, false, false))
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !key.exists() {
@@ -2305,7 +2372,7 @@ mod tests {
             PublicationLock::acquire(dir.path(), |err| VaultError::Other(err.to_string())).unwrap();
         let linker = {
             let repair = repair.clone();
-            std::thread::spawn(move || publish_local_file(&repair, b"linker", 0o600, false))
+            std::thread::spawn(move || publish_local_file(&repair, b"linker", 0o600, false, false))
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !repair.exists() {
@@ -2338,7 +2405,7 @@ mod tests {
         let adopter = {
             let key = key.clone();
             std::thread::spawn(move || {
-                let adopted = publish_local_file(&key, b"adopter", 0o600, false);
+                let adopted = publish_local_file(&key, b"adopter", 0o600, false, false);
                 (adopted, fs::read(&key))
             })
         };
@@ -3062,6 +3129,8 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let dir = tempfile::tempdir().unwrap();
+        #[cfg(target_os = "macos")]
+        grant_inherited_read(dir.path());
         let mut child = Command::new("/bin/sh")
             .args(["-c", "umask 0277; exec \"$@\"", "vaultkeeper-test"])
             .arg(std::env::current_exe().unwrap())
@@ -3078,7 +3147,8 @@ mod tests {
             let staging = fs::read_dir(dir.path())
                 .unwrap()
                 .map(|entry| entry.unwrap().path())
-                .find(|path| fs::metadata(path).is_ok_and(|m| m.len() > 0));
+                .map(|path| if path.is_dir() { path.join("c") } else { path })
+                .find(|path| fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0));
             if staging.is_some()
                 || child.try_wait().unwrap().is_some()
                 || Instant::now() >= deadline
@@ -3093,6 +3163,8 @@ mod tests {
         let metadata = fs::metadata(&staging).unwrap();
         assert_eq!(metadata.len(), 1024);
         assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        #[cfg(target_os = "macos")]
+        assert_eq!(acl_listing(&staging).lines().count(), 1);
         assert!(!dir.path().join("wrap-key").exists());
     }
 
@@ -3116,10 +3188,11 @@ mod tests {
     #[tokio::test]
     async fn secure_write_fits_long_storage_paths() {
         let dir = tempfile::tempdir().unwrap();
-        // PATH_MAX counts the terminating NUL; leave room for "/" plus a
-        // 16-byte entry name (`.w` + pid + `-` + counter, or `.w…/c` on macOS).
-        let budget = usize::try_from(libc::PATH_MAX).unwrap() - 1 - 1 - 16;
-        let mut storage = dir.path().to_path_buf();
+        // Budget with the kernel's spelling of the parent. On macOS the
+        // stage has exactly the same budget as the four-byte key name.
+        let stage_bytes = if cfg!(target_os = "macos") { 4 } else { 16 };
+        let budget = usize::try_from(libc::PATH_MAX).unwrap() - 1 - 1 - stage_bytes;
+        let mut storage = fs::canonicalize(dir.path()).unwrap();
         while storage.as_os_str().len() < budget {
             let remaining = budget - storage.as_os_str().len() - 1;
             storage.push("d".repeat(remaining.clamp(1, 200)));
@@ -3309,12 +3382,6 @@ mod tests {
             let staging = fs::read_dir(dir.path())
                 .unwrap()
                 .map(|entry| entry.unwrap().path())
-                .filter(|path| {
-                    path.file_name()
-                        .unwrap()
-                        .to_string_lossy()
-                        .starts_with(".w")
-                })
                 .map(|path| if path.is_dir() { path.join("c") } else { path })
                 .find(|path| *path != existing && fs::metadata(path).is_ok_and(|m| m.len() > 0));
             if let Some(path) = staging {
@@ -3696,15 +3763,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let too_long = "n".repeat(300);
 
-        let refused = publish_local_file(&dir.path().join(&too_long), b"x", 0o600, false);
+        let refused = publish_local_file(&dir.path().join(&too_long), b"x", 0o600, false, false);
         assert!(matches!(
             refused,
             Err(VaultError::Filesystem { code: Some(ref code), .. }) if code == "ENAMETOOLONG"
         ));
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
 
-        let in_overlong_dir =
-            publish_local_file(&dir.path().join(&too_long).join("e"), b"x", 0o600, false);
+        let in_overlong_dir = publish_local_file(
+            &dir.path().join(&too_long).join("e"),
+            b"x",
+            0o600,
+            false,
+            false,
+        );
         assert!(
             matches!(
                 in_overlong_dir,
@@ -3890,7 +3962,7 @@ mod tests {
     }
 
     /// A malformed file-store key is repairable where `.keep`, `.key`, and
-    /// `.k.r` fit but the former long replacement-stage basename did not.
+    /// `.k.r` fit and the sealed-record scan can still check `signing-keys/`.
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn file_store_repairs_master_key_at_macos_path_boundary() {
@@ -3900,8 +3972,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // Resolve macOS's `/var` -> `/private/var` symlink before budgeting.
         let mut root = fs::canonicalize(dir.path()).unwrap();
-        while root.as_os_str().len() < 1008 {
-            let remaining = 1007 - root.as_os_str().len();
+        let budget = libc::PATH_MAX as usize - 1 - "/file/signing-keys".len();
+        while root.as_os_str().len() < budget {
+            let remaining = budget - 1 - root.as_os_str().len();
             let component = if remaining == 201 {
                 199
             } else {
@@ -3909,7 +3982,7 @@ mod tests {
             };
             root.push("a".repeat(component));
         }
-        assert_eq!(root.as_os_str().len(), 1008);
+        assert_eq!(root.as_os_str().len(), budget);
         let storage = root.join("file");
         fs::create_dir_all(&storage).unwrap();
         fs::write(storage.join(".keep"), []).unwrap();

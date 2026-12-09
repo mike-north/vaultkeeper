@@ -38,6 +38,7 @@ import { VaultKeeper, ExecError, defaultBackendType } from 'vaultkeeper'
 import { shouldSkipDoctor } from '../skip-doctor.js'
 import { formatError } from '../output.js'
 import { CONFIG_DIR_HELP_OPTION, CONFIG_DIR_HELP_ENV } from '../config-dir.js'
+import type { GlobalVaultOptions } from '../config-dir.js'
 import { configFileExists, noConfigMessage } from '../config-status.js'
 
 /** The default env var a redeemed token's secret is injected under — the
@@ -79,7 +80,11 @@ function signalNumber(signal: NodeJS.Signals): number {
   return table[signal] ?? 1
 }
 
-export async function runCommand(args: string[], configDir: string): Promise<number> {
+export async function runCommand(
+  args: string[],
+  configDir: string,
+  vaultOptions: GlobalVaultOptions = {},
+): Promise<number> {
   const dashDashIdx = args.indexOf('--')
   const flagArgs = dashDashIdx === -1 ? args : args.slice(0, dashDashIdx)
 
@@ -142,7 +147,7 @@ export async function runCommand(args: string[], configDir: string): Promise<num
       process.stderr.write(noConfigMessage(defaultBackendType()))
     }
 
-    const vault = await VaultKeeper.init({ configDir, skipDoctor })
+    const vault = await VaultKeeper.init({ configDir, skipDoctor, ...vaultOptions })
 
     const { token: capabilityToken } = await vault.authorize(token)
     const accessor = vault.getSecret(capabilityToken)

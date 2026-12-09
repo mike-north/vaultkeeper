@@ -22,8 +22,13 @@ import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import { VaultKeeper } from '../../src/vault.js'
 import { registerBuiltinBackends } from '../../src/backend/register-builtins.js'
-import { DecryptionError, KeyRevokedError, RotationInProgressError } from '../../src/errors.js'
-import { publishFile } from '../../src/util/publish-file.js'
+import {
+  DecryptionError,
+  FilesystemError,
+  KeyRevokedError,
+  RotationInProgressError,
+} from '../../src/errors.js'
+import { publishFile, publishKeyFile } from '../../src/util/publish-file.js'
 import { createToken } from '../../src/jwe/token.js'
 import type { VaultClaims } from '../../src/types.js'
 import { decodeProtectedHeader } from 'jose'
@@ -237,6 +242,31 @@ describe('revoked-key error accuracy (criterion 4)', () => {
 })
 
 describe('overlapping first use', () => {
+  it.skipIf(process.platform === 'win32')(
+    'refuses key bytes when the filesystem does not apply the required mode',
+    async () => {
+      const real = await vi.importActual<typeof fs>('node:fs/promises')
+      const dest = path.join(configDir, 'unsafe.key')
+      vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
+        const file = await real.open(...args)
+        if (args[1] === 'wx') {
+          await file.chmod(0o644)
+          vi.spyOn(file, 'chmod').mockResolvedValue(undefined)
+          vi.spyOn(file, 'writeFile').mockRejectedValue(
+            new Error('key bytes reached a non-private stage'),
+          )
+        }
+        return file
+      })
+      const result = await publishKeyFile(dest, Buffer.alloc(32), 'test key', 'atomic').catch(
+        (error: unknown) => error,
+      )
+      expect(result).toBeInstanceOf(FilesystemError)
+      expect(result).toHaveProperty('message', expect.stringContaining('owner-only mode'))
+      expect(await fs.readdir(configDir)).toEqual(['config.json'])
+    },
+  )
+
   it('does not change POSIX permissions on Windows', async () => {
     vi.spyOn(os, 'platform').mockReturnValue('win32')
     const real = await vi.importActual<typeof fs>('node:fs/promises')

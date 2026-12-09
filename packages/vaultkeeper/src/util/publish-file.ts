@@ -1,10 +1,12 @@
 /** Publish complete owner-only files from a private stage in the same directory. */
+import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import type { BigIntStats } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import { platform } from 'node:os'
 import * as path from 'node:path'
-import { FilesystemError, toFilesystemError } from '../errors.js'
+import { promisify } from 'node:util'
+import { AclStagingError, FilesystemError, toFilesystemError } from '../errors.js'
 import { PublicationLockTimeoutError, withPublicationLock } from './publication-lock.js'
 
 export function hasErrorCode(error: unknown, code: string): boolean {
@@ -41,21 +43,76 @@ function entryIn(dir: string, name: string): string {
   return dir.endsWith('/') || dir.endsWith(path.sep) ? `${dir}${name}` : `${dir}${path.sep}${name}`
 }
 
+/** Keep inherited grants off a fresh key inode before it can be opened by another user. */
+async function clearStagingAcl(
+  directory: string,
+  destination: string,
+  dangerouslySkipAclCheck: boolean,
+): Promise<void> {
+  // Restore owner access even under a restrictive umask and verify the
+  // staging directory's mode independently of the ACL bypass.
+  const metadata = await fs.lstat(directory)
+  if (metadata.isDirectory() && (metadata.mode & 0o777) !== 0o700) {
+    await fs.chmod(directory, 0o700)
+  }
+  const verified = await fs.lstat(directory)
+  if (!verified.isDirectory() || (verified.mode & 0o777) !== 0o700) {
+    throw new FilesystemError(
+      `Could not write ${destination} privately because its staging directory is not owner-only. ` +
+        'Check the vault directory permissions or move the vault to a folder you own.',
+      destination,
+      'write',
+    )
+  }
+  const operand = path.isAbsolute(directory) ? directory : `./${directory}`
+  try {
+    await promisify(execFile)('/bin/chmod', ['-h', '-N', operand])
+  } catch {
+    if (dangerouslySkipAclCheck) {
+      console.warn(
+        `Warning: Could not clear the staging ACL for ${destination}. A key written there may be readable by other users.`,
+      )
+      return
+    }
+    throw new AclStagingError(destination, path.dirname(destination))
+  }
+}
+
+/** ACL policy for files containing or sealing persistent key material. */
+interface KeyPublicationPolicy {
+  readonly dangerouslySkipAclCheck: boolean
+}
+
 /** A compact stage also fits when .key or .enc is at the platform path limit. */
-async function openStage(destination: string): Promise<{ stage: string; file: fs.FileHandle }> {
+async function openStage(
+  destination: string,
+  keyPolicy: KeyPublicationPolicy | undefined,
+): Promise<{ stage: string; file: fs.FileHandle; stageDir: string | undefined }> {
   const dir = path.dirname(destination)
+  const destinationName = path.basename(destination).toLowerCase()
+  const useStagingDirectory = keyPolicy !== undefined && platform() === 'darwin'
   let compact = false
   for (let attempt = 0; ; attempt++) {
+    // On macOS the compact directory plus `/c` fits in four bytes.
     const name = compact
-      ? randomBytes(3).toString('base64url')
+      ? randomBytes(useStagingDirectory ? 1 : 3).toString('base64url')
       : `.${randomBytes(9).toString('base64url')}`
-    const stage = entryIn(dir, name)
+    if (name.toLowerCase() === destinationName) continue
+    const entry = entryIn(dir, name)
+    let stageDir: string | undefined
     try {
-      return { stage, file: await fs.open(stage, 'wx', 0o600) }
+      if (useStagingDirectory) {
+        await fs.mkdir(entry, { mode: 0o700 })
+        stageDir = entry
+        await clearStagingAcl(entry, destination, keyPolicy.dangerouslySkipAclCheck)
+      }
+      const stage = stageDir === undefined ? entry : entryIn(stageDir, 'c')
+      return { stage, file: await fs.open(stage, 'wx', 0o600), stageDir }
     } catch (error) {
+      if (stageDir !== undefined) await fs.rmdir(stageDir).catch(() => undefined)
       if (!compact && hasErrorCode(error, 'ENAMETOOLONG')) {
         compact = true
-      } else if (!hasErrorCode(error, 'EEXIST') || attempt >= 3) {
+      } else if (stageDir !== undefined || !hasErrorCode(error, 'EEXIST') || attempt >= 3) {
         throw error
       }
     }
@@ -203,18 +260,35 @@ export async function settleExistingFile<T>(
   }
 }
 
+/** How a completed stage may be installed at its destination. */
+type PublicationMode = 'atomic' | 'ordinary' | 'replace'
+
+/** Apply the key staging policy to both enrollment and replacement. @internal */
+export function publishKeyFile(
+  destination: string,
+  content: Buffer | string,
+  description: string,
+  mode: PublicationMode,
+  dangerouslySkipAclCheck = false,
+): Promise<boolean> {
+  return publishFile(destination, content, description, mode, { dangerouslySkipAclCheck })
+}
+
 /** Publish a complete file. Replacement is reserved for updates to existing state. */
 export async function publishFile(
   destination: string,
   content: Buffer | string,
   description: string,
-  mode: 'atomic' | 'ordinary' | 'replace' = 'atomic',
+  mode: PublicationMode = 'atomic',
+  keyPolicy?: KeyPublicationPolicy,
 ): Promise<boolean> {
   let stage: string | undefined
+  let stageDir: string | undefined
   let errorPath = destination
   try {
-    const opened = await openStage(destination)
+    const opened = await openStage(destination, keyPolicy)
     stage = opened.stage
+    stageDir = opened.stageDir
     errorPath = stage
     try {
       if (platform() !== 'win32') {
@@ -225,6 +299,14 @@ export async function publishFile(
           await fs.chmod(opened.stage, 0o600)
         } else {
           await opened.file.chmod(0o600)
+        }
+        if (keyPolicy !== undefined && ((await opened.file.stat()).mode & 0o777) !== 0o600) {
+          throw new FilesystemError(
+            `Could not write ${destination} privately because the filesystem did not apply the owner-only mode. ` +
+              'Move the vault to a filesystem that supports owner-only permissions.',
+            destination,
+            'write',
+          )
         }
       }
       await opened.file.writeFile(content)
@@ -277,8 +359,10 @@ export async function publishFile(
     if (error instanceof PublicationLockTimeoutError) {
       throw new FilesystemError(error.message, error.path, 'lock', error)
     }
+    if (error instanceof FilesystemError) throw error
     throw toFilesystemError(error, description, errorPath, 'write')
   } finally {
     if (stage !== undefined) await fs.unlink(stage).catch(() => undefined)
+    if (stageDir !== undefined) await fs.rmdir(stageDir).catch(() => undefined)
   }
 }

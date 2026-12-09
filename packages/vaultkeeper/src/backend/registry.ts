@@ -40,6 +40,8 @@ export class BackendRegistry {
    * @param config - Optional backend configuration forwarded to the factory
    * @param configDir - Optional resolved config directory forwarded to the
    *   factory, so file-based backends can default their storage under it
+   * @param dangerouslySkipAclCheck - Optional per-invocation macOS staging ACL bypass
+   *   forwarded to the factory
    * @returns A SecretBackend instance
    * @throws {@link BackendUnavailableError} if the backend type is not registered
    */
@@ -47,6 +49,7 @@ export class BackendRegistry {
     type: string,
     config?: import('../types.js').BackendConfig,
     configDir?: string,
+    dangerouslySkipAclCheck?: boolean,
   ): SecretBackend {
     const factory = this.backends.get(type)
     if (factory === undefined) {
@@ -57,7 +60,9 @@ export class BackendRegistry {
         Array.from(this.backends.keys()),
       )
     }
-    return factory(config, configDir)
+    return dangerouslySkipAclCheck === true
+      ? factory(config, configDir, true)
+      : factory(config, configDir)
   }
 
   /**

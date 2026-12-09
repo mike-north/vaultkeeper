@@ -233,8 +233,9 @@ export class VaultKeeper {
    */
   static async create(options?: VaultKeeperOptions, configDir?: string): Promise<VaultKeeper> {
     const bindings = await loadWasm()
-    const host = createNodeHost(configDir)
-    const inner = await callAsync(() => bindings.createVaultKeeper(host, options ?? {}))
+    const { dangerouslySkipAclCheck = false, ...coreOptions } = options ?? {}
+    const host = createNodeHost(configDir, { dangerouslySkipAclCheck })
+    const inner = await callAsync(() => bindings.createVaultKeeper(host, coreOptions))
     return new VaultKeeper(inner)
   }
 

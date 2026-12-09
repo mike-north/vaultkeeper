@@ -9,7 +9,7 @@ Create a backend instance by type.
 **Signature:**
 
 ```typescript
-static create(type: string, config?: BackendConfig, configDir?: string): SecretBackend;
+static create(type: string, config?: BackendConfig, configDir?: string, dangerouslySkipAclCheck?: boolean): SecretBackend;
 ```
 
 ## Parameters
@@ -75,6 +75,22 @@ string
 </td><td>
 
 _(Optional)_ Optional resolved config directory forwarded to the factory, so file-based backends can default their storage under it
+
+
+</td></tr>
+<tr><td>
+
+dangerouslySkipAclCheck
+
+
+</td><td>
+
+boolean
+
+
+</td><td>
+
+_(Optional)_ Optional per-invocation macOS staging ACL bypass forwarded to the factory
 
 
 </td></tr>

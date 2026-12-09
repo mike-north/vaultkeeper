@@ -33,6 +33,10 @@ use zeroize::{Zeroize, Zeroizing};
     propagate_version = true
 )]
 struct Cli {
+    /// Continue with a warning if a macOS staging ACL cannot be removed
+    #[arg(long, global = true)]
+    dangerously_skip_acl_check: bool,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -256,14 +260,15 @@ enum BackendAction {
     },
 }
 
-fn make_host() -> Arc<NativeHostPlatform> {
-    let config_dir = NativeHostPlatform::default_config_dir();
-    Arc::new(NativeHostPlatform::new(config_dir))
-}
-
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
+    // All commands in this invocation share one policy, including writes
+    // made by the file backend through its cloned host reference.
+    let host = Arc::new(
+        NativeHostPlatform::new(NativeHostPlatform::default_config_dir())
+            .with_acl_bypass(cli.dangerously_skip_acl_check),
+    );
 
     let exit_code = match cli.command {
         None => {
@@ -275,12 +280,12 @@ async fn main() {
                 name,
                 raw,
                 require_presence_per_use,
-            } => cmd_store(&name, raw, require_presence_per_use).await,
+            } => cmd_store(&host, &name, raw, require_presence_per_use).await,
             Commands::Delete {
                 name,
                 require_presence_per_use,
-            } => cmd_delete(&name, require_presence_per_use).await,
-            Commands::Exec { token, command } => cmd_exec(&token, &command).await,
+            } => cmd_delete(&host, &name, require_presence_per_use).await,
+            Commands::Exec { token, command } => cmd_exec(&host, &token, &command).await,
             Commands::Run {
                 profile,
                 profile_file,
@@ -300,17 +305,25 @@ async fn main() {
                         profile_file,
                     },
                 };
-                cmd_run(source, set, dry_run, require_presence_at_issuance, command).await
+                cmd_run(
+                    &host,
+                    source,
+                    set,
+                    dry_run,
+                    require_presence_at_issuance,
+                    command,
+                )
+                .await
             }
-            Commands::Doctor => cmd_doctor().await,
-            Commands::Approve { path } => cmd_approve(&path).await,
-            Commands::DevMode { path, enable } => cmd_dev_mode(&path, enable).await,
+            Commands::Doctor => cmd_doctor(&host).await,
+            Commands::Approve { path } => cmd_approve(&host, &path).await,
+            Commands::DevMode { path, enable } => cmd_dev_mode(&host, &path, enable).await,
             Commands::Config { action } => cmd_config(action).await,
-            Commands::Backend { action } => cmd_backend(action).await,
-            Commands::RotateKey => cmd_change_key(make_host().as_ref(), KeyChange::Rotate).await,
-            Commands::RevokeKey => cmd_change_key(make_host().as_ref(), KeyChange::Revoke).await,
-            Commands::Profile { action } => cmd_profile(action).await,
-            Commands::Session { action } => cmd_session(action).await,
+            Commands::Backend { action } => cmd_backend(&host, action).await,
+            Commands::RotateKey => cmd_change_key(&host, KeyChange::Rotate).await,
+            Commands::RevokeKey => cmd_change_key(&host, KeyChange::Revoke).await,
+            Commands::Profile { action } => cmd_profile(&host, action).await,
+            Commands::Session { action } => cmd_session(&host, action).await,
         },
     };
 
@@ -337,7 +350,12 @@ async fn configured_file_backend(host: &Arc<NativeHostPlatform>) -> Result<FileB
     })
 }
 
-async fn cmd_store(name: &str, raw: bool, require_presence_per_use: bool) -> i32 {
+async fn cmd_store(
+    host: &Arc<NativeHostPlatform>,
+    name: &str,
+    raw: bool,
+    require_presence_per_use: bool,
+) -> i32 {
     // Read secret from stdin
     let mut secret = Zeroizing::new(String::new());
     if let Err(e) = io::stdin().read_to_string(&mut secret) {
@@ -362,8 +380,7 @@ async fn cmd_store(name: &str, raw: bool, require_presence_per_use: bool) -> i32
         return 1;
     }
 
-    let host = make_host();
-    let backend = match configured_file_backend(&host).await {
+    let backend = match configured_file_backend(host).await {
         Ok(backend) => backend,
         Err(code) => return code,
     };
@@ -391,9 +408,12 @@ async fn cmd_store(name: &str, raw: bool, require_presence_per_use: bool) -> i32
     0
 }
 
-async fn cmd_delete(name: &str, require_presence_per_use: bool) -> i32 {
-    let host = make_host();
-    let backend = match configured_file_backend(&host).await {
+async fn cmd_delete(
+    host: &Arc<NativeHostPlatform>,
+    name: &str,
+    require_presence_per_use: bool,
+) -> i32 {
+    let backend = match configured_file_backend(host).await {
         Ok(backend) => backend,
         Err(code) => return code,
     };
@@ -432,12 +452,13 @@ async fn cmd_delete(name: &str, require_presence_per_use: bool) -> i32 {
 /// [`cmd_run_token`] — same authorize/read-secret/launch path, same
 /// `VAULTKEEPER_SECRET` default target var, same full stdio/signal-
 /// transparency contract `run` already provides. Retired at 1.0.
-async fn cmd_exec(token: &str, command: &[String]) -> i32 {
+async fn cmd_exec(host: &Arc<NativeHostPlatform>, token: &str, command: &[String]) -> i32 {
     stderr_diag(
         "Warning: `exec` is deprecated and will be removed at 1.0 — use \
          `vaultkeeper run --token <jwe> -- <command>` instead.",
     );
     cmd_run_token(
+        host,
         token,
         DEFAULT_TOKEN_VAR,
         Vec::new(),
@@ -511,6 +532,7 @@ enum RunSource {
 /// per-host half of the contract.
 #[allow(clippy::too_many_arguments)]
 async fn cmd_run(
+    host: &Arc<NativeHostPlatform>,
     source: RunSource,
     set: Vec<String>,
     dry_run: bool,
@@ -538,6 +560,7 @@ async fn cmd_run(
             profile_file,
         } => {
             cmd_run_profile(
+                host,
                 profile,
                 profile_file,
                 set_entries,
@@ -548,7 +571,7 @@ async fn cmd_run(
             .await
         }
         RunSource::Token { token, as_var } => {
-            cmd_run_token(&token, &as_var, set_entries, dry_run, command).await
+            cmd_run_token(host, &token, &as_var, set_entries, dry_run, command).await
         }
     }
 }
@@ -557,6 +580,7 @@ async fn cmd_run(
 /// `--set` overlay, then launch (issue #279). See [`cmd_run`]'s doc comment
 /// for the source-dispatch shape shared with [`cmd_run_token`].
 async fn cmd_run_profile(
+    host: &Arc<NativeHostPlatform>,
     profile: Option<String>,
     profile_file: Option<String>,
     set_entries: Vec<vaultkeeper_core::run::SetEntry>,
@@ -564,16 +588,14 @@ async fn cmd_run_profile(
     require_presence_at_issuance: bool,
     command: Vec<String>,
 ) -> i32 {
-    let host = make_host();
-
-    let path = match resolve_profile_path(&host, profile.as_deref(), profile_file) {
+    let path = match resolve_profile_path(host, profile.as_deref(), profile_file) {
         Ok(p) => p,
         Err(e) => {
             stderr_diag(&format!("Error: {e}"));
             return 1;
         }
     };
-    let (loaded_profile, cfg) = match load_named_profile(&host, &path).await {
+    let (loaded_profile, cfg) = match load_named_profile(host, &path).await {
         Ok(loaded) => loaded,
         Err(e) => {
             stderr_diag(&format!("Error: {e}"));
@@ -706,6 +728,7 @@ async fn cmd_run_profile(
 /// --token` never mints a lease, so there is nothing for that flag to
 /// refuse (unlike [`cmd_run_profile`], which fails closed on it).
 async fn cmd_run_token(
+    host: &Arc<NativeHostPlatform>,
     token: &str,
     as_var: &str,
     set_entries: Vec<vaultkeeper_core::run::SetEntry>,
@@ -716,8 +739,6 @@ async fn cmd_run_token(
         stderr_diag(&format!("Error: {e}"));
         return 1;
     }
-
-    let host = make_host();
 
     if dry_run {
         // Plan-only: --set entries still need config defaults to render their
@@ -1133,9 +1154,7 @@ fn exit_code_for_status(status: std::process::ExitStatus) -> i32 {
     1
 }
 
-async fn cmd_doctor() -> i32 {
-    let host = make_host();
-
+async fn cmd_doctor(host: &Arc<NativeHostPlatform>) -> i32 {
     // Load config so doctor checks are scoped to the enabled backends.
     // Fall back to None (platform defaults) if config loading fails.
     let backends = match vaultkeeper_core::config::load_config(host.as_ref()).await {
@@ -1196,9 +1215,7 @@ async fn cmd_doctor() -> i32 {
     1
 }
 
-async fn cmd_approve(path: &str) -> i32 {
-    let host = make_host();
-
+async fn cmd_approve(host: &Arc<NativeHostPlatform>, path: &str) -> i32 {
     // Hash the executable
     let hash = match vaultkeeper_core::identity::hash::hash_executable(
         host.as_ref(),
@@ -1225,8 +1242,7 @@ async fn cmd_approve(path: &str) -> i32 {
     0
 }
 
-async fn cmd_dev_mode(path: &str, enable: bool) -> i32 {
-    let host = make_host();
+async fn cmd_dev_mode(host: &Arc<NativeHostPlatform>, path: &str, enable: bool) -> i32 {
     let config_path = host.config_dir().join("config.json");
 
     // Load config
@@ -1350,9 +1366,9 @@ async fn cmd_config(action: ConfigAction) -> i32 {
 /// the same subcommand name, `--json` flag, JSON row shape (`type`,
 /// `displayName`, `presencePerUse`), and human-readable text (see
 /// `packages/cli/src/commands/backend.ts`).
-async fn cmd_backend(action: BackendAction) -> i32 {
+async fn cmd_backend(host: &Arc<NativeHostPlatform>, action: BackendAction) -> i32 {
     match action {
-        BackendAction::Capabilities { json } => cmd_backend_capabilities(json).await,
+        BackendAction::Capabilities { json } => cmd_backend_capabilities(host, json).await,
     }
 }
 
@@ -1373,9 +1389,8 @@ struct BackendCapabilityRow<'a> {
     presence_per_use: bool,
 }
 
-async fn cmd_backend_capabilities(json: bool) -> i32 {
-    let host = make_host();
-    let backend = FileBackend::new(host);
+async fn cmd_backend_capabilities(host: &Arc<NativeHostPlatform>, json: bool) -> i32 {
+    let backend = FileBackend::new(host.clone());
 
     let capabilities = match get_backend_capabilities(&backend).await {
         Ok(c) => c,
@@ -1487,11 +1502,11 @@ async fn cmd_change_key(host: &NativeHostPlatform, change: KeyChange) -> i32 {
 /// axes (issue #298). Clap's `conflicts_with` guarantees at most one is
 /// `Some`; neither being set is still possible (both flags are optional), so
 /// that case is rejected here rather than silently doing nothing.
-async fn cmd_session(action: SessionAction) -> i32 {
+async fn cmd_session(host: &Arc<NativeHostPlatform>, action: SessionAction) -> i32 {
     match action {
         SessionAction::Revoke { jti, key } => match (jti, key) {
-            (Some(jti), None) => cmd_session_revoke_jti(&jti).await,
-            (None, Some(key)) => cmd_session_revoke_key(&key).await,
+            (Some(jti), None) => cmd_session_revoke_jti(host, &jti).await,
+            (None, Some(key)) => cmd_session_revoke_key(host, &key).await,
             (None, None) => {
                 eprintln!("Error: `session revoke` requires exactly one of --jti or --key");
                 1
@@ -1500,7 +1515,7 @@ async fn cmd_session(action: SessionAction) -> i32 {
                 unreachable!("clap's conflicts_with rejects --jti and --key together")
             }
         },
-        SessionAction::Mint { profile, entry } => cmd_session_mint(&profile, &entry).await,
+        SessionAction::Mint { profile, entry } => cmd_session_mint(host, &profile, &entry).await,
     }
 }
 
@@ -1526,9 +1541,8 @@ async fn init_vault(host: &NativeHostPlatform) -> Result<vaultkeeper_core::Vault
 /// ([`vaultkeeper_core::profile::SIGNING_LEASE_MAX_TTL_SECONDS`], 24h) from
 /// now, so it can never be swept before any lease that could legitimately
 /// carry this `jti` has itself expired.
-async fn cmd_session_revoke_jti(jti: &str) -> i32 {
-    let host = make_host();
-    let mut vault = match init_vault(&host).await {
+async fn cmd_session_revoke_jti(host: &Arc<NativeHostPlatform>, jti: &str) -> i32 {
+    let mut vault = match init_vault(host).await {
         Ok(v) => v,
         Err(code) => return code,
     };
@@ -1547,9 +1561,8 @@ async fn cmd_session_revoke_jti(jti: &str) -> i32 {
     0
 }
 
-async fn cmd_session_revoke_key(key: &str) -> i32 {
-    let host = make_host();
-    let mut vault = match init_vault(&host).await {
+async fn cmd_session_revoke_key(host: &Arc<NativeHostPlatform>, key: &str) -> i32 {
+    let mut vault = match init_vault(host).await {
         Ok(v) => v,
         Err(code) => return code,
     };
@@ -1574,10 +1587,8 @@ async fn cmd_session_revoke_key(key: &str) -> i32 {
 /// never calls [`HostPlatform::prompt_approval`] at all for a
 /// presence-requiring entry — see that method's doc comment for the
 /// non-interactive fail-closed rule this guarantees (issue #299).
-async fn cmd_session_mint(profile: &str, entry: &str) -> i32 {
-    let host = make_host();
-
-    let path = match resolve_profile_path(&host, Some(profile), None) {
+async fn cmd_session_mint(host: &Arc<NativeHostPlatform>, profile: &str, entry: &str) -> i32 {
+    let path = match resolve_profile_path(host, Some(profile), None) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("Error: {e}");
@@ -1585,7 +1596,7 @@ async fn cmd_session_mint(profile: &str, entry: &str) -> i32 {
         }
     };
 
-    let (loaded_profile, _cfg) = match load_named_profile(&host, &path).await {
+    let (loaded_profile, _cfg) = match load_named_profile(host, &path).await {
         Ok(loaded) => loaded,
         Err(e) => {
             eprintln!("Error: {e}");
@@ -1628,7 +1639,7 @@ async fn cmd_session_mint(profile: &str, entry: &str) -> i32 {
         .ttl_seconds
         .unwrap_or(vaultkeeper_core::profile::SIGNING_LEASE_DEFAULT_TTL_SECONDS);
 
-    let mut vault = match init_vault(&host).await {
+    let mut vault = match init_vault(host).await {
         Ok(v) => v,
         Err(code) => return code,
     };
@@ -1673,12 +1684,18 @@ async fn cmd_session_mint(profile: &str, entry: &str) -> i32 {
 /// All schema, validation, and output rendering live in
 /// `vaultkeeper_core::profile`; this function only parses arguments and
 /// resolves file paths (issue #277).
-async fn cmd_profile(action: ProfileAction) -> i32 {
+async fn cmd_profile(host: &NativeHostPlatform, action: ProfileAction) -> i32 {
     match action {
-        ProfileAction::Init { name, profile_file } => cmd_profile_init(&name, profile_file).await,
-        ProfileAction::Show { name, profile_file } => cmd_profile_show(name, profile_file).await,
-        ProfileAction::List => cmd_profile_list().await,
-        ProfileAction::Lint { name, profile_file } => cmd_profile_lint(name, profile_file).await,
+        ProfileAction::Init { name, profile_file } => {
+            cmd_profile_init(host, &name, profile_file).await
+        }
+        ProfileAction::Show { name, profile_file } => {
+            cmd_profile_show(host, name, profile_file).await
+        }
+        ProfileAction::List => cmd_profile_list(host).await,
+        ProfileAction::Lint { name, profile_file } => {
+            cmd_profile_lint(host, name, profile_file).await
+        }
     }
 }
 
@@ -1708,9 +1725,12 @@ fn resolve_profile_path(
     vaultkeeper_core::profile::profile_path(host.config_dir(), name)
 }
 
-async fn cmd_profile_init(name: &str, profile_file: Option<String>) -> i32 {
-    let host = make_host();
-    let path = match resolve_profile_path(&host, Some(name), profile_file) {
+async fn cmd_profile_init(
+    host: &NativeHostPlatform,
+    name: &str,
+    profile_file: Option<String>,
+) -> i32 {
+    let path = match resolve_profile_path(host, Some(name), profile_file) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("Error: {e}");
@@ -1791,9 +1811,12 @@ async fn load_named_profile(
     Ok((profile, cfg))
 }
 
-async fn cmd_profile_show(name: Option<String>, profile_file: Option<String>) -> i32 {
-    let host = make_host();
-    let path = match resolve_profile_path(&host, name.as_deref(), profile_file) {
+async fn cmd_profile_show(
+    host: &NativeHostPlatform,
+    name: Option<String>,
+    profile_file: Option<String>,
+) -> i32 {
+    let path = match resolve_profile_path(host, name.as_deref(), profile_file) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("Error: {e}");
@@ -1801,7 +1824,7 @@ async fn cmd_profile_show(name: Option<String>, profile_file: Option<String>) ->
         }
     };
 
-    match load_named_profile(&host, &path).await {
+    match load_named_profile(host, &path).await {
         Ok((profile, _cfg)) => {
             print!("{}", vaultkeeper_core::profile::render_show(&profile));
             0
@@ -1813,8 +1836,7 @@ async fn cmd_profile_show(name: Option<String>, profile_file: Option<String>) ->
     }
 }
 
-async fn cmd_profile_list() -> i32 {
-    let host = make_host();
+async fn cmd_profile_list(host: &NativeHostPlatform) -> i32 {
     let profiles_dir = host
         .config_dir()
         .join(vaultkeeper_core::profile::PROFILES_DIR_NAME);
@@ -1841,9 +1863,12 @@ async fn cmd_profile_list() -> i32 {
     0
 }
 
-async fn cmd_profile_lint(name: Option<String>, profile_file: Option<String>) -> i32 {
-    let host = make_host();
-    let path = match resolve_profile_path(&host, name.as_deref(), profile_file) {
+async fn cmd_profile_lint(
+    host: &NativeHostPlatform,
+    name: Option<String>,
+    profile_file: Option<String>,
+) -> i32 {
+    let path = match resolve_profile_path(host, name.as_deref(), profile_file) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("Error: {e}");
@@ -1853,7 +1878,7 @@ async fn cmd_profile_lint(name: Option<String>, profile_file: Option<String>) ->
 
     // Single config.json load, shared with the profile loader above — see
     // `load_named_profile`'s doc comment.
-    let (profile, cfg) = match load_named_profile(&host, &path).await {
+    let (profile, cfg) = match load_named_profile(host, &path).await {
         Ok(loaded) => loaded,
         Err(e) => {
             eprintln!("Error: {e}");

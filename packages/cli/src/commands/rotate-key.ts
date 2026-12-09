@@ -3,6 +3,7 @@ import { VaultKeeper } from 'vaultkeeper'
 import { shouldSkipDoctor } from '../skip-doctor.js'
 import { formatError } from '../output.js'
 import { CONFIG_DIR_HELP_OPTION, CONFIG_DIR_HELP_ENV } from '../config-dir.js'
+import type { GlobalVaultOptions } from '../config-dir.js'
 
 function printRotateKeyHelp(): void {
   process.stdout.write(
@@ -19,7 +20,11 @@ function printRotateKeyHelp(): void {
   )
 }
 
-export async function rotateKeyCommand(args: string[], configDir: string): Promise<number> {
+export async function rotateKeyCommand(
+  args: string[],
+  configDir: string,
+  vaultOptions: GlobalVaultOptions = {},
+): Promise<number> {
   if (args.includes('--help') || args.includes('-h')) {
     printRotateKeyHelp()
     return 0
@@ -44,7 +49,7 @@ export async function rotateKeyCommand(args: string[], configDir: string): Promi
   const skipDoctor = shouldSkipDoctor(skipDoctorFlag)
 
   try {
-    const vault = await VaultKeeper.init({ configDir, skipDoctor })
+    const vault = await VaultKeeper.init({ configDir, skipDoctor, ...vaultOptions })
     await vault.rotateKey()
     process.stdout.write('Key rotated successfully.\n')
     return 0
