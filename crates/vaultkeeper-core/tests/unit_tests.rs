@@ -1036,6 +1036,19 @@ mod vault_keeper {
                 })
                 .collect())
         }
+        /// One map operation under the mutex: an atomic rename that fails
+        /// when `from` is missing.
+        async fn rename_file(&self, from: &Path, to: &Path) -> Result<(), VaultError> {
+            let mut files = self.files.lock().unwrap();
+            let data = files
+                .remove(from)
+                .ok_or_else(|| VaultError::Other(format!("Not found: {}", from.display())))?;
+            files.insert(to.to_path_buf(), data);
+            Ok(())
+        }
+        fn supports_atomic_rename(&self) -> bool {
+            true
+        }
         fn platform(&self) -> Platform {
             Platform::Linux
         }

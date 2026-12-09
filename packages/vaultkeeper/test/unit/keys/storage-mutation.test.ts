@@ -259,7 +259,7 @@ describe('mutateKeyManager', () => {
   it('publishes the lock with its marker and leaves no temp file behind', async () => {
     const lockPath = path.join(dir, 'keys.enc.lock')
     await withKeyStateLock(dir, async () => {
-      expect(await fs.readFile(lockPath, 'utf8')).toMatch(/^\d+$/)
+      expect(await fs.readFile(lockPath, 'utf8')).toMatch(/^\d+-[0-9a-f]{32}$/)
       if (process.platform !== 'win32') expect((await fs.stat(lockPath)).mode & 0o777).toBe(0o600)
       expect((await fs.readdir(dir)).filter((name) => name.startsWith('keys.enc.lock'))).toEqual([
         'keys.enc.lock',
