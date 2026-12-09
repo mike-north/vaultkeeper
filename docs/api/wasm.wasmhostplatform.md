@@ -191,6 +191,8 @@ _(Optional)_ Atomically publish complete owner-only file contents. Resolve to fa
 
 </td><td>
 
+Rename `from` to `to`<!-- -->, replacing `to` if it exists, as one atomic filesystem operation (POSIX `rename(2)`<!-- -->, Node's `fs.rename`<!-- -->). Reject when `from` does not exist.
+
 
 </td></tr>
 <tr><td>

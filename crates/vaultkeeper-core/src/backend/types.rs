@@ -196,6 +196,23 @@ pub trait HostPlatform: Send + Sync {
         self.delete_file(from).await
     }
 
+    /// Whether [`HostPlatform::rename_file`] is a genuine atomic rename that
+    /// fails when `from` does not exist (POSIX `rename(2)`, Windows
+    /// `MoveFileExW`), rather than the default read-write-delete copy.
+    ///
+    /// The key-state lock (see [`HostPlatform::try_create_lock_file`]) moves
+    /// a lock file aside with `rename_file` so that only one writer ever acts
+    /// on a given lock file (issue #459). With a non-atomic rename two
+    /// writers could both "move" the same lock, so key-state writes to an
+    /// existing store fail closed with [`VaultError::LockingNotSupported`]
+    /// unless this returns `true`. The default is `false`, so a host that
+    /// inherits the default `rename_file` cannot silently run the lock
+    /// protocol on top of it. `NativeHostPlatform` and the WASM bridge (when
+    /// the JS host provides `renameFile`) return `true`.
+    fn supports_atomic_rename(&self) -> bool {
+        false
+    }
+
     /// List filenames in a directory. Returns an empty vec if the dir doesn't exist.
     async fn list_dir(&self, path: &Path) -> Result<Vec<String>, VaultError>;
 
@@ -242,13 +259,15 @@ pub trait HostPlatform: Send + Sync {
     /// (`mutate_revocation_state`) and token-key rotation/revocation
     /// (`VaultKeeper::rotate_key`/`revoke_key`). The lock file holds an
     /// epoch-millisecond timestamp and a per-holder random nonce. A stale
-    /// lock is taken over, and a lock is released, by first moving it to a
-    /// unique sibling name with [`HostPlatform::rename_file`] (so only one
-    /// writer ever acts on a given lock file) and then inspecting what was
-    /// moved; a lock that turns out to be another writer's is put back with
-    /// this method. Hosts implementing this method must therefore also
-    /// implement `rename_file` as a genuine atomic rename that fails when
-    /// `from` no longer exists.
+    /// lock is taken over, and a holder's own lock is released, by first
+    /// moving it to a unique sibling name with [`HostPlatform::rename_file`]
+    /// (so only one writer ever acts on a given lock file) and then
+    /// inspecting what was moved; a lock that turns out to be another
+    /// writer's is put back with this method. Hosts implementing this method
+    /// must therefore also implement `rename_file` as a genuine atomic
+    /// rename that fails when `from` no longer exists, and report it through
+    /// [`HostPlatform::supports_atomic_rename`]; without that the lock fails
+    /// closed with [`VaultError::LockingNotSupported`].
     ///
     /// # Contention
     ///

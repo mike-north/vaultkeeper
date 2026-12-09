@@ -89,6 +89,13 @@ fn is_uint8_array(value: &JsValue) -> bool {
 /// once the file is older than the stale threshold. `createNodeHost()`
 /// implements both.
 ///
+/// The lock also relies on `renameFile(from, to)` being an atomic rename
+/// that rejects when `from` does not exist (Node's `fs.rename`): a stale lock
+/// is taken over, and a holder's own lock is released, by moving it to a
+/// unique name, so only one writer ever acts on a given lock file (issue
+/// #459). A lock restored after a mistaken move goes back through
+/// `tryCreateLockFile`, so that must never replace an existing file.
+///
 /// # No-reentrancy contract
 ///
 /// None of these JS callbacks may call back into the vault (no
@@ -839,6 +846,14 @@ impl HostPlatform for JsHostPlatform {
                 })
             })
             .collect()
+    }
+
+    /// `true` when the JS host provides a `renameFile` function, whose
+    /// contract (see `WasmHostPlatform.renameFile`) is an atomic rename that
+    /// rejects when the source is missing.
+    fn supports_atomic_rename(&self) -> bool {
+        Reflect::get(&self.host, &JsValue::from_str("renameFile"))
+            .is_ok_and(|rename| rename.is_function())
     }
 
     fn platform(&self) -> Platform {

@@ -307,24 +307,38 @@ SHA-384 hex digest (96 characters); Dev-tier leases retain the `dev` sentinel.
   supports links (so it never exists without its marker), and otherwise created exclusively
   (`O_CREAT | O_EXCL`, mode `0600`, in an owner-only directory). Holding the lock means the lock
   file holds the holder's own marker: after creating it, a writer reads it back and treats another
-  writer's marker as contention, and re-creates it with the same marker if it is missing. Waiters retry with jittered back-off within a 10-second elapsed-time budget
+  writer's marker as contention, re-creates it with the same marker if it is missing, and reads
+  again (within the wait budget) while it is empty, since an empty lock is one being written right
+  now. A writer that finds the lock holding a marker it wrote earlier in the same acquisition (put
+  back by a mistaken taker after the writer gave that attempt up) adopts it. Waiters retry with
+  jittered back-off within a 10-second elapsed-time budget
   in every runtime (wasm32 measures it with the JS clock and backs off on the JS event loop's
   `setTimeout`). A lock is abandoned, and the next waiter takes it over with no manual cleanup, when
   its marker's timestamp is more than 30 seconds from now in either direction (the future bound caps a
-  backward clock step), or when its marker is empty or malformed (a writer killed between creating
+  backward clock step), when its marker is empty or malformed (a writer killed between creating
   the file and writing its marker, or power loss) and the file's modification time is more than 30
-  seconds from now. Takeover is atomic (issue #459): the taker re-reads the marker and modification
+  seconds from now, or when its holder left a tombstone `keys.enc.lock.<nonce>.gone` for it. A
+  holder leaves a tombstone for every marker it gave up or whose lock was interfered with (seen
+  missing or empty, or not removed by its own release), because a mistaken taker may still put such
+  a lock back after its holder has gone; markers are never reused, so a tombstone only ever matches
+  an abandoned lock. Takeover is atomic (issue #459): the taker re-reads the marker and modification
   time and stops if either changed, then renames the lock to `keys.enc.lock.<random>.stale` (only one
-  renamer can move a given file), deletes what it moved only if that file is itself stale by the same
-  rule, and otherwise puts it back with an exclusive create that never replaces a lock created
-  meanwhile. Immediately before publishing `keys.enc`, the holder re-reads the lock and `keys.enc`
+  renamer can move a given file), deletes what it moved only if that file is itself abandoned by the
+  same rules, and otherwise puts it back with an exclusive create that never replaces a lock created
+  meanwhile. If the moved file cannot be read, or putting it back fails for a reason other than
+  contention, the aside file is left in place (never renamed back, never deleted) and the error is
+  returned. After acquiring, a writer deletes aside files and tombstones (only names matching
+  `keys.enc.lock.<16 or 32 hex>.<stale|rel|gone>`, only regular files, never following a link) whose
+  modification time is more than 30 seconds old and whose content, when readable, is stale. Immediately before publishing `keys.enc`, the holder re-reads the lock and `keys.enc`
   and writes nothing if the lock no longer holds its marker or `keys.enc` no longer holds the
   envelope it read (a filesystem error, `permission: "lock"`); the temp file of a failed publication
-  is removed. Release renames the lock to `keys.enc.lock.<nonce>.rel` and deletes it only if it holds
-  the releaser's marker, putting anything else back the same way (issue #473). Hosts must implement
-  the rename as a genuine atomic rename that fails when the source is gone. A holder that passes its
-  final check and then stalls for more than 30 seconds before the `keys.enc` rename can still
-  overwrite its successor's update; closing that window needs an OS lock held across the rename. A
+  is removed. Release reads the lock first and leaves it untouched unless it holds the releaser's
+  marker, so a holder that was taken over never moves its successor's lock; its own lock it renames
+  to `keys.enc.lock.<nonce>.rel` and deletes only if what it moved holds its marker, putting anything
+  else back the same way (issue #473). The protocol needs a genuine atomic rename that fails when the
+  source is gone: Rust hosts declare one with `HostPlatform::supports_atomic_rename` (default
+  `false`, so a host inheriting the default copy-then-delete `rename_file` fails key-state writes
+  with `LockingNotSupported`); WASM hosts provide it as `renameFile`. A
   failed release after a saved update is reported as a filesystem error (`permission: "lock"`) that
   says the update was saved, and the instance has already adopted the saved keys. Rust hosts implement
   `HostPlatform::try_create_lock_file` and, to reclaim empty markers, `HostPlatform::file_modified_ms`
@@ -335,12 +349,17 @@ SHA-384 hex digest (96 characters); Dev-tier leases retain the `dev` sentinel.
   (`LockingNotSupportedError`). The native CLI host and `createNodeHost()` implement both.
   Limits: an instance that is already open keeps honouring a key another process revoked until it
   mutates key state itself or is reopened. TypeScript and WASM key changes do not take the native
-  CLI's `.token-admission.lock`, so they are not ordered against native token admissions. Residual
-  races, each in the gap between two consecutive host calls: two waiters taking over the same stale
-  lock can both hold it if one recreates the lock between the other's confirmation read and delete
-  (the pre-publication check then stops the later writer unless both pass it before either renames);
-  a holder stalled past 30 seconds between its pre-publication check and its rename, or between
-  release's read and delete, can overwrite or remove a new holder's work.
+  CLI's `.token-admission.lock`, so they are not ordered against native token admissions. Issue #459
+  is narrowed, not closed: the pre-publication check and the `keys.enc` rename are two host calls.
+  A lost update does not need a long stall, only ordinary preemption in that gap coinciding with a
+  mistaken move-aside of the holder's lock that lets a second writer acquire, for example when a
+  lock is recreated between a taker's confirmation read and its rename (a crashed holder and three
+  or more waiters) and the taker's put-back loses to a new creator, or lands after its holder lost
+  the lock. Closing it needs an OS lock held across the rename or a compare-and-publish primitive,
+  which the WASM host contract cannot offer today. Availability residual: a put-back that lands
+  after its holder has gone, when the tombstone write failed, blocks writers until the lock is 30
+  seconds old. The guarantees hold only once every writer sharing the config directory runs this
+  protocol; an earlier release still deletes by path.
 
 ### 2.2 The surface by concept (IS)
 

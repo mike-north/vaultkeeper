@@ -6,7 +6,7 @@
  * writer's action at the exact point the old protocol was vulnerable.
  */
 import { randomBytes } from 'node:crypto'
-import { writeFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -14,12 +14,13 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { FilesystemError } from '../../../src/errors.js'
 import {
   LOCK_STALE_AFTER_MS,
+  claimAside,
   isStaleLock,
   markerCreatedMs,
   withKeyStateLock,
 } from '../../../src/keys/state-lock.js'
 
-type LockAction = 'rename' | 'unlink' | 'linked'
+type LockAction = 'rename' | 'unlink' | 'link' | 'linked' | 'read'
 type LockHook = (action: LockAction, lockPath: string) => Promise<void> | void
 
 const lockHook = vi.hoisted(() => {
@@ -43,7 +44,15 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       if (isLockPath(args[0])) await lockHook.hook?.('unlink', String(args[0]))
       await actual.unlink(...args)
     },
+    readFile: async (
+      ...args: Parameters<typeof actual.readFile>
+    ): ReturnType<typeof actual.readFile> => {
+      const target = args[0]
+      if (typeof target === 'string' && isLockPath(target)) await lockHook.hook?.('read', target)
+      return actual.readFile(...args)
+    },
     link: async (...args: Parameters<typeof actual.link>): Promise<void> => {
+      if (isLockPath(args[1])) await lockHook.hook?.('link', String(args[1]))
       await actual.link(...args)
       if (isLockPath(args[1])) await lockHook.hook?.('linked', String(args[1]))
     },
@@ -73,8 +82,15 @@ async function staleLock(marker = '0'): Promise<void> {
   await fs.utimes(lockPath, old, old)
 }
 
+/** `.stale`/`.rel` aside files. Tombstones (`.gone`) are expected after interference. */
 async function asideFiles(): Promise<string[]> {
-  return (await fs.readdir(dir)).filter((name) => name.startsWith('keys.enc.lock.'))
+  return (await fs.readdir(dir)).filter(
+    (name) => name.startsWith('keys.enc.lock.') && !name.endsWith('.gone'),
+  )
+}
+
+function nonceOf(marker: string): string {
+  return marker.split('-')[1] ?? ''
 }
 
 describe('key-state lock markers', () => {
@@ -215,16 +231,162 @@ describe('release', () => {
   })
 })
 
+describe('review of #480', () => {
+  it("a taken-over releaser never moves its successor's lock", async () => {
+    const successor = freshMarker()
+    const touched: LockAction[] = []
+    await withKeyStateLock(dir, () => {
+      // The successor took the lock over while this holder stalled.
+      writeFileSync(lockPath, successor)
+      lockHook.hook = (action) => {
+        if (action !== 'read') touched.push(action)
+      }
+      return Promise.resolve()
+    })
+    expect(touched).toEqual([])
+    expect(await fs.readFile(lockPath, 'utf8')).toBe(successor)
+    expect(await asideFiles()).toEqual([])
+  })
+
+  it('adopts its own earlier lock put back by a mistaken taker', async () => {
+    const other = freshMarker()
+    let reads = 0
+    let first: string | undefined
+    lockHook.hook = (action) => {
+      if (action !== 'read') return
+      reads++
+      if (reads === 1) {
+        // Right after our first create: a taker moves it aside and another
+        // writer creates the lock.
+        first = readFileSync(lockPath, 'utf8')
+        writeFileSync(lockPath, other)
+      } else if (reads === 2 && first !== undefined) {
+        // That writer released, and the taker's restore of ours landed.
+        writeFileSync(lockPath, first)
+      }
+    }
+    let held: string | undefined
+    await withKeyStateLock(
+      dir,
+      async () => {
+        held = await fs.readFile(lockPath, 'utf8')
+      },
+      300,
+    )
+    expect(first).toMatch(/^\d+-[0-9a-f]{32}$/)
+    expect(held).toBe(first)
+    await expect(fs.stat(lockPath)).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('waits out an empty lock being written instead of treating it as contention', async () => {
+    let reads = 0
+    let links = 0
+    let ours: string | undefined
+    lockHook.hook = (action) => {
+      if (action === 'link') links++
+      if (action !== 'read') return
+      reads++
+      if (reads === 1) {
+        ours = readFileSync(lockPath, 'utf8')
+        writeFileSync(lockPath, '')
+      } else if (reads === 2 && ours !== undefined) {
+        writeFileSync(lockPath, ours)
+      }
+    }
+    let held: string | undefined
+    await withKeyStateLock(dir, async () => {
+      held = await fs.readFile(lockPath, 'utf8')
+    })
+    // One create attempt: the first one was confirmed, not given up.
+    expect(links).toBe(1)
+    expect(held).toBe(ours)
+  })
+
+  it('reclaims at once a phantom lock whose holder left a tombstone', async () => {
+    const phantom = freshMarker()
+    await fs.writeFile(lockPath, phantom)
+    await fs.writeFile(`${lockPath}.${nonceOf(phantom)}.gone`, '')
+    let ran = false
+    await withKeyStateLock(
+      dir,
+      () => {
+        ran = true
+        return Promise.resolve()
+      },
+      300,
+    )
+    expect(ran).toBe(true)
+    await expect(fs.stat(lockPath)).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('leaves an unreadable aside where it is instead of renaming it back', async () => {
+    const aside = `${lockPath}.0123456789abcdef.stale`
+    await fs.mkdir(aside)
+    await expect(claimAside(lockPath, aside, () => true)).rejects.toBeInstanceOf(FilesystemError)
+    await expect(fs.stat(lockPath)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect((await fs.stat(aside)).isDirectory()).toBe(true)
+  })
+
+  it('reports a failed put-back and keeps the aside copy', async () => {
+    const live = freshMarker()
+    const aside = `${lockPath}.0123456789abcdef.stale`
+    await fs.writeFile(aside, live)
+    // The lock's directory is gone, so putting it back fails with ENOENT.
+    const unreachable = path.join(dir, 'missing', 'keys.enc.lock')
+    await expect(claimAside(unreachable, aside, () => false)).rejects.toBeInstanceOf(
+      FilesystemError,
+    )
+    expect(await fs.readFile(aside, 'utf8')).toBe(live)
+  })
+
+  it('sweeps stale aside files and tombstones only', async () => {
+    const old = new Date(Date.now() - 120_000)
+    const staleNames = [
+      'keys.enc.lock.0123456789abcdef.stale',
+      `keys.enc.lock.${'ab'.repeat(16)}.rel`,
+      `keys.enc.lock.${'cd'.repeat(16)}.gone`,
+    ]
+    const keptNames = ['keys.enc.lock.backup', 'keys.enc.lock.0123456789abcdef.tmp2']
+    for (const name of [...staleNames, ...keptNames]) {
+      await fs.writeFile(path.join(dir, name), '1')
+      await fs.utimes(path.join(dir, name), old, old)
+    }
+    const fresh = 'keys.enc.lock.fedcba9876543210.stale'
+    await fs.writeFile(path.join(dir, fresh), freshMarker())
+    // A symbolic link with an aside name is never followed or removed.
+    const target = path.join(dir, 'target')
+    await fs.writeFile(target, '1')
+    await fs.utimes(target, old, old)
+    const link = 'keys.enc.lock.1111111111111111.stale'
+    await fs.symlink(target, path.join(dir, link))
+
+    await withKeyStateLock(dir, () => Promise.resolve())
+
+    const names = await fs.readdir(dir)
+    for (const name of staleNames) expect(names).not.toContain(name)
+    for (const name of [...keptNames, fresh, link, 'target']) expect(names).toContain(name)
+  })
+})
+
 describe('stale lock under many concurrent writers (issue #459)', () => {
   it('never loses an update that reported success', async () => {
+    // A smoke test: the deterministic interleaving tests above are the
+    // regression guarantee for each race. Measured against the pre-#459
+    // protocol, this shape first lost an update at iteration 5, 41, 50, 54
+    // and 71 in five of six runs (none within 200 in the sixth), so the
+    // default 15 iterations catch that bug in only about one run in six. Set
+    // VAULTKEEPER_LOCK_STRESS_ITERATIONS (for example to 200) to run it as a
+    // stress test.
+    //
     // Random pauses before each lock rename or unlink widen the windows
     // between a waiter's staleness decision and its action, where the race
     // lives.
-    lockHook.hook = async () => {
+    lockHook.hook = async (action) => {
+      if (action !== 'rename' && action !== 'unlink') return
       await new Promise((resolve) => setTimeout(resolve, Math.random() * 3))
     }
     const counterPath = path.join(dir, 'counter')
-    const iterations = 15
+    const iterations = Number(process.env.VAULTKEEPER_LOCK_STRESS_ITERATIONS ?? '15')
     const writers = 24
     for (let iteration = 0; iteration < iterations; iteration++) {
       await fs.writeFile(counterPath, '0')
@@ -250,7 +412,11 @@ describe('stale lock under many concurrent writers (issue #459)', () => {
         }
       }
       expect(Number(await fs.readFile(counterPath, 'utf8'))).toBe(succeeded)
+      expect(succeeded).toBeGreaterThanOrEqual(1)
+      // No lock and no aside file may be left once every writer finished; a
+      // phantom lock would block the next writer until it went stale.
       await expect(fs.stat(lockPath)).rejects.toMatchObject({ code: 'ENOENT' })
+      expect(await asideFiles()).toEqual([])
     }
-  }, 60_000)
+  }, 600_000)
 })

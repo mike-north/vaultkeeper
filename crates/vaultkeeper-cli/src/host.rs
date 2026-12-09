@@ -1213,6 +1213,10 @@ impl HostPlatform for NativeHostPlatform {
             .and_then(|since| u64::try_from(since.as_millis()).ok()))
     }
 
+    /// `std::fs::rename` is atomic and fails when `from` is missing.
+    fn supports_atomic_rename(&self) -> bool {
+        true
+    }
     fn platform(&self) -> Platform {
         if cfg!(target_os = "macos") {
             Platform::Darwin
@@ -3492,6 +3496,9 @@ mod tests {
         async fn file_modified_ms(&self, path: &Path) -> Result<Option<u64>, VaultError> {
             self.0.file_modified_ms(path).await
         }
+        fn supports_atomic_rename(&self) -> bool {
+            self.0.supports_atomic_rename()
+        }
         fn platform(&self) -> Platform {
             self.0.platform()
         }
@@ -3510,9 +3517,18 @@ mod tests {
     /// that reports success must be on disk afterwards. The native host runs
     /// behind [`SlowLockIo`], which widens the race windows.
     ///
-    /// The default iteration count keeps this test fast. Set
-    /// `VAULTKEEPER_LOCK_STRESS_ITERATIONS` to run it longer (the fix was
-    /// checked with 500 iterations).
+    /// It also checks that every iteration lets at least one writer through
+    /// and leaves no lock and no `.stale`/`.rel` aside file behind (a phantom
+    /// lock put back after its holder left would block writers until it went
+    /// stale; tombstones, `.gone`, are expected and swept later).
+    ///
+    /// The default iteration count keeps this test fast, so it is a smoke
+    /// test; the deterministic interleaving tests in `keys::storage` are the
+    /// regression guarantee. Set `VAULTKEEPER_LOCK_STRESS_ITERATIONS` to run
+    /// it longer. After the #480 review fixes, about 1,500 iterations left no
+    /// lock behind (the previous revision left a phantom lock about once in
+    /// 70) and lost one revocation once: the residual fence-to-rename window
+    /// documented on `LockFence`, which this widened-window shape provokes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
     async fn stale_lock_takeover_under_many_writers_never_loses_a_revocation() {
         use std::sync::Arc;
@@ -3595,6 +3611,24 @@ mod tests {
                     succeeded.len()
                 );
             }
+            assert!(
+                !succeeded.is_empty(),
+                "iteration {iteration}: no writer got past the stale lock"
+            );
+            // Every writer has finished: no lock, and no aside file a taker
+            // or releaser moved it to, may be left behind (a phantom lock
+            // would block the next writer until it went stale).
+            let leftovers: Vec<String> = fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
+                .filter(|name| name == "keys.enc.lock" || name.starts_with("keys.enc.lock."))
+                // Tombstones for abandoned markers stay until they are stale.
+                .filter(|name| !name.ends_with(".gone"))
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "iteration {iteration}: lock files left behind: {leftovers:?}"
+            );
         }
     }
 
