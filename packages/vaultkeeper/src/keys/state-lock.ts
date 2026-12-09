@@ -236,11 +236,17 @@ async function markerAbandoned(lockPath: string, marker: string): Promise<boolea
 
 /** `<lock>.<16 or 32 lowercase hex digits>.<stale|rel|gone>`. Matches `is_aside_name`. */
 const ASIDE_NAME = /^\.(?:[0-9a-f]{16}|[0-9a-f]{32})\.(?:stale|rel|gone)$/
+/**
+ * The suffix of a staging file that lock creation writes the marker to before
+ * linking it into place (see `tryLink`), left behind by a creator killed in
+ * between. The native host and the Node.js WASM host use the same name.
+ */
+const STAGING_NAME = /^\.[0-9a-f]{16}\.tmp$/
 
 /**
- * Delete aside files and tombstones left beside `lockPath` (by a writer that
- * crashed or failed while it held one) once they are stale. Only names that
- * match the aside pattern exactly and are regular files (checked with `lstat`,
+ * Delete aside files, tombstones and lock-creation staging files left beside
+ * `lockPath` (by a writer that crashed or failed while it held one) once they
+ * are stale. Only names that match those patterns exactly and are regular files (checked with `lstat`,
  * so a symbolic link is never followed) are considered, only when last
  * modified more than {@link LOCK_STALE_AFTER_MS} ago and, when readable,
  * holding a stale marker. Every failure is ignored. Matches
@@ -256,7 +262,9 @@ async function sweepStaleAsides(lockPath: string): Promise<void> {
     return
   }
   for (const name of names) {
-    if (!name.startsWith(lockName) || !ASIDE_NAME.test(name.slice(lockName.length))) continue
+    if (!name.startsWith(lockName)) continue
+    const suffix = name.slice(lockName.length)
+    if (!ASIDE_NAME.test(suffix) && !STAGING_NAME.test(suffix)) continue
     const entry = path.join(dir, name)
     try {
       const stat = await fs.lstat(entry)
@@ -458,17 +466,33 @@ async function acquire(lockPath: string, waitBudgetMs: number): Promise<HeldLock
     await sweepStaleAsides(lockPath)
     return { marker: held, interfered }
   }
+  // The marker of the attempt in progress: if creating or confirming it
+  // throws, it may already be at the lock path or in a taker's hands, so it is
+  // tombstoned with the rest.
+  let pending: string | undefined
   try {
     for (let attempt = 0; ; attempt++) {
       const marker = newMarker()
       ours.push(marker)
+      pending = marker
       if (await tryCreate(lockPath, marker)) {
         const confirmed = await confirmAcquired(lockPath, marker, ours, started + waitBudgetMs)
-        if (confirmed.held !== undefined) return await finish(confirmed.held, confirmed.interfered)
+        const held = confirmed.held
+        if (held !== undefined) {
+          pending = undefined
+          // An earlier marker of ours, put back by a mistaken taker, replaced
+          // the one just created: that one was moved aside, and its taker may
+          // put it back after this writer has gone, so it is tombstoned. The
+          // adopted lock was interfered with as well.
+          if (held !== marker) givenUp.push(marker)
+          return await finish(held, confirmed.interfered || held !== marker)
+        }
         // Another writer's marker is there: plain contention, nothing of ours
         // to clean up beyond the tombstone this marker gets at the end.
         givenUp.push(marker)
+        pending = undefined
       } else {
+        pending = undefined
         let current: string | undefined
         try {
           current = await readMarker(lockPath)
@@ -495,6 +519,7 @@ async function acquire(lockPath: string, waitBudgetMs: number): Promise<HeldLock
       await setTimeout(retryPauseMs(attempt))
     }
   } catch (err) {
+    if (pending !== undefined) givenUp.push(pending)
     await abandonMarkers(lockPath, givenUp)
     throw err
   }
@@ -608,8 +633,8 @@ export async function withKeyStateLock<T>(
       }
     })
   } catch (err) {
-    // The operation's own error is the one to report; a release failure here
-    // leaves the lock to be reclaimed as stale.
+    // The operation's own error is the one to report. A release that fails
+    // here tombstones the lock, so the next writer reclaims it at once.
     await release(lockPath, held).catch(() => undefined)
     throw err
   }
@@ -617,9 +642,10 @@ export async function withKeyStateLock<T>(
     await release(lockPath, held)
   } catch (err) {
     throw new FilesystemError(
-      `The key-state update was saved, but releasing the lock at ${lockPath} failed. Other ` +
-        `writers wait until it is reclaimed as stale (${String(LOCK_STALE_AFTER_MS / 1000)}s); ` +
-        'reopen the vault to use the saved state',
+      `The key-state update was saved, but releasing the lock at ${lockPath} failed. The ` +
+        'next writer normally reclaims the lock at once; if it cannot, the lock is reclaimed ' +
+        `once it is more than ${String(LOCK_STALE_AFTER_MS / 1000)}s old, so do not delete it ` +
+        'by hand. Reopen the vault to use the saved state',
       lockPath,
       'lock',
       err,

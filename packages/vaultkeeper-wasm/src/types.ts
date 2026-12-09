@@ -128,8 +128,11 @@ export interface WasmHostPlatform {
   tryCreateLockFile?(path: string, content: Uint8Array): Promise<void>
   /**
    * Resolve to the modification time of `path` in milliseconds since the
-   * Unix epoch (for example Node's `stat(path).mtimeMs`), or `undefined` when
-   * it does not exist.
+   * Unix epoch (for example Node's `lstat(path).mtimeMs`), or `undefined` when
+   * it does not exist or is not a regular file. Judge the entry itself,
+   * without following a symbolic link: the core reads a stale aside file of
+   * the key-state lock only after this reports a time for it, so it never
+   * reads through a link or opens a FIFO.
    *
    * @remarks
    * The core uses it to reclaim a `keys.enc.lock` whose marker is empty or not

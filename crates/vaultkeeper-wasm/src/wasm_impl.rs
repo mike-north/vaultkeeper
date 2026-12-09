@@ -702,7 +702,8 @@ impl HostPlatform for JsHostPlatform {
 
     /// Forwards to the optional JS `fileModifiedMs(path)`, which resolves to
     /// the file's modification time in epoch milliseconds, or `undefined`
-    /// when the file does not exist. A host without it reports `None`, so a
+    /// when the file does not exist or is not a regular file (judged without
+    /// following a symbolic link). A host without it reports `None`, so a
     /// key-state lock with an empty marker is never reclaimed by age.
     async fn file_modified_ms(&self, path: &Path) -> Result<Option<u64>, VaultError> {
         let callback = Reflect::get(&self.host, &JsValue::from_str("fileModifiedMs"))

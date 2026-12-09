@@ -310,7 +310,8 @@ SHA-384 hex digest (96 characters); Dev-tier leases retain the `dev` sentinel.
   writer's marker as contention, re-creates it with the same marker if it is missing, and reads
   again (within the wait budget) while it is empty, since an empty lock is one being written right
   now. A writer that finds the lock holding a marker it wrote earlier in the same acquisition (put
-  back by a mistaken taker after the writer gave that attempt up) adopts it. Waiters retry with
+  back by a mistaken taker after the writer gave that attempt up) adopts it, and tombstones (see
+  below) the marker it had just created in its place, which a taker may still put back. Waiters retry with
   jittered back-off within a 10-second elapsed-time budget
   in every runtime (wasm32 measures it with the JS clock and backs off on the JS event loop's
   `setTimeout`). A lock is abandoned, and the next waiter takes it over with no manual cleanup, when
@@ -328,7 +329,10 @@ SHA-384 hex digest (96 characters); Dev-tier leases retain the `dev` sentinel.
   meanwhile. If the moved file cannot be read, or putting it back fails for a reason other than
   contention, the aside file is left in place (never renamed back, never deleted) and the error is
   returned. After acquiring, a writer deletes aside files and tombstones (only names matching
-  `keys.enc.lock.<16 or 32 hex>.<stale|rel|gone>`, only regular files, never following a link) whose
+  `keys.enc.lock.<16 or 32 hex>.<stale|rel|gone>`, and lock-creation staging files
+  `keys.enc.lock.<16 hex>.tmp` left by a creator killed before linking; only regular files, never
+  following a link or opening a FIFO: `HostPlatform::file_modified_ms` judges the entry itself and
+  reports `None` for anything but a regular file, and the entry is read only after it reports a time) whose
   modification time is more than 30 seconds old and whose content, when readable, is stale. Immediately before publishing `keys.enc`, the holder re-reads the lock and `keys.enc`
   and writes nothing if the lock no longer holds its marker or `keys.enc` no longer holds the
   envelope it read (a filesystem error, `permission: "lock"`); the temp file of a failed publication
@@ -355,14 +359,21 @@ SHA-384 hex digest (96 characters); Dev-tier leases retain the `dev` sentinel.
   another holder has it, and the default `Err(LockingNotSupported)` means the host has none) holds
   an OS exclusive lock on `keys.enc.oslock`, beside `keys.enc`, from before it creates
   `keys.enc.lock` until after it has released it, waiting within the same 10-second budget. The
-  file is created owner-only (`0600`), never through a symbolic link, and is never deleted; the OS
-  releases the lock when its holder exits or crashes. Any other `try_lock_exclusive` error fails the
-  write closed. `NativeHostPlatform` implements it with `File::try_lock` (`flock` on Unix,
-  `LockFileEx` on Windows) and reports `LockingNotSupported` on a filesystem without such locks
-  (`ENOLCK`, `EOPNOTSUPP`, `ENOSYS`), falling back to the marker protocol alone. The WASM bridge and
+  file is created owner-only (`0600`, restored on the open handle when a restrictive umask strips
+  it, including on an existing file this user owns), never through a symbolic link (on Windows,
+  never through a reparse point), and is never deleted; the OS releases the lock when its holder
+  exits or crashes. Any other `try_lock_exclusive` error fails the write closed. A holder that is
+  stalled but alive is never taken over: other native writers wait for it within their budget and
+  then fail with a lock timeout. `NativeHostPlatform` implements it with `File::try_lock` (`flock`
+  on Unix, `LockFileEx` on Windows) and reports `LockingNotSupported` only when the filesystem has
+  no such locks (`EOPNOTSUPP`/`ENOTSUP`, `ENOSYS`), falling back to the marker protocol alone;
+  `ENOLCK` (a full lock table, an unreachable NFS lock manager) fails the write instead. The WASM bridge and
   the TypeScript library have no OS lock and run the marker protocol alone; they still exclude, and
   are excluded by, native writers through `keys.enc.lock`. Issue #459 is closed among writers that
-  hold the OS lock and narrowed for the rest: the pre-publication check and the `keys.enc` rename
+  hold the OS lock (on one machine, on a filesystem that honours `flock`/`LockFileEx` across
+  processes: not, for example, NFS mounted with `local_lock` or CIFS mounted with `nobrl`, where the
+  lock is local to each client, and across machines the 30-second marker staleness also assumes
+  clocks within 30 seconds of each other) and narrowed for the rest: the pre-publication check and the `keys.enc` rename
   are two host calls. A lost update does not need a long stall, only ordinary preemption in that
   gap coinciding with a mistaken move-aside of the holder's lock that lets a second writer acquire,
   for example when a lock is recreated between a taker's confirmation read and its rename (a crashed

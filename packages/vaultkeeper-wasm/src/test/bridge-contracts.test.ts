@@ -1075,6 +1075,27 @@ describe('persistent keys on the WASM host bridge', () => {
       assert.equal(await host.fileModifiedMs(path), 1_700_000_000_000)
     })
   })
+  it('reports no modification time for a symbolic link or a directory', async (t) => {
+    if (process.platform === 'win32') {
+      t.skip('symbolic links need extra privileges on Windows')
+      return
+    }
+    await withTempConfigDir(async (dir) => {
+      const host = createNodeHost(dir)
+      assert.ok(typeof host.fileModifiedMs === 'function')
+      const target = join(dir, 'target')
+      await writeFile(target, '')
+      const link = join(dir, 'keys.enc.lock.0123456789abcdef.stale')
+      await symlink(target, link)
+      const sub = join(dir, 'sub')
+      await mkdir(sub)
+      assert.equal(typeof (await host.fileModifiedMs(target)), 'number')
+      // The key-state lock's sweep reads an entry only after this reports a
+      // time for it, so it never reads through a link.
+      assert.equal(await host.fileModifiedMs(link), undefined)
+      assert.equal(await host.fileModifiedMs(sub), undefined)
+    })
+  })
   it('reclaims an abandoned empty key-state lock by its age', async () => {
     await withTempConfigDir(async (dir) => {
       const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')

@@ -355,6 +355,12 @@ pub trait HostPlatform: Send + Sync {
     /// When `path` was last modified, in milliseconds since the Unix epoch,
     /// or `Ok(None)` when it does not exist or the host cannot tell.
     ///
+    /// Hosts should judge the directory entry itself, without following a
+    /// symbolic link, and report `Ok(None)` for anything other than a regular
+    /// file: the key-state lock's sweep of stale aside files reads an entry
+    /// only after this reports a time for it, so it never reads through a
+    /// link or opens a FIFO on such a host.
+    ///
     /// The key-state lock (see [`HostPlatform::try_create_lock_file`]) uses
     /// it to reclaim a lock file whose marker is empty or not a timestamp —
     /// left by a writer killed between creating the file and writing its

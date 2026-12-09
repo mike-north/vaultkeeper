@@ -20,7 +20,7 @@ import {
   withKeyStateLock,
 } from '../../../src/keys/state-lock.js'
 
-type LockAction = 'rename' | 'unlink' | 'link' | 'linked' | 'read'
+type LockAction = 'rename' | 'unlink' | 'link' | 'linked' | 'read' | 'open'
 type LockHook = (action: LockAction, lockPath: string) => Promise<void> | void
 
 const lockHook = vi.hoisted(() => {
@@ -50,6 +50,10 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       const target = args[0]
       if (typeof target === 'string' && isLockPath(target)) await lockHook.hook?.('read', target)
       return actual.readFile(...args)
+    },
+    open: async (...args: Parameters<typeof actual.open>): ReturnType<typeof actual.open> => {
+      if (isLockPath(args[0])) await lockHook.hook?.('open', String(args[0]))
+      return actual.open(...args)
     },
     link: async (...args: Parameters<typeof actual.link>): Promise<void> => {
       if (isLockPath(args[1])) await lockHook.hook?.('link', String(args[1]))
@@ -365,6 +369,133 @@ describe('review of #480', () => {
     const names = await fs.readdir(dir)
     for (const name of staleNames) expect(names).not.toContain(name)
     for (const name of [...keptNames, fresh, link, 'target']) expect(names).toContain(name)
+  })
+})
+
+describe('review of #480 (second round)', () => {
+  it('tombstones the marker just created when it adopts an earlier one', async () => {
+    const other = freshMarker()
+    let reads = 0
+    let links = 0
+    let first: string | undefined
+    let second: string | undefined
+    lockHook.hook = async (action) => {
+      if (action === 'link') {
+        links++
+        // The other writer releases before our second create.
+        if (links === 2) await fs.rm(lockPath, { force: true })
+        return
+      }
+      if (action !== 'read') return
+      reads++
+      if (reads === 1) {
+        // Right after our first create: a taker moves it aside and another
+        // writer creates the lock.
+        first = readFileSync(lockPath, 'utf8')
+        writeFileSync(lockPath, other)
+      } else if (reads === 2 && first !== undefined) {
+        // Right after our second create: a second taker moves it aside, and
+        // the first taker's restore of our first lock lands.
+        second = readFileSync(lockPath, 'utf8')
+        writeFileSync(lockPath, first)
+      }
+    }
+    let held: string | undefined
+    await withKeyStateLock(
+      dir,
+      async () => {
+        held = await fs.readFile(lockPath, 'utf8')
+      },
+      300,
+    )
+    lockHook.hook = undefined
+    expect(held).toBe(first)
+    expect(second).toMatch(/^\d+-[0-9a-f]{32}$/)
+    expect(second).not.toBe(first)
+    const tombstone = `${lockPath}.${nonceOf(second ?? '')}.gone`
+    expect((await fs.stat(tombstone)).isFile()).toBe(true)
+
+    // The second taker's late put-back is reclaimed at once.
+    await fs.writeFile(lockPath, second ?? '')
+    let ran = false
+    await withKeyStateLock(
+      dir,
+      () => {
+        ran = true
+        return Promise.resolve()
+      },
+      300,
+    )
+    expect(ran).toBe(true)
+  })
+
+  it('tombstones the marker in progress when creating or confirming it throws', async () => {
+    let links = 0
+    let ours: string | undefined
+    lockHook.hook = async (action) => {
+      if (action === 'linked' && ours === undefined) {
+        // A mistaken taker moves our new lock aside...
+        ours = readFileSync(lockPath, 'utf8')
+        await fs.rm(lockPath)
+      } else if (action === 'link' && ++links === 2) {
+        // ...and re-creating it fails for a reason other than contention.
+        throw Object.assign(new Error('simulated link failure'), { code: 'EIO' })
+      } else if (action === 'open') {
+        throw Object.assign(new Error('simulated create failure'), { code: 'EIO' })
+      }
+    }
+    const error: unknown = await withKeyStateLock(dir, () => Promise.resolve(), 300).catch(
+      (err: unknown) => err,
+    )
+    lockHook.hook = undefined
+    expect(error).toBeInstanceOf(FilesystemError)
+    expect(ours).toMatch(/^\d+-[0-9a-f]{32}$/)
+    // A taker may still put it back; the tombstone lets the next writer
+    // reclaim it at once.
+    const tombstone = `${lockPath}.${nonceOf(ours ?? '')}.gone`
+    expect((await fs.stat(tombstone)).isFile()).toBe(true)
+  })
+
+  it('never takes over a live lock because of other tombstones', async () => {
+    const live = freshMarker()
+    await fs.writeFile(lockPath, live)
+    for (let i = 0; i < 3; i++) {
+      await fs.writeFile(`${lockPath}.${nonceOf(freshMarker())}.gone`, '')
+    }
+    let ran = false
+    const error: unknown = await withKeyStateLock(
+      dir,
+      () => {
+        ran = true
+        return Promise.resolve()
+      },
+      100,
+    ).catch((err: unknown) => err)
+    expect(ran).toBe(false)
+    expect(error).toMatchObject({ permission: 'lock', code: 'EEXIST' })
+    expect(await fs.readFile(lockPath, 'utf8')).toBe(live)
+  })
+
+  it('sweeps stale lock-creation staging files only', async () => {
+    const old = new Date(Date.now() - 120_000)
+    const staleNames = ['keys.enc.lock.0123456789abcdef.tmp', 'keys.enc.lock.fedcba9876543210.tmp']
+    const keptNames = [
+      'keys.enc.lock.0123456789ABCDEF.tmp',
+      'keys.enc.lock.0123456789abcdef0.tmp',
+      'keys.enc.lock.0123456789abcdef.tmpx',
+    ]
+    for (const name of [...staleNames, ...keptNames]) {
+      await fs.writeFile(path.join(dir, name), name === staleNames[1] ? '' : '1')
+      await fs.utimes(path.join(dir, name), old, old)
+    }
+    const fresh = 'keys.enc.lock.00112233445566ff.tmp'
+    await fs.writeFile(path.join(dir, fresh), freshMarker())
+
+    await withKeyStateLock(dir, () => Promise.resolve())
+
+    const names = await fs.readdir(dir)
+    for (const name of staleNames) expect(names).not.toContain(name)
+    for (const name of [...keptNames, fresh]) expect(names).toContain(name)
   })
 })
 
