@@ -47,7 +47,10 @@ struct UsageState {
 
 /// Reserve one use of an authenticated token before its handle can expose the
 /// secret. The key lookup uses the same key manager that authorized the token.
-/// A committed admission spends the use even if launching the child fails.
+/// A committed admission spends the use even if launching the child fails,
+/// or if a key change published while it committed makes the token ineligible.
+/// An unlimited token spends nothing, but its key is still checked against
+/// the persisted key state rather than only the snapshot taken at startup.
 pub(crate) async fn reserve(
     host: &dyn HostPlatform,
     token: &str,
@@ -55,7 +58,9 @@ pub(crate) async fn reserve(
     authorized_keys: &mut KeyManager,
 ) -> Result<(), VaultError> {
     let Some(limit) = claims.use_limit else {
-        return Ok(());
+        // No budget to order against, so no lock or ledger: one fresh read
+        // refuses a key revoked or rotated out since this process loaded it.
+        return check_key_eligibility(host, token, authorized_keys, KeyRead::Once).await;
     };
 
     let config_dir = host.config_dir();
@@ -68,9 +73,10 @@ pub(crate) async fn reserve(
     // Take the per-token lock first so a launcher waiting for its budget
     // never delays key changes. Hold the shared key lock through the durable
     // commit to order admission against native rotation and revocation.
+    // Key changes from other runtimes are ordered by the re-check below.
     let _key_lock = acquire_lock(&config_dir.join(KEY_ADMISSION_LOCK), LockAccess::Shared).await?;
 
-    check_key_eligibility(host, token, authorized_keys).await?;
+    check_key_eligibility(host, token, authorized_keys, KeyRead::Once).await?;
 
     // The token can expire while admission waits or reads key state.
     let now = SystemTime::now()
@@ -112,7 +118,23 @@ pub(crate) async fn reserve(
         dir.sync_all()
             .map_err(|error| fs_error(path, "sync token usage directory", error))?;
     }
-    Ok(())
+
+    // TypeScript and WASM key changes cannot take the OS advisory lock above,
+    // so check the persisted keys again after the durable commit. A key change
+    // published before this read refuses the admission (the use stays spent,
+    // failing closed); one published after it is ordered after this admission.
+    // The use is already spent here, so a transient read failure is retried
+    // once before failing closed.
+    check_key_eligibility(host, token, authorized_keys, KeyRead::RetryFilesystemOnce).await
+}
+
+/// How a key-eligibility check treats a filesystem error reading key state.
+#[derive(Clone, Copy)]
+enum KeyRead {
+    /// Fail on the first error.
+    Once,
+    /// Read once more after a `Filesystem` error, then fail closed.
+    RetryFilesystemOnce,
 }
 
 /// Check the key that authenticated the protected JWE header against the
@@ -122,6 +144,7 @@ async fn check_key_eligibility(
     host: &dyn HostPlatform,
     token: &str,
     authorized_keys: &mut KeyManager,
+    read: KeyRead,
 ) -> Result<(), VaultError> {
     let kid = extract_kid(token)?;
     let revoked = || VaultError::KeyRevoked {
@@ -138,7 +161,14 @@ async fn check_key_eligibility(
     // IDs select keys, but only the same key material can authenticate this
     // token. The loader includes a previous key only during rotation grace.
     let matches = |key: &KeyMaterial| key.id == authorized_key.id && key.key == authorized_key.key;
-    let current = load_key_state(host).await?.ok_or_else(revoked)?;
+    let loaded = match (load_key_state(host).await, read) {
+        (Err(VaultError::Filesystem { .. }), KeyRead::RetryFilesystemOnce) => {
+            load_key_state(host).await
+        }
+        (loaded, _) => loaded,
+    };
+    // An absent or unreadable store refuses the token.
+    let current = loaded?.ok_or_else(revoked)?;
     if matches(&current.current)
         || (kid.is_some() && current.previous.as_ref().is_some_and(matches))
     {

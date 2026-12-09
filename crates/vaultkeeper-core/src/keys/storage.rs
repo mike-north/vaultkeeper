@@ -22,8 +22,8 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::util::persistent_key::{
-    FileStoreSecrets, Publication, SealedDir, SealedRecords, open_key_for_write_unless_sealed,
-    read_if_present, read_key,
+    FileStoreSecrets, Links, Publication, SealedDir, SealedRecords,
+    open_key_for_write_unless_sealed, read_if_present, read_key,
 };
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
@@ -2147,9 +2147,13 @@ async fn write_raw_state(
                     suffixes: &[".enc", ".sig"],
                     // A configured file store can share the signing
                     // directory; its secrets are sealed under its own key.
+                    // Its entries are scanned without following links (see
+                    // `SealedRecords::first`).
                     foreign: Some(&FileStoreSecrets),
                 }],
             },
+            // `.keys.wrap` itself is still read through links.
+            Links::Follow,
         )
         .await?
     };
@@ -2524,6 +2528,14 @@ mod tests {
                 stderr: Vec::new(),
                 exit_code: 0,
             })
+        }
+        /// This double has no links or special files to refuse.
+        async fn read_regular_file(
+            &self,
+            path: &Path,
+            _max_len: u64,
+        ) -> Result<Vec<u8>, VaultError> {
+            self.read_file(path).await
         }
         async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
             if self.directories.lock().unwrap().contains(path) {
@@ -4333,6 +4345,14 @@ mod tests {
         ) -> Result<ExecOutput, VaultError> {
             unimplemented!("not exercised by this test")
         }
+        /// This double has no links or special files to refuse.
+        async fn read_regular_file(
+            &self,
+            path: &Path,
+            _max_len: u64,
+        ) -> Result<Vec<u8>, VaultError> {
+            self.read_file(path).await
+        }
         async fn read_file(&self, _path: &Path) -> Result<Vec<u8>, VaultError> {
             unimplemented!("not exercised by this test")
         }
@@ -4407,6 +4427,14 @@ mod tests {
                 _options: ExecOptions<'_>,
             ) -> Result<ExecOutput, VaultError> {
                 unimplemented!("not exercised by this test")
+            }
+            /// This double has no links or special files to refuse.
+            async fn read_regular_file(
+                &self,
+                path: &Path,
+                _max_len: u64,
+            ) -> Result<Vec<u8>, VaultError> {
+                self.read_file(path).await
             }
             async fn read_file(&self, _path: &Path) -> Result<Vec<u8>, VaultError> {
                 unimplemented!("not exercised by this test")
@@ -4485,6 +4513,14 @@ mod tests {
             _options: ExecOptions<'_>,
         ) -> Result<ExecOutput, VaultError> {
             unimplemented!("not exercised by this test")
+        }
+        /// This double has no links or special files to refuse.
+        async fn read_regular_file(
+            &self,
+            path: &Path,
+            _max_len: u64,
+        ) -> Result<Vec<u8>, VaultError> {
+            self.read_file(path).await
         }
         async fn read_file(&self, _path: &Path) -> Result<Vec<u8>, VaultError> {
             if let Some(held) = self.held.lock().unwrap().clone() {
@@ -4637,6 +4673,14 @@ mod tests {
                 options: ExecOptions<'_>,
             ) -> Result<ExecOutput, VaultError> {
                 self.0.exec(cmd, args, options).await
+            }
+            /// This double has no links or special files to refuse.
+            async fn read_regular_file(
+                &self,
+                path: &Path,
+                _max_len: u64,
+            ) -> Result<Vec<u8>, VaultError> {
+                self.read_file(path).await
             }
             async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
                 self.0.read_file(path).await
@@ -4911,6 +4955,14 @@ mod tests {
         ) -> Result<ExecOutput, VaultError> {
             self.inner.exec(cmd, args, options).await
         }
+        /// This double has no links or special files to refuse.
+        async fn read_regular_file(
+            &self,
+            path: &Path,
+            _max_len: u64,
+        ) -> Result<Vec<u8>, VaultError> {
+            self.read_file(path).await
+        }
         async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
             if path == self.inner.config_dir().join(REVOCATION_LOCK_FILE) {
                 let call = self
@@ -5104,6 +5156,14 @@ mod tests {
         async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
             self.before(path, LockOp::Read);
             self.inner.read_file(path).await
+        }
+        async fn read_regular_file(
+            &self,
+            path: &Path,
+            max_len: u64,
+        ) -> Result<Vec<u8>, VaultError> {
+            self.before(path, LockOp::Read);
+            self.inner.read_regular_file(path, max_len).await
         }
         async fn write_file(
             &self,
@@ -5600,6 +5660,13 @@ mod tests {
             }
             async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
                 self.0.read_file(path).await
+            }
+            async fn read_regular_file(
+                &self,
+                path: &Path,
+                max_len: u64,
+            ) -> Result<Vec<u8>, VaultError> {
+                self.0.read_regular_file(path, max_len).await
             }
             async fn write_file(
                 &self,

@@ -16,8 +16,10 @@ import * as assert from 'node:assert/strict'
 import { createCipheriv, createHash, hkdfSync, randomBytes } from 'node:crypto'
 import { EventEmitter, once } from 'node:events'
 import { promises } from 'node:fs'
+import type { PathLike, StatOptions } from 'node:fs'
 import {
   chmod,
+  lstat,
   mkdir,
   mkdtemp,
   readdir,
@@ -31,7 +33,7 @@ import {
 } from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { lockTrustManifest } from '../../host/trust-lock.js'
 import {
@@ -1388,6 +1390,130 @@ describe('@vaultkeeper/wasm SDK', () => {
     })
   })
 
+  /**
+   * Point `dir`'s config at a file store whose directory leaves room only for
+   * its shortest entry name, holding entry `b`, and return that directory.
+   */
+  async function storeAtPathLimit(dir: string): Promise<string> {
+    const configure = async (storage: string): Promise<void> => {
+      const config = {
+        version: 1,
+        backends: [{ type: 'file', enabled: true, path: storage }],
+        keyRotation: { gracePeriodDays: 7 },
+        defaults: { ttlMinutes: 60, trustTier: 3 },
+      }
+      await writeFile(join(dir, 'config.json'), JSON.stringify(config))
+    }
+    // A fresh store's first write also lists `signing-keys/` beside its
+    // entries, which cannot be addressed at this depth, so create the
+    // store at a short path and move it into place.
+    const shallow = join(dir, 's')
+    await configure(shallow)
+    const first = await VaultKeeper.create({ skipDoctor: true }, dir)
+    await first.store('b', 'other')
+    first.dispose()
+    // Linux PATH_MAX counts the terminating NUL; `61.enc` (ID `a`) then
+    // ends exactly at the limit, where a 19-byte stage name cannot.
+    const budget = 4096 - 1 - '/s/61.enc'.length
+    let parent = dir
+    while (parent.length < budget) {
+      const remaining = budget - parent.length - 1
+      parent = join(parent, 'd'.repeat(remaining > 200 ? Math.min(200, remaining - 2) : remaining))
+      await mkdir(parent)
+    }
+    assert.equal(parent.length, budget)
+    const storage = join(parent, 's')
+    await rename(shallow, storage)
+    await configure(storage)
+    return storage
+  }
+
+  it(
+    'publishes entries in a store directory at the path limit through a compact stage (#468)',
+    { skip: process.platform !== 'linux' },
+    async () => {
+      await withTempDir(async (dir) => {
+        const storage = await storeAtPathLimit(dir)
+
+        const vault = await VaultKeeper.create({ skipDoctor: true }, dir)
+        await vault.store('a', 'first')
+        await vault.store('a', 'second')
+        assert.equal(await vault.retrieve('a'), 'second')
+        assert.equal(await vault.retrieve('b'), 'other')
+        await vault.delete('a')
+        await assert.rejects(() => vault.retrieve('a'), SecretNotFoundError)
+        vault.dispose()
+        const leftovers = (await readdir(storage)).filter(
+          (name) => !['.key', '.keep'].includes(name) && !/^6[12]\./.test(name),
+        )
+        assert.deepEqual(leftovers, [])
+      })
+    },
+  )
+
+  it(
+    'refuses a compact stage on a host without no-replace creation (#468)',
+    { skip: process.platform !== 'linux' },
+    async () => {
+      await withTempDir(async (dir) => {
+        const storage = await storeAtPathLimit(dir)
+        const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+        // A custom host without the optional atomic publisher can reserve a
+        // stage only best-effort, which a short compact name cannot make safe.
+        const host = createNodeHost(dir)
+        delete host.writeFileIfAbsent
+        const vault = await createVaultKeeper(
+          {
+            ...host,
+            // Write in place, as a simple custom host might, so only the
+            // stage name decides whether the write fits.
+            writeFile: (path: string, content: Uint8Array, mode: number) =>
+              writeFile(path, content, { mode }),
+          },
+          { skipDoctor: true },
+        )
+        try {
+          await assert.rejects(() => vault.store('a', 'value'), {
+            vaultErrorCode: 'filesystem',
+            code: 'ENAMETOOLONG',
+          })
+        } finally {
+          vault.free()
+        }
+        assert.deepEqual((await readdir(storage)).sort(), ['.key', '.keep', '62.enc'].sort())
+      })
+    },
+  )
+
+  it('reports a failure after a hard-link publication without its errno code (#468)', async (t) => {
+    await withTempDir(async (dir) => {
+      const host = createNodeHost(dir)
+      const writeFileIfAbsent = host.writeFileIfAbsent?.bind(host)
+      assert.ok(writeFileIfAbsent)
+      const destination = join(dir, 'entry.enc')
+      const realLstat = lstat
+      // Fail the post-link check that the destination still holds this
+      // writer's stage, with a code the core would otherwise act on.
+      t.mock.method(promises, 'lstat', (path: PathLike, options?: StatOptions) =>
+        path === destination && options?.bigint === true
+          ? Promise.reject(Object.assign(new Error('name too long'), { code: 'ENAMETOOLONG' }))
+          : realLstat(path, options),
+      )
+      syncBuiltinESMExports()
+      try {
+        await assert.rejects(writeFileIfAbsent(destination, new Uint8Array([1]), 0o600), {
+          code: undefined,
+          message: /name too long/,
+        })
+      } finally {
+        t.mock.restoreAll()
+        syncBuiltinESMExports()
+      }
+      // The destination was published before the failure.
+      assert.deepEqual(await readFile(destination), Buffer.from([1]))
+    })
+  })
+
   it('uses the configured file directory for storage, retrieval, and deletion', async () => {
     await withTempDir(async (dir) => {
       const storage = join(dir, 'isolated')
@@ -1406,6 +1532,218 @@ describe('@vaultkeeper/wasm SDK', () => {
       await vault.delete('isolated')
       await assert.rejects(() => vault.retrieve('isolated'), SecretNotFoundError)
       vault.dispose()
+    })
+  })
+
+  it(
+    'refuses a file-store entry or .key swapped for a link after the alias check',
+    { skip: process.platform === 'win32' },
+    async () => {
+      await withTempDir(async (dir) => {
+        const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+        // Two vaults, each with its own configured store.
+        const store = async (name: string): Promise<{ configDir: string; storage: string }> => {
+          const configDir = join(dir, `${name}-config`)
+          const storage = join(dir, name)
+          await mkdir(configDir)
+          const config = {
+            version: 1,
+            backends: [{ type: 'file', enabled: true, path: storage }],
+            keyRotation: { gracePeriodDays: 7 },
+            defaults: { ttlMinutes: 60, trustTier: 3 },
+          }
+          await writeFile(join(configDir, 'config.json'), JSON.stringify(config))
+          const vault = await VaultKeeper.create({ skipDoctor: true }, configDir)
+          try {
+            await vault.store('a', name)
+          } finally {
+            vault.dispose()
+          }
+          return { configDir, storage }
+        }
+        const victim = await store('victim')
+        const other = await store('other')
+        // `<hex("a")>` is `61`; a store apart from signing uses `.enc`.
+        const entry = (storage: string): string => join(storage, '61.enc')
+        // The alias check passes, as it does when the swap happens after it.
+        const swapped = () =>
+          createVaultKeeper(
+            {
+              ...createNodeHost(victim.configDir),
+              canonicalizePath: (path: string) => Promise.resolve(path),
+            },
+            { skipDoctor: true },
+          )
+
+        // Only `.key` is a link: following it would decrypt the copied entry
+        // with the other store's key and return its secret.
+        await writeFile(entry(victim.storage), await readFile(entry(other.storage)))
+        await unlink(join(victim.storage, '.key'))
+        await symlink(join(other.storage, '.key'), join(victim.storage, '.key'))
+        const keyVault = await swapped()
+        try {
+          await assert.rejects(keyVault.retrieve('a'), {
+            vaultErrorCode: 'filesystem',
+            code: 'ELOOP',
+            path: join(victim.storage, '.key'),
+          })
+        } finally {
+          keyVault.free()
+        }
+
+        // Now the entry is a link to the other store's entry too.
+        await unlink(entry(victim.storage))
+        await symlink(entry(other.storage), entry(victim.storage))
+        const entryVault = await swapped()
+        try {
+          await assert.rejects(entryVault.retrieve('a'), {
+            vaultErrorCode: 'filesystem',
+            code: 'ELOOP',
+            path: entry(victim.storage),
+          })
+        } finally {
+          entryVault.free()
+        }
+      })
+    },
+  )
+
+  it(
+    'fails promptly instead of blocking on a FIFO planted as a file-store entry',
+    { skip: process.platform === 'win32', timeout: 10_000 },
+    async () => {
+      await withTempDir(async (dir) => {
+        const storage = join(dir, 'isolated')
+        const config = {
+          version: 1,
+          backends: [{ type: 'file', enabled: true, path: storage }],
+          keyRotation: { gracePeriodDays: 7 },
+          defaults: { ttlMinutes: 60, trustTier: 3 },
+        }
+        await writeFile(join(dir, 'config.json'), JSON.stringify(config))
+        const vault = await VaultKeeper.create({ skipDoctor: true }, dir)
+        try {
+          await vault.store('kept', 'value')
+          // `<hex("a")>.sec` and `<hex("b")>.enc`.
+          for (const name of ['61.sec', '62.enc']) {
+            await new Promise<void>((resolve, reject) => {
+              spawn('mkfifo', [join(storage, name)], { stdio: 'ignore' })
+                .on('error', reject)
+                .on('exit', (code) => {
+                  if (code === 0) resolve()
+                  else reject(new Error(`mkfifo exited ${String(code)}`))
+                })
+            })
+          }
+          for (const id of ['a', 'b']) {
+            await assert.rejects(vault.retrieve(id), (error: unknown) => {
+              assert.ok(error instanceof FilesystemError, String(error))
+              assert.match(error.message, /not a regular file/)
+              return true
+            })
+          }
+          assert.equal(await vault.retrieve('kept'), 'value')
+        } finally {
+          vault.dispose()
+        }
+      })
+    },
+  )
+
+  it('reads file-store entries and keys with a size cap and fails closed without readRegularFile', async () => {
+    await withTempDir(async (dir) => {
+      const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+      const storage = join(dir, 'isolated')
+      const config = {
+        version: 1,
+        backends: [{ type: 'file', enabled: true, path: storage }],
+        keyRotation: { gracePeriodDays: 7 },
+        defaults: { ttlMinutes: 60, trustTier: 3 },
+      }
+      await writeFile(join(dir, 'config.json'), JSON.stringify(config))
+      const nodeHost = createNodeHost(dir)
+      const readRegularFile = (path: string, maxBytes: number): Promise<Uint8Array> => {
+        if (nodeHost.readRegularFile === undefined) {
+          throw new Error('createNodeHost must implement readRegularFile')
+        }
+        return nodeHost.readRegularFile(path, maxBytes)
+      }
+      // Each cap the core passes, by file name, and every array returned.
+      const caps = new Map<string, number>()
+      const returned: Uint8Array[] = []
+      const vault = await createVaultKeeper(
+        {
+          ...nodeHost,
+          readRegularFile: async (path: string, maxBytes: number) => {
+            caps.set(basename(path), maxBytes)
+            const bytes = await readRegularFile(path, maxBytes)
+            returned.push(bytes)
+            return bytes
+          },
+        },
+        { skipDoctor: true },
+      )
+      try {
+        await vault.store('a', 'value')
+        assert.equal(await vault.retrieve('a'), 'value')
+      } finally {
+        vault.free()
+      }
+      // The bridge zeroes each JS array once it has copied the bytes out, so
+      // no key or entry bytes linger in JS memory.
+      assert.ok(returned.some((bytes) => bytes.byteLength > 0))
+      for (const bytes of returned) {
+        assert.ok(
+          bytes.every((byte) => byte === 0),
+          'readRegularFile results must be zeroed',
+        )
+      }
+      // A `.key` is read with the key-file cap, an entry with the entry cap.
+      assert.equal(caps.get('.key'), 1024)
+      assert.equal(caps.get('61.enc'), 16 * 1024 * 1024)
+
+      // A host result over the cap is refused by the bridge as well, and
+      // zeroed.
+      const refused: Uint8Array[] = []
+      const oversized = await createVaultKeeper(
+        {
+          ...nodeHost,
+          readRegularFile: (_path: string, maxBytes: number) => {
+            const bytes = new Uint8Array(maxBytes + 1).fill(0xff)
+            refused.push(bytes)
+            return Promise.resolve(bytes)
+          },
+        },
+        { skipDoctor: true },
+      )
+      try {
+        await assert.rejects(oversized.retrieve('a'), {
+          vaultErrorCode: 'filesystem',
+          code: 'EFBIG',
+        })
+      } finally {
+        oversized.free()
+      }
+      assert.ok(refused.length > 0)
+      for (const bytes of refused) {
+        assert.ok(
+          bytes.every((byte) => byte === 0),
+          'a refused readRegularFile result must be zeroed',
+        )
+      }
+
+      // A host without readRegularFile never falls back to a link-following read.
+      const legacyHost = createNodeHost(dir)
+      delete legacyHost.readRegularFile
+      const legacy = await createVaultKeeper(legacyHost, { skipDoctor: true })
+      try {
+        await assert.rejects(legacy.retrieve('a'), {
+          vaultErrorCode: 'filesystem',
+          code: 'ENOTSUP',
+        })
+      } finally {
+        legacy.free()
+      }
     })
   })
 

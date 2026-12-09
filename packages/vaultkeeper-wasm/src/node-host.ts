@@ -172,6 +172,11 @@ function toHostFilesystemError(err: unknown, path: string): HostFilesystemError 
   return new HostFilesystemError(message, path, code)
 }
 
+/** The same failure with no errno code, for a failure after publication. */
+function withoutErrnoCode(err: HostFilesystemError): HostFilesystemError {
+  return new HostFilesystemError(err.message, err.path, undefined)
+}
+
 /**
  * Key and repair-candidate names the core publishes with `publishFileIfAbsent`
  * and then reads to seal records under, plus the initial token state. Only reads of these wait for a pending
@@ -201,6 +206,150 @@ async function renameFallbackMayBeActive(dir: string): Promise<boolean> {
     return (await lstat(lock)).isDirectory()
   } catch (err) {
     return !(isErrnoException(err) && err.code === 'ENOENT')
+  }
+}
+
+/**
+ * Open flags that never follow a link at the final path component, never
+ * block on a FIFO planted at the path, and never make a terminal device the
+ * controlling terminal. Windows has none of these flags; there
+ * {@link readRegularFileOnce} instead requires the opened handle to be the
+ * file that `lstat` inspected.
+ */
+const NO_FOLLOW_READ_FLAGS =
+  osPlatform() === 'win32'
+    ? constants.O_RDONLY
+    : constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | constants.O_NOCTTY
+
+/** A link or special file in place of a file the core reads as a regular file. */
+function notRegularFile(path: string): HostFilesystemError {
+  return new HostFilesystemError(
+    `Refusing to read ${path}: it is not a regular file (a link, directory, FIFO, socket or device)`,
+    path,
+    'ELOOP',
+  )
+}
+
+/** A regular file larger than the core's cap for what it is reading. */
+function fileTooLarge(path: string, maxBytes: number): HostFilesystemError {
+  return new HostFilesystemError(
+    `Refusing to read ${path}: it is larger than ${String(maxBytes)} bytes`,
+    path,
+    'EFBIG',
+  )
+}
+
+/**
+ * Whether an open failed on something other than a regular file: `O_NOFOLLOW`
+ * reports a link at the final component as ELOOP (EMLINK on FreeBSD and
+ * NetBSD), and a socket fails the open with ENXIO. Any other failure on a path
+ * that `lstat` shows is not a regular file counts too.
+ */
+async function openFailedOnNonRegularFile(err: unknown, path: string): Promise<boolean> {
+  if (!isErrnoException(err)) return false
+  if (err.code === 'ELOOP' || err.code === 'EMLINK' || err.code === 'ENXIO') return true
+  if (err.code === 'ENOENT') return false
+  try {
+    return !(await lstat(path)).isFile()
+  } catch {
+    return false
+  }
+}
+
+/**
+ * The part of a `FileHandle` that {@link readBounded} uses.
+ * @internal
+ */
+export interface BoundedReadSource {
+  read(
+    buffer: Buffer,
+    offset: number,
+    length: number,
+    position: null,
+  ): Promise<{ readonly bytesRead: number }>
+}
+
+/**
+ * Read at most `maxBytes + 1` bytes into one buffer sized from `sizeHint`
+ * (the handle's `fstat` size), so a file that grew past the cap is still
+ * refused. A short read only advances the offset, so the bytes returned are
+ * exactly the bytes read. The buffer grows, within the cap, only if the file
+ * grew after `fstat`. The returned `Buffer` views the buffer that was read
+ * into; every other buffer, and the read buffer on any failure, is zeroed.
+ * @internal
+ */
+export async function readBounded(
+  handle: BoundedReadSource,
+  path: string,
+  maxBytes: number,
+  sizeHint: number,
+): Promise<Buffer> {
+  // One byte past the expected size detects a file that grew.
+  let buffer = Buffer.alloc(Math.min(Math.max(sizeHint, 0), maxBytes) + 1)
+  let total = 0
+  let returned = false
+  try {
+    for (;;) {
+      if (total === buffer.byteLength) {
+        if (total > maxBytes) throw fileTooLarge(path, maxBytes)
+        const grown = Buffer.alloc(Math.min(buffer.byteLength * 2, maxBytes + 1))
+        buffer.copy(grown, 0, 0, total)
+        buffer.fill(0)
+        buffer = grown
+      }
+      const { bytesRead } = await handle.read(buffer, total, buffer.byteLength - total, null)
+      if (bytesRead === 0) break
+      total += bytesRead
+    }
+    if (total > maxBytes) throw fileTooLarge(path, maxBytes)
+    returned = true
+    return buffer.subarray(0, total)
+  } finally {
+    // The buffer may hold key bytes; on failure nothing else references it.
+    if (!returned) buffer.fill(0)
+  }
+}
+
+/**
+ * Open `path` once without following a link at its final component and
+ * without blocking, check the opened handle with `fstat`, and read it through
+ * that handle only when it is a regular file of at most `maxBytes` bytes.
+ * Mirrors the TypeScript library's `readFileThroughHandle` and the native
+ * host's `read_regular_file` (issues #467, #471).
+ */
+async function readRegularFileOnce(path: string, maxBytes: number): Promise<Buffer> {
+  // Windows cannot open without following a link, so the regular file that
+  // `lstat` inspected is pinned by identity and the opened handle must match.
+  let inspected: { readonly dev: bigint; readonly ino: bigint } | undefined
+  if (osPlatform() === 'win32') {
+    const linkStat = await lstat(path, { bigint: true })
+    if (!linkStat.isFile()) throw notRegularFile(path)
+    inspected = { dev: linkStat.dev, ino: linkStat.ino }
+  }
+  let handle: FileHandle
+  try {
+    handle = await open(path, NO_FOLLOW_READ_FLAGS)
+  } catch (err) {
+    if (await openFailedOnNonRegularFile(err, path)) throw notRegularFile(path)
+    throw err
+  }
+  try {
+    const opened = await handle.stat({ bigint: true })
+    if (!opened.isFile()) throw notRegularFile(path)
+    // A link swapped in after `lstat` opens its target, which has another
+    // identity. Without a file identity the swap cannot be ruled out: refuse.
+    if (
+      inspected !== undefined &&
+      (inspected.ino === 0n || opened.ino !== inspected.ino || opened.dev !== inspected.dev)
+    ) {
+      throw notRegularFile(path)
+    }
+    // Refused from the handle's size before anything is read, so a planted
+    // (for example sparse) oversized file is never buffered.
+    if (opened.size > BigInt(maxBytes)) throw fileTooLarge(path, maxBytes)
+    return await readBounded(handle, path, maxBytes, Number(opened.size))
+  } finally {
+    await handle.close().catch(() => undefined)
   }
 }
 
@@ -583,6 +732,25 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
       }
     },
 
+    async readRegularFile(path: string, maxBytes: number): Promise<Uint8Array> {
+      try {
+        // A Buffer is a Uint8Array: returned as is, so no second, unzeroed
+        // copy of key bytes is left behind.
+        const first = await readRegularFileOnce(path, maxBytes)
+        // As in `readFile`: a key file is returned only from a read made
+        // after a pending rename fallback (`.vkl`) is seen free, or inside it.
+        if (!SETTLED_KEY_FILES.has(basename(path))) return first
+        first.fill(0)
+        const dir = dirname(path)
+        if (!(await renameFallbackMayBeActive(dir))) {
+          return await readRegularFileOnce(path, maxBytes)
+        }
+        return await withPublicationLock(dir, () => readRegularFileOnce(path, maxBytes))
+      } catch (err) {
+        throw toHostFilesystemError(err, path)
+      }
+    },
+
     async writeFile(path: string, content: Uint8Array, mode: number): Promise<void> {
       // Ensure parent directory exists (use path.dirname for cross-platform support)
       const dir = dirname(path)
@@ -647,9 +815,18 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
           }
           throw err
         }
-        return await afterRenameFallbackSettles(dir, () =>
-          stillHoldsStage(path, stage.path, content),
-        )
+        try {
+          return await afterRenameFallbackSettles(dir, () =>
+            stillHoldsStage(path, stage.path, content),
+          )
+        } catch (err) {
+          // `path` is linked now. Only failures that left nothing there carry
+          // their errno code, so the core never answers one of these (for
+          // example `ENAMETOOLONG`) by retrying under another name and
+          // leaving this published file behind. Mirrors the native CLI's
+          // `publish_local_file`.
+          throw withoutErrnoCode(toHostFilesystemError(err, path))
+        }
       } catch (err) {
         if (err instanceof LockingNotSupportedError) throw err
         throw toHostFilesystemError(err, path)

@@ -344,6 +344,14 @@ mod tests {
                 other => panic!("unexpected secret-tool invocation: {other:?}"),
             }
         }
+        /// This double has no links or special files to refuse.
+        async fn read_regular_file(
+            &self,
+            path: &Path,
+            _max_len: u64,
+        ) -> Result<Vec<u8>, VaultError> {
+            self.read_file(path).await
+        }
         async fn read_file(&self, _path: &Path) -> Result<Vec<u8>, VaultError> {
             panic!("SecretToolBackend must not touch the filesystem")
         }
@@ -650,6 +658,14 @@ mod tests {
                     exit_code: 1,
                 })
             }
+            /// This double has no links or special files to refuse.
+            async fn read_regular_file(
+                &self,
+                path: &Path,
+                _max_len: u64,
+            ) -> Result<Vec<u8>, VaultError> {
+                self.read_file(path).await
+            }
             async fn read_file(&self, p: &Path) -> Result<Vec<u8>, VaultError> {
                 self.inner.read_file(p).await
             }
@@ -743,6 +759,14 @@ mod tests {
                     });
                 }
                 self.inner.exec(cmd, args, options).await
+            }
+            /// This double has no links or special files to refuse.
+            async fn read_regular_file(
+                &self,
+                path: &Path,
+                _max_len: u64,
+            ) -> Result<Vec<u8>, VaultError> {
+                self.read_file(path).await
             }
             async fn read_file(&self, p: &Path) -> Result<Vec<u8>, VaultError> {
                 self.inner.read_file(p).await

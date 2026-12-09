@@ -127,7 +127,59 @@ pub trait HostPlatform: Send + Sync {
     }
 
     /// Read a file.
+    ///
+    /// The core opens an existing key for a write with this read and then
+    /// seals records under the bytes it returns. A host whose publication can
+    /// fall back to check-then-rename under a lock (the built-in hosts' `.vkl`
+    /// fallback) must not return key material that a pending rename is about
+    /// to replace: for key files it waits for that lock and reads again inside
+    /// it, failing (never returning the provisional bytes) if the wait times
+    /// out. The native and WASM Node hosts do this for `.key`, `.k.r`,
+    /// `.keys.wrap`, `.keys.wrap.r` and `keys.enc` (issue #469).
+    ///
+    /// This settle contract belongs to the key files, not to this method: any
+    /// host method the core uses to read one of those files (this one, or any
+    /// other read method added for them) must honour it the same way. A
+    /// `.vkl` that is never released and cannot be reclaimed therefore makes
+    /// key reads fail after the wait, not only writes.
     async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError>;
+
+    /// Read a regular file of at most `max_len` bytes through one handle,
+    /// without following a link at its final path component and without
+    /// blocking on a special file.
+    ///
+    /// The file store reads every entry and its `.key` through this method
+    /// (issues #467, #471). Checking a path and then reading it by name
+    /// leaves a window in which a writer of the store directory can swap in
+    /// a link to another file, or plant a FIFO that blocks the read forever.
+    /// Implementations must therefore:
+    ///
+    /// - open the path without following a link at its final component
+    ///   (POSIX `O_NOFOLLOW`; on Windows, refuse a path whose `lstat` is not
+    ///   a regular file and require the opened handle to have the file
+    ///   identity that `lstat` inspected);
+    /// - never block while opening (POSIX `O_NONBLOCK`), so a FIFO is
+    ///   reported rather than waited on, and never acquire a controlling
+    ///   terminal (`O_NOCTTY`);
+    /// - check that the **opened handle** is a regular file no larger than
+    ///   `max_len` bytes, and read the contents through that same handle,
+    ///   reading no more than `max_len + 1` bytes so a file that grows past
+    ///   the cap after the check is still refused without being buffered.
+    ///
+    /// Report a missing path as [`VaultError::Filesystem`] with code
+    /// `ENOENT`; a link, directory, FIFO, socket, device or other non-regular
+    /// file as [`VaultError::Filesystem`] with code `ELOOP`; and a file
+    /// larger than `max_len` as [`VaultError::Filesystem`] with code `EFBIG`.
+    /// Any other failure is a [`VaultError::Filesystem`] carrying the host's
+    /// code.
+    ///
+    /// This method is required: a host must not fall back to
+    /// [`HostPlatform::read_file`], which follows links. A host that cannot
+    /// make these guarantees should fail with code `ENOTSUP`, which the file
+    /// store propagates rather than treating the entry as unreadable. Hosts
+    /// whose storage has no links or special files (for example an in-memory
+    /// test double) can delegate to `read_file`.
+    async fn read_regular_file(&self, path: &Path, max_len: u64) -> Result<Vec<u8>, VaultError>;
 
     /// Write a file with the given Unix permission `mode` (e.g. `0o600`).
     /// On non-Unix platforms the mode hint may be ignored.
