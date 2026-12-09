@@ -3,7 +3,8 @@
  *
  * @remarks
  * The lock is the file `keys.enc.lock`, created exclusively beside `keys.enc`
- * and holding an epoch-millisecond marker. Where hard links work, the marker
+ * and holding a marker `<epoch ms>-<32 hex digit nonce>` that is unique to
+ * each holder (see {@link markerCreatedMs}). Where hard links work, the marker
  * is written to a temp sibling and linked into place (`link` fails with
  * `EEXIST` while the lock is held), so the lock never exists without its
  * marker; otherwise it is created with `O_CREAT | O_EXCL`. The
@@ -16,19 +17,27 @@
  *   {@link LOCK_WAIT_BUDGET_MS} of elapsed time;
  * - a lock whose marker is more than {@link LOCK_STALE_AFTER_MS} away from
  *   now (in either direction, so a clock stepped back cannot pin it), or
- *   whose marker is empty or not a timestamp and whose file was last
- *   modified that long ago, was left by a writer that crashed or was
- *   cancelled; the next waiter takes it over, re-reading the marker and
- *   modification time first so it never deletes a fresh lock;
+ *   whose marker is empty or malformed and whose file was last modified that
+ *   long ago, was left by a writer that crashed or was cancelled. The next
+ *   waiter takes it over atomically (issues #459, #472): it renames the lock
+ *   to a name only it uses (only one renamer can move a given file), deletes
+ *   what it moved only if that file is itself stale, and otherwise puts it
+ *   back with an exclusive create;
+ * - holding the lock means the lock file holds the holder's own marker. After
+ *   creating the lock, a writer reads it back and treats another writer's
+ *   marker as contention;
  * - before publishing, the holder confirms the lock still holds its marker
- *   (fencing), so a writer that stalled past the stale threshold and was
- *   taken over writes nothing;
- * - release deletes the lock only while it still holds the releaser's own
- *   marker, so a writer that stalled past the stale threshold never deletes
- *   the lock of the writer that took over from it. Release reads the marker
- *   and then deletes; a takeover landing between those two calls would lose
- *   its lock, which needs this writer to stall for the whole stale threshold
- *   inside that gap.
+ *   and `keys.enc` is unchanged (fencing), so a writer that lost its lock
+ *   writes nothing;
+ * - release renames the lock aside the same way and deletes it only if it
+ *   holds the releaser's own marker, so a writer that stalled past the stale
+ *   threshold never removes the lock of the writer that took over from it
+ *   (issue #473).
+ *
+ * A residual window remains between the fence check and the rename of
+ * `keys.enc`: a holder that stalls there for the whole stale threshold can
+ * still overwrite the update of the writer that took over. Closing it needs
+ * an OS lock held across the rename, which not every host can provide.
  *
  * @internal
  */
@@ -69,26 +78,110 @@ async function modifiedMs(lockPath: string): Promise<number | undefined> {
   }
 }
 
+async function entryExists(entryPath: string): Promise<boolean> {
+  try {
+    await fs.lstat(entryPath)
+    return true
+  } catch (err) {
+    if (hasErrorCode(err, 'ENOENT')) return false
+    throw err
+  }
+}
+
+/** Hex digits in a marker's per-holder nonce. Matches the Rust core. */
+const NONCE_HEX_LENGTH = 32
+
 /**
- * Whether a lock holding `marker`, last modified at `mtimeMs`, is abandoned at
- * `now`. Matches `lock_is_stale` in the Rust core: a decimal marker is judged
- * by its own timestamp, an empty or non-numeric one (a writer killed between
- * creating the file and writing its marker) by the file's modification time,
- * and either is stale once it is more than {@link LOCK_STALE_AFTER_MS} away
- * from `now` in either direction.
- * @internal
+ * How many times a writer re-checks a lock it just created, or retries moving
+ * its lock aside on release, before giving up. Matches the Rust core.
  */
-export function isStaleLock(marker: string, mtimeMs: number | undefined, now: number): boolean {
-  const text = marker.trim()
-  const created = /^\d+$/.test(text) ? Number(text) : mtimeMs
-  return created !== undefined && Math.abs(now - created) > LOCK_STALE_AFTER_MS
+const CONFIRM_ATTEMPTS = 4
+
+/**
+ * A fresh, holder-unique marker: `<epoch ms>-<32 lowercase hex digits>`. The
+ * nonce tells holders apart even when two were created in the same
+ * millisecond (issue #472). Released readers judge a marker that is not purely
+ * decimal by the lock file's modification time, which for these markers is
+ * the creation time, so they still reclaim it when stale.
+ */
+function newMarker(): string {
+  return `${String(Date.now())}-${randomBytes(NONCE_HEX_LENGTH / 2).toString('hex')}`
 }
 
 /**
- * Delete `lockPath` if it is abandoned (see {@link isStaleLock}). The marker
- * and modification time are read again immediately before deleting, so a lock
- * another waiter recreated in between (which carries a fresh marker, or for
- * an empty marker a fresh modification time) is left alone.
+ * The creation time a lock marker carries: a bare decimal epoch-ms timestamp
+ * (written by older releases) or `<epoch ms>-<32 lowercase hex digits>`.
+ * `undefined` for an empty or malformed marker. Matches `marker_created_ms`
+ * in the Rust core.
+ * @internal
+ */
+export function markerCreatedMs(marker: string): number | undefined {
+  const match = /^(\d+)(?:-[0-9a-f]{32})?$/.exec(marker.trim())
+  return match?.[1] === undefined ? undefined : Number(match[1])
+}
+
+/**
+ * Whether a lock holding `marker`, last modified at `mtimeMs`, is abandoned at
+ * `now`. Matches `lock_is_stale` in the Rust core: a marker carrying a
+ * creation time (see {@link markerCreatedMs}) is judged by it, an empty or
+ * malformed one (a writer killed between creating the file and writing its
+ * marker) by the file's modification time, and either is stale once it is
+ * more than {@link LOCK_STALE_AFTER_MS} away from `now` in either direction.
+ * Without a modification time a malformed marker is never stale.
+ * @internal
+ */
+export function isStaleLock(marker: string, mtimeMs: number | undefined, now: number): boolean {
+  const created = markerCreatedMs(marker) ?? mtimeMs
+  return created !== undefined && Math.abs(now - created) > LOCK_STALE_AFTER_MS
+}
+
+/** The aside name a taker or releaser moves the lock to while inspecting it. */
+function asidePath(lockPath: string, kind: string, token: string): string {
+  return `${lockPath}.${token}.${kind}`
+}
+
+/** The nonce of one of our own markers, unique per holder; otherwise random. */
+function markerNonce(marker: string): string {
+  const nonce = marker.trim().split('-')[1]
+  return nonce?.length === NONCE_HEX_LENGTH ? nonce : randomBytes(8).toString('hex')
+}
+
+/**
+ * Inspect a lock file this writer atomically moved from `lockPath` to
+ * `aside`, which no other writer touches. Delete it if `discard` says it is
+ * the file this writer meant to remove; otherwise it is another writer's live
+ * lock moved by mistake, so put it back with an exclusive create (never
+ * replacing a lock created meanwhile) and delete the aside copy. If putting it
+ * back loses to a new creator, the displaced holder's fence fails before it
+ * publishes. Rejects when the moved entry cannot be read, after moving it
+ * back if the lock path is still free.
+ */
+async function claimAside(
+  lockPath: string,
+  aside: string,
+  discard: (captured: Buffer, mtimeMs: number | undefined) => boolean,
+): Promise<void> {
+  let captured: Buffer
+  try {
+    captured = await fs.readFile(aside)
+  } catch (err) {
+    if (!(await entryExists(lockPath).catch(() => true))) {
+      await fs.rename(aside, lockPath).catch(() => undefined)
+    }
+    throw toFilesystemError(err, 'key-state lock', aside, 'read')
+  }
+  if (!discard(captured, await modifiedMs(aside))) {
+    await tryCreate(lockPath, captured).catch(() => false)
+  }
+  await fs.unlink(aside).catch(() => undefined)
+}
+
+/**
+ * Take over `lockPath` if it is abandoned (see {@link isStaleLock}). The marker
+ * and modification time are read twice, and the lock is then renamed to a
+ * name unique to this waiter, so only one waiter ever acts on a given lock
+ * file. What was moved is deleted only if it is itself stale; a fresh lock
+ * recreated before the rename is put back (see {@link claimAside}).
  */
 async function takeOverIfStale(lockPath: string): Promise<void> {
   let observed: string | undefined
@@ -107,7 +200,38 @@ async function takeOverIfStale(lockPath: string): Promise<void> {
     return
   }
   if (current !== observed || (await modifiedMs(lockPath)) !== observedMtime) return
-  await fs.unlink(lockPath).catch(() => undefined)
+  const aside = asidePath(lockPath, 'stale', randomBytes(8).toString('hex'))
+  try {
+    await fs.rename(lockPath, aside)
+  } catch {
+    // Another waiter moved it first, or its holder released it.
+    return
+  }
+  await claimAside(lockPath, aside, (captured, mtimeMs) =>
+    isStaleLock(captured.toString('utf8'), mtimeMs, Date.now()),
+  ).catch(() => undefined)
+}
+
+/**
+ * After creating the lock, confirm it still holds `marker` before treating it
+ * as held (issue #459): a taker that misjudged the new lock may have moved it
+ * aside. Another writer's marker means contention. A missing lock (moved aside
+ * and not yet put back) is re-created with the same marker, which is safe
+ * whether or not the taker's restore lands first.
+ */
+async function confirmAcquired(lockPath: string, marker: string): Promise<boolean> {
+  for (let attempt = 0; attempt < CONFIRM_ATTEMPTS; attempt++) {
+    if (attempt > 0) await setTimeout(retryPauseMs(0))
+    let current: string | undefined
+    try {
+      current = await readMarker(lockPath)
+    } catch {
+      current = undefined
+    }
+    if (current !== undefined) return current === marker
+    await tryCreate(lockPath, marker)
+  }
+  return (await readMarker(lockPath)) === marker
 }
 
 /**
@@ -131,7 +255,7 @@ async function restoreOwnerAccess(file: fs.FileHandle, filePath: string): Promis
  * hard-link it to `lockPath`. Resolves `true` when published, `false` when the
  * lock is held, and `undefined` when hard links are unavailable here.
  */
-async function tryLink(lockPath: string, marker: string): Promise<boolean | undefined> {
+async function tryLink(lockPath: string, marker: string | Buffer): Promise<boolean | undefined> {
   const staged = `${lockPath}.${randomBytes(8).toString('hex')}.tmp`
   try {
     const file = await fs.open(staged, 'wx', 0o600)
@@ -150,7 +274,7 @@ async function tryLink(lockPath: string, marker: string): Promise<boolean | unde
   }
 }
 
-async function tryCreate(lockPath: string, marker: string): Promise<boolean> {
+async function tryCreate(lockPath: string, marker: string | Buffer): Promise<boolean> {
   const linked = await tryLink(lockPath, marker)
   if (linked !== undefined) return linked
   let lock: fs.FileHandle
@@ -178,9 +302,14 @@ async function tryCreate(lockPath: string, marker: string): Promise<boolean> {
 async function acquire(lockPath: string, waitBudgetMs: number): Promise<string> {
   const started = performance.now()
   for (let attempt = 0; ; attempt++) {
-    const marker = String(Date.now())
-    if (await tryCreate(lockPath, marker)) return marker
-    await takeOverIfStale(lockPath)
+    const marker = newMarker()
+    if (await tryCreate(lockPath, marker)) {
+      if (await confirmAcquired(lockPath, marker)) return marker
+      // Another writer's marker is there: plain contention, nothing of ours
+      // to clean up.
+    } else {
+      await takeOverIfStale(lockPath)
+    }
     const waited = performance.now() - started
     if (waited >= waitBudgetMs) {
       const contention = Object.assign(new VaultError('Lock is held'), { code: 'EEXIST' })
@@ -199,15 +328,31 @@ async function acquire(lockPath: string, waitBudgetMs: number): Promise<string> 
   }
 }
 
-/** Delete the lock if it still holds `marker`; a lock taken over by another writer is left alone. */
+/**
+ * Remove the lock if it still holds `marker`; a lock taken over by another
+ * writer is left alone. The lock is renamed aside first and inspected there
+ * (see {@link claimAside}), so a takeover that lands while this writer is
+ * stalled cannot lose its lock (issue #473). A lock missing at release is
+ * looked for again briefly, since a mistaken taker may be about to put ours
+ * back.
+ */
 async function release(lockPath: string, marker: string): Promise<void> {
-  const current = await readMarker(lockPath)
-  if (current !== marker) return
-  try {
-    await fs.unlink(lockPath)
-  } catch (err) {
-    if (!hasErrorCode(err, 'ENOENT')) throw err
+  const aside = asidePath(lockPath, 'rel', markerNonce(marker))
+  const ours = Buffer.from(marker)
+  let failure: unknown
+  for (let attempt = 0; attempt < CONFIRM_ATTEMPTS; attempt++) {
+    if (attempt > 0) await setTimeout(retryPauseMs(0))
+    try {
+      await fs.rename(lockPath, aside)
+    } catch (err) {
+      failure = err
+      continue
+    }
+    await claimAside(lockPath, aside, (captured) => captured.equals(ours))
+    return
   }
+  if (failure === undefined || !(await entryExists(lockPath))) return
+  throw toFilesystemError(failure, 'key-state lock', lockPath, 'release')
 }
 
 /**

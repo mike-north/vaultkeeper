@@ -3400,6 +3400,204 @@ mod tests {
         }
     }
 
+    /// [`NativeHostPlatform`] with a short random pause before each lock-file
+    /// delete or rename, like a slow or loaded filesystem. It widens the
+    /// windows between a waiter's decision that the lock is stale and its
+    /// action on the lock, which is where the issue #459 race lives, so the
+    /// stress test below exercises it in tens of iterations rather than
+    /// thousands.
+    struct SlowLockIo(NativeHostPlatform);
+
+    impl SlowLockIo {
+        async fn pause_if_lock(path: &Path) {
+            let is_lock = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("keys.enc.lock"));
+            if is_lock {
+                let mut byte = [0u8; 1];
+                getrandom::fill(&mut byte).unwrap();
+                tokio::time::sleep(std::time::Duration::from_micros(u64::from(byte[0]) * 8)).await;
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl HostPlatform for SlowLockIo {
+        async fn exec(
+            &self,
+            cmd: &str,
+            args: &[&str],
+            options: vaultkeeper_core::backend::ExecOptions<'_>,
+        ) -> Result<vaultkeeper_core::backend::ExecOutput, VaultError> {
+            self.0.exec(cmd, args, options).await
+        }
+        async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
+            self.0.read_file(path).await
+        }
+        async fn write_file(
+            &self,
+            path: &Path,
+            content: &[u8],
+            mode: u32,
+        ) -> Result<(), VaultError> {
+            self.0.write_file(path, content, mode).await
+        }
+        async fn write_file_if_absent(
+            &self,
+            path: &Path,
+            content: &[u8],
+            mode: u32,
+        ) -> Result<bool, VaultError> {
+            self.0.write_file_if_absent(path, content, mode).await
+        }
+        async fn publish_file_if_absent(
+            &self,
+            path: &Path,
+            content: &[u8],
+        ) -> Result<bool, VaultError> {
+            self.0.publish_file_if_absent(path, content).await
+        }
+        async fn file_exists(&self, path: &Path) -> Result<bool, VaultError> {
+            self.0.file_exists(path).await
+        }
+        async fn canonicalize_path(&self, path: &Path) -> Result<Option<PathBuf>, VaultError> {
+            self.0.canonicalize_path(path).await
+        }
+        async fn delete_file(&self, path: &Path) -> Result<(), VaultError> {
+            Self::pause_if_lock(path).await;
+            self.0.delete_file(path).await
+        }
+        async fn rename_file(&self, from: &Path, to: &Path) -> Result<(), VaultError> {
+            Self::pause_if_lock(from).await;
+            self.0.rename_file(from, to).await
+        }
+        async fn list_dir(&self, path: &Path) -> Result<Vec<String>, VaultError> {
+            self.0.list_dir(path).await
+        }
+        async fn list_dir_for_lowercase_lookup(
+            &self,
+            path: &Path,
+            include: Box<dyn for<'name> Fn(&'name str) -> bool + Send + Sync>,
+        ) -> Result<Vec<String>, VaultError> {
+            self.0.list_dir_for_lowercase_lookup(path, include).await
+        }
+        async fn try_create_lock_file(
+            &self,
+            path: &Path,
+            content: &[u8],
+        ) -> Result<(), VaultError> {
+            self.0.try_create_lock_file(path, content).await
+        }
+        async fn file_modified_ms(&self, path: &Path) -> Result<Option<u64>, VaultError> {
+            self.0.file_modified_ms(path).await
+        }
+        fn platform(&self) -> Platform {
+            self.0.platform()
+        }
+        fn config_dir(&self) -> &Path {
+            self.0.config_dir()
+        }
+    }
+
+    /// Issue #459 regression: a lock left by a crashed holder turns stale
+    /// while many writers are queued on it. Every waiter observes the same
+    /// stale marker at about the same time, so several of them try to take
+    /// it over at once. Before takeover was made atomic, one taker could
+    /// delete the fresh lock another writer had just created, admitting two
+    /// holders, and a revocation whose call returned `Ok` was lost (about 1
+    /// in 250 iterations of this shape on the native host). Every revocation
+    /// that reports success must be on disk afterwards. The native host runs
+    /// behind [`SlowLockIo`], which widens the race windows.
+    ///
+    /// The default iteration count keeps this test fast. Set
+    /// `VAULTKEEPER_LOCK_STRESS_ITERATIONS` to run it longer (the fix was
+    /// checked with 500 iterations).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn stale_lock_takeover_under_many_writers_never_loses_a_revocation() {
+        use std::sync::Arc;
+        use vaultkeeper_core::keys::{
+            KeyMaterial, KeyStateSnapshot, load_revocation_for_validation, mutate_revocation_state,
+            save_key_state,
+        };
+
+        const WRITERS: usize = 48;
+        let iterations: usize = std::env::var("VAULTKEEPER_LOCK_STRESS_ITERATIONS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(25);
+
+        for iteration in 0..iterations {
+            let dir = tempfile::tempdir().unwrap();
+            let host = Arc::new(SlowLockIo(NativeHostPlatform::new(
+                dir.path().to_path_buf(),
+            )));
+            save_key_state(
+                host.as_ref(),
+                &KeyStateSnapshot {
+                    current: KeyMaterial {
+                        id: "k-seed".to_string(),
+                        key: vec![0x05; 32],
+                        created_at: 1_705_314_600,
+                    },
+                    previous: None,
+                    grace_period_expires_at_ms: None,
+                },
+            )
+            .await
+            .unwrap();
+
+            // A crashed holder's marker that turns stale a few milliseconds
+            // from now, while every writer below is already waiting on it.
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis();
+            let marker = (now_ms - 30_000 + 5).to_string();
+            fs::write(dir.path().join("keys.enc.lock"), marker).unwrap();
+
+            let start = Arc::new(tokio::sync::Barrier::new(WRITERS));
+            let mut tasks = Vec::with_capacity(WRITERS);
+            for writer in 0..WRITERS {
+                let task_host = Arc::clone(&host);
+                let start = Arc::clone(&start);
+                tasks.push(tokio::spawn(async move {
+                    start.wait().await;
+                    let jti = format!("jti-{writer}");
+                    let outcome = mutate_revocation_state(task_host.as_ref(), {
+                        let jti = jti.clone();
+                        move |state| state.revoke_jti(jti, 9_999_999_999)
+                    })
+                    .await;
+                    (jti, outcome)
+                }));
+            }
+            let mut succeeded = Vec::new();
+            for task in tasks {
+                let (jti, outcome) = task.await.unwrap();
+                match outcome {
+                    Ok(_) => succeeded.push(jti),
+                    // Fencing may refuse a writer that lost its lock; that is
+                    // reported, so it is not a lost revocation.
+                    Err(VaultError::Filesystem { permission, .. }) if permission == "lock" => {}
+                    Err(other) => panic!("iteration {iteration}: unexpected error {other:?}"),
+                }
+            }
+
+            let revocation = load_revocation_for_validation(host.as_ref(), 0)
+                .await
+                .unwrap();
+            for jti in &succeeded {
+                assert!(
+                    revocation.is_jti_revoked(jti),
+                    "iteration {iteration}: {jti} was reported revoked but is not on disk \
+                     ({} of {WRITERS} writers succeeded)",
+                    succeeded.len()
+                );
+            }
+        }
+    }
+
     /// Stale-lock takeover, exercised against the real filesystem primitive:
     /// a lock file left behind with a timestamp far in the past (simulating
     /// a holder that crashed or panicked before releasing) does not

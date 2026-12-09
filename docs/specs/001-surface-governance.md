@@ -300,20 +300,31 @@ SHA-384 hex digest (96 characters); Dev-tier leases retain the `dev` sentinel.
   `save_key_state` and the TypeScript `saveKeyState` only create an absent store; an existing store
   fails with a filesystem error (`code: EEXIST`). A corrupt store fails closed with a decryption error
   and is left untouched.
-  The lock holds an epoch-millisecond marker. It is published by writing the marker to a temporary
-  sibling and hard-linking it into place where the filesystem supports links (so it never exists
-  without its marker), and otherwise created exclusively (`O_CREAT | O_EXCL`, mode `0600`, in an
-  owner-only directory). Waiters retry with jittered back-off within a 10-second elapsed-time budget
+  The lock holds a marker `<epoch ms>-<32 lowercase hex digits>`: a timestamp plus a random
+  per-holder nonce, so no two holders' markers are equal (issue #472). Readers also accept the bare
+  decimal timestamp written by earlier releases; any other content is malformed. It is published by
+  writing the marker to a temporary sibling and hard-linking it into place where the filesystem
+  supports links (so it never exists without its marker), and otherwise created exclusively
+  (`O_CREAT | O_EXCL`, mode `0600`, in an owner-only directory). Holding the lock means the lock
+  file holds the holder's own marker: after creating it, a writer reads it back and treats another
+  writer's marker as contention, and re-creates it with the same marker if it is missing. Waiters retry with jittered back-off within a 10-second elapsed-time budget
   in every runtime (wasm32 measures it with the JS clock and backs off on the JS event loop's
   `setTimeout`). A lock is abandoned, and the next waiter takes it over with no manual cleanup, when
-  its marker is more than 30 seconds from now in either direction (the future bound caps a backward
-  clock step), or when its marker is empty or not a decimal timestamp (a writer killed between
-  creating the file and writing its marker, or power loss) and the file's modification time is more
-  than 30 seconds from now. The taker re-reads the marker and modification time and deletes only if
-  both are unchanged. Immediately before publishing `keys.enc`, the holder re-reads the lock and
-  `keys.enc` and writes nothing if the lock no longer holds its marker or `keys.enc` no longer holds
-  the envelope it read (a filesystem error, `permission: "lock"`); the temp file of a failed
-  publication is removed. Release deletes the lock only while it still holds the releaser's marker. A
+  its marker's timestamp is more than 30 seconds from now in either direction (the future bound caps a
+  backward clock step), or when its marker is empty or malformed (a writer killed between creating
+  the file and writing its marker, or power loss) and the file's modification time is more than 30
+  seconds from now. Takeover is atomic (issue #459): the taker re-reads the marker and modification
+  time and stops if either changed, then renames the lock to `keys.enc.lock.<random>.stale` (only one
+  renamer can move a given file), deletes what it moved only if that file is itself stale by the same
+  rule, and otherwise puts it back with an exclusive create that never replaces a lock created
+  meanwhile. Immediately before publishing `keys.enc`, the holder re-reads the lock and `keys.enc`
+  and writes nothing if the lock no longer holds its marker or `keys.enc` no longer holds the
+  envelope it read (a filesystem error, `permission: "lock"`); the temp file of a failed publication
+  is removed. Release renames the lock to `keys.enc.lock.<nonce>.rel` and deletes it only if it holds
+  the releaser's marker, putting anything else back the same way (issue #473). Hosts must implement
+  the rename as a genuine atomic rename that fails when the source is gone. A holder that passes its
+  final check and then stalls for more than 30 seconds before the `keys.enc` rename can still
+  overwrite its successor's update; closing that window needs an OS lock held across the rename. A
   failed release after a saved update is reported as a filesystem error (`permission: "lock"`) that
   says the update was saved, and the instance has already adopted the saved keys. Rust hosts implement
   `HostPlatform::try_create_lock_file` and, to reclaim empty markers, `HostPlatform::file_modified_ms`

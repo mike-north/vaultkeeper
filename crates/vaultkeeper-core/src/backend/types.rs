@@ -241,8 +241,14 @@ pub trait HostPlatform: Send + Sync {
     /// read-modify-write of an existing `keys.enc`: lease revocations
     /// (`mutate_revocation_state`) and token-key rotation/revocation
     /// (`VaultKeeper::rotate_key`/`revoke_key`). The lock file holds an
-    /// epoch-millisecond marker; release deletes it only while it still holds
-    /// the releasing writer's marker.
+    /// epoch-millisecond timestamp and a per-holder random nonce. A stale
+    /// lock is taken over, and a lock is released, by first moving it to a
+    /// unique sibling name with [`HostPlatform::rename_file`] (so only one
+    /// writer ever acts on a given lock file) and then inspecting what was
+    /// moved; a lock that turns out to be another writer's is put back with
+    /// this method. Hosts implementing this method must therefore also
+    /// implement `rename_file` as a genuine atomic rename that fails when
+    /// `from` no longer exists.
     ///
     /// # Contention
     ///
