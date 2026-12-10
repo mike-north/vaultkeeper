@@ -1,4 +1,4 @@
-/** Verifies that cached API extraction restores the declarations and models it produces. */
+/** Verifies that API extraction has its own cache outputs and preserves the packaged build. */
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import {
@@ -10,6 +10,7 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
@@ -24,7 +25,7 @@ const projects = [
   '@vaultkeeper/cli-test-helpers',
 ]
 
-test('cached API extraction restores declaration rollups and documentation models', () => {
+test('cached API extraction restores its artifacts and preserves packaged build output', () => {
   const source = process.cwd()
   const scratch = mkdtempSync(join(tmpdir(), 'vaultkeeper-api-cache-'))
   const workspace = join(scratch, 'workspace')
@@ -57,6 +58,7 @@ test('cached API extraction restores declaration rollups and documentation model
     )
     const env = {
       ...process.env,
+      CI: 'true',
       NX_CACHE_DIRECTORY: join(scratch, 'cache'),
       NX_DAEMON: 'false',
       NX_TUI: 'false',
@@ -69,6 +71,15 @@ test('cached API extraction restores declaration rollups and documentation model
         env,
         stdio: ['ignore', 'pipe', 'pipe'],
       })
+    const dist = (pkg) => join(workspace, 'packages', pkg, 'dist')
+    // Package tarballs include dist, so its full file set and contents matter.
+    const buildFiles = () =>
+      packages.flatMap((pkg) =>
+        readdirSync(dist(pkg), { recursive: true, withFileTypes: true })
+          .filter((entry) => entry.isFile())
+          .map((entry) => join(entry.parentPath, entry.name))
+          .sort(),
+      )
     const model = (pkg) =>
       join(
         workspace,
@@ -84,35 +95,47 @@ test('cached API extraction restores declaration rollups and documentation model
           workspace,
           'packages',
           pkg,
-          'dist',
+          'tmp/api-extractor/rollups',
           `${pkg === 'vaultkeeper-wasm' ? 'wasm' : pkg}-${view}.d.ts`,
         ),
       )
     const assertCached = (output, target) => {
+      const label = target.includes(':') ? `"${target}"` : target
       for (const project of projects) {
         assert.ok(
-          output.includes(`nx run ${project}:"${target}"  [local cache]`),
+          output.includes(`nx run ${project}:${label}  [local cache]`),
           `${project}:${target} did not hit cache`,
         )
       }
     }
+    // A checkout can still contain the rollup emitted by the old WASM extractor config.
+    mkdirSync(dist('vaultkeeper-wasm'))
+    const legacyRollup = join(dist('vaultkeeper-wasm'), 'wasm-public.d.ts')
+    writeFileSync(legacyRollup, 'export {};\n')
     run('build')
+    assert.ok(!existsSync(legacyRollup), 'build left a legacy rollup in dist')
+    const files = buildFiles()
+    const build = files.map((path) => readFileSync(path))
     for (const target of ['check:api-report', 'generate:api-report']) {
       run(target)
+      assertCached(run('build'), 'build')
+      assert.deepEqual(buildFiles(), files, `${target} changed the packaged file set`)
+      files.forEach((path, index) => assert.deepEqual(readFileSync(path), build[index], path))
       const outputs = packages.flatMap((pkg) => [model(pkg), ...rollups(pkg)])
       const expected = outputs.map((path) => readFileSync(path))
-      // A build cache hit must leave rollup restoration to the extraction task.
-      for (const pkg of packages)
-        rmSync(join(workspace, 'packages', pkg, 'dist'), { recursive: true })
-      for (const pkg of packages) rmSync(model(pkg))
-      run('build')
-      for (const path of packages.flatMap(rollups)) assert.ok(!existsSync(path), path)
+      // The build and extractor must each restore only their own artifacts.
+      for (const pkg of packages) rmSync(dist(pkg), { recursive: true })
+      for (const path of outputs) rmSync(path)
+      assertCached(run('build'), 'build')
+      for (const path of outputs) assert.ok(!existsSync(path), path)
       assertCached(run(target), target)
       outputs.forEach((path, index) => assert.deepEqual(readFileSync(path), expected[index], path))
       run('check:api-docs')
     }
     for (const pkg of packages) rmSync(model(pkg))
-    assertCached(run('generate:api-docs'), 'generate:api-report')
+    const docs = run('generate:api-docs')
+    assertCached(docs, 'build')
+    assertCached(docs, 'generate:api-report')
     run('check:api-docs')
   } finally {
     rmSync(resolve(scratch), { recursive: true, force: true })

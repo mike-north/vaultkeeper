@@ -10,6 +10,7 @@
     ],
     "sharedGlobals": [
       "{workspaceRoot}/package.json",
+      // Dependency resolution comes from the workspace install. pnpm bin shims add caller-specific NODE_PATH entries.
       "{workspaceRoot}/pnpm-lock.yaml",
       "{workspaceRoot}/pnpm-workspace.yaml",
       "{workspaceRoot}/tsconfig.base.json",
@@ -17,7 +18,6 @@
       "{workspaceRoot}/packages/vaultkeeper-wasm/host/trust-lock.js",
       { "runtime": "node -p \"[process.version, process.platform, process.arch].join('/')\"" },
       { "env": "NODE_OPTIONS" },
-      { "env": "NODE_PATH" },
       { "env": "NODE_ENV" },
       { "env": "CI" }
     ],
@@ -30,11 +30,7 @@
       "dependsOn": ["^build"],
       "cache": true,
       "inputs": ["production", "^production", "dependencyDeclarations"],
-      // API Extractor owns the release-tag rollups in dist.
-      "outputs": [
-        "{projectRoot}/dist/**/*",
-        "!{projectRoot}/dist/*-{unstripped,beta,alpha,public}.d.ts"
-      ]
+      "outputs": ["{projectRoot}/dist"]
     },
     "test": {
       "dependsOn": ["build", "^build"],
@@ -70,12 +66,8 @@
       "dependsOn": ["build"],
       "cache": true,
       "inputs": ["production", "^production", "dependencyDeclarations"],
-      // The committed report is the expected API for validation. The check owns only generated artifacts.
-      "outputs": [
-        "{projectRoot}/tmp/api-reports",
-        "{projectRoot}/tmp/api-extractor",
-        "{projectRoot}/dist/*-{unstripped,beta,alpha,public}.d.ts"
-      ]
+      // The committed report is the expected API. Validation emits a candidate report, model, and rollups.
+      "outputs": ["{projectRoot}/tmp/api-reports", "{projectRoot}/tmp/api-extractor"]
     },
     "generate:api-report": {
       "dependsOn": ["build"],
@@ -84,8 +76,7 @@
       "outputs": [
         "{projectRoot}/api-report",
         "{projectRoot}/tmp/api-reports",
-        "{projectRoot}/tmp/api-extractor",
-        "{projectRoot}/dist/*-{unstripped,beta,alpha,public}.d.ts"
+        "{projectRoot}/tmp/api-extractor"
       ]
     },
     "clean": {
