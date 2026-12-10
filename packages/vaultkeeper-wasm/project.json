@@ -1,0 +1,10 @@
+{
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "name": "@vaultkeeper/wasm",
+  "targets": {
+    "test": {
+      // The Node host bridge tests exercise filesystem limits and permissions on the current host.
+      "cache": false
+    }
+  }
+}
