@@ -26,12 +26,12 @@
  */
 
 import { execFile } from 'node:child_process'
-import * as fsSync from 'node:fs'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, it, expect } from 'vitest'
+import { findStubBinary } from '../native-artifacts.js'
 import { matchesOutput, type OutputMatcher } from './matches-output.js'
 
 // ─── Types mirroring the Rust StubScenario / StubStep / OutputMatcher ────
@@ -63,18 +63,6 @@ const casesPath = path.join(__dirname, 'stub-scenarios.json')
 const cases: ConformanceCase[] = JSON.parse(await fs.readFile(casesPath, 'utf8'))
 
 // ─── Find the compiled vk-stub-* binaries ────────────────────────
-
-function findStubBinary(tool: string): string | null {
-  const root = path.resolve(__dirname, '..', '..', '..', '..')
-  const ext = process.platform === 'win32' ? '.exe' : ''
-  const candidate = path.join(root, 'target', 'debug', `vk-stub-${tool}${ext}`)
-  try {
-    fsSync.accessSync(candidate)
-    return candidate
-  } catch {
-    return null
-  }
-}
 
 const TOOLS_USED = [...new Set(cases.flatMap((c) => (c.stubScenario ? [c.stubScenario.tool] : [])))]
 const BINARIES = new Map(
@@ -161,9 +149,7 @@ async function linkStubBinary(binary: string, destDir: string, tool: string): Pr
 
 // ─── Test suite ──────────────────────────────────────────────────
 
-// Skipped when the vk-stub-* binaries this corpus needs aren't built yet
-// (e.g. a TS-only CI job) — mirrors run-conformance.test.ts's
-// RUST_BIN-not-found skip.
+// Local TypeScript-only runs may omit the stub binaries.
 describe.skipIf(!ALL_BINARIES_PRESENT)(
   'StubTool axis conformance (real vk-stub-* subprocess)',
   () => {
