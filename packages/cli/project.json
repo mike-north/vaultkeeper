@@ -1,0 +1,10 @@
+{
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "name": "@vaultkeeper/cli",
+  "targets": {
+    "test": {
+      // The CLI tests observe subprocess environment and host filesystem permissions.
+      "cache": false
+    }
+  }
+}
