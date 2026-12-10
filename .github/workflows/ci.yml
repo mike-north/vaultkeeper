@@ -296,6 +296,8 @@ jobs:
 
   typescript-independent:
     name: TypeScript Checks & Non-Native Tests (Node 24)
+    env:
+      VAULTKEEPER_REQUIRE_NATIVE_ARTIFACTS: '1'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -355,6 +357,8 @@ jobs:
 
   typescript-native:
     name: TypeScript Native CLI Tests (Node 24)
+    env:
+      VAULTKEEPER_REQUIRE_NATIVE_ARTIFACTS: '1'
     needs: rust
     runs-on: ubuntu-latest
     steps:
