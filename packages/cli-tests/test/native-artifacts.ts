@@ -21,15 +21,18 @@ export function resolveArtifact(candidates: string[], required: boolean): string
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..')
 const extension = process.platform === 'win32' ? '.exe' : ''
 
-/** Resolve the native CLI, honoring an explicit binary path before Cargo outputs. */
+/** Resolve the native CLI; an explicitly configured path must be executable. */
 export function findRustBinary(): string | null {
   const configured = process.env.VAULTKEEPER_BIN
-  const candidates = configured
+  const candidates = configured !== undefined
     ? [configured]
     : ['debug', 'release'].map((profile) =>
         path.join(root, 'target', profile, `vaultkeeper${extension}`),
       )
-  return resolveArtifact(candidates, process.env.VAULTKEEPER_REQUIRE_NATIVE_ARTIFACTS === '1')
+  return resolveArtifact(
+    candidates,
+    configured !== undefined || process.env.VAULTKEEPER_REQUIRE_NATIVE_ARTIFACTS === '1',
+  )
 }
 
 /** Resolve a compiled stub tool used through a test-scoped PATH. */
