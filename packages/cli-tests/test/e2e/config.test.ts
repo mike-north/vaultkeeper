@@ -7,7 +7,7 @@
  * and backend values, keeping the platform default, and surfacing the
  * resolved active backend.
  */
-import { describe, it, expect, afterEach } from 'vitest'
+import { describe, it, expect } from 'vitest'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import { createCliTestEnv } from '@vaultkeeper/cli-test-helpers'
@@ -21,16 +21,8 @@ import type { CliTestEnv } from '@vaultkeeper/cli-test-helpers'
  */
 const defaultBackend = 'file'
 
-describe('config command', () => {
-  let env: CliTestEnv | undefined
-
-  afterEach(async () => {
-    if (env !== undefined) {
-      await env.cleanup()
-      env = undefined
-    }
-  })
-
+// Each case owns its config directory and registers its own cleanup.
+describe.concurrent('config command', () => {
   /** Create an env and remove the config.json that createCliTestEnv seeds. */
   async function freshEnv(): Promise<CliTestEnv> {
     const created = await createCliTestEnv()
@@ -43,8 +35,9 @@ describe('config command', () => {
     return JSON.parse(content)
   }
 
-  it('should show config and exit 0 when config.json exists', async () => {
-    env = await createCliTestEnv()
+  it('should show config and exit 0 when config.json exists', async ({ onTestFinished }) => {
+    const env = await createCliTestEnv()
+    onTestFinished(() => env.cleanup())
     const result = await env.run(['config', 'show'])
     expect(result.exitCode).toBe(0)
     const parsed: unknown = JSON.parse(result.stdout)
@@ -52,16 +45,18 @@ describe('config command', () => {
     expect(parsed).toHaveProperty('backends')
   })
 
-  it('should exit 1 for config init when config already exists', async () => {
-    env = await createCliTestEnv()
+  it('should exit 1 for config init when config already exists', async ({ onTestFinished }) => {
+    const env = await createCliTestEnv()
+    onTestFinished(() => env.cleanup())
     // createCliTestEnv already writes config.json
     const result = await env.run(['config', 'init'])
     expect(result.exitCode).toBe(1)
     expect(result.stderr).toContain('already exists')
   })
 
-  it('should create config with config init when no config exists', async () => {
-    env = await freshEnv()
+  it('should create config with config init when no config exists', async ({ onTestFinished }) => {
+    const env = await freshEnv()
+    onTestFinished(() => env.cleanup())
     const result = await env.run(['config', 'init'])
     expect(result.exitCode).toBe(0)
     expect(result.stdout).toContain('Config created at')
@@ -71,8 +66,11 @@ describe('config command', () => {
 
   // Criterion 3 (issue #98): without --backend, config init writes the safe
   // file default — never the OS-native store — on every platform.
-  it('should generate the safe file default for config init with no --backend', async () => {
-    env = await freshEnv()
+  it('should generate the safe file default for config init with no --backend', async ({
+    onTestFinished,
+  }) => {
+    const env = await freshEnv()
+    onTestFinished(() => env.cleanup())
     const result = await env.run(['config', 'init'])
     expect(result.exitCode).toBe(0)
     const parsed = await readConfig(env.configDir)
@@ -80,8 +78,11 @@ describe('config command', () => {
   })
 
   // Criterion 3: init states which backend was configured and how to change it.
-  it('should report the configured backend and how to change it on default init', async () => {
-    env = await freshEnv()
+  it('should report the configured backend and how to change it on default init', async ({
+    onTestFinished,
+  }) => {
+    const env = await freshEnv()
+    onTestFinished(() => env.cleanup())
     const result = await env.run(['config', 'init'])
     expect(result.exitCode).toBe(0)
     expect(result.stdout).toContain(`Backend: ${defaultBackend}`)
@@ -91,8 +92,11 @@ describe('config command', () => {
 
   // Criterion 1: --backend <type> writes a config whose first enabled backend
   // is <type>.
-  it('should write the file backend when config init --backend file is used', async () => {
-    env = await freshEnv()
+  it('should write the file backend when config init --backend file is used', async ({
+    onTestFinished,
+  }) => {
+    const env = await freshEnv()
+    onTestFinished(() => env.cleanup())
     const result = await env.run(['config', 'init', '--backend', 'file'])
     expect(result.exitCode).toBe(0)
     const parsed = await readConfig(env.configDir)
@@ -102,8 +106,9 @@ describe('config command', () => {
   })
 
   // Criterion 1: an unknown backend value exits 2 listing valid types.
-  it('should exit 2 for config init with an unknown backend value', async () => {
-    env = await freshEnv()
+  it('should exit 2 for config init with an unknown backend value', async ({ onTestFinished }) => {
+    const env = await freshEnv()
+    onTestFinished(() => env.cleanup())
     const result = await env.run(['config', 'init', '--backend', 'nope'])
     expect(result.exitCode).toBe(2)
     expect(result.stderr).toContain("unknown backend type 'nope'")
@@ -115,8 +120,9 @@ describe('config command', () => {
 
   // Criterion 2: a typo in a flag on config init must never be silently ignored
   // (it could route secrets to the wrong credential store).
-  it('should exit 2 for config init with an unknown flag', async () => {
-    env = await freshEnv()
+  it('should exit 2 for config init with an unknown flag', async ({ onTestFinished }) => {
+    const env = await freshEnv()
+    onTestFinished(() => env.cleanup())
     const result = await env.run(['config', 'init', '--bakcend', 'file'])
     expect(result.exitCode).toBe(2)
     expect(result.stderr.toLowerCase()).toContain('unknown option')
@@ -125,16 +131,18 @@ describe('config command', () => {
   })
 
   // Criterion 2: unknown flags on config show also exit 2.
-  it('should exit 2 for config show with an unknown flag', async () => {
-    env = await createCliTestEnv()
+  it('should exit 2 for config show with an unknown flag', async ({ onTestFinished }) => {
+    const env = await createCliTestEnv()
+    onTestFinished(() => env.cleanup())
     const result = await env.run(['config', 'show', '--nope'])
     expect(result.exitCode).toBe(2)
     expect(result.stderr.toLowerCase()).toContain('unknown option')
   })
 
   // Criterion 4: config show reports the resolved active backend.
-  it('should report the resolved active backend on config show', async () => {
-    env = await createCliTestEnv()
+  it('should report the resolved active backend on config show', async ({ onTestFinished }) => {
+    const env = await createCliTestEnv()
+    onTestFinished(() => env.cleanup())
     const result = await env.run(['config', 'show'])
     expect(result.exitCode).toBe(0)
     // stdout stays valid JSON; the active backend is annotated on stderr.
@@ -144,8 +152,11 @@ describe('config command', () => {
   })
 
   // Criterion 7 / Proof: init --backend file then show, end-to-end.
-  it('should demonstrate the file backend end-to-end (init --backend file then show)', async () => {
-    env = await freshEnv()
+  it('should demonstrate the file backend end-to-end (init --backend file then show)', async ({
+    onTestFinished,
+  }) => {
+    const env = await freshEnv()
+    onTestFinished(() => env.cleanup())
     const initResult = await env.run(['config', 'init', '--backend', 'file'])
     expect(initResult.exitCode).toBe(0)
 
@@ -161,8 +172,11 @@ describe('config command', () => {
   // previously exited 1 with "No config file found"; it now exits 0,
   // prints the resolved defaults, and reports the fallback on stderr — the
   // same story store/delete/exec/doctor use.
-  it('should exit 0 and print platform defaults for config show when no config exists (regression: issue #68 uniform no-config story)', async () => {
-    env = await freshEnv()
+  it('should exit 0 and print platform defaults for config show when no config exists (regression: issue #68 uniform no-config story)', async ({
+    onTestFinished,
+  }) => {
+    const env = await freshEnv()
+    onTestFinished(() => env.cleanup())
     const result = await env.run(['config', 'show'])
     expect(result.exitCode).toBe(0)
     const parsed: unknown = JSON.parse(result.stdout)
@@ -185,8 +199,11 @@ describe('config command', () => {
   // message alongside that wrong remediation (issue #100); the CLI instead
   // builds its own message from the error's structured, remediation-free
   // fields (path, and — for a parse error — its line/column location).
-  it('should exit non-zero with path, parse location, and remediation hint for corrupt config.json (issue #68 repro)', async () => {
-    env = await createCliTestEnv()
+  it('should exit non-zero with path, parse location, and remediation hint for corrupt config.json (issue #68 repro)', async ({
+    onTestFinished,
+  }) => {
+    const env = await createCliTestEnv()
+    onTestFinished(() => env.cleanup())
     await fs.writeFile(path.join(env.configDir, 'config.json'), '{ bad json', 'utf8')
     const result = await env.run(['config', 'show'])
     expect(result.exitCode).not.toBe(0)
@@ -197,8 +214,11 @@ describe('config command', () => {
     expect(result.stderr).not.toContain('install @vaultkeeper/cli')
   })
 
-  it('should exit non-zero with path and remediation hint for a structurally invalid config.json', async () => {
-    env = await createCliTestEnv()
+  it('should exit non-zero with path and remediation hint for a structurally invalid config.json', async ({
+    onTestFinished,
+  }) => {
+    const env = await createCliTestEnv()
+    onTestFinished(() => env.cleanup())
     await fs.writeFile(
       path.join(env.configDir, 'config.json'),
       JSON.stringify({ version: 99 }),
@@ -224,8 +244,11 @@ describe('config command', () => {
   const isWindows = process.platform === 'win32'
   const isRoot = typeof process.getuid === 'function' && process.getuid() === 0
   describe.skipIf(isWindows || isRoot)('unreadable config.json (issue #137)', () => {
-    it('names the config path, suggests checking permissions, and never suggests install/force-reinit', async () => {
-      env = await createCliTestEnv()
+    it('names the config path, suggests checking permissions, and never suggests install/force-reinit', async ({
+      onTestFinished,
+    }) => {
+      const env = await createCliTestEnv()
+      onTestFinished(() => env.cleanup())
       const configPath = path.join(env.configDir, 'config.json')
       await fs.chmod(configPath, 0o000)
 
@@ -240,8 +263,9 @@ describe('config command', () => {
     })
   })
 
-  it('should exit 2 for config with no subcommand', async () => {
-    env = await createCliTestEnv()
+  it('should exit 2 for config with no subcommand', async ({ onTestFinished }) => {
+    const env = await createCliTestEnv()
+    onTestFinished(() => env.cleanup())
     const result = await env.run(['config'])
     expect(result.exitCode).toBe(2)
     expect(result.stderr).toContain('Usage: vaultkeeper config')
@@ -253,8 +277,11 @@ describe('config command', () => {
   // supported recovery command; this exercises the full corrupt -> recover
   // -> show flow end-to-end.
   describe('config init --force recovery (issue #97)', () => {
-    it('should refuse to overwrite an existing config without --force (regression: issue #97 dead-end remediation)', async () => {
-      env = await createCliTestEnv()
+    it('should refuse to overwrite an existing config without --force (regression: issue #97 dead-end remediation)', async ({
+      onTestFinished,
+    }) => {
+      const env = await createCliTestEnv()
+      onTestFinished(() => env.cleanup())
       const result = await env.run(['config', 'init'])
       expect(result.exitCode).toBe(1)
       expect(result.stderr).toContain('already exists')
@@ -262,8 +289,11 @@ describe('config command', () => {
       expect(result.stderr).toContain('vaultkeeper config init --force')
     })
 
-    it('should recover from a corrupt config.json via config init --force, then config show succeeds (issue #97 repro)', async () => {
-      env = await createCliTestEnv()
+    it('should recover from a corrupt config.json via config init --force, then config show succeeds (issue #97 repro)', async ({
+      onTestFinished,
+    }) => {
+      const env = await createCliTestEnv()
+      onTestFinished(() => env.cleanup())
       await fs.writeFile(path.join(env.configDir, 'config.json'), '{ not valid json', 'utf8')
 
       // Confirm the corruption is detected first (issue #68 behavior).
@@ -282,8 +312,11 @@ describe('config command', () => {
       expect(parsed).toHaveProperty('version', 1)
     })
 
-    it('should overwrite a valid existing config with config init --force', async () => {
-      env = await createCliTestEnv()
+    it('should overwrite a valid existing config with config init --force', async ({
+      onTestFinished,
+    }) => {
+      const env = await createCliTestEnv()
+      onTestFinished(() => env.cleanup())
       const before = await readConfig(env.configDir)
       expect(before).toHaveProperty('backends[0].type', 'file')
 
@@ -294,8 +327,11 @@ describe('config command', () => {
     })
 
     // Criterion 4: --backend interaction is preserved under --force.
-    it('should honor --backend when combined with --force (config init --force --backend file)', async () => {
-      env = await createCliTestEnv()
+    it('should honor --backend when combined with --force (config init --force --backend file)', async ({
+      onTestFinished,
+    }) => {
+      const env = await createCliTestEnv()
+      onTestFinished(() => env.cleanup())
       await fs.writeFile(path.join(env.configDir, 'config.json'), '{ still not valid json', 'utf8')
 
       const result = await env.run(['config', 'init', '--force', '--backend', 'file'])
@@ -307,8 +343,11 @@ describe('config command', () => {
 
     // Criterion 3: ConfigParseError's remediation text names a command that
     // actually works in the state that produced the error.
-    it('should have ConfigParseError name the working recovery command (regression: issue #97)', async () => {
-      env = await createCliTestEnv()
+    it('should have ConfigParseError name the working recovery command (regression: issue #97)', async ({
+      onTestFinished,
+    }) => {
+      const env = await createCliTestEnv()
+      onTestFinished(() => env.cleanup())
       await fs.writeFile(path.join(env.configDir, 'config.json'), '{ bad json', 'utf8')
       const result = await env.run(['config', 'show'])
       expect(result.exitCode).not.toBe(0)
@@ -322,8 +361,11 @@ describe('config command', () => {
     // Criterion 3, ConfigValidationError variant: structurally valid JSON
     // that fails schema validation shares the same remediation hint as
     // ConfigParseError, so it must also name the working recovery command.
-    it('should have ConfigValidationError name the working recovery command (regression: issue #97)', async () => {
-      env = await createCliTestEnv()
+    it('should have ConfigValidationError name the working recovery command (regression: issue #97)', async ({
+      onTestFinished,
+    }) => {
+      const env = await createCliTestEnv()
+      onTestFinished(() => env.cleanup())
       await fs.writeFile(
         path.join(env.configDir, 'config.json'),
         JSON.stringify({ version: 99 }),

@@ -30,7 +30,8 @@ function runCli(args: string[]): Promise<CliResult> {
   })
 }
 
-describe('bin.ts entry point', () => {
+// Each case exercises argument parsing in its own process without shared writes.
+describe.concurrent('bin.ts entry point', () => {
   // Issue #202: a bare invocation renders the same full help as `--help` and
   // exits 0 — it is a help request, not a usage error. (This reverses #151,
   // which had exited 2 on stderr; a plain `vaultkeeper` prints identical help

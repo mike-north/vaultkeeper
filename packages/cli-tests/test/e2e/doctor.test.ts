@@ -117,18 +117,11 @@ async function runPrintedCommandFresh(printedCommand: string, home: string): Pro
   }
 }
 
-describe('doctor command', () => {
-  let env: CliTestEnv | undefined
-
-  afterEach(async () => {
-    if (env !== undefined) {
-      await env.cleanup()
-      env = undefined
-    }
-  })
-
-  it('should run and produce check output', async () => {
-    env = await createCliTestEnv()
+// Config checks use separate directories; host tool probes only read shared state.
+describe.concurrent('doctor command', () => {
+  it('should run and produce check output', async ({ onTestFinished }) => {
+    const env = await createCliTestEnv()
+    onTestFinished(() => env.cleanup())
     const result = await env.run(['doctor'])
     // Doctor may exit 0 (all checks pass) or 1 (some checks fail)
     // depending on the environment. We just verify it runs and produces output.
@@ -147,8 +140,11 @@ describe('doctor command', () => {
   // from the check's structured error, so it names `config init --force` and
   // never tells a user already running the CLI to "install @vaultkeeper/cli"
   // (the last surface still carrying the library's multi-audience text).
-  it('should report a failing config check and exit non-zero for corrupt config.json (issue #68 repro)', async () => {
-    env = await createCliTestEnv()
+  it('should report a failing config check and exit non-zero for corrupt config.json (issue #68 repro)', async ({
+    onTestFinished,
+  }) => {
+    const env = await createCliTestEnv()
+    onTestFinished(() => env.cleanup())
     await fs.writeFile(path.join(env.configDir, 'config.json'), '{ bad json', 'utf8')
     const result = await env.run(['doctor'])
     expect(result.exitCode).not.toBe(0)
@@ -161,8 +157,11 @@ describe('doctor command', () => {
     expect(result.stdout).not.toContain('System ready.')
   })
 
-  it('should report a CLI-native remediation for a structurally invalid config.json (issue #130)', async () => {
-    env = await createCliTestEnv()
+  it('should report a CLI-native remediation for a structurally invalid config.json (issue #130)', async ({
+    onTestFinished,
+  }) => {
+    const env = await createCliTestEnv()
+    onTestFinished(() => env.cleanup())
     await fs.writeFile(
       path.join(env.configDir, 'config.json'),
       JSON.stringify({ version: 99 }),
@@ -185,8 +184,11 @@ describe('doctor command', () => {
   // line/column detail it gives a parse error — so the user knows what was
   // wrong, not just that "the config is invalid". `backends: []` fails the
   // "at least one backend" rule with field `backends`.
-  it('should name the offending field in the remediation for a schema-invalid config (issue #202)', async () => {
-    env = await createCliTestEnv()
+  it('should name the offending field in the remediation for a schema-invalid config (issue #202)', async ({
+    onTestFinished,
+  }) => {
+    const env = await createCliTestEnv()
+    onTestFinished(() => env.cleanup())
     await fs.writeFile(
       path.join(env.configDir, 'config.json'),
       JSON.stringify({ version: 1, backends: [] }),
@@ -208,8 +210,11 @@ describe('doctor command', () => {
   // BackendUnavailableError. doctor must now fail the config check, name the
   // offending type and the valid options (the same guidance the runtime error
   // gives), and exit non-zero.
-  it('should fail the config check and name the invalid type + valid options for an unknown backend type (issue #215)', async () => {
-    env = await createCliTestEnv()
+  it('should fail the config check and name the invalid type + valid options for an unknown backend type (issue #215)', async ({
+    onTestFinished,
+  }) => {
+    const env = await createCliTestEnv()
+    onTestFinished(() => env.cleanup())
     await fs.writeFile(
       path.join(env.configDir, 'config.json'),
       JSON.stringify({
@@ -237,8 +242,11 @@ describe('doctor command', () => {
   // type validation). Asserts the `config` check renders with ✓ and no
   // unknown-backend remediation — not overall readiness, which can legitimately
   // fail on a host missing a core tool like openssl (see the note above).
-  it('should still pass the config check for a valid file-backend config (issue #215)', async () => {
-    env = await createCliTestEnv()
+  it('should still pass the config check for a valid file-backend config (issue #215)', async ({
+    onTestFinished,
+  }) => {
+    const env = await createCliTestEnv()
+    onTestFinished(() => env.cleanup())
     await fs.writeFile(
       path.join(env.configDir, 'config.json'),
       JSON.stringify({
@@ -258,8 +266,11 @@ describe('doctor command', () => {
   // says so, uniformly with store/delete/exec/config show, rather than
   // silently defaulting or erroring. Issue #98: that default is the safe file
   // backend, and the hint spells out --backend.
-  it('should report a default-backend message naming the file backend when no config file exists', async () => {
-    env = await createCliTestEnv()
+  it('should report a default-backend message naming the file backend when no config file exists', async ({
+    onTestFinished,
+  }) => {
+    const env = await createCliTestEnv()
+    onTestFinished(() => env.cleanup())
     await fs.rm(path.join(env.configDir, 'config.json'))
     const result = await env.run(['doctor'])
     expect(result.stderr).toContain('No config file found')
@@ -279,8 +290,11 @@ describe('doctor command', () => {
   // ✗) for a genuinely missing *core* tool like openssl on some hosts, and
   // that's an unrelated, orthogonal failure mode this test must not flake
   // on.
-  it('should not show a failing check for unused plugin backends on a fresh file-default run', async () => {
-    env = await createCliTestEnv() // DEFAULT_CONFIG: file backend only
+  it('should not show a failing check for unused plugin backends on a fresh file-default run', async ({
+    onTestFinished,
+  }) => {
+    const env = await createCliTestEnv() // DEFAULT_CONFIG: file backend only
+    onTestFinished(() => env.cleanup())
     const result = await env.run(['doctor'])
     expect(result.stdout).not.toMatch(/✗\s*ykman/)
     expect(result.stdout).not.toMatch(/✗\s*op\b/)
@@ -290,8 +304,10 @@ describe('doctor command', () => {
   // dependency checks when actually configured — the yubikey backend
   // promotes the ykman check back to required, so its absence surfaces as
   // a failing check (most CI/dev machines don't have ykman installed).
-  it('should surface the ykman check when the yubikey backend is configured', async () => {
-    env = await createCliTestEnv({
+  it('should surface the ykman check when the yubikey backend is configured', async ({
+    onTestFinished,
+  }) => {
+    const env = await createCliTestEnv({
       config: {
         version: 1,
         backends: [{ type: 'yubikey', enabled: true, plugin: true }],
@@ -299,6 +315,7 @@ describe('doctor command', () => {
         defaults: { ttlMinutes: 60, trustTier: 3 },
       },
     })
+    onTestFinished(() => env.cleanup())
     const result = await env.run(['doctor'])
     expect(result.stdout).toContain('ykman')
   })
@@ -384,113 +401,113 @@ describe('doctor renders an unreadable config dir as a failing check, not a raw 
 // Issue #149: the printed recovery command must repair the exact diagnosed
 // file even when a non-default config dir is active. Issue #152: it must be
 // printed exactly once. Both share the same doctor output surface.
-describe('doctor config remediation targets the active dir and prints once (issues #149, #152)', () => {
-  let home: string | undefined
-  const cleanups: (() => Promise<void>)[] = []
+// Each remediation case owns the home and config named in its output.
+describe.concurrent(
+  'doctor config remediation targets the active dir and prints once (issues #149, #152)',
+  () => {
+    it('prints a working --config-dir command for a --config-dir (flag) case, and repairs the file verbatim', async ({
+      onTestFinished,
+    }) => {
+      const home = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-home-flag-'))
+      onTestFinished(() => fs.rm(home, { recursive: true, force: true }))
+      const env = await createCliTestEnv({ configDirMode: 'flag', env: isolatedHomeEnv(home) })
+      onTestFinished(() => env.cleanup())
 
-  afterEach(async () => {
-    for (const c of cleanups.splice(0)) {
-      await c()
-    }
-    if (home !== undefined) {
-      await fs.rm(home, { recursive: true, force: true })
-      home = undefined
-    }
-  })
+      // Seed a broken config under the non-default (flag) dir.
+      const configPath = path.join(env.configDir, 'config.json')
+      await fs.writeFile(configPath, 'not json', 'utf8')
 
-  it('prints a working --config-dir command for a --config-dir (flag) case, and repairs the file verbatim', async () => {
-    home = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-home-flag-'))
-    const env = await createCliTestEnv({ configDirMode: 'flag', env: isolatedHomeEnv(home) })
-    cleanups.push(() => env.cleanup())
+      const doctor = await env.run(['doctor', '--config-dir', env.configDir])
+      expect(doctor.exitCode).not.toBe(0)
 
-    // Seed a broken config under the non-default (flag) dir.
-    const configPath = path.join(env.configDir, 'config.json')
-    await fs.writeFile(configPath, 'not json', 'utf8')
+      // The printed command must carry an explicit --config-dir for the
+      // diagnosed dir (bare `config init --force` would target the default).
+      const command = extractRemediationCommand(doctor.stdout)
+      expect(command).toContain(`--config-dir '${env.configDir}'`)
 
-    const doctor = await env.run(['doctor', '--config-dir', env.configDir])
-    expect(doctor.exitCode).not.toBe(0)
+      // Run the LITERAL printed command in a fresh process with no flag/env.
+      const fix = await runPrintedCommandFresh(command, home)
+      expect(fix.exitCode).toBe(0)
 
-    // The printed command must carry an explicit --config-dir for the
-    // diagnosed dir (bare `config init --force` would target the default).
-    const command = extractRemediationCommand(doctor.stdout)
-    expect(command).toContain(`--config-dir '${env.configDir}'`)
+      // The diagnosed file is now valid JSON with a real config shape.
+      const repairedRaw = await fs.readFile(configPath, 'utf8')
+      const repaired: unknown = JSON.parse(repairedRaw)
+      if (typeof repaired !== 'object' || repaired === null || !('backends' in repaired)) {
+        throw new Error(`repaired config is not a config object: ${repairedRaw}`)
+      }
+      expect(Array.isArray(repaired.backends)).toBe(true)
 
-    // Run the LITERAL printed command in a fresh process with no flag/env.
-    const fix = await runPrintedCommandFresh(command, home)
-    expect(fix.exitCode).toBe(0)
+      // No config was created at the platform default location as a side effect.
+      const defaultConfig = path.join(platformDefaultConfigDir(home), 'config.json')
+      await expect(fs.access(defaultConfig)).rejects.toThrow()
+    })
 
-    // The diagnosed file is now valid JSON with a real config shape.
-    const repairedRaw = await fs.readFile(configPath, 'utf8')
-    const repaired: unknown = JSON.parse(repairedRaw)
-    if (typeof repaired !== 'object' || repaired === null || !('backends' in repaired)) {
-      throw new Error(`repaired config is not a config object: ${repairedRaw}`)
-    }
-    expect(Array.isArray(repaired.backends)).toBe(true)
+    it('prints a working --config-dir command for a VAULTKEEPER_CONFIG_DIR-only case', async ({
+      onTestFinished,
+    }) => {
+      const home = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-home-env-'))
+      onTestFinished(() => fs.rm(home, { recursive: true, force: true }))
+      // env-mode: the active dir comes ONLY from VAULTKEEPER_CONFIG_DIR.
+      const env = await createCliTestEnv({ configDirMode: 'env', env: isolatedHomeEnv(home) })
+      onTestFinished(() => env.cleanup())
 
-    // No config was created at the platform default location as a side effect.
-    const defaultConfig = path.join(platformDefaultConfigDir(home), 'config.json')
-    await expect(fs.access(defaultConfig)).rejects.toThrow()
-  })
+      const configPath = path.join(env.configDir, 'config.json')
+      await fs.writeFile(configPath, 'not json', 'utf8')
 
-  it('prints a working --config-dir command for a VAULTKEEPER_CONFIG_DIR-only case', async () => {
-    home = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-home-env-'))
-    // env-mode: the active dir comes ONLY from VAULTKEEPER_CONFIG_DIR.
-    const env = await createCliTestEnv({ configDirMode: 'env', env: isolatedHomeEnv(home) })
-    cleanups.push(() => env.cleanup())
+      const doctor = await env.run(['doctor'])
+      expect(doctor.exitCode).not.toBe(0)
 
-    const configPath = path.join(env.configDir, 'config.json')
-    await fs.writeFile(configPath, 'not json', 'utf8')
+      // Even though the dir came from the env var, the printed command must
+      // carry --config-dir so a fresh shell (which won't have the env var set)
+      // still repairs the right file.
+      const command = extractRemediationCommand(doctor.stdout)
+      expect(command).toContain(`--config-dir '${env.configDir}'`)
 
-    const doctor = await env.run(['doctor'])
-    expect(doctor.exitCode).not.toBe(0)
+      // Fresh process: no VAULTKEEPER_CONFIG_DIR, only the printed --config-dir.
+      const fix = await runPrintedCommandFresh(command, home)
+      expect(fix.exitCode).toBe(0)
 
-    // Even though the dir came from the env var, the printed command must
-    // carry --config-dir so a fresh shell (which won't have the env var set)
-    // still repairs the right file.
-    const command = extractRemediationCommand(doctor.stdout)
-    expect(command).toContain(`--config-dir '${env.configDir}'`)
+      const repairedRaw = await fs.readFile(configPath, 'utf8')
+      const repaired: unknown = JSON.parse(repairedRaw)
+      if (typeof repaired !== 'object' || repaired === null || !('backends' in repaired)) {
+        throw new Error(`repaired config is not a config object: ${repairedRaw}`)
+      }
+      expect(Array.isArray(repaired.backends)).toBe(true)
 
-    // Fresh process: no VAULTKEEPER_CONFIG_DIR, only the printed --config-dir.
-    const fix = await runPrintedCommandFresh(command, home)
-    expect(fix.exitCode).toBe(0)
+      const defaultConfig = path.join(platformDefaultConfigDir(home), 'config.json')
+      await expect(fs.access(defaultConfig)).rejects.toThrow()
+    })
 
-    const repairedRaw = await fs.readFile(configPath, 'utf8')
-    const repaired: unknown = JSON.parse(repairedRaw)
-    if (typeof repaired !== 'object' || repaired === null || !('backends' in repaired)) {
-      throw new Error(`repaired config is not a config object: ${repairedRaw}`)
-    }
-    expect(Array.isArray(repaired.backends)).toBe(true)
+    it('prints the remediation sentence exactly once for an invalid config (issue #152)', async ({
+      onTestFinished,
+    }) => {
+      const home = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-home-once-'))
+      onTestFinished(() => fs.rm(home, { recursive: true, force: true }))
+      const env = await createCliTestEnv({ configDirMode: 'flag', env: isolatedHomeEnv(home) })
+      onTestFinished(() => env.cleanup())
 
-    const defaultConfig = path.join(platformDefaultConfigDir(home), 'config.json')
-    await expect(fs.access(defaultConfig)).rejects.toThrow()
-  })
+      await fs.writeFile(path.join(env.configDir, 'config.json'), 'not json', 'utf8')
 
-  it('prints the remediation sentence exactly once for an invalid config (issue #152)', async () => {
-    home = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-home-once-'))
-    const env = await createCliTestEnv({ configDirMode: 'flag', env: isolatedHomeEnv(home) })
-    cleanups.push(() => env.cleanup())
+      const doctor = await env.run(['doctor', '--config-dir', env.configDir])
+      expect(doctor.exitCode).not.toBe(0)
 
-    await fs.writeFile(path.join(env.configDir, 'config.json'), 'not json', 'utf8')
+      // The remediation (both the sentence stem and its command) appears once.
+      const sentences = doctor.stdout.split('The config at').length - 1
+      expect(sentences).toBe(1)
+      const commands = doctor.stdout.split('config init --force').length - 1
+      expect(commands).toBe(1)
 
-    const doctor = await env.run(['doctor', '--config-dir', env.configDir])
-    expect(doctor.exitCode).not.toBe(0)
+      // ...and it lives under "Next steps", not inline on the ✗ config check.
+      const nextStepsIdx = doctor.stdout.indexOf('Next steps:')
+      expect(nextStepsIdx).toBeGreaterThanOrEqual(0)
+      expect(doctor.stdout.indexOf('config init --force')).toBeGreaterThan(nextStepsIdx)
 
-    // The remediation (both the sentence stem and its command) appears once.
-    const sentences = doctor.stdout.split('The config at').length - 1
-    expect(sentences).toBe(1)
-    const commands = doctor.stdout.split('config init --force').length - 1
-    expect(commands).toBe(1)
-
-    // ...and it lives under "Next steps", not inline on the ✗ config check.
-    const nextStepsIdx = doctor.stdout.indexOf('Next steps:')
-    expect(nextStepsIdx).toBeGreaterThanOrEqual(0)
-    expect(doctor.stdout.indexOf('config init --force')).toBeGreaterThan(nextStepsIdx)
-
-    // The inline ✗ config line keeps a brief pointer (not the full remediation)
-    // so the failing check is still actionable — that pointer sits BEFORE the
-    // Next steps block, and it is not the remediation command itself.
-    const pointerIdx = doctor.stdout.indexOf('see the fix under Next steps')
-    expect(pointerIdx).toBeGreaterThanOrEqual(0)
-    expect(pointerIdx).toBeLessThan(nextStepsIdx)
-  })
-})
+      // The inline ✗ config line keeps a brief pointer (not the full remediation)
+      // so the failing check is still actionable — that pointer sits BEFORE the
+      // Next steps block, and it is not the remediation command itself.
+      const pointerIdx = doctor.stdout.indexOf('see the fix under Next steps')
+      expect(pointerIdx).toBeGreaterThanOrEqual(0)
+      expect(pointerIdx).toBeLessThan(nextStepsIdx)
+    })
+  },
+)
