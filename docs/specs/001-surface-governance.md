@@ -242,6 +242,10 @@ raw secret or lease. `ResolveOptions::executable_identity` carries the identity
 and achieved tier; the caller must authenticate the evidence and ensure it
 applies to the receiving executable. Elevated identities carry a lowercase
 SHA-384 hex digest (96 characters); Dev-tier leases retain the `dev` sentinel.
+`resolve_profile` takes mutable `ResolveOptions` containing the open vault and
+its host. Each secret-backed lease goes through the vault's issuing path after
+the entry's presence checks and secret retrieval. The vault verifies its
+persisted keys before issuing the lease, using the same clock as `setup`.
 
 ### 2.1 Organizing principles (SHOULD BE, normative)
 
@@ -380,10 +384,14 @@ SHA-384 hex digest (96 characters); Dev-tier leases retain the `dev` sentinel.
   current key. Emergency revocation makes the retired key ineligible immediately on the next call.
   Rust `authorize` is async and takes the vault's `HostPlatform`; Rust `setup` takes a mutable vault
   reference to refresh its key cache. Persisted token operations require the Rust host's
-  `file_fingerprint` method or the WASM host's required `fileFingerprint` callback. That callback
+  `file_fingerprint` method or the WASM host's required `fileFingerprint` callback. Rust hosts
+  return `FileFingerprintStatus::Present` or `Absent` for successful checks. The trait default
+  returns `NotImplemented`; an implemented method reports filesystem failures as errors. The WASM callback
   resolves to `{ dev, ino, size, mtimeNs }` as bigints, or to `undefined` for an absent target.
   A host missing the capability gets a filesystem error with code `ENOTSUP` and guidance to
-  implement the method. `createNodeHost()` supplies it. WASM `authorize` returns
+  implement the method. An `ENOTSUP` from an implemented stat directs callers to a filesystem
+  that reports identities. A WASM callback exception without a filesystem error code points to
+  the callback. `createNodeHost()` supplies it. WASM `authorize` returns
   a promise. Vaults initialized with in-memory token keys do not access `keys.enc` for those keys.
   The native CLI's `.token-admission.lock` is an OS
   advisory lock (`flock`/`LockFileEx`), which Node.js and WASM hosts cannot take, so TypeScript and

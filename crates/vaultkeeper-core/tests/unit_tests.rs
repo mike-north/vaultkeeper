@@ -977,18 +977,26 @@ mod vault_keeper {
         async fn file_fingerprint(
             &self,
             path: &Path,
-        ) -> Result<Option<vaultkeeper_core::backend::FileFingerprint>, VaultError> {
+        ) -> Result<vaultkeeper_core::backend::FileFingerprintStatus, VaultError> {
             use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
-            Ok(self.files.lock().unwrap().get(path).map(|bytes| {
-                vaultkeeper_core::backend::FileFingerprint {
+            use vaultkeeper_core::backend::FileFingerprintStatus;
+            Ok(self
+                .files
+                .lock()
+                .unwrap()
+                .get(path)
+                .map(|bytes| vaultkeeper_core::backend::FileFingerprint {
                     device: 1,
                     inode: u128::from(
                         BuildHasherDefault::<DefaultHasher>::default().hash_one(bytes),
                     ),
                     size: bytes.len() as u64,
                     modified_ns: 0,
-                }
-            }))
+                })
+                .map_or(
+                    FileFingerprintStatus::Absent,
+                    FileFingerprintStatus::Present,
+                ))
         }
         async fn exec(
             &self,

@@ -2551,6 +2551,49 @@ describe('@vaultkeeper/wasm SDK', () => {
     })
   })
 
+  it('distinguishes filesystem ENOTSUP from a missing metadata callback', async () => {
+    await withTempDir(async (dir) => {
+      const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+      const host = createNodeHost(dir)
+      host.fileFingerprint = () =>
+        Promise.reject(
+          Object.assign(new Error('stat unsupported on this volume'), { code: 'ENOTSUP' }),
+        )
+      const vault = await createVaultKeeper(host, { skipDoctor: true })
+      try {
+        await assert.rejects(() => vault.setup('shared', 'value', { skipTrust: true }), {
+          vaultErrorCode: 'filesystem',
+          code: 'ENOTSUP',
+          message:
+            /^(?!.*(?:implement|restore)).*stat unsupported on this volume.*use a filesystem that reports file identities/i,
+        })
+      } finally {
+        vault.free()
+      }
+    })
+  })
+
+  it('diagnoses a fingerprint callback throwing a non-errno error', async () => {
+    await withTempDir(async (dir) => {
+      const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+      const host = createNodeHost(dir)
+      host.fileFingerprint = () => {
+        throw new TypeError('metadata adapter options are missing')
+      }
+      const vault = await createVaultKeeper(host, { skipDoctor: true })
+      try {
+        await assert.rejects(() => vault.setup('shared', 'value', { skipTrust: true }), {
+          vaultErrorCode: 'config-validation',
+          field: 'WasmHostPlatform.fileFingerprint',
+          message:
+            /^(?!.*restore).*fileFingerprint.*metadata adapter options are missing.*fix the callback/i,
+        })
+      } finally {
+        vault.free()
+      }
+    })
+  })
+
   it('rejects malformed fingerprint fields as a host configuration error', async () => {
     await withTempDir(async (dir) => {
       const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')

@@ -123,64 +123,23 @@ pub async fn enforce_presence_requirement(
     Ok(())
 }
 
-/// Build a [`VaultClaims`] shape and mint it into a compact JWE, using the
-/// active key manager's current key.
-///
-/// The single, shared claims-building + minting primitive for every call
-/// site that mints a `VaultClaims`-shaped token from a plaintext secret
-/// value: [`VaultKeeper::setup`] and `resolve.rs`'s private lease-mint path (reached via [`crate::resolve::resolve_profile`])
-/// both call this rather than each constructing `VaultClaims` and calling
-/// [`create_token`] independently, so the two claims shapes cannot silently
-/// drift apart. Crate-internal only — not part of the public API.
-///
-/// `now` and `exp` are supplied by the caller (rather than computed here) so
-/// a single `now_secs()` read backs both the `iat` claim and whatever
-/// (possibly capped/overflow-checked) `exp` computation the caller already
-/// performed from it.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_and_mint_claims(
-    key_manager: &KeyManager,
-    secret_name: &str,
-    secret_value: &str,
-    now: u64,
-    exp: u64,
-    exe: String,
-    use_limit: Option<u64>,
-    tid: crate::types::TrustTier,
-    backend_type: String,
-) -> Result<String, VaultError> {
-    let mut claims = VaultClaims {
-        jti: uuid::Uuid::new_v4().to_string(),
-        exp,
-        iat: now,
-        sub: secret_name.to_string(),
-        exe,
-        use_limit,
-        tid,
-        bkd: Some(backend_type),
-        val: Some(secret_value.to_string()),
-        reference: secret_name.to_string(),
-        kty: None,
-        kid: None,
-        kgen: None,
-        pres: None,
-    };
-
-    let current_key = key_manager.get_current_key()?;
-    let token = create_token(
-        &current_key.key,
-        &claims,
-        &CreateTokenOptions {
-            kid: Some(current_key.id.clone()),
-        },
-    );
-    // The claims copy of the plaintext is scrubbed once the JWE is minted —
-    // success or error — so this helper never leaves a second unzeroized
-    // heap copy behind (the caller owns the lifetime of its own copy).
-    if let Some(val) = claims.val.as_mut() {
-        val.zeroize();
-    }
-    token
+/// Secret and policy ready for issuance. The caller resolves trust and
+/// presence requirements before handing plaintext to the vault's mint path.
+pub(crate) struct SecretTokenOptions<'a> {
+    /// The secret's subject and backend reference.
+    pub(crate) name: &'a str,
+    /// Plaintext to seal inside the claims. The caller owns this allocation.
+    pub(crate) value: &'a str,
+    /// Lifetime in seconds after issuance, with the caller's policy applied.
+    pub(crate) ttl_seconds: u64,
+    /// Verified executable hash, or `dev` for an unbound token.
+    pub(crate) executable_hash: String,
+    /// Maximum number of redemptions, or `None` for unlimited use.
+    pub(crate) use_limit: Option<u64>,
+    /// Trust tier the consumer must satisfy.
+    pub(crate) trust_tier: TrustTier,
+    /// Backend identifier carried in the token claims.
+    pub(crate) backend_type: String,
 }
 
 /// Options for initializing VaultKeeper.
@@ -732,20 +691,20 @@ impl VaultKeeper {
             .unwrap_or("file")
             .to_string();
 
-        self.refresh_token_keys(host).await?;
-        let now = self.handle_table.expiry_time();
-
-        let token = build_and_mint_claims(
-            &self.key_manager,
-            secret_name,
-            secret_value,
-            now,
-            now + u64::from(ttl_minutes) * 60,
-            exe,
-            use_limit,
-            trust_tier,
-            backend_type,
-        )?;
+        let token = self
+            .mint_secret_token(
+                host,
+                SecretTokenOptions {
+                    name: secret_name,
+                    value: secret_value,
+                    ttl_seconds: u64::from(ttl_minutes) * 60,
+                    executable_hash: exe,
+                    use_limit,
+                    trust_tier,
+                    backend_type,
+                },
+            )
+            .await?;
 
         // Commit the deferred TOFU manifest write only now that the token has
         // minted successfully. A failure anywhere above leaves the manifest
@@ -756,6 +715,47 @@ impl VaultKeeper {
         }
 
         Ok(token)
+    }
+
+    /// Issue a secret token for setup or profile resolution. Keeping the key
+    /// check and encryption together prevents issuance from a cached manager
+    /// and avoids an await between selecting the current key and using it.
+    pub(crate) async fn mint_secret_token(
+        &mut self,
+        host: &dyn HostPlatform,
+        options: SecretTokenOptions<'_>,
+    ) -> Result<String, VaultError> {
+        self.refresh_token_keys(host).await?;
+        let current_key = self.key_manager.get_current_key()?;
+        let now = self.handle_table.expiry_time();
+        let mut claims = VaultClaims {
+            jti: uuid::Uuid::new_v4().to_string(),
+            exp: now.saturating_add(options.ttl_seconds),
+            iat: now,
+            sub: options.name.to_string(),
+            exe: options.executable_hash,
+            use_limit: options.use_limit,
+            tid: options.trust_tier,
+            bkd: Some(options.backend_type),
+            val: Some(options.value.to_string()),
+            reference: options.name.to_string(),
+            kty: None,
+            kid: None,
+            kgen: None,
+            pres: None,
+        };
+
+        let token = create_token(
+            &current_key.key,
+            &claims,
+            &CreateTokenOptions {
+                kid: Some(current_key.id.clone()),
+            },
+        );
+        // Scrub the claims copy on success and failure. The caller owns the
+        // plaintext supplied in `options.value`.
+        claims.val.zeroize();
+        token
     }
 
     /// Resolve the executable identity to bind into a token, requiring an
@@ -1535,10 +1535,14 @@ mod register_signing_handle_tests {
 }
 
 #[cfg(test)]
+pub(crate) use mint_signing_lease_tests::TestHost as TokenTestHost;
+
+#[cfg(test)]
 mod mint_signing_lease_tests {
     use super::*;
     use crate::backend::{
-        BackendCapabilities, ExecOptions, ExecOutput, Platform, PresenceCapableBackend,
+        BackendCapabilities, ExecOptions, ExecOutput, FileFingerprintStatus, Platform,
+        PresenceCapableBackend,
     };
     use crate::jwe::decrypt_token;
     use crate::types::SigningAlgorithm;
@@ -1558,7 +1562,7 @@ mod mint_signing_lease_tests {
     /// `prompt_approval` answer; `prompt_calls` counts how many times it was
     /// actually invoked, so the non-interactive fail-closed path can assert
     /// it is *never* called (not merely that it answers `false`).
-    struct TestHost {
+    pub(crate) struct TestHost {
         files: Mutex<HashMap<PathBuf, Vec<u8>>>,
         config_dir: PathBuf,
         approve: bool,
@@ -1574,7 +1578,7 @@ mod mint_signing_lease_tests {
     }
 
     impl TestHost {
-        fn new(approve: bool) -> Self {
+        pub(crate) fn new(approve: bool) -> Self {
             Self {
                 files: Mutex::new(HashMap::new()),
                 config_dir: PathBuf::from("/test/config"),
@@ -1591,10 +1595,7 @@ mod mint_signing_lease_tests {
     impl HostPlatform for TestHost {
         /// Envelopes in this map have no filesystem identity. Hash the bytes
         /// to give the fake metadata a distinct identity when they change.
-        async fn file_fingerprint(
-            &self,
-            path: &Path,
-        ) -> Result<Option<FileFingerprint>, VaultError> {
+        async fn file_fingerprint(&self, path: &Path) -> Result<FileFingerprintStatus, VaultError> {
             self.key_state_stats.fetch_add(1, Ordering::SeqCst);
             Ok(self
                 .files
@@ -1609,7 +1610,11 @@ mod mint_signing_lease_tests {
                     )),
                     size: bytes.len() as u64,
                     modified_ns: 0,
-                }))
+                })
+                .map_or(
+                    FileFingerprintStatus::Absent,
+                    FileFingerprintStatus::Present,
+                ))
         }
 
         async fn exec(

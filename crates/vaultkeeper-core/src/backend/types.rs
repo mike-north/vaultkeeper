@@ -86,6 +86,18 @@ pub struct FileFingerprint {
     pub modified_ns: i128,
 }
 
+/// A host's metadata observation, including whether the host supplies the operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileFingerprintStatus {
+    /// Metadata for the file at the requested path.
+    Present(FileFingerprint),
+    /// The filesystem reported that the target does not exist.
+    Absent,
+    /// The host supplies no fingerprint operation. Filesystem failures from
+    /// an implemented operation are returned as errors instead.
+    NotImplemented,
+}
+
 /// Host platform abstraction for OS interactions.
 ///
 /// In native mode, implementations use `std::process::Command` and `std::fs`.
@@ -442,17 +454,12 @@ pub trait HostPlatform: Send + Sync {
     }
 
     /// Sample one file's metadata without reading its contents, following
-    /// links like [`HostPlatform::read_file`]. Return `None` only if the
-    /// target is absent. Persisted token authorization and issuance require
-    /// this capability and refuse to use cached keys if it is unavailable.
-    /// The default reports a filesystem error with code `ENOTSUP`.
-    async fn file_fingerprint(&self, path: &Path) -> Result<Option<FileFingerprint>, VaultError> {
-        Err(VaultError::Filesystem {
-            message: "The host does not support checking file identity".into(),
-            path: path.display().to_string(),
-            permission: "read".into(),
-            code: Some("ENOTSUP".into()),
-        })
+    /// links like [`HostPlatform::read_file`]. The default reports
+    /// [`FileFingerprintStatus::NotImplemented`]. An implemented metadata
+    /// read reports filesystem errors through `Err`, including `ENOTSUP`
+    /// from a filesystem that does not support the operation.
+    async fn file_fingerprint(&self, _path: &Path) -> Result<FileFingerprintStatus, VaultError> {
+        Ok(FileFingerprintStatus::NotImplemented)
     }
 
     /// Acquire the exclusive trust-manifest lock for this config directory.

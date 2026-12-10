@@ -20,9 +20,9 @@ pub use keychain::KeychainBackend;
 pub use registry::BackendRegistry;
 pub use secret_tool::SecretToolBackend;
 pub use types::{
-    ApprovalContext, BackendCapabilities, ExecOptions, ExecOutput, FileFingerprint, HostPlatform,
-    HttpRequest, HttpResponse, ListableBackend, Platform, PresenceCapableBackend,
-    PresenceOperation, SecretBackend, SigningBackend, get_backend_capabilities,
-    is_presence_capable_backend,
+    ApprovalContext, BackendCapabilities, ExecOptions, ExecOutput, FileFingerprint,
+    FileFingerprintStatus, HostPlatform, HttpRequest, HttpResponse, ListableBackend, Platform,
+    PresenceCapableBackend, PresenceOperation, SecretBackend, SigningBackend,
+    get_backend_capabilities, is_presence_capable_backend,
 };
 pub use yubikey::YubikeyBackend;

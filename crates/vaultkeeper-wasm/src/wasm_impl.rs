@@ -10,8 +10,8 @@ use wasm_bindgen_futures::JsFuture;
 use zeroize::Zeroizing;
 
 use vaultkeeper_core::backend::{
-    ApprovalContext, ExecOptions, ExecOutput, FileBackend, FileFingerprint, HostPlatform,
-    HttpRequest, HttpResponse, ListableBackend, Platform, SecretBackend,
+    ApprovalContext, ExecOptions, ExecOutput, FileBackend, FileFingerprint, FileFingerprintStatus,
+    HostPlatform, HttpRequest, HttpResponse, ListableBackend, Platform, SecretBackend,
 };
 use vaultkeeper_core::errors::{
     ALL_ERROR_CODES, all_variants_for_parity_test, vault_error_code, vault_error_fields,
@@ -317,6 +317,37 @@ fn file_fingerprint_from_js(value: &JsValue) -> Option<FileFingerprint> {
         size: u64::try_from(bigint("size")?).ok()?,
         modified_ns: i128::try_from(bigint("mtimeNs")?).ok()?,
     })
+}
+
+/// A failed host stat may carry an OS errno or Node's filesystem permission
+/// code. A callback exception without one of those codes needs a host fix.
+fn fingerprint_rejection(rejected: &JsValue, path: &Path) -> VaultError {
+    let (code, message, bridge_path) = read_fs_rejection(rejected);
+    let path = bridge_path.unwrap_or_else(|| path.display().to_string());
+    if code.as_deref().is_some_and(|code| {
+        code == "ERR_ACCESS_DENIED"
+            || (code.starts_with('E')
+                && code.len() > 1
+                && code
+                    .bytes()
+                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit()))
+    }) {
+        VaultError::Filesystem {
+            message: format!("Could not read file metadata: {message}"),
+            path,
+            permission: "read".into(),
+            code,
+        }
+    } else {
+        VaultError::ConfigValidation {
+            message: format!(
+                "Cannot check token keys at {path}: the host's fileFingerprint failed: {message}. \
+                 Fix the callback or use createNodeHost(), then retry."
+            ),
+            field: "WasmHostPlatform.fileFingerprint".into(),
+            config_file_path: None,
+        }
+    }
 }
 
 /// Convert a [`VaultError`] into a thrown JS value carrying a stable
@@ -839,26 +870,22 @@ impl HostPlatform for JsHostPlatform {
     }
 
     /// Read metadata from the host without crossing into a file-content read.
-    async fn file_fingerprint(&self, path: &Path) -> Result<Option<FileFingerprint>, VaultError> {
+    async fn file_fingerprint(&self, path: &Path) -> Result<FileFingerprintStatus, VaultError> {
         let callback = Reflect::get(&self.host, &JsValue::from_str("fileFingerprint"))
-            .map_err(|e| fs_rejection_to_vault_error(&e, path, "read"))?
-            .dyn_into::<Function>()
-            .map_err(|_| VaultError::Filesystem {
-                message: "The WASM host has no callable fileFingerprint method".into(),
-                path: path.display().to_string(),
-                permission: "read".into(),
-                code: Some("ENOTSUP".into()),
-            })?;
+            .map_err(|e| fingerprint_rejection(&e, path))?;
+        let Ok(callback) = callback.dyn_into::<Function>() else {
+            return Ok(FileFingerprintStatus::NotImplemented);
+        };
         let result = callback
             .call1(&self.host, &JsValue::from_str(&path.to_string_lossy()))
-            .map_err(|e| fs_rejection_to_vault_error(&e, path, "read"))?;
+            .map_err(|e| fingerprint_rejection(&e, path))?;
         let result = JsFuture::from(Promise::from(result))
             .await
-            .map_err(|e| fs_rejection_to_vault_error(&e, path, "read"))?;
+            .map_err(|e| fingerprint_rejection(&e, path))?;
         if result.is_undefined() {
-            return Ok(None);
+            return Ok(FileFingerprintStatus::Absent);
         }
-        file_fingerprint_from_js(&result).map(Some).ok_or_else(|| VaultError::ConfigValidation {
+        file_fingerprint_from_js(&result).map(FileFingerprintStatus::Present).ok_or_else(|| VaultError::ConfigValidation {
             message: format!(
                 "Cannot check token keys at {}: the host's fileFingerprint returned invalid metadata. \
                  Return dev, ino, size and mtimeNs as bigints that fit their respective ranges, or use createNodeHost().",

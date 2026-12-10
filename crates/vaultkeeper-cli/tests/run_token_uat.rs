@@ -96,15 +96,20 @@ impl HostPlatform for RealFsHost {
     async fn file_fingerprint(
         &self,
         path: &Path,
-    ) -> Result<Option<vaultkeeper_core::backend::FileFingerprint>, VaultError> {
+    ) -> Result<vaultkeeper_core::backend::FileFingerprintStatus, VaultError> {
+        use vaultkeeper_core::backend::FileFingerprintStatus;
         match std::fs::metadata(path) {
-            Ok(stat) => Ok(Some(vaultkeeper_core::backend::FileFingerprint {
-                device: 1,
-                inode: 1,
-                size: stat.len(),
-                modified_ns: 0,
-            })),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Ok(stat) => Ok(FileFingerprintStatus::Present(
+                vaultkeeper_core::backend::FileFingerprint {
+                    device: 1,
+                    inode: 1,
+                    size: stat.len(),
+                    modified_ns: 0,
+                },
+            )),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                Ok(FileFingerprintStatus::Absent)
+            }
             Err(err) => Err(VaultError::Other(err.to_string())),
         }
     }

@@ -31,7 +31,7 @@ use base64ct::{Base64, Encoding};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::backend::{FileFingerprint, HostPlatform};
+use crate::backend::{FileFingerprint, FileFingerprintStatus, HostPlatform};
 use crate::errors::VaultError;
 use crate::keys::KeyManager;
 use crate::keys::types::{JtiEntry, KeyMaterial, KeyStateSnapshot, RevocationState};
@@ -430,7 +430,7 @@ pub(crate) async fn stat_key_state(
     host: &dyn HostPlatform,
 ) -> Result<Option<FileFingerprint>, VaultError> {
     let path = host.config_dir().join(KEY_STATE_FILE);
-    let fingerprint = host
+    let status = host
         .file_fingerprint(&path)
         .await
         .map_err(|err| match err {
@@ -439,8 +439,10 @@ pub(crate) async fn stat_key_state(
             VaultError::ConfigValidation { .. } => err,
             err => key_state_io_failure("check", &path, Some(err)),
         })?;
-    if fingerprint.is_some_and(|file| file.inode == 0) {
-        return Err(VaultError::Filesystem {
+    match status {
+        FileFingerprintStatus::Absent => Ok(None),
+        FileFingerprintStatus::Present(file) if file.inode != 0 => Ok(Some(file)),
+        FileFingerprintStatus::Present(_) => Err(VaultError::Filesystem {
             message: format!(
                 "Cannot check token keys at {}: the filesystem did not report a file identity. \
                  Use a filesystem that reports file identities for the vault configuration and retry.",
@@ -449,9 +451,19 @@ pub(crate) async fn stat_key_state(
             path: path.display().to_string(),
             permission: "read".into(),
             code: Some("ENOTSUP".into()),
-        });
+        }),
+        FileFingerprintStatus::NotImplemented => Err(VaultError::Filesystem {
+            message: format!(
+                "Cannot check token keys at {}: the host supplies no file fingerprint operation. \
+                 Implement HostPlatform::file_fingerprint in Rust or WasmHostPlatform.fileFingerprint \
+                 in JavaScript. The Node host returned by createNodeHost() provides it.",
+                path.display()
+            ),
+            path: path.display().to_string(),
+            permission: "read".into(),
+            code: Some("ENOTSUP".into()),
+        }),
     }
-    Ok(fingerprint)
 }
 
 /// A running vault expects its store to exist. Removal cannot trigger bootstrap.
@@ -474,9 +486,9 @@ fn key_state_io_failure(action: &str, path: &Path, cause: Option<VaultError>) ->
         || "the key state file is missing".into(),
         |err| err.to_string(),
     );
-    let recovery = if action == "check" && code.as_deref() == Some("ENOTSUP") {
-        "Implement HostPlatform::file_fingerprint in Rust or WasmHostPlatform.fileFingerprint \
-         in JavaScript. The Node host returned by createNodeHost() provides it."
+    let recovery = if action == "check" && matches!(code.as_deref(), Some("ENOTSUP" | "EOPNOTSUPP"))
+    {
+        "Use a filesystem that reports file identities for the vault configuration and retry."
     } else {
         "Restore access to keys.enc and .keys.wrap, or restore both from the same backup, then retry."
     };
@@ -2480,6 +2492,27 @@ mod tests {
         assert!(message.contains("keys.enc") && message.contains("HostPlatform::file_fingerprint"));
         assert!(message.contains("Implement"));
         assert!(!message.to_lowercase().contains("restore"));
+    }
+
+    /// An implemented stat can fail if the key store's filesystem cannot
+    /// report identities. That errno is independent of the host capability.
+    #[test]
+    fn metadata_enotsup_points_to_a_filesystem_that_reports_file_identity() {
+        let path = Path::new("/config/keys.enc");
+        let cause = VaultError::Filesystem {
+            message: "Filesystem does not support this operation".into(),
+            path: path.display().to_string(),
+            permission: "read".into(),
+            code: Some("ENOTSUP".into()),
+        };
+        let err = key_state_io_failure("check", path, Some(cause));
+        let VaultError::Filesystem { code, message, .. } = err else {
+            panic!("expected a typed filesystem error, got {err:?}");
+        };
+        assert_eq!(code.as_deref(), Some("ENOTSUP"));
+        assert!(message.contains("Use a filesystem that reports file identities"));
+        assert!(!message.contains("Implement"));
+        assert!(!message.contains("Restore"));
     }
 
     /// Decrypted state remains in a zeroizing owner even on parse failures.

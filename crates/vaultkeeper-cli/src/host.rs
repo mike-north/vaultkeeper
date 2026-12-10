@@ -3,7 +3,9 @@
 mod trust_lock;
 
 use std::path::{Path, PathBuf};
-use vaultkeeper_core::backend::{ExecOptions, ExecOutput, FileFingerprint, HostPlatform, Platform};
+use vaultkeeper_core::backend::{
+    ExecOptions, ExecOutput, FileFingerprint, FileFingerprintStatus, HostPlatform, Platform,
+};
 use vaultkeeper_core::errors::VaultError;
 
 use crate::publication_lock::PublicationLock;
@@ -1786,7 +1788,7 @@ impl HostPlatform for NativeHostPlatform {
     }
 
     /// Query the published target without opening it for data reads.
-    async fn file_fingerprint(&self, path: &Path) -> Result<Option<FileFingerprint>, VaultError> {
+    async fn file_fingerprint(&self, path: &Path) -> Result<FileFingerprintStatus, VaultError> {
         #[cfg(windows)]
         let result = windows::file_fingerprint(path);
         #[cfg(unix)]
@@ -1797,13 +1799,19 @@ impl HostPlatform for NativeHostPlatform {
             "file identity is not supported on this platform",
         ));
         match result {
-            Ok(metadata) => Ok(Some(metadata)),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Ok(metadata) => Ok(FileFingerprintStatus::Present(metadata)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                Ok(FileFingerprintStatus::Absent)
+            }
             Err(err) => Err(VaultError::Filesystem {
                 message: format!("Could not read file metadata: {err}"),
                 path: path.display().to_string(),
                 permission: "read".into(),
-                code: io_error_code(&err),
+                code: if err.kind() == std::io::ErrorKind::Unsupported {
+                    Some("ENOTSUP".into())
+                } else {
+                    io_error_code(&err)
+                },
             }),
         }
     }
@@ -4664,6 +4672,46 @@ mod tests {
         );
         assert!(
             matches!(mint_shared_token(&mut vault, &host).await, Err(VaultError::Decryption { message, .. }) if message.contains("keys.enc") && message.contains("Restore"))
+        );
+    }
+
+    /// A profile resolver can hold an open vault across calls. Lease issuance
+    /// must follow the on-disk key even if that vault has not authorized a token.
+    #[tokio::test]
+    async fn profile_secret_lease_mints_with_the_published_replacement_key() {
+        use vaultkeeper_core::backend::{InMemoryBackend, SecretBackend};
+        use vaultkeeper_core::profile::{ProfileDefaults, load_profile_from_str};
+        use vaultkeeper_core::{ResolveOptions, TrustTier, resolve_profile};
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = NativeHostPlatform::new(dir.path().to_path_buf());
+        let mut reader = open_vault(&host).await;
+        let mut writer = open_vault(&host).await;
+        let profile = load_profile_from_str(
+            r#"{"version":1,"name":"lease","entries":{"LEASE":{"secret":"shared","materialize":"lease"}}}"#,
+            &ProfileDefaults { ttl_seconds: 60, trust_tier: TrustTier::Dev },
+        ).unwrap();
+        let backend = InMemoryBackend::new();
+        backend.store("shared", "profile-value").await.unwrap();
+        writer.revoke_key(&host).await.unwrap();
+        let mut options = ResolveOptions {
+            backend: &backend,
+            vault: &mut reader,
+            host: &host,
+            executable_identity: None,
+        };
+
+        let env = resolve_profile(&profile, &mut options).await.unwrap();
+        let (handle, _, response) = writer.authorize(&host, &env["LEASE"]).await.unwrap();
+        assert_eq!(response.key_status, vaultkeeper_core::KeyStatus::Current);
+        assert_eq!(
+            writer.read_secret(&handle).unwrap().as_str(),
+            "profile-value"
+        );
+
+        std::fs::remove_file(dir.path().join("keys.enc")).unwrap();
+        assert!(
+            matches!(resolve_profile(&profile, &mut options).await, Err(VaultError::Filesystem { code: Some(code), message, .. }) if code == "ENOENT" && message.contains("Restore"))
         );
     }
 

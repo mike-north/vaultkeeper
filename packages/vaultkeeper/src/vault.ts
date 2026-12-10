@@ -636,6 +636,9 @@ export class VaultKeeper {
    * `skipTrust: true` (skip verification — development only). Supplying both
    * fails to typecheck for the same reason.
    *
+   * A vault using persisted token keys checks for published key changes before
+   * minting. If the check or reload fails, setup refuses to issue a token.
+   *
    * @example
    * ```ts
    * // Production: bind the token to a STABLE executable so a swapped binary is
@@ -661,9 +664,12 @@ export class VaultKeeper {
    *   the retired legacy `'dev'` opt-out sentinel (use `skipTrust: true`).
    * @throws {@link IdentityMismatchError} If `executablePath`'s current hash no
    *   longer matches a previously approved value (TOFU conflict).
-   * @throws {@link FilesystemError} If `executablePath` cannot be read or hashed
+   * @throws {@link FilesystemError} If the persisted token key store cannot be
+   *   checked or read, if `executablePath` cannot be read or hashed
    *   for verification, or the trust manifest cannot be read or written while
    *   recording the executable.
+   * @throws {@link DecryptionError} If changed token keys cannot be authenticated
+   *   or decoded.
    */
   async setup(secretName: string, options: SetupOptions): Promise<string> {
     VaultKeeper.#validateName(secretName, 'secret')
