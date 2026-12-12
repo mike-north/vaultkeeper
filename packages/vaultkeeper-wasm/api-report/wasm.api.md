@@ -58,7 +58,7 @@ export class ConfigValidationError extends VaultError {
 }
 
 // @public
-export function createNodeHost(configDirOverride?: string): WasmHostPlatform;
+export function createNodeHost(configDirOverride?: string, options?: Pick<VaultKeeperOptions, 'dangerouslySkipAclCheck'>): WasmHostPlatform;
 
 // @public
 export function createVaultKeeper(options?: VaultKeeperOptions, configDir?: string): Promise<VaultKeeper>;
@@ -427,6 +427,7 @@ export class VaultKeeper {
 
 // @public
 export interface VaultKeeperOptions {
+    dangerouslySkipAclCheck?: boolean;
     // (undocumented)
     skipDoctor?: boolean;
 }

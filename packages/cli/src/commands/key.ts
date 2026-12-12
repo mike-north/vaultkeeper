@@ -4,6 +4,7 @@ import type { SigningAlgorithm } from 'vaultkeeper'
 import { shouldSkipDoctor } from '../skip-doctor.js'
 import { formatError } from '../output.js'
 import { CONFIG_DIR_HELP_OPTION, CONFIG_DIR_HELP_ENV } from '../config-dir.js'
+import type { GlobalVaultOptions } from '../config-dir.js'
 import { configFileExists, noConfigMessage } from '../config-status.js'
 import { SECRET_NAME_PATTERN, SECRET_NAME_RULE } from '../secret-name.js'
 
@@ -11,11 +12,15 @@ import { SECRET_NAME_PATTERN, SECRET_NAME_RULE } from '../secret-name.js'
  * Print the default-backend notice when no config file exists (uniform with
  * store/exec/sign), then initialize the vault.
  */
-async function initVault(configDir: string, skipDoctor: boolean): Promise<VaultKeeper> {
+async function initVault(
+  configDir: string,
+  skipDoctor: boolean,
+  vaultOptions: GlobalVaultOptions,
+): Promise<VaultKeeper> {
   if (!(await configFileExists(configDir))) {
     process.stderr.write(noConfigMessage(defaultBackendType()))
   }
-  return VaultKeeper.init({ configDir, skipDoctor })
+  return VaultKeeper.init({ configDir, skipDoctor, ...vaultOptions })
 }
 
 /**
@@ -48,7 +53,11 @@ function printKeyHelp(): void {
   )
 }
 
-export async function keyCommand(args: string[], configDir: string): Promise<number> {
+export async function keyCommand(
+  args: string[],
+  configDir: string,
+  vaultOptions: GlobalVaultOptions = {},
+): Promise<number> {
   if (args.includes('--help') || args.includes('-h')) {
     printKeyHelp()
     return 0
@@ -107,7 +116,7 @@ export async function keyCommand(args: string[], configDir: string): Promise<num
       return 2
     }
     try {
-      const vault = await initVault(configDir, skipDoctor)
+      const vault = await initVault(configDir, skipDoctor, vaultOptions)
       const pub = await vault.createSigningKey(name, algorithm)
       process.stderr.write(`Signing key "${name}" created (kid ${pub.kid}).\n`)
       return 0
@@ -119,7 +128,7 @@ export async function keyCommand(args: string[], configDir: string): Promise<num
 
   // export
   try {
-    const vault = await initVault(configDir, skipDoctor)
+    const vault = await initVault(configDir, skipDoctor, vaultOptions)
     const pub = await vault.exportPublicKey(name)
     process.stdout.write(
       pub.publicKeyPem.endsWith('\n') ? pub.publicKeyPem : `${pub.publicKeyPem}\n`,

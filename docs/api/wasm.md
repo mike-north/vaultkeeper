@@ -472,7 +472,7 @@ Description
 </th></tr></thead>
 <tbody><tr><td>
 
-[createNodeHost(configDirOverride)](./wasm.createnodehost.md)
+[createNodeHost(configDirOverride, options)](./wasm.createnodehost.md)
 
 
 </td><td>
@@ -481,7 +481,7 @@ Create a Node.js host platform for the WASM module.
 
 Uses the standard vaultkeeper config directory: - macOS/Linux: `~/.config/vaultkeeper` - Windows: `%APPDATA%/vaultkeeper`
 
-Override with `VAULTKEEPER_CONFIG_DIR` environment variable.
+Override with `VAULTKEEPER_CONFIG_DIR` environment variable. Pass dangerouslySkipAclCheck in options to permit writes with a warning when the host cannot remove inherited macOS ACLs from its staging directory.
 
 
 </td></tr>

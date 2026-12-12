@@ -3,6 +3,7 @@ import { VaultKeeper, SecretNotFoundError, defaultBackendType } from 'vaultkeepe
 import { shouldSkipDoctor } from '../skip-doctor.js'
 import { formatError, secretNotFoundMessage } from '../output.js'
 import { CONFIG_DIR_HELP_OPTION, CONFIG_DIR_HELP_ENV } from '../config-dir.js'
+import type { GlobalVaultOptions } from '../config-dir.js'
 import { configFileExists, noConfigMessage } from '../config-status.js'
 
 // Same character policy as `store --name` (see store.ts) — keep in sync.
@@ -27,7 +28,11 @@ function printDeleteHelp(): void {
   )
 }
 
-export async function deleteCommand(args: string[], configDir: string): Promise<number> {
+export async function deleteCommand(
+  args: string[],
+  configDir: string,
+  vaultOptions: GlobalVaultOptions = {},
+): Promise<number> {
   // Handle --help / -h before strict parseArgs.
   if (args.includes('--help') || args.includes('-h')) {
     printDeleteHelp()
@@ -87,7 +92,7 @@ export async function deleteCommand(args: string[], configDir: string): Promise<
 
     // Delete via VaultKeeper, which resolves the first enabled backend from the
     // loaded config and forwards that backend's config (including `path`).
-    const vault = await VaultKeeper.init({ configDir, skipDoctor })
+    const vault = await VaultKeeper.init({ configDir, skipDoctor, ...vaultOptions })
 
     try {
       await vault.delete(values.name, {

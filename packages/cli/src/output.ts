@@ -6,6 +6,7 @@
 
 import * as path from 'node:path'
 import {
+  AclStagingError,
   ConfigParseError,
   ConfigValidationError,
   FilesystemError,
@@ -421,6 +422,10 @@ export function secretNotFoundMessage(
 export function formatError(err: unknown, configDir: string): string {
   if (err instanceof ConfigParseError || err instanceof ConfigValidationError) {
     return formatConfigError(err, configDir)
+  }
+  // The host supplies ACL-specific remedies, including for permission-model users.
+  if (err instanceof AclStagingError) {
+    return `${err.name}: ${err.message}`
   }
   // The specific unreadable-`config.json` case gets config-oriented wording
   // (issue #137); every other FilesystemError (e.g. an unreadable executable

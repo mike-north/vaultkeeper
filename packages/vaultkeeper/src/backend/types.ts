@@ -15,8 +15,9 @@ import type { Buffer } from 'node:buffer'
  * Factories may optionally accept a {@link BackendConfig} to configure the
  * backend from the user's vaultkeeper config file, and the resolved config
  * directory (the same directory config and key material are read from) so
- * file-based backends can default their storage under it. Factories that do
- * not need either can ignore the parameters.
+ * file-based backends can default their storage under it. The optional ACL
+ * bypass is an explicit caller decision for macOS staging. Factories may
+ * ignore arguments that do not apply to their backend.
  *
  * @public
  */
@@ -24,6 +25,7 @@ import type { Buffer } from 'node:buffer'
 export type BackendFactory = (
   config?: import('../types.js').BackendConfig,
   configDir?: string,
+  dangerouslySkipAclCheck?: boolean,
 ) => SecretBackend
 
 /**

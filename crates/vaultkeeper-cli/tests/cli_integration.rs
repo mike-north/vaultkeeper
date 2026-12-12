@@ -48,6 +48,86 @@ fn cli_test_env_no_config() -> (Command, TempDir) {
     (cmd, dir)
 }
 
+/// Deny just the ACL utility. The vault remains writable, making ACL removal
+/// the reason to refuse staging rather than an ordinary filesystem failure.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_acl_failure_requires_a_per_invocation_bypass() {
+    let (_, dir) = cli_test_env();
+    let config_path = dir.path().join("config.json");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    config["dangerouslySkipAclCheck"] = true.into();
+    fs::write(&config_path, config.to_string()).unwrap();
+    assert!(
+        std::process::Command::new("/bin/chmod")
+            .args(["+a", "everyone allow read,file_inherit,directory_inherit"])
+            .arg(dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let sandboxed = || {
+        let mut cmd = Command::new("/usr/bin/sandbox-exec");
+        cmd.args([
+            "-p",
+            "(version 1) (allow default) (deny process-exec (literal \"/bin/chmod\"))",
+            env!("CARGO_BIN_EXE_vaultkeeper"),
+        ])
+        .env("VAULTKEEPER_CONFIG_DIR", dir.path());
+        cmd
+    };
+    let guidance = || {
+        predicate::str::contains("inherited ACL")
+            .and(predicate::str::contains("sharing change"))
+            .and(predicate::str::contains("chmod -N"))
+            .and(predicate::str::contains("folder you own"))
+            .and(predicate::str::contains("/bin/chmod"))
+            .and(predicate::str::contains("--allow-child-process"))
+    };
+
+    // Fresh store exercises key publication. Profile init exercises write_file
+    // independently, without needing to open a vault or create a key first.
+    sandboxed()
+        .args(["store", "--name", "example"])
+        .write_stdin("value")
+        .assert()
+        .failure()
+        .stderr(guidance());
+    let profile = dir.path().join("example.json");
+    sandboxed()
+        .args(["profile", "init", "example", "--profile-file"])
+        .arg(&profile)
+        .assert()
+        .failure()
+        .stderr(guidance());
+    assert_eq!(fs::read_dir(dir.path().join("file")).unwrap().count(), 0);
+    assert!(!profile.exists());
+
+    let warning = || predicate::str::contains("may be readable by other users");
+    sandboxed()
+        .args(["--dangerously-skip-acl-check", "store", "--name", "example"])
+        .write_stdin("value")
+        .assert()
+        .success()
+        .stderr(warning());
+    assert_eq!(fs::read(dir.path().join("file/.key")).unwrap().len(), 32);
+    sandboxed()
+        .args([
+            "profile",
+            "init",
+            "example",
+            "--dangerously-skip-acl-check",
+            "--profile-file",
+        ])
+        .arg(&profile)
+        .assert()
+        .success()
+        .stderr(warning());
+    assert!(profile.is_file());
+}
+
 /// A configured file store must receive writes and support subsequent deletes.
 #[test]
 fn configured_file_path_is_used_for_store_and_delete() {

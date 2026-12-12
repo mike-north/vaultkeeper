@@ -1,9 +1,11 @@
 /** Ordinary file stores can use the full macOS path budget of their entry filenames. */
+import { execFileSync } from 'node:child_process'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { BackendRegistry } from '../../../src/index.js'
+import { publishKeyFile } from '../../../src/util/publish-file.js'
 
 // Simulate another writer owning the first usable staging path.
 const collision = vi.hoisted(() => ({ pending: false, occupiedPath: '' }))
@@ -69,6 +71,9 @@ describe('ordinary file stores at the macOS path limit', () => {
       while (Buffer.byteLength(ancestor) > 912) ancestor = path.dirname(ancestor)
       try {
         await fs.mkdir(dir, { recursive: true, mode: 0o700 })
+        // The store is already initialized. At this depth, the stage fits
+        // but a fresh vault could not scan the longer signing-record path.
+        await fs.writeFile(path.join(dir, '.key'), Buffer.alloc(32, 0x42), { mode: 0o600 })
         await fs.chmod(ancestor, 0o500)
         const config = { type: 'file', path: dir }
         await BackendRegistry.create('file', config).store('', 'fixture')
@@ -80,6 +85,7 @@ describe('ordinary file stores at the macOS path limit', () => {
     },
   )
 
+  const mac = process.platform === 'darwin'
   it.each([
     { length: 1010, id: 'a', state: 'fresh' },
     { length: 1010, id: 'a', state: 'corrupt' },
@@ -91,7 +97,7 @@ describe('ordinary file stores at the macOS path limit', () => {
     { length: 1018, id: '', state: 'fresh' },
     { length: 1018, id: '', state: 'corrupt' },
     { length: 1018, id: '', state: 'interrupted repair' },
-    { length: 1018, id: '', state: 'fresh with stage collision' },
+    { length: 1018, id: '', state: 'established with stage collision' },
   ])(
     'stores and reopens ID "$id" in a $state store at $length bytes',
     async ({ length, id, state }) => {
@@ -102,20 +108,35 @@ describe('ordinary file stores at the macOS path limit', () => {
         expect(Buffer.byteLength(dir)).toBe(length)
         const keyPath = path.join(dir, '.key')
         const candidate = Buffer.alloc(32, 0x42)
-        if (state === 'corrupt' || state === 'interrupted repair') {
+        if (state !== 'fresh') {
           await fs.mkdir(dir, { recursive: true })
-          await fs.writeFile(keyPath, Buffer.alloc(1), { mode: 0o600 })
+          await fs.writeFile(
+            keyPath,
+            state === 'established with stage collision' ? candidate : Buffer.alloc(1),
+            { mode: 0o600 },
+          )
         }
         if (state === 'interrupted repair') {
           await fs.writeFile(path.join(dir, '.k.r'), candidate, { mode: 0o600 })
         }
-        collision.pending = state === 'fresh with stage collision'
+        const hasCollision = state === 'established with stage collision'
+        collision.pending = hasCollision
 
         const config = { type: 'file', path: dir }
-        await BackendRegistry.create('file', config).store(id, 'fixture')
+        const store = BackendRegistry.create('file', config).store(id, 'fixture')
+        // A real macOS seal scan cannot infer absence when `signing-keys`
+        // exceeds PATH_MAX. That safety check precedes stage allocation.
+        if (mac && length > 1010 && !hasCollision) {
+          await expect(store).rejects.toThrow(/signing-keys.*could not be listed/u)
+          const entries = await fs.readdir(dir)
+          expect(entries).not.toContain(id === '' ? '.enc' : '61.enc')
+          if (state !== 'fresh') expect(await fs.readFile(keyPath)).toEqual(Buffer.alloc(1))
+          return
+        }
+        await store
         expect(await BackendRegistry.create('file', config).retrieve(id)).toBe('fixture')
         expect((await fs.stat(keyPath)).size).toBe(32)
-        if (state === 'fresh with stage collision') {
+        if (hasCollision) {
           expect(await fs.readFile(collision.occupiedPath, 'utf8')).toBe('other writer')
           await fs.unlink(collision.occupiedPath)
         }
@@ -132,4 +153,23 @@ describe('ordinary file stores at the macOS path limit', () => {
       }
     },
   )
+
+  it.skipIf(!mac)('clears ACLs when the key stage has a four-byte path budget', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-file-acl-path-limit-'))
+    try {
+      const dir = directoryAtByteLength(await fs.realpath(root), 1018)
+      await fs.mkdir(dir, { recursive: true })
+      execFileSync('/bin/chmod', ['+a', 'everyone allow read,file_inherit,directory_inherit', dir])
+      const dest = path.join(dir, '.key')
+      const key = Buffer.alloc(32, 0x42)
+      expect(await publishKeyFile(dest, key, 'wrapping key', 'atomic')).toBe(true)
+      expect(await fs.readFile(dest)).toEqual(key)
+      expect(execFileSync('/bin/ls', ['-led', dest], { encoding: 'utf8' })).not.toMatch(
+        /\n\s*\d+:/u,
+      )
+      expect(await fs.readdir(dir)).toEqual(['.key'])
+    } finally {
+      await fs.rm(root, { recursive: true, force: true })
+    }
+  })
 })

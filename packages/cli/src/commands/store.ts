@@ -4,6 +4,7 @@ import { VaultKeeper, defaultBackendType } from 'vaultkeeper'
 import { shouldSkipDoctor } from '../skip-doctor.js'
 import { formatError } from '../output.js'
 import { CONFIG_DIR_HELP_OPTION, CONFIG_DIR_HELP_ENV } from '../config-dir.js'
+import type { GlobalVaultOptions } from '../config-dir.js'
 import { configFileExists, noConfigMessage } from '../config-status.js'
 import { SECRET_NAME_PATTERN, SECRET_NAME_RULE } from '../secret-name.js'
 
@@ -28,7 +29,11 @@ function printStoreHelp(): void {
   )
 }
 
-export async function storeCommand(args: string[], configDir: string): Promise<number> {
+export async function storeCommand(
+  args: string[],
+  configDir: string,
+  vaultOptions: GlobalVaultOptions = {},
+): Promise<number> {
   // Handle --help / -h before parseArgs to avoid strict-mode rejection of -h.
   if (args.includes('--help') || args.includes('-h')) {
     printStoreHelp()
@@ -135,7 +140,7 @@ export async function storeCommand(args: string[], configDir: string): Promise<n
 
     // Store via VaultKeeper, which resolves the first enabled backend from the
     // loaded config and forwards that backend's config (including `path`).
-    const vault = await VaultKeeper.init({ configDir, skipDoctor })
+    const vault = await VaultKeeper.init({ configDir, skipDoctor, ...vaultOptions })
     await vault.store(values.name, secret, {
       requirePresencePerUse: values['require-presence-per-use'],
     })

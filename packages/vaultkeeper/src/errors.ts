@@ -809,6 +809,29 @@ export function toFilesystemError(
   )
 }
 
+/** A macOS write refused because the temporary file could inherit a read grant. @public */
+export class AclStagingError extends FilesystemError {
+  /** The vault directory whose ACL could be inherited by temporary files. */
+  readonly vaultFolder: string
+
+  /**
+   * @param filePath - Key or vault file whose publication was refused.
+   * @param vaultFolder - Directory whose ACL can be inherited during staging.
+   */
+  constructor(filePath: string, vaultFolder: string) {
+    super(
+      `Could not write ${filePath} privately. An inherited ACL on the vault folder ${vaultFolder} ` +
+        '(possibly added by a sharing change) could expose key files to other users. ' +
+        'Remove it with chmod -N <dir>, move the vault to a folder you own, or allow the process ' +
+        'to run /bin/chmod (for example, use --allow-child-process with Node --permission).',
+      filePath,
+      'write',
+    )
+    this.name = 'AclStagingError'
+    this.vaultFolder = vaultFolder
+  }
+}
+
 /**
  * Thrown when a key rotation is requested while a previous rotation is still
  * within its grace period (i.e. the previous key has not yet been retired).

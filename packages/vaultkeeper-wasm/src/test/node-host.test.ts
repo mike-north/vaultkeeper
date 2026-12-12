@@ -302,12 +302,12 @@ await test(
   async () => {
     await withStorage(async (directory) => {
       // PATH_MAX counts the terminating NUL. Leave room for "/" plus the stage:
-      // `.vk-` and 12 base64url characters, plus `/c` inside the macOS staging
-      // directory. A directory this long worked before staging was introduced.
+      // Leave exactly enough room for `.key` and its compact stage. Resolve
+      // the macOS temp directory symlink before doing the path arithmetic.
       const pathMax = process.platform === 'darwin' ? 1024 : 4096
-      const spare = process.platform === 'darwin' ? 18 : 16
+      const spare = 4
       const budget = pathMax - 1 - 1 - spare
-      let storage = directory
+      let storage = await realpath(directory)
       while (storage.length < budget) {
         storage = join(storage, 'd'.repeat(Math.min(200, Math.max(1, budget - storage.length - 1))))
       }
@@ -384,7 +384,12 @@ await test(
 )
 
 /** Run a fresh file-backed vault with only the grants needed by the SDK and storage. */
-function storeWithNodePermissions(directory: string, allowChild: boolean, umask: number) {
+function storeWithNodePermissions(
+  directory: string,
+  allowChild: boolean,
+  umask: number,
+  dangerouslySkipAclCheck = false,
+) {
   const script = `
     import * as assert from 'node:assert/strict'
     import { randomUUID } from 'node:crypto'
@@ -392,7 +397,9 @@ function storeWithNodePermissions(directory: string, allowChild: boolean, umask:
 
     assert.equal(process.permission.has('child'), ${String(allowChild)})
     process.umask(${String(umask)})
-    const vault = await VaultKeeper.create({ skipDoctor: true }, process.argv[1])
+    const vault = await VaultKeeper.create({
+      skipDoctor: true, dangerouslySkipAclCheck: ${String(dangerouslySkipAclCheck)},
+    }, process.argv[1])
     try {
       const value = randomUUID()
       await vault.store('permission-test', value)
@@ -469,7 +476,7 @@ await test(
       assert.ifError(child.error)
       assert.equal(child.status, 1, child.stderr)
       assert.match(child.stderr, /FilesystemError/u)
-      assert.match(child.stderr, /ERR_ACCESS_DENIED/u)
+      assertAclGuidance(child.stderr)
       // Every key publication needs the ACL utility, so no key may be
       // published and no staging entry may be left behind.
       await assert.rejects(stat(join(directory, 'file', '.key')), { code: 'ENOENT' })
@@ -479,6 +486,89 @@ await test(
         entries.filter((entry) => basename(entry).startsWith('.vk-')),
         [],
       )
+    })
+  },
+)
+
+/** Both publication paths must explain the exposure and each supported remedy. */
+function assertAclGuidance(message: string): void {
+  assert.match(message, /inherited ACL/u)
+  assert.match(message, /sharing change/u)
+  assert.match(message, /expose key files to other users/u)
+  assert.match(message, /chmod -N/u)
+  assert.match(message, /folder you own/u)
+  assert.match(message, /\/bin\/chmod/u)
+  assert.match(message, /--allow-child-process/u)
+}
+
+await test(
+  'the Node host warns before every bypassed replacement and exclusive write',
+  { skip: process.platform !== 'darwin' || !hasNodePermissionModel },
+  async () => {
+    await withStorage(async (directory) => {
+      await grantInheritedRead(directory)
+      const dir = await realpath(directory)
+      const script = `
+        import * as assert from 'node:assert/strict'
+        import { createNodeHost } from ${JSON.stringify(new URL('../node-host.js', import.meta.url))}
+        const dir = process.argv[1]
+        process.umask(0o777)
+        const content = Buffer.alloc(32, 7)
+        const strict = createNodeHost(dir)
+        for (const [write, path] of [
+          ['writeFile', dir + '/replacement'], ['writeFileIfAbsent', dir + '/exclusive'],
+        ]) {
+          await assert.rejects(strict[write](path, content, 0o600), (error) => {
+            assert.equal(error.name, 'HostFilesystemError')
+            console.error(error.message)
+            return true
+          })
+        }
+        const bypass = createNodeHost(dir, { dangerouslySkipAclCheck: true })
+        await bypass.writeFile(dir + '/replacement', content, 0o600)
+        assert.equal(await bypass.writeFileIfAbsent(dir + '/exclusive', content, 0o600), true)
+        await bypass.writeFile(dir + '/replacement', content, 0o600)
+      `
+      const child = spawnSync(
+        process.execPath,
+        [
+          '--permission',
+          '--preserve-symlinks',
+          `--allow-fs-read=${fileURLToPath(new URL('../../', import.meta.url))}`,
+          `--allow-fs-read=${dir}`,
+          `--allow-fs-write=${dir}`,
+          '--input-type=module',
+          '--eval',
+          script,
+          dir,
+        ],
+        { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: '' } },
+      )
+      assert.ifError(child.error)
+      assert.equal(child.status, 0, child.stderr)
+      assertAclGuidance(child.stderr)
+      assert.equal(child.stderr.match(/expose key files to other users/gu)?.length, 2)
+      assert.equal(child.stderr.match(/may be readable by other users/gu)?.length, 3)
+      assert.deepEqual((await readdir(dir)).sort(), ['exclusive', 'replacement'])
+      for (const path of [join(dir, 'exclusive'), join(dir, 'replacement')]) {
+        assert.deepEqual(await readFile(path), Buffer.alloc(32, 7))
+        assert.equal((await stat(path)).mode & 0o777, 0o600)
+      }
+    })
+  },
+)
+
+await test(
+  'the WASM SDK opts in to ACL bypass only via its initialization options',
+  { skip: process.platform !== 'darwin' || !hasNodePermissionModel },
+  async () => {
+    await withStorage(async (directory) => {
+      await grantInheritedRead(directory)
+      const child = storeWithNodePermissions(await realpath(directory), false, 0o000, true)
+      assert.ifError(child.error)
+      assert.equal(child.status, 0, child.stderr)
+      assert.match(child.stderr, /may be readable by other users/u)
+      assert.equal((await stat(join(directory, '.keys.wrap'))).mode & 0o777, 0o600)
     })
   },
 )
@@ -496,12 +586,15 @@ await test('failed or interrupted key writes leave the destination intact', unix
     const sample = await open(existing, 'r')
     const fileHandle = Object.getPrototypeOf(sample)
     await sample.close()
-    if (scenario === 'interrupt') {
-      // Stop just after writing one byte, before rename or cleanup.
+    if (scenario.startsWith('interrupt')) {
+      // Stop just after writing one byte, before publication or cleanup.
       fileHandle.writeFile = async function (bytes) {
         await this.write(bytes.subarray(0, 1))
         process.kill(process.pid, 'SIGKILL')
       }
+    }
+    if (scenario === 'interrupt-exclusive') {
+      await host.writeFileIfAbsent(directory + '/missing-key', Buffer.alloc(32, 1), 0o600)
     }
     if (scenario === 'chmod') {
       fileHandle.chmod = async function () {
@@ -517,14 +610,21 @@ await test('failed or interrupted key writes leave the destination intact', unix
       })
     }
   `
-  for (const scenario of ['partial', 'restrictive-umask', 'interrupt', 'chmod']) {
+  for (const scenario of [
+    'partial',
+    'restrictive-umask',
+    'interrupt',
+    'interrupt-exclusive',
+    'chmod',
+  ]) {
     await withStorage(async (directory) => {
       const physical = join(directory, 'storage')
       const nested = join(physical, 'nested')
       const alias = join(directory, 'alias')
       await mkdir(nested, { recursive: true, mode: 0o755 })
       await symlink(nested, alias)
-      if (scenario === 'interrupt' && process.platform === 'darwin') {
+      const interrupted = scenario.startsWith('interrupt')
+      if (interrupted && process.platform === 'darwin') {
         await grantInheritedRead(physical)
       }
       const child = spawnSync(
@@ -544,7 +644,7 @@ await test('failed or interrupted key writes leave the destination intact', unix
         { encoding: 'utf8' },
       )
       assert.ifError(child.error)
-      if (scenario === 'interrupt') {
+      if (interrupted) {
         assert.equal(child.signal, 'SIGKILL', child.stderr)
       } else {
         assert.equal(child.status, 0, child.stderr)
@@ -555,7 +655,7 @@ await test('failed or interrupted key writes leave the destination intact', unix
       assert.equal((await stat(existing)).mode & 0o777, 0o600)
       assert.equal(await readFile(existing, 'utf8'), 'old fixture')
       const staging = (await readdir(physical)).filter((entry) => entry.startsWith('.vk-'))
-      assert.equal(staging.length, scenario === 'interrupt' ? 1 : 0)
+      assert.equal(staging.length, interrupted ? 1 : 0)
       for (const entry of staging) {
         const stage = join(physical, entry)
         const stagedFile = (await stat(stage)).isDirectory() ? join(stage, 'c') : stage

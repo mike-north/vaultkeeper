@@ -1,5 +1,5 @@
 /**
- * Global `--config-dir` flag extraction and resolution.
+ * Global option extraction and config directory resolution.
  *
  * Precedence: `--config-dir <path>` flag, then `VAULTKEEPER_CONFIG_DIR`
  * (resolved by the library's `getDefaultConfigDir`), then the
@@ -9,28 +9,35 @@
  */
 
 import { getDefaultConfigDir } from 'vaultkeeper'
+import type { VaultKeeperOptions } from 'vaultkeeper'
 
 /** Thrown when `--config-dir` is given without a following value. */
 export class ConfigDirFlagError extends Error {}
 
-/** Result of extracting the global `--config-dir` flag from an argv array. */
-export interface ExtractedConfigDir {
+/** SDK options that can be set explicitly by a CLI invocation. */
+export type GlobalVaultOptions = Pick<VaultKeeperOptions, 'dangerouslySkipAclCheck'>
+
+/** Invocation-only options and the arguments that belong to the command. */
+interface GlobalOptions {
   /** The flag's value, or `undefined` if `--config-dir` was not present. */
   configDir: string | undefined
-  /** `argv` with the `--config-dir` flag (and its value) removed. */
+  /** Vault options parsed from the invocation's global flags. */
+  vaultOptions: GlobalVaultOptions
+  /** `argv` with the global options removed. */
   rest: string[]
 }
 
 /**
- * Extract a `--config-dir <path>` / `--config-dir=<path>` flag from `argv`.
+ * Extract the config directory override and the explicit macOS ACL bypass.
  *
  * Scanning stops at the first bare `--` token so that a wrapped command's
  * own `--config-dir` (e.g. after `vaultkeeper exec ... -- --config-dir X`)
  * is left untouched and passed through to the child process.
  */
-export function extractConfigDirFlag(argv: string[]): ExtractedConfigDir {
+export function extractGlobalOptions(argv: string[]): GlobalOptions {
   const rest: string[] = []
   let configDir: string | undefined
+  let dangerouslySkipAclCheck = false
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
@@ -43,6 +50,11 @@ export function extractConfigDirFlag(argv: string[]): ExtractedConfigDir {
     if (arg === '--') {
       rest.push(...argv.slice(i))
       break
+    }
+
+    if (arg === '--dangerously-skip-acl-check') {
+      dangerouslySkipAclCheck = true
+      continue
     }
 
     if (arg === '--config-dir') {
@@ -67,14 +79,18 @@ export function extractConfigDirFlag(argv: string[]): ExtractedConfigDir {
     rest.push(arg)
   }
 
-  return { configDir, rest }
+  return {
+    configDir,
+    vaultOptions: dangerouslySkipAclCheck ? { dangerouslySkipAclCheck } : {},
+    rest,
+  }
 }
 
 /**
  * Resolve the effective config directory: the flag value if given,
  * otherwise the library's env-var-or-platform-default resolution.
  *
- * `flagValue` is assumed non-empty — `extractConfigDirFlag` rejects an
+ * `flagValue` is assumed non-empty — `extractGlobalOptions` rejects an
  * empty/whitespace-only `--config-dir` value as a usage error before this
  * function is ever called.
  */

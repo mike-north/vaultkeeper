@@ -4,6 +4,7 @@ import { VaultKeeper } from 'vaultkeeper'
 import { shouldSkipDoctor } from '../skip-doctor.js'
 import { formatError } from '../output.js'
 import { CONFIG_DIR_HELP_OPTION, CONFIG_DIR_HELP_ENV } from '../config-dir.js'
+import type { GlobalVaultOptions } from '../config-dir.js'
 
 function printDevModeHelp(): void {
   process.stdout.write(
@@ -23,7 +24,11 @@ function printDevModeHelp(): void {
   )
 }
 
-export async function devModeCommand(args: string[], configDir: string): Promise<number> {
+export async function devModeCommand(
+  args: string[],
+  configDir: string,
+  vaultOptions: GlobalVaultOptions = {},
+): Promise<number> {
   // Handle --help / -h before parseArgs.
   if (args.includes('--help') || args.includes('-h')) {
     printDevModeHelp()
@@ -74,7 +79,7 @@ export async function devModeCommand(args: string[], configDir: string): Promise
   const skipDoctor = shouldSkipDoctor(values['skip-doctor'])
 
   try {
-    const vault = await VaultKeeper.init({ configDir, skipDoctor })
+    const vault = await VaultKeeper.init({ configDir, skipDoctor, ...vaultOptions })
     await vault.setDevelopmentMode(scriptPath, enabled)
     process.stdout.write(`Development mode ${enabled ? 'enabled' : 'disabled'} for ${scriptPath}\n`)
     return 0
