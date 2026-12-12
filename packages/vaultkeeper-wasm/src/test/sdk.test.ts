@@ -2023,9 +2023,7 @@ describe('@vaultkeeper/wasm SDK', () => {
         const signing = join(dir, 'signing')
         const storage = join(dir, 'isolated')
         const signingEntry = join(signing, '736861726564.enc')
-        const signingEnvelope = 'existing signing entry'
         await mkdir(signing)
-        await writeFile(signingEntry, signingEnvelope)
         await symlink(signing, storage, 'dir')
         const config = {
           version: 1,
@@ -2036,6 +2034,18 @@ describe('@vaultkeeper/wasm SDK', () => {
         await writeFile(join(dir, 'config.json'), JSON.stringify(config))
         const vault = await VaultKeeper.create({ skipDoctor: true }, dir)
         try {
+          // A live signing envelope must authenticate with the native seal key.
+          const wrapKey = await readFile(join(dir, '.keys.wrap'))
+          const sealKey = Buffer.from(
+            hkdfSync('sha384', wrapKey, '', 'vaultkeeper-core/backend/file/signing-key/v2', 32),
+          )
+          try {
+            await writeFile(signingEntry, fileEnvelope(sealKey, 'authenticated signing fixture'))
+          } finally {
+            wrapKey.fill(0)
+            sealKey.fill(0)
+          }
+          const signingEnvelope = await readFile(signingEntry, 'utf8')
           await vault.store('shared', 'value')
           assert.equal(await vault.retrieve('shared'), 'value')
           assert.equal(await readFile(signingEntry, 'utf8'), signingEnvelope)
