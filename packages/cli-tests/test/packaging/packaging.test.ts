@@ -12,7 +12,7 @@
  * included regardless of the `files` field) — pnpm has no dry-run equivalent.
  * This does not install or run anything from the npm registry.
  */
-import { describe, it, expect } from 'vitest'
+import { beforeAll, describe, it, expect } from 'vitest'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
@@ -236,24 +236,6 @@ async function readPackedReadme(packageDir: string): Promise<string> {
 }
 
 describe.each(publishablePackageDirs)('packaging: packages/%s', (packageDir) => {
-  it('includes README.md in the published tarball', async () => {
-    const pack = await runNpmPackDryRun(packageDir)
-    const filePaths = pack.files.map((f) => f.path)
-    expect(filePaths).toContain('README.md')
-  })
-
-  it('includes LICENSE in the published tarball', async () => {
-    // Regression guard for https://github.com/mike-north/vaultkeeper/issues/184:
-    // each publishable package must carry its own LICENSE. A root-only LICENSE
-    // is not packed — npm pack only considers files under the package's own
-    // directory — so without a per-package LICENSE the published tarball would
-    // ship no license text. This fails against the pre-fix state (root LICENSE
-    // only, no per-package copy).
-    const pack = await runNpmPackDryRun(packageDir)
-    const filePaths = pack.files.map((f) => f.path)
-    expect(filePaths).toContain('LICENSE')
-  })
-
   it('sets repository (with directory), homepage, and bugs in package.json', async () => {
     const pkg = await readPackageJson(packageDir)
 
@@ -270,25 +252,38 @@ describe.each(publishablePackageDirs)('packaging: packages/%s', (packageDir) => 
     expect(pkg.repository.directory).toBe(`packages/${packageDir}`)
   })
 
-  it('has every main/module/types/bin/exports path present in the packed tarball', async () => {
-    const [pkg, pack] = await Promise.all([
-      readPackageJson(packageDir),
-      runNpmPackDryRun(packageDir),
-    ])
-    const filePaths = new Set(pack.files.map((f) => f.path))
-    const declaredPaths = collectDeclaredPaths(pkg)
+  describe('packed tarball contents', () => {
+    let filePaths: Set<string>
 
-    // Regression guard for https://github.com/mike-north/vaultkeeper/issues/64:
-    // package.json#types previously pointed at an API Extractor rollup file
-    // that the release pipeline never generates, so it was absent from the
-    // published tarball. This assertion fails against that pre-fix state.
-    for (const declaredPath of declaredPaths) {
-      const normalized = declaredPath.startsWith('./') ? declaredPath.slice(2) : declaredPath
-      expect(
-        filePaths,
-        `${packageDir}: declared path "${declaredPath}" missing from tarball`,
-      ).toContain(normalized)
-    }
+    beforeAll(async () => {
+      const pack = await runNpmPackDryRun(packageDir)
+      filePaths = new Set(pack.files.map((file) => file.path))
+    }, 30_000)
+
+    it('includes README.md in the published tarball', () => {
+      expect(filePaths).toContain('README.md')
+    })
+
+    it('includes LICENSE in the published tarball', () => {
+      // npm only packs files under the package directory. Each publishable
+      // package needs its own LICENSE to include the text (#184).
+      expect(filePaths).toContain('LICENSE')
+    })
+
+    it('has every main/module/types/bin/exports path present in the packed tarball', async () => {
+      const pkg = await readPackageJson(packageDir)
+      const declaredPaths = collectDeclaredPaths(pkg)
+
+      // The release build omits API Extractor rollups, so a manifest can
+      // reference declarations that exist locally yet are missing at release (#64).
+      for (const declaredPath of declaredPaths) {
+        const normalized = declaredPath.startsWith('./') ? declaredPath.slice(2) : declaredPath
+        expect(
+          filePaths,
+          `${packageDir}: declared path "${declaredPath}" missing from tarball`,
+        ).toContain(normalized)
+      }
+    })
   })
 })
 
