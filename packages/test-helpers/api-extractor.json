@@ -16,11 +16,12 @@
     "apiJsonFilePath": "<projectFolder>/tmp/api-extractor/<unscopedPackageName>.api.json"
   },
   "dtsRollup": {
+    // Keep release-tag views with the doc model and out of the packaged build.
     "enabled": true,
-    "untrimmedFilePath": "<projectFolder>/dist/<unscopedPackageName>-unstripped.d.ts",
-    "betaTrimmedFilePath": "<projectFolder>/dist/<unscopedPackageName>-beta.d.ts",
-    "alphaTrimmedFilePath": "<projectFolder>/dist/<unscopedPackageName>-alpha.d.ts",
-    "publicTrimmedFilePath": "<projectFolder>/dist/<unscopedPackageName>-public.d.ts"
+    "untrimmedFilePath": "<projectFolder>/tmp/api-extractor/rollups/<unscopedPackageName>-unstripped.d.ts",
+    "betaTrimmedFilePath": "<projectFolder>/tmp/api-extractor/rollups/<unscopedPackageName>-beta.d.ts",
+    "alphaTrimmedFilePath": "<projectFolder>/tmp/api-extractor/rollups/<unscopedPackageName>-alpha.d.ts",
+    "publicTrimmedFilePath": "<projectFolder>/tmp/api-extractor/rollups/<unscopedPackageName>-public.d.ts"
   },
   "tsdocMetadata": {
     "enabled": false

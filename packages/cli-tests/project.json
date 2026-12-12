@@ -1,0 +1,14 @@
+{
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "name": "@vaultkeeper/cli-tests",
+  // Acceptance tests run the CLI and inspect packed artifacts from all published packages.
+  "implicitDependencies": ["@vaultkeeper/cli", "@vaultkeeper/test-helpers"],
+  "targets": {
+    "test": {
+      // Native conformance and stub tests observe the presence and contents of Cargo binaries.
+      "cache": false,
+      // README-only changes also select the package that checks workspace documentation.
+      "inputs": ["default", "^production", "{workspaceRoot}/README.md"]
+    }
+  }
+}
