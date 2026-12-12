@@ -973,6 +973,31 @@ mod vault_keeper {
 
     #[async_trait::async_trait]
     impl HostPlatform for TestHost {
+        /// Model the identity of this map's immutable publication using a hash.
+        async fn file_fingerprint(
+            &self,
+            path: &Path,
+        ) -> Result<vaultkeeper_core::backend::FileFingerprintStatus, VaultError> {
+            use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+            use vaultkeeper_core::backend::FileFingerprintStatus;
+            Ok(self
+                .files
+                .lock()
+                .unwrap()
+                .get(path)
+                .map(|bytes| vaultkeeper_core::backend::FileFingerprint {
+                    device: 1,
+                    inode: u128::from(
+                        BuildHasherDefault::<DefaultHasher>::default().hash_one(bytes),
+                    ),
+                    size: bytes.len() as u64,
+                    modified_ns: 0,
+                })
+                .map_or(
+                    FileFingerprintStatus::Absent,
+                    FileFingerprintStatus::Present,
+                ))
+        }
         async fn exec(
             &self,
             _cmd: &str,
@@ -1122,7 +1147,7 @@ mod vault_keeper {
     #[tokio::test]
     async fn setup_produces_jwe_token() {
         let host = TestHost::with_config();
-        let vault = VaultKeeper::init(
+        let mut vault = VaultKeeper::init(
             &host,
             Some(VaultKeeperOptions {
                 skip_doctor: true,
@@ -1200,7 +1225,7 @@ mod vault_keeper {
     /// it requires an explicit executable-trust choice (missing-choice).
     #[tokio::test]
     async fn setup_without_options_rejects_missing_choice() {
-        let (host, vault) = dev_vault().await;
+        let (host, mut vault) = dev_vault().await;
         let err = vault.setup(&host, "s", "v", None).await.unwrap_err();
         match err {
             VaultError::ExecutableTrustRequired { reason, .. } => {
@@ -1214,7 +1239,7 @@ mod vault_keeper {
     /// missing choice, not a silent default to "dev".
     #[tokio::test]
     async fn setup_with_empty_options_rejects_missing_choice() {
-        let (host, vault) = dev_vault().await;
+        let (host, mut vault) = dev_vault().await;
         let opts = vaultkeeper_core::vault::SetupOptions::default();
         let err = vault.setup(&host, "s", "v", Some(&opts)).await.unwrap_err();
         match err {
@@ -1229,7 +1254,7 @@ mod vault_keeper {
     /// (mutually exclusive) choice.
     #[tokio::test]
     async fn setup_with_conflicting_choice_rejects() {
-        let (host, vault) = dev_vault().await;
+        let (host, mut vault) = dev_vault().await;
         let opts = vaultkeeper_core::vault::SetupOptions {
             executable_path: Some("/usr/bin/node".to_string()),
             skip_trust: Some(true),
@@ -1248,7 +1273,7 @@ mod vault_keeper {
     /// pointing migrating callers at skip_trust.
     #[tokio::test]
     async fn setup_with_legacy_dev_sentinel_rejects() {
-        let (host, vault) = dev_vault().await;
+        let (host, mut vault) = dev_vault().await;
         let opts = vaultkeeper_core::vault::SetupOptions {
             executable_path: Some("dev".to_string()),
             ..Default::default()
@@ -1272,7 +1297,7 @@ mod vault_keeper {
             ..Default::default()
         };
         let token = vault.setup(&host, "s", "v", Some(&opts)).await.unwrap();
-        let (_handle, claims, _) = vault.authorize(&token).unwrap();
+        let (_handle, claims, _) = vault.authorize(&host, &token).await.unwrap();
         assert_eq!(claims.exe, "dev");
     }
 
@@ -1289,7 +1314,7 @@ mod vault_keeper {
             ..Default::default()
         };
         let token = vault.setup(&host, "s", "v", Some(&opts)).await.unwrap();
-        let (_handle, claims, _) = vault.authorize(&token).unwrap();
+        let (_handle, claims, _) = vault.authorize(&host, &token).await.unwrap();
 
         // exe claim holds the verified hash (mirrors the TS library), not the path.
         assert_eq!(claims.exe, HASH_APP_BINARY_BYTES);
@@ -1316,7 +1341,7 @@ mod vault_keeper {
         vault.setup(&host, "s", "v", Some(&opts)).await.unwrap();
         // Second setup finds the matching hash and still binds it.
         let token = vault.setup(&host, "s", "v", Some(&opts)).await.unwrap();
-        let (_handle, claims, _) = vault.authorize(&token).unwrap();
+        let (_handle, claims, _) = vault.authorize(&host, &token).await.unwrap();
         assert_eq!(claims.exe, HASH_APP_BINARY_BYTES);
     }
 
@@ -1325,7 +1350,7 @@ mod vault_keeper {
     /// is never written to the manifest — the failed setup leaves it unchanged.
     #[tokio::test]
     async fn setup_with_executable_path_conflicting_hash_errors_and_records_nothing() {
-        let (host, vault) = dev_vault().await;
+        let (host, mut vault) = dev_vault().await;
         host.add_file("/usr/bin/app", b"original-bytes");
         let opts = vaultkeeper_core::vault::SetupOptions {
             executable_path: Some("/usr/bin/app".to_string()),
@@ -1367,7 +1392,7 @@ mod vault_keeper {
     /// cannot be read/hashed) leaves the trust manifest entirely unwritten.
     #[tokio::test]
     async fn setup_with_unreadable_executable_leaves_manifest_unwritten() {
-        let (host, vault) = dev_vault().await;
+        let (host, mut vault) = dev_vault().await;
         // Note: no file seeded at this path, so hashing fails.
         let opts = vaultkeeper_core::vault::SetupOptions {
             executable_path: Some("/usr/bin/missing".to_string()),
@@ -1385,7 +1410,7 @@ mod vault_keeper {
     #[tokio::test]
     async fn setup_with_empty_executable_path_rejects_missing_choice() {
         for bad in ["", "   ", "\t"] {
-            let (host, vault) = dev_vault().await;
+            let (host, mut vault) = dev_vault().await;
             let opts = vaultkeeper_core::vault::SetupOptions {
                 executable_path: Some(bad.to_string()),
                 ..Default::default()
@@ -1429,7 +1454,7 @@ mod vault_keeper {
             )
             .await
             .unwrap();
-        let (handle, claims, response) = vault.authorize(&token).unwrap();
+        let (handle, claims, response) = vault.authorize(&host, &token).await.unwrap();
 
         assert_eq!(claims.sub, "db-password");
         // issue #241 AC1: authorize() never returns the raw secret.
@@ -1499,7 +1524,7 @@ mod vault_keeper {
             .await
             .unwrap();
 
-        let (handle, claims, _response) = vault.authorize(&token).unwrap();
+        let (handle, claims, _response) = vault.authorize(&host, &token).await.unwrap();
         assert_eq!(
             claims.val, None,
             "returned claims must never carry the secret"
@@ -1546,7 +1571,7 @@ mod vault_keeper {
         vault.rotate_key(&host).await.unwrap();
 
         // Authorize should succeed (finds previous key) and provide a rotated JWT
-        let (handle, claims, response) = vault.authorize(&token).unwrap();
+        let (handle, claims, response) = vault.authorize(&host, &token).await.unwrap();
         assert_eq!(claims.val, None);
         assert_eq!(vault.read_secret(&handle).unwrap().as_str(), "abc123");
         assert_eq!(response.key_status, KeyStatus::Previous);
@@ -1554,7 +1579,8 @@ mod vault_keeper {
 
         // The rotated JWT should decrypt with the current key
         let (handle2, claims2, response2) = vault
-            .authorize(response.rotated_jwt.as_ref().unwrap())
+            .authorize(&host, response.rotated_jwt.as_ref().unwrap())
+            .await
             .unwrap();
         assert_eq!(claims2.val, None);
         assert_eq!(vault.read_secret(&handle2).unwrap().as_str(), "abc123");
@@ -1592,7 +1618,7 @@ mod vault_keeper {
         vault.revoke_key(&host).await.unwrap();
 
         // Token should fail to authorize (unknown key)
-        let result = vault.authorize(&token);
+        let result = vault.authorize(&host, &token).await;
         assert!(result.is_err());
     }
 
@@ -1615,7 +1641,7 @@ mod vault_keeper {
             ..Default::default()
         };
         let token = vault.setup(&host, "key", "val", Some(&opts)).await.unwrap();
-        let (_handle, claims, _) = vault.authorize(&token).unwrap();
+        let (_handle, claims, _) = vault.authorize(&host, &token).await.unwrap();
 
         // Token should expire in ~5 minutes
         let expected_ttl = 5 * 60;
@@ -1670,7 +1696,7 @@ mod vault_keeper {
 
         // Verify that the probe selects the decrypted value for this token.
         arm();
-        let (handle, _, _) = vault.authorize(&first).unwrap();
+        let (handle, _, _) = vault.authorize(&host, &first).await.unwrap();
         let secret = vault.read_secret(&handle).unwrap();
         assert!(tracks(&secret));
         drop(secret);
@@ -1681,7 +1707,7 @@ mod vault_keeper {
                 .setup(&host, &format!("item-{index}"), "value", Some(&opts))
                 .await
                 .unwrap();
-            match vault.authorize(&token) {
+            match vault.authorize(&host, &token).await {
                 Ok(_) | Err(VaultError::AuthorizationDenied { .. }) => (),
                 Err(error) => panic!("unexpected authorization failure: {error}"),
             }
@@ -1690,7 +1716,7 @@ mod vault_keeper {
             vaultkeeper_core::jwe::block_token(&format!("pressure-{index}"));
         }
         arm();
-        let denied = vault.authorize(&first);
+        let denied = vault.authorize(&host, &first).await;
         let zeroed = released_zeroed();
         assert!(
             matches!(denied, Err(VaultError::UsageLimitExceeded { .. })),
@@ -1719,7 +1745,7 @@ mod vault_keeper {
 
         // Prove the probe selects the decrypted value on the successful path.
         arm();
-        let (handle, _, _) = vault.authorize(&first).unwrap();
+        let (handle, _, _) = vault.authorize(&host, &first).await.unwrap();
         let secret = vault.read_secret(&handle).unwrap();
         assert!(tracks(&secret));
         drop(secret);
@@ -1732,7 +1758,7 @@ mod vault_keeper {
                 .setup(&host, "filler", "short value", Some(&opts))
                 .await
                 .unwrap();
-            let (handle, _, _) = vault.authorize(&token).unwrap();
+            let (handle, _, _) = vault.authorize(&host, &token).await.unwrap();
             vault.release_handle(&handle);
         }
         let overflow = vault
@@ -1741,7 +1767,7 @@ mod vault_keeper {
             .unwrap();
 
         arm();
-        let denied = vault.authorize(&overflow);
+        let denied = vault.authorize(&host, &overflow).await;
         let zeroed = released_zeroed();
         assert!(matches!(
             denied,
@@ -1774,15 +1800,15 @@ mod vault_keeper {
             .unwrap();
 
         // First two authorizations succeed
-        let (handle, claims, _) = vault.authorize(&token).unwrap();
+        let (handle, claims, _) = vault.authorize(&host, &token).await.unwrap();
         assert_eq!(claims.val, None);
         assert_eq!(vault.read_secret(&handle).unwrap().as_str(), "val");
-        let (handle2, claims2, _) = vault.authorize(&token).unwrap();
+        let (handle2, claims2, _) = vault.authorize(&host, &token).await.unwrap();
         assert_eq!(claims2.val, None);
         assert_eq!(vault.read_secret(&handle2).unwrap().as_str(), "val");
 
         // Third should fail — usage limit exceeded
-        let result = vault.authorize(&token);
+        let result = vault.authorize(&host, &token).await;
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(
@@ -1825,12 +1851,12 @@ mod vault_keeper {
             .unwrap();
 
         // The one permitted authorization mints a handle...
-        let (handle, claims, _) = vault.authorize(&token).unwrap();
+        let (handle, claims, _) = vault.authorize(&host, &token).await.unwrap();
         assert_eq!(claims.val, None);
 
         // ...and further presentations of the same token are refused: the
         // token's use-budget is exhausted.
-        let err = vault.authorize(&token).unwrap_err();
+        let err = vault.authorize(&host, &token).await.unwrap_err();
         assert!(
             matches!(err, VaultError::UsageLimitExceeded { .. })
                 || matches!(err, VaultError::TokenRevoked { .. }),
@@ -1868,7 +1894,7 @@ mod vault_keeper {
     #[tokio::test]
     async fn a_token_minted_by_one_process_authorizes_in_a_later_process() {
         let host = TestHost::with_config();
-        let first = VaultKeeper::init(
+        let mut first = VaultKeeper::init(
             &host,
             Some(VaultKeeperOptions {
                 skip_doctor: true,
@@ -1903,7 +1929,7 @@ mod vault_keeper {
         )
         .await
         .unwrap();
-        let (handle, claims, _) = second.authorize(&token).unwrap();
+        let (handle, claims, _) = second.authorize(&host, &token).await.unwrap();
         assert_eq!(claims.val, None);
         assert_eq!(second.read_secret(&handle).unwrap().as_str(), "s3cret");
     }

@@ -22,7 +22,15 @@ import type {
 } from './types.js'
 import { loadConfig, getDefaultConfigDir } from './config.js'
 import { KeyManager } from './keys/manager.js'
-import { initializeKeyState, loadKeyState, mutateKeyManager } from './keys/storage.js'
+import {
+  checkKeyState,
+  initializeKeyState,
+  loadKeyState,
+  mutateKeyManager,
+  reloadKeyState,
+  statKeyState,
+} from './keys/storage.js'
+import type { KeyStateFingerprint } from './keys/storage.js'
 import { BackendRegistry } from './backend/registry.js'
 import { isSigningBackend, getBackendCapabilities } from './backend/types.js'
 import type {
@@ -355,6 +363,10 @@ export class VaultKeeper {
   readonly #capabilityOwner = Symbol('VaultKeeper capability owner')
   readonly #config: VaultConfig
   readonly #keyManager: KeyManager
+  /** Metadata sampled before reading the keys currently installed in the manager. */
+  #keyFingerprint: KeyStateFingerprint | undefined
+  /** Serialize reads and writes on this manager, including use of its zeroized-on-reload keys. */
+  #keyOperations: Promise<void> = Promise.resolve()
   readonly #configDir: string
   /**
    * Whether key material is persisted to (and reloaded from) `#configDir`.
@@ -426,7 +438,9 @@ export class VaultKeeper {
     const persistKeys = options?.config === undefined && options?.backend === undefined
 
     const keyManager = new KeyManager()
+    let fingerprint: KeyStateFingerprint | undefined
     if (persistKeys) {
+      fingerprint = await statKeyState(configDir)
       const loaded = await loadKeyState(configDir)
       if (loaded !== undefined) {
         keyManager.hydrate(loaded)
@@ -441,12 +455,16 @@ export class VaultKeeper {
         } finally {
           if (!adopted) candidate.current.key.fill(0)
         }
+        // Initial publication may have raced with another publisher. Establish
+        // a baseline from a sample taken before a settled read of the winner.
+        fingerprint = await checkKeyState(configDir)
+        keyManager.hydrate(await reloadKeyState(configDir))
       }
     } else {
       await keyManager.init()
     }
 
-    return new VaultKeeper(
+    const vault = new VaultKeeper(
       config,
       keyManager,
       configDir,
@@ -454,6 +472,8 @@ export class VaultKeeper {
       dangerouslySkipAclCheck,
       options?.backend,
     )
+    vault.#keyFingerprint = fingerprint
+    return vault
   }
 
   /**
@@ -633,6 +653,9 @@ export class VaultKeeper {
    * `skipTrust: true` (skip verification — development only). Supplying both
    * fails to typecheck for the same reason.
    *
+   * A vault using persisted token keys checks for published key changes before
+   * minting. If the check or reload fails, setup refuses to issue a token.
+   *
    * @example
    * ```ts
    * // Production: bind the token to a STABLE executable so a swapped binary is
@@ -658,9 +681,12 @@ export class VaultKeeper {
    *   the retired legacy `'dev'` opt-out sentinel (use `skipTrust: true`).
    * @throws {@link IdentityMismatchError} If `executablePath`'s current hash no
    *   longer matches a previously approved value (TOFU conflict).
-   * @throws {@link FilesystemError} If `executablePath` cannot be read or hashed
+   * @throws {@link FilesystemError} If the persisted token key store cannot be
+   *   checked or read, if `executablePath` cannot be read or hashed
    *   for verification, or the trust manifest cannot be read or written while
    *   recording the executable.
+   * @throws {@link DecryptionError} If changed token keys cannot be authenticated
+   *   or decoded.
    */
   async setup(secretName: string, options: SetupOptions): Promise<string> {
     VaultKeeper.#validateName(secretName, 'secret')
@@ -710,8 +736,10 @@ export class VaultKeeper {
       ref: secretName,
     }
 
-    const currentKey = this.#keyManager.getCurrentKey()
-    const token = await createToken(currentKey.key, claims, { kid: currentKey.id })
+    const token = await this.#withFreshTokenKeys(() => {
+      const currentKey = this.#keyManager.getCurrentKey()
+      return createToken(currentKey.key, claims, { kid: currentKey.id })
+    })
 
     // Only now that the secret was retrieved and the token minted does a
     // first-encounter (or Sigstore) trust decision become a durable manifest
@@ -735,6 +763,8 @@ export class VaultKeeper {
    * elapsed time during a backward wall-clock adjustment. Expired tokens stay
    * expired, and newly issued tokens continue to age.
    * Each process maintains its own accounting.
+   * A vault using persisted token keys checks for published key changes before
+   * accepting a token. An unreadable store causes authorization to fail.
    *
    * @param jwe - Compact JWE string from setup()
    * @returns Object containing an opaque {@link CapabilityToken} for use with
@@ -747,20 +777,22 @@ export class VaultKeeper {
    */
   async authorize(jwe: string): Promise<{ token: CapabilityToken; vaultResponse: VaultResponse }> {
     const kid = extractKid(jwe)
-    const { claims, keyStatus } = await this.#decryptWithKeyResolution(jwe, kid)
-
-    const jti = claims.jti
-    const vaultResponse: VaultResponse = { keyStatus }
-    if (keyStatus === 'previous') {
-      // Refresh can fail without returning a capability, so charge only after it succeeds.
-      validateClaims(claims, usageCounts.get(jti)?.count)
-      const currentKey = this.#keyManager.getCurrentKey()
-      vaultResponse.rotatedJwt = await createToken(currentKey.key, claims, { kid: currentKey.id })
-    }
+    const { claims, vaultResponse } = await this.#withFreshTokenKeys(async () => {
+      const { claims, keyStatus } = await this.#decryptWithKeyResolution(jwe, kid)
+      const vaultResponse: VaultResponse = { keyStatus }
+      if (keyStatus === 'previous') {
+        // Refresh can fail without returning a capability, so charge only after it succeeds.
+        validateClaims(claims, usageCounts.get(claims.jti)?.count)
+        const currentKey = this.#keyManager.getCurrentKey()
+        vaultResponse.rotatedJwt = await createToken(currentKey.key, claims, { kid: currentKey.id })
+      }
+      return { claims, vaultResponse }
+    })
 
     // Recheck after any refresh. Validation and accounting share a time snapshot
     // and run without yielding, so concurrent callers share one budget.
     const now = tokenExpiryTime()
+    const jti = claims.jti
     const usage = usageCounts.get(jti)
     const currentCount = usage?.count ?? 0
     validateClaims(claims, currentCount, now)
@@ -1244,7 +1276,52 @@ export class VaultKeeper {
       mutate(this.#keyManager)
       return
     }
-    await mutateKeyManager(this.#configDir, this.#keyManager, mutate, this.#dangerouslySkipAclCheck)
+    await this.#queueKeyOperation(async () => {
+      const before = this.#keyManager.getCurrentKey()
+      try {
+        await mutateKeyManager(
+          this.#configDir,
+          this.#keyManager,
+          mutate,
+          this.#dangerouslySkipAclCheck,
+        )
+      } finally {
+        // Publication can succeed even when lock release fails. Invalidate
+        // the old fingerprint whenever the writer installed a new snapshot.
+        if (this.#keyManager.getCurrentKey() !== before) this.#keyFingerprint = undefined
+      }
+    })
+  }
+
+  /** Run a token operation with one coherent view of the current and grace-period keys. */
+  #withFreshTokenKeys<T>(operation: () => Promise<T>): Promise<T> {
+    if (!this.#persistKeys) return operation()
+    return this.#queueKeyOperation(async () => {
+      const fingerprint = await checkKeyState(this.#configDir)
+      const cached = this.#keyFingerprint
+      if (
+        cached?.dev !== fingerprint.dev ||
+        cached.ino !== fingerprint.ino ||
+        cached.size !== fingerprint.size ||
+        cached.mtimeNs !== fingerprint.mtimeNs
+      ) {
+        this.#keyManager.hydrate(await reloadKeyState(this.#configDir))
+        // Keep the pre-read sample: a rename racing the read may cause one
+        // extra reload, but cannot mark an older snapshot as the newer file.
+        this.#keyFingerprint = fingerprint
+      }
+      return operation()
+    })
+  }
+
+  /** Local ordering only. Readers never acquire the key-state writer lock. */
+  #queueKeyOperation<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.#keyOperations.then(operation)
+    this.#keyOperations = result.then(
+      () => undefined,
+      () => undefined,
+    )
+    return result
   }
 
   /**
@@ -1653,7 +1730,9 @@ export class VaultKeeper {
         }
       }
       // kid not found — key may have been revoked
-      throw new KeyRevokedError(`Key ${kid} not found — may have been revoked`)
+      throw new KeyRevokedError(
+        `Token key ${kid} is unavailable because it was revoked, expired, or belongs to another vault. Mint a new token with this vault.`,
+      )
     }
 
     // No kid — try current key first, then previous

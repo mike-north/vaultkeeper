@@ -31,7 +31,7 @@ use base64ct::{Base64, Encoding};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::backend::HostPlatform;
+use crate::backend::{FileFingerprint, FileFingerprintStatus, HostPlatform};
 use crate::errors::VaultError;
 use crate::keys::KeyManager;
 use crate::keys::types::{JtiEntry, KeyMaterial, KeyStateSnapshot, RevocationState};
@@ -408,8 +408,123 @@ pub async fn load_key_state(
         RawLoad::Present(parsed, _) => parsed,
         RawLoad::Absent | RawLoad::Corrupt => return Ok(None),
     };
-
     Ok(snapshot_from_raw(*parsed).ok())
+}
+
+/// Decode the initial cache for a vault opening an existing token store.
+pub(crate) async fn load_token_store(
+    host: &dyn HostPlatform,
+) -> Result<Option<(KeyStateSnapshot, RevocationState)>, VaultError> {
+    let parsed = match try_load_raw(host).await? {
+        RawLoad::Present(parsed, _) => parsed,
+        RawLoad::Absent | RawLoad::Corrupt => return Ok(None),
+    };
+    let revocations = revocation_from_raw(&parsed);
+    Ok(snapshot_from_raw(*parsed)
+        .ok()
+        .map(|snapshot| (snapshot, revocations)))
+}
+
+/// Sample the published token store once, without taking its mutation lock.
+pub(crate) async fn stat_key_state(
+    host: &dyn HostPlatform,
+) -> Result<Option<FileFingerprint>, VaultError> {
+    let path = host.config_dir().join(KEY_STATE_FILE);
+    let status = host
+        .file_fingerprint(&path)
+        .await
+        .map_err(|err| match err {
+            // A malformed host response already identifies what the host
+            // must fix. Restoring the file cannot repair that contract.
+            VaultError::ConfigValidation { .. } => err,
+            err => key_state_io_failure("check", &path, Some(err)),
+        })?;
+    match status {
+        FileFingerprintStatus::Absent => Ok(None),
+        FileFingerprintStatus::Present(file) if file.inode != 0 => Ok(Some(file)),
+        FileFingerprintStatus::Present(_) => Err(VaultError::Filesystem {
+            message: format!(
+                "Cannot check token keys at {}: the filesystem did not report a file identity. \
+                 Use a filesystem that reports file identities for the vault configuration and retry.",
+                path.display()
+            ),
+            path: path.display().to_string(),
+            permission: "read".into(),
+            code: Some("ENOTSUP".into()),
+        }),
+        FileFingerprintStatus::NotImplemented => Err(VaultError::Filesystem {
+            message: format!(
+                "Cannot check token keys at {}: the host supplies no file fingerprint operation. \
+                 Implement HostPlatform::file_fingerprint in Rust or WasmHostPlatform.fileFingerprint \
+                 in JavaScript. The Node host returned by createNodeHost() provides it.",
+                path.display()
+            ),
+            path: path.display().to_string(),
+            permission: "read".into(),
+            code: Some("ENOTSUP".into()),
+        }),
+    }
+}
+
+/// A running vault expects its store to exist. Removal cannot trigger bootstrap.
+pub(crate) async fn check_key_state(
+    host: &dyn HostPlatform,
+) -> Result<FileFingerprint, VaultError> {
+    stat_key_state(host)
+        .await?
+        .ok_or_else(|| key_state_io_failure("check", &host.config_dir().join(KEY_STATE_FILE), None))
+}
+
+/// Give a read or metadata failure the recovery context of the token store.
+fn key_state_io_failure(action: &str, path: &Path, cause: Option<VaultError>) -> VaultError {
+    let code = match &cause {
+        Some(VaultError::Filesystem { code, .. }) => code.clone(),
+        None => Some("ENOENT".into()),
+        _ => None,
+    };
+    let detail = cause.map_or_else(
+        || "the key state file is missing".into(),
+        |err| err.to_string(),
+    );
+    let recovery = if action == "check" && matches!(code.as_deref(), Some("ENOTSUP" | "EOPNOTSUPP"))
+    {
+        "Use a filesystem that reports file identities for the vault configuration and retry."
+    } else {
+        "Restore access to keys.enc and .keys.wrap, or restore both from the same backup, then retry."
+    };
+    VaultError::Filesystem {
+        message: format!(
+            "Cannot {action} token keys at {}: {detail}. {recovery}",
+            path.display()
+        ),
+        path: path.display().to_string(),
+        permission: "read".into(),
+        code,
+    }
+}
+
+/// Reload both uses of the same authenticated envelope. Retain the settled
+/// key-file reader so pending initialization publications still resolve.
+pub(crate) async fn reload_key_state(
+    host: &dyn HostPlatform,
+) -> Result<(KeyStateSnapshot, RevocationState), VaultError> {
+    let path = host.config_dir().join(KEY_STATE_FILE);
+    match try_load_raw(host).await.map_err(|err| match err {
+        VaultError::Filesystem { .. } => key_state_io_failure("reload", &path, Some(err)),
+        err => err,
+    })? {
+        RawLoad::Absent => Err(key_state_io_failure("reload", &path, None)),
+        RawLoad::Corrupt => Err(unusable_key_state(
+            "Cannot authenticate or parse token keys",
+            &path,
+        )),
+        RawLoad::Present(parsed, _) => {
+            let revocations = revocation_from_raw(&parsed);
+            let snapshot =
+                snapshot_from_raw(*parsed).map_err(|reason| unusable_key_state(reason, &path))?;
+            Ok((snapshot, revocations))
+        }
+    }
 }
 
 /// The usable key material in a decoded store, or why the store is unusable.
@@ -503,19 +618,29 @@ pub async fn load_revocation_for_validation(
         }
     };
 
-    if parsed.rev_state_gen < min_rev_state_gen {
+    let state = revocation_from_raw(&parsed);
+    require_revocation_generation(&state, min_rev_state_gen)?;
+    Ok(state)
+}
+
+/// Apply the lease rollback guard to a just-read or metadata-verified state.
+pub(crate) fn require_revocation_generation(
+    state: &RevocationState,
+    min_rev_state_gen: u64,
+) -> Result<(), VaultError> {
+    if state.rev_state_gen < min_rev_state_gen {
         return Err(VaultError::TokenRevoked {
             message: format!(
                 "Lease refused: revocation store rollback detected (revStateGen {} is lower \
                  than the {min_rev_state_gen} this process has already observed). Recovery: \
                  restore the latest keys.enc, or re-apply every revocation issued since the \
                  restored copy was taken.",
-                parsed.rev_state_gen
+                state.rev_state_gen
             ),
         });
     }
 
-    Ok(revocation_from_raw(&parsed))
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1330,6 +1455,7 @@ fn jitter_random() -> u64 {
 async fn pause_before_retry(attempt: u32) {
     let pause_ms = retry_pause_ms(attempt, jitter_random());
     use std::sync::{Arc, Mutex};
+
     use std::task::Waker;
 
     struct SleepState {
@@ -2336,6 +2462,58 @@ mod tests {
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
+
+    /// A host inheriting the default metadata capability needs a host fix,
+    /// even when the token store has already been successfully published.
+    #[tokio::test]
+    async fn unsupported_fingerprint_names_the_missing_host_capability() {
+        let host = TestHost::new();
+        let mut vault = crate::VaultKeeper::init(
+            &host,
+            Some(crate::vault::VaultKeeperOptions {
+                skip_doctor: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let options = crate::vault::SetupOptions {
+            skip_trust: Some(true),
+            ..Default::default()
+        };
+        let err = vault
+            .setup(&host, "secret", "value", Some(&options))
+            .await
+            .unwrap_err();
+        let VaultError::Filesystem { code, message, .. } = err else {
+            panic!("expected a typed filesystem error, got {err:?}");
+        };
+        assert_eq!(code.as_deref(), Some("ENOTSUP"));
+        assert!(message.contains("keys.enc") && message.contains("HostPlatform::file_fingerprint"));
+        assert!(message.contains("Implement"));
+        assert!(!message.to_lowercase().contains("restore"));
+    }
+
+    /// An implemented stat can fail if the key store's filesystem cannot
+    /// report identities. That errno is independent of the host capability.
+    #[test]
+    fn metadata_enotsup_points_to_a_filesystem_that_reports_file_identity() {
+        let path = Path::new("/config/keys.enc");
+        let cause = VaultError::Filesystem {
+            message: "Filesystem does not support this operation".into(),
+            path: path.display().to_string(),
+            permission: "read".into(),
+            code: Some("ENOTSUP".into()),
+        };
+        let err = key_state_io_failure("check", path, Some(cause));
+        let VaultError::Filesystem { code, message, .. } = err else {
+            panic!("expected a typed filesystem error, got {err:?}");
+        };
+        assert_eq!(code.as_deref(), Some("ENOTSUP"));
+        assert!(message.contains("Use a filesystem that reports file identities"));
+        assert!(!message.contains("Implement"));
+        assert!(!message.contains("Restore"));
+    }
 
     /// Decrypted state remains in a zeroizing owner even on parse failures.
     #[test]

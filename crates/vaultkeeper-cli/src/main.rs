@@ -663,7 +663,7 @@ async fn cmd_run_profile(
         return 1;
     }
 
-    let vault = match vaultkeeper_core::VaultKeeper::init(
+    let mut vault = match vaultkeeper_core::VaultKeeper::init(
         host.as_ref(),
         Some(vaultkeeper_core::vault::VaultKeeperOptions {
             skip_doctor: true,
@@ -694,9 +694,10 @@ async fn cmd_run_profile(
         stderr_diag(FILE_ONLY_DEGRADATION_NOTICE);
     }
 
-    let resolve_options = ResolveOptions {
+    let mut resolve_options = ResolveOptions {
         backend: &backend,
-        key_manager: vault.key_manager(),
+        vault: &mut vault,
+        host: host.as_ref(),
         // `run` does not yet perform executable-trust verification of the
         // launched command (that would require resolving `command[0]` to a
         // real file path — via `$PATH` — and hashing it, mirroring
@@ -707,7 +708,7 @@ async fn cmd_run_profile(
         executable_identity: None,
     };
 
-    let resolved = match resolve_profile(&plan.profile, &resolve_options).await {
+    let resolved = match resolve_profile(&plan.profile, &mut resolve_options).await {
         Ok(r) => r,
         Err(e) => {
             stderr_diag(&format!("Error: {e}"));
@@ -799,7 +800,7 @@ async fn cmd_run_token(
     };
 
     // Decrypt and validate the JWE token.
-    let (handle, claims, _response) = match vault.authorize(token) {
+    let (handle, claims, _response) = match vault.authorize(host.as_ref(), token).await {
         Ok(r) => r,
         Err(e) => {
             stderr_diag(&format!("Error: Failed to authorize token: {e}"));
@@ -907,12 +908,13 @@ async fn cmd_run_token(
             stderr_diag(FILE_ONLY_DEGRADATION_NOTICE);
         }
 
-        let resolve_options = ResolveOptions {
+        let mut resolve_options = ResolveOptions {
             backend: &backend,
-            key_manager: vault.key_manager(),
+            vault: &mut vault,
+            host: host.as_ref(),
             executable_identity: None,
         };
-        let resolved = match resolve_profile(&plan.profile, &resolve_options).await {
+        let resolved = match resolve_profile(&plan.profile, &mut resolve_options).await {
             Ok(r) => r,
             Err(e) => {
                 stderr_diag(&format!("Error: {e}"));

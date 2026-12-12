@@ -6,19 +6,12 @@
 //!
 //! - `materialize: "secret"` retrieves the real value via
 //!   [`SecretBackend::retrieve`].
-//! - `materialize: "lease"` mints a VaultKeeper lease (JWE) through the
-//!   shared crate-internal `build_and_mint_claims` helper in `vault.rs` —
-//!   the same primitive [`crate::vault::VaultKeeper::setup`] uses, so the
-//!   two mint paths cannot drift. This
-//!   module deliberately does not go through the full `setup()` method: that
-//!   method's executable-trust binding (Sigstore/TOFU verification of the
-//!   *calling* executable, requiring a [`crate::backend::HostPlatform`]) is
-//!   an orthogonal, one-time-per-invocation concern for whichever front end
-//!   ends up driving profile resolution (e.g. a future `run` verb), not a
-//!   per-entry concern of the resolver itself. Reusing the shared mint
-//!   primitive directly keeps `resolve_profile` free of any `HostPlatform`
-//!   dependency, matching the "must not spawn / must not touch a launcher"
-//!   constraint below. Dev-tier leases use the `"dev"` sentinel.
+//! - `materialize: "lease"` hands the retrieved secret and resolved policy
+//!   to [`VaultKeeper::mint_secret_token`], the same issuing path used by
+//!   [`VaultKeeper::setup`]. The vault checks persisted keys at that point,
+//!   after presence enforcement and retrieval. The front end supplies any
+//!   executable verification as one-time evidence for profile resolution.
+//!   Dev-tier leases use the `"dev"` sentinel.
 //!
 //! This is pure core logic over abstractions core already owns:
 //!
@@ -35,9 +28,8 @@
 //!   [`zeroize::Zeroizing`] wrapper), so a failed entry cannot leave another
 //!   entry's secret sitting resolved in memory or observable to a caller.
 //! - **Does not spawn.** `resolve_profile` never touches
-//!   [`crate::backend::HostPlatform::exec`] (in fact it takes no
-//!   `HostPlatform` at all) — process launch is a separate, per-host
-//!   concern left entirely to a future `run` verb.
+//!   [`HostPlatform::exec`]. The host supplies key-state I/O for minting.
+//!   Process launch belongs to the caller.
 //!
 //! A `materialize: "lease"` entry backed by a `signingKey` source (a session
 //! signing lease) is not yet implemented — see the epic
@@ -47,10 +39,8 @@
 //! no-oping or minting an incomplete claims shape.
 //!
 //! A `materialize: "lease"` entry with `requirePresenceAtMint: true` on a
-//! `secret` source is refused the same way: [`ResolveOptions`] carries no
-//! [`crate::backend::HostPlatform`] to actually prompt for presence at mint
-//! time, so resolving such an entry would otherwise silently mint a
-//! presence-less lease that claims a guarantee it never enforced.
+//! `secret` source is refused the same way. The resolver has no host approval
+//! policy for secret-backed leases, so it cannot issue one with that guarantee.
 //!
 //! A `materialize: "secret"` (or `"lease"`) entry's `requirePresencePerUse`
 //! is enforced via the shared [`crate::vault::enforce_presence_requirement`]
@@ -66,7 +56,7 @@
 //!
 //! A `materialize: "lease"` entry's `exp` computation ([`mint_secret_lease`])
 //! is deliberately overflow-safe: `ttl_seconds` is capped at
-//! [`LEASE_TTL_MAX_SECONDS`] and `now + ttl_seconds` uses `saturating_add`,
+//! [`LEASE_TTL_MAX_SECONDS`] and the vault adds it to the issue time with `saturating_add`,
 //! so neither an adversarial/malformed profile's huge `ttlSeconds` nor the
 //! (never-`0`) defensive fallback ([`DEFENSIVE_DEFAULT_TTL_SECONDS`]) can
 //! panic or mint an already-expired lease. The #277 loader itself now
@@ -77,14 +67,13 @@ use std::collections::HashMap;
 
 use zeroize::Zeroizing;
 
-use crate::backend::{PresenceOperation, SecretBackend};
+use crate::backend::{HostPlatform, PresenceOperation, SecretBackend};
 use crate::errors::VaultError;
 use crate::identity::IdentityInfo;
-use crate::keys::KeyManager;
 use crate::profile::loader::{EntrySource, LoadedProfile, ProfileEntry};
 use crate::profile::types::MaterializeMode;
 use crate::types::TrustTier;
-use crate::vault::{build_and_mint_claims, enforce_presence_requirement};
+use crate::vault::{SecretTokenOptions, VaultKeeper, enforce_presence_requirement};
 
 /// A resolved environment: env-var name → resolved string value (either the
 /// real secret, for `materialize: "secret"`, or a compact JWE lease string,
@@ -94,19 +83,15 @@ pub type ResolvedEnv = HashMap<String, String>;
 /// The dependencies [`resolve_profile`] needs to materialize a profile's
 /// entries.
 ///
-/// Deliberately narrow: a [`SecretBackend`] trait object (never a concrete
-/// backend type) for `materialize: "secret"` retrieval, and a [`KeyManager`]
-/// reference to mint `materialize: "lease"` JWEs. No
-/// [`crate::backend::HostPlatform`] is required — resolution requires no
-/// `HostPlatform` and never spawns a process (`retrieve`/`KeyManager` do
-/// their own I/O, so resolution is not filesystem-free in general).
 pub struct ResolveOptions<'a> {
     /// The active secret backend, used only through the [`SecretBackend`]
     /// trait — never named as a concrete type.
     pub backend: &'a dyn SecretBackend,
-    /// The active key manager, used to mint a `materialize: "lease"` entry's
-    /// JWE with the same current key `VaultKeeper::setup()` would use.
-    pub key_manager: &'a KeyManager,
+    /// The open vault that owns issuance and checks key state for each lease.
+    pub vault: &'a mut VaultKeeper,
+    /// The vault's host, using the same configuration directory as at open.
+    /// Raw secret materialization uses only the backend.
+    pub host: &'a dyn HostPlatform,
     /// Evidence obtained by the caller for the executable receiving the
     /// environment. The resolver does not perform verification itself: it
     /// relies on the caller to supply authentic, applicable evidence. Raw
@@ -127,7 +112,7 @@ pub struct ResolveOptions<'a> {
 /// resolved value is observable to the caller.
 pub async fn resolve_profile(
     profile: &LoadedProfile,
-    opts: &ResolveOptions<'_>,
+    opts: &mut ResolveOptions<'_>,
 ) -> Result<ResolvedEnv, VaultError> {
     // A scratch buffer, not the final return value: each already-resolved
     // entry's value is held in a `Zeroizing` wrapper so that if a later
@@ -155,7 +140,7 @@ pub async fn resolve_profile(
 async fn resolve_entry(
     name: &str,
     entry: &ProfileEntry,
-    opts: &ResolveOptions<'_>,
+    opts: &mut ResolveOptions<'_>,
 ) -> Result<String, VaultError> {
     match &entry.source {
         EntrySource::SigningKey(key_name) => {
@@ -177,17 +162,14 @@ async fn resolve_entry(
             })
         }
         EntrySource::Secret(secret_name) => {
-            // requirePresenceAtMint on a secret-backed lease: resolve_profile
-            // has no HostPlatform to actually prompt for presence at mint
-            // time (see the module docs), so refuse rather than silently
-            // minting a lease that claims a guarantee it never enforced.
+            // Secret-backed leases have no presence-at-mint approval policy.
             if entry.materialize == MaterializeMode::Lease && entry.require_presence_at_mint {
                 return Err(VaultError::MaterializeModeUnsupported {
                     message: format!(
                         "Profile entry \"{name}\" (secret \"{secret_name}\") requests \
                          requirePresenceAtMint on a materialize: \"lease\" entry, but \
-                         resolve_profile has no HostPlatform to prompt for presence at mint \
-                         time — refusing rather than silently minting a presence-less lease."
+                         secret-backed leases cannot attest presence at mint. Remove \
+                         requirePresenceAtMint from this entry to issue without that guarantee."
                     ),
                     mode: "secret-lease-presence-at-mint".to_string(),
                 });
@@ -199,7 +181,8 @@ async fn resolve_entry(
             // caller to provide a pre-verified executable identity, exactly as
             // the lease path requires before minting a token with a verified
             // `exe` claim.
-            verified_executable_hash_for_entry(name, secret_name, entry, opts)?;
+            let executable_hash =
+                verified_executable_hash_for_entry(name, secret_name, entry, opts)?;
 
             enforce_presence_requirement(
                 opts.backend,
@@ -217,7 +200,9 @@ async fn resolve_entry(
             let mut value = Zeroizing::new(opts.backend.retrieve(secret_name).await?);
             match entry.materialize {
                 MaterializeMode::Secret => Ok(std::mem::take(&mut *value)),
-                MaterializeMode::Lease => mint_secret_lease(name, secret_name, &value, entry, opts),
+                MaterializeMode::Lease => {
+                    mint_secret_lease(secret_name, &value, executable_hash, entry, opts).await
+                }
             }
         }
     }
@@ -301,17 +286,14 @@ const LEASE_TTL_MAX_SECONDS: u64 = 30 * 24 * 60 * 60;
 const DEFENSIVE_DEFAULT_TTL_SECONDS: u64 =
     crate::profile::loader::SIGNING_LEASE_DEFAULT_TTL_SECONDS;
 
-/// Mint a `materialize: "lease"` entry's JWE, reusing the same claims-shape
-/// and minting primitive ([`build_and_mint_claims`])
-/// [`crate::vault::VaultKeeper::setup`] uses internally — see the module
-/// docs for why the full `setup()` method (and its executable-trust binding)
-/// is not called here.
-fn mint_secret_lease(
-    name: &str,
+/// Issue a secret-backed lease with the entry's resolved policy. The vault
+/// selects the key after the entry has retrieved the secret.
+async fn mint_secret_lease(
     secret_name: &str,
     value: &str,
+    executable_hash: Option<String>,
     entry: &ProfileEntry,
-    opts: &ResolveOptions<'_>,
+    opts: &mut ResolveOptions<'_>,
 ) -> Result<String, VaultError> {
     let mut ttl_seconds = entry
         .ttl_seconds
@@ -330,35 +312,20 @@ fn mint_secret_lease(
         ttl_seconds = DEFENSIVE_DEFAULT_TTL_SECONDS;
     }
 
-    let tier = entry.min_trust.to_trust_tier();
-    // The `exe` claim must not carry the unverified `"dev"` sentinel under a
-    // trust tier that claims Sigstore/TOFU verification — that pairing is
-    // incoherent (a claimed-verified tier with an admittedly-unverified
-    // executable). resolve_profile performs no executable-trust
-    // verification itself, so the only way to mint a coherent Sigstore/Tofu
-    // lease is for the caller to supply an already-verified hash.
-    let exe = verified_executable_hash_for_entry(name, secret_name, entry, opts)?
-        .unwrap_or_else(|| "dev".to_string());
-
-    let now = crate::util::time::now_secs();
-    // `saturating_add` rather than `+`: `now` plus an (already capped, but
-    // defense-in-depth) `ttl_seconds` must never panic on overflow (debug
-    // builds) or silently wrap into a past `exp` (release builds) — both
-    // would mint a lease that is either broken or, worse, already expired
-    // the instant it's minted.
-    let exp = now.saturating_add(ttl_seconds);
-
-    build_and_mint_claims(
-        opts.key_manager,
-        secret_name,
-        value,
-        now,
-        exp,
-        exe,
-        entry.use_limit,
-        tier,
-        opts.backend.backend_type().to_string(),
-    )
+    opts.vault
+        .mint_secret_token(
+            opts.host,
+            SecretTokenOptions {
+                name: secret_name,
+                value,
+                ttl_seconds,
+                executable_hash: executable_hash.unwrap_or_else(|| "dev".into()),
+                use_limit: entry.use_limit,
+                trust_tier: entry.min_trust.to_trust_tier(),
+                backend_type: opts.backend.backend_type().to_string(),
+            },
+        )
+        .await
 }
 
 #[cfg(test)]
@@ -366,11 +333,14 @@ mod tests {
     use super::*;
     use crate::backend::InMemoryBackend;
     use crate::jwe::decrypt_token;
+    use crate::keys::KeyManager;
     use crate::profile::loader::{ProfileDefaults, load_profile_from_str};
     use crate::profile::types::MinTrust;
     use crate::types::TrustTier;
+    use crate::vault::{TokenTestHost, VaultKeeperOptions};
     use assert_matches::assert_matches;
     use std::sync::Mutex;
+    use tokio::sync::Notify;
 
     fn defaults() -> ProfileDefaults {
         ProfileDefaults {
@@ -379,10 +349,17 @@ mod tests {
         }
     }
 
-    fn key_manager() -> KeyManager {
-        let mut km = KeyManager::new();
-        km.init().unwrap();
-        km
+    /// Resolver unit tests use isolated token keys and leave host storage untouched.
+    async fn in_memory_vault(host: &dyn HostPlatform) -> VaultKeeper {
+        VaultKeeper::init(
+            host,
+            Some(VaultKeeperOptions {
+                config: Some(crate::config::default_config()),
+                skip_doctor: true,
+            }),
+        )
+        .await
+        .unwrap()
     }
 
     async fn seeded_backend(entries: &[(&str, &str)]) -> InMemoryBackend {
@@ -414,10 +391,12 @@ mod tests {
             ("prod-db-password", "s3cr3t-db-pw"),
         ])
         .await;
-        let km = key_manager();
-        let opts = ResolveOptions {
+        let host = TokenTestHost::new(false);
+        let mut vault = in_memory_vault(&host).await;
+        let mut opts = ResolveOptions {
             backend: &backend,
-            key_manager: &km,
+            vault: &mut vault,
+            host: &host,
             // The entry's minTrust ("sigstore") requires a verified
             // executable hash to mint a coherent lease — see the
             // exe/tid trust-seam tests below for the refusal without one.
@@ -429,7 +408,7 @@ mod tests {
             }),
         };
 
-        let resolved = resolve_profile(&profile, &opts).await.unwrap();
+        let resolved = resolve_profile(&profile, &mut opts).await.unwrap();
         assert_eq!(resolved.len(), 2);
 
         // materialize: "secret" -> the real value, verbatim.
@@ -442,7 +421,7 @@ mod tests {
             lease, "s3cr3t-db-pw",
             "lease must not be the plaintext secret"
         );
-        let current_key = km.get_current_key().unwrap();
+        let current_key = vault.key_manager().get_current_key().unwrap();
         let claims = decrypt_token(&current_key.key, lease).unwrap();
         assert_eq!(claims.sub, "prod-db-password");
         assert_eq!(claims.val.as_deref(), Some("s3cr3t-db-pw"));
@@ -467,6 +446,8 @@ mod tests {
     struct SpyBackend {
         inner: InMemoryBackend,
         retrieve_calls: Mutex<Vec<String>>,
+        /// Pause retrieval so a writer can publish while a lease entry waits for its backend.
+        retrieval_gate: Option<(Notify, Notify)>,
         /// When `true`, this backend reports `presence_per_use: true` for
         /// every operation — used by the requirePresencePerUse tests below
         /// to model a qualifying backend.
@@ -478,6 +459,7 @@ mod tests {
             Self {
                 inner: InMemoryBackend::new(),
                 retrieve_calls: Mutex::new(Vec::new()),
+                retrieval_gate: None,
                 presence_capable: false,
             }
         }
@@ -486,6 +468,7 @@ mod tests {
             Self {
                 inner: InMemoryBackend::new(),
                 retrieve_calls: Mutex::new(Vec::new()),
+                retrieval_gate: None,
                 presence_capable: true,
             }
         }
@@ -519,6 +502,10 @@ mod tests {
                 .lock()
                 .expect("lock poisoned")
                 .push(id.to_string());
+            if let Some((started, proceed)) = &self.retrieval_gate {
+                started.notify_one();
+                proceed.notified().await;
+            }
             self.inner.retrieve(id).await
         }
 
@@ -552,6 +539,57 @@ mod tests {
         }
     }
 
+    /// Publication during an entry's backend interaction must be visible when
+    /// that entry issues its lease. A check at profile entry would be too early.
+    #[tokio::test]
+    async fn profile_mint_checks_keys_after_backend_retrieval() {
+        let host = TokenTestHost::new(false);
+        let open = || {
+            VaultKeeper::init(
+                &host,
+                Some(VaultKeeperOptions {
+                    config: None,
+                    skip_doctor: true,
+                }),
+            )
+        };
+        let mut reader = open().await.unwrap();
+        let mut writer = open().await.unwrap();
+        let backend = SpyBackend {
+            retrieval_gate: Some((Notify::new(), Notify::new())),
+            ..SpyBackend::new_presence_capable()
+        };
+        backend.store("shared", "value").await.unwrap();
+        let profile = load_profile_from_str(
+            r#"{"version":1,"name":"lease","entries":{"LEASE":{"secret":"shared","materialize":"lease","requirePresencePerUse":true}}}"#,
+            &defaults(),
+        ).unwrap();
+        let mut options = ResolveOptions {
+            backend: &backend,
+            vault: &mut reader,
+            host: &host,
+            executable_identity: None,
+        };
+        let (started, proceed) = backend.retrieval_gate.as_ref().unwrap();
+        let publish = async {
+            started.notified().await;
+            let result = writer.revoke_key(&host).await;
+            proceed.notify_one();
+            result
+        };
+        let (env, published) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(resolve_profile(&profile, &mut options), publish)
+        })
+        .await
+        .unwrap();
+        published.unwrap();
+        let env = env.unwrap();
+        assert_eq!(
+            crate::jwe::extract_kid(&env["LEASE"]).unwrap().as_deref(),
+            Some(writer.key_manager().get_current_key().unwrap().id.as_str())
+        );
+    }
+
     #[tokio::test]
     async fn a_failing_entry_aborts_the_whole_call_with_no_partial_env_map_observable() {
         let json = r#"{
@@ -570,14 +608,16 @@ mod tests {
         backend.store("one", "value-one").await.unwrap();
         backend.store("two", "value-two").await.unwrap();
         backend.store("four", "value-four").await.unwrap();
-        let km = key_manager();
-        let opts = ResolveOptions {
+        let host = TokenTestHost::new(false);
+        let mut vault = in_memory_vault(&host).await;
+        let mut opts = ResolveOptions {
             backend: &backend,
-            key_manager: &km,
+            vault: &mut vault,
+            host: &host,
             executable_identity: None,
         };
 
-        let err = resolve_profile(&profile, &opts).await.unwrap_err();
+        let err = resolve_profile(&profile, &mut opts).await.unwrap_err();
         assert_matches!(err, VaultError::SecretNotFound { .. });
 
         // Genuine short-circuit, not merely "no `Ok` value returned": the
@@ -604,18 +644,20 @@ mod tests {
         let profile = load_profile_from_str(json, &defaults()).unwrap();
         // `InMemoryBackend` is a concrete, non-launcher-backed
         // `SecretBackend` impl; `ResolveOptions` never mentions a
-        // `HostPlatform`, `Command`, or any process type, demonstrating
+        // `Command` or any process type, demonstrating
         // `resolve_profile` is decoupled from both a concrete backend type
         // and any launcher.
         let backend = seeded_backend(&[("s", "the-secret-value")]).await;
-        let km = key_manager();
-        let opts = ResolveOptions {
+        let host = TokenTestHost::new(false);
+        let mut vault = in_memory_vault(&host).await;
+        let mut opts = ResolveOptions {
             backend: &backend,
-            key_manager: &km,
+            vault: &mut vault,
+            host: &host,
             executable_identity: None,
         };
 
-        let resolved = resolve_profile(&profile, &opts).await.unwrap();
+        let resolved = resolve_profile(&profile, &mut opts).await.unwrap();
         assert_eq!(resolved.get("TOKEN").unwrap(), "the-secret-value");
     }
 
@@ -647,18 +689,20 @@ mod tests {
             )],
         };
         let backend = seeded_backend(&[("s", "the-secret-value")]).await;
-        let km = key_manager();
-        let opts = ResolveOptions {
+        let host = TokenTestHost::new(false);
+        let mut vault = in_memory_vault(&host).await;
+        let mut opts = ResolveOptions {
             backend: &backend,
-            key_manager: &km,
+            vault: &mut vault,
+            host: &host,
             executable_identity: None,
         };
 
         // Must not panic (this call alone is the overflow regression check).
-        let resolved = resolve_profile(&profile, &opts).await.unwrap();
+        let resolved = resolve_profile(&profile, &mut opts).await.unwrap();
 
         let lease = resolved.get("HUGE").unwrap();
-        let current_key = km.get_current_key().unwrap();
+        let current_key = vault.key_manager().get_current_key().unwrap();
         let claims = decrypt_token(&current_key.key, lease).unwrap();
         assert!(
             claims.exp > claims.iat,
@@ -693,16 +737,18 @@ mod tests {
             )],
         };
         let backend = seeded_backend(&[("s", "the-secret-value")]).await;
-        let km = key_manager();
-        let opts = ResolveOptions {
+        let host = TokenTestHost::new(false);
+        let mut vault = in_memory_vault(&host).await;
+        let mut opts = ResolveOptions {
             backend: &backend,
-            key_manager: &km,
+            vault: &mut vault,
+            host: &host,
             executable_identity: None,
         };
 
-        let resolved = resolve_profile(&profile, &opts).await.unwrap();
+        let resolved = resolve_profile(&profile, &mut opts).await.unwrap();
         let lease = resolved.get("NO_TTL").unwrap();
-        let current_key = km.get_current_key().unwrap();
+        let current_key = vault.key_manager().get_current_key().unwrap();
         let claims = decrypt_token(&current_key.key, lease).unwrap();
         assert_eq!(
             claims.exp - claims.iat,
@@ -724,14 +770,16 @@ mod tests {
         }"#;
         let profile = load_profile_from_str(json, &defaults()).unwrap();
         let backend = InMemoryBackend::new();
-        let km = key_manager();
-        let opts = ResolveOptions {
+        let host = TokenTestHost::new(false);
+        let mut vault = in_memory_vault(&host).await;
+        let mut opts = ResolveOptions {
             backend: &backend,
-            key_manager: &km,
+            vault: &mut vault,
+            host: &host,
             executable_identity: None,
         };
 
-        let err = resolve_profile(&profile, &opts).await.unwrap_err();
+        let err = resolve_profile(&profile, &mut opts).await.unwrap_err();
         assert_matches!(
             err,
             VaultError::MaterializeModeUnsupported { ref message, .. }
@@ -755,14 +803,16 @@ mod tests {
         }"#;
         let profile = load_profile_from_str(json, &defaults()).unwrap();
         let backend = seeded_backend(&[("prod-db-password", "s3cr3t")]).await;
-        let km = key_manager();
-        let opts = ResolveOptions {
+        let host = TokenTestHost::new(false);
+        let mut vault = in_memory_vault(&host).await;
+        let mut opts = ResolveOptions {
             backend: &backend,
-            key_manager: &km,
+            vault: &mut vault,
+            host: &host,
             executable_identity: None,
         };
 
-        let err = resolve_profile(&profile, &opts).await.unwrap_err();
+        let err = resolve_profile(&profile, &mut opts).await.unwrap_err();
         assert_matches!(
             err,
             VaultError::MaterializeModeUnsupported { ref message, .. }
@@ -785,14 +835,16 @@ mod tests {
         let profile = load_profile_from_str(json, &defaults()).unwrap();
         let backend = SpyBackend::new();
         backend.store("s", "v").await.unwrap();
-        let km = key_manager();
-        let opts = ResolveOptions {
+        let host = TokenTestHost::new(false);
+        let mut vault = in_memory_vault(&host).await;
+        let mut opts = ResolveOptions {
             backend: &backend,
-            key_manager: &km,
+            vault: &mut vault,
+            host: &host,
             executable_identity: None,
         };
 
-        let err = resolve_profile(&profile, &opts).await.unwrap_err();
+        let err = resolve_profile(&profile, &mut opts).await.unwrap_err();
         assert_matches!(err, VaultError::NotCapable { .. });
         assert!(
             backend.retrieve_calls().is_empty(),
@@ -813,14 +865,16 @@ mod tests {
         let profile = load_profile_from_str(json, &defaults()).unwrap();
         let backend = SpyBackend::new_presence_capable();
         backend.store("s", "v").await.unwrap();
-        let km = key_manager();
-        let opts = ResolveOptions {
+        let host = TokenTestHost::new(false);
+        let mut vault = in_memory_vault(&host).await;
+        let mut opts = ResolveOptions {
             backend: &backend,
-            key_manager: &km,
+            vault: &mut vault,
+            host: &host,
             executable_identity: None,
         };
 
-        let resolved = resolve_profile(&profile, &opts).await.unwrap();
+        let resolved = resolve_profile(&profile, &mut opts).await.unwrap();
         assert_eq!(resolved.get("TOKEN").unwrap(), "v");
         assert_eq!(backend.retrieve_calls(), vec!["s"]);
     }
@@ -833,7 +887,8 @@ mod tests {
         let lease = r#"{"version":1,"name":"p","entries":{"K":{"secret":"s","materialize":"lease","minTrust":"sigstore"}}}"#;
         let backend = SpyBackend::new();
         backend.store("s", "v").await.unwrap();
-        let km = key_manager();
+        let host = TokenTestHost::new(false);
+        let mut vault = in_memory_vault(&host).await;
         for (tier, verified, hash) in [
             (
                 TrustTier::Tofu,
@@ -847,9 +902,10 @@ mod tests {
             ),
             (TrustTier::Sigstore, true, "dev"),
         ] {
-            let opts = ResolveOptions {
+            let mut opts = ResolveOptions {
                 backend: &backend,
-                key_manager: &km,
+                vault: &mut vault,
+                host: &host,
                 executable_identity: Some(crate::identity::IdentityInfo {
                     hash: hash.to_string(),
                     trust_tier: tier,
@@ -859,7 +915,7 @@ mod tests {
             for json in [raw, lease] {
                 let profile = load_profile_from_str(json, &defaults()).unwrap();
                 assert_matches!(
-                    resolve_profile(&profile, &opts).await,
+                    resolve_profile(&profile, &mut opts).await,
                     Err(VaultError::ExecutableTrustRequired { .. })
                 );
                 assert!(backend.retrieve_calls().is_empty());
@@ -878,14 +934,16 @@ mod tests {
         let profile = load_profile_from_str(json, &defaults()).unwrap();
         let backend = SpyBackend::new();
         backend.store("s", "v").await.unwrap();
-        let km = key_manager();
-        let opts = ResolveOptions {
+        let host = TokenTestHost::new(false);
+        let mut vault = in_memory_vault(&host).await;
+        let mut opts = ResolveOptions {
             backend: &backend,
-            key_manager: &km,
+            vault: &mut vault,
+            host: &host,
             executable_identity: None,
         };
 
-        let err = resolve_profile(&profile, &opts).await.unwrap_err();
+        let err = resolve_profile(&profile, &mut opts).await.unwrap_err();
         assert_matches!(
             err,
             VaultError::ExecutableTrustRequired { ref message, .. }
@@ -907,10 +965,12 @@ mod tests {
         }"#;
         let profile = load_profile_from_str(json, &defaults()).unwrap();
         let backend = seeded_backend(&[("s", "v")]).await;
-        let km = key_manager();
-        let opts = ResolveOptions {
+        let host = TokenTestHost::new(false);
+        let mut vault = in_memory_vault(&host).await;
+        let mut opts = ResolveOptions {
             backend: &backend,
-            key_manager: &km,
+            vault: &mut vault,
+            host: &host,
             executable_identity: Some(crate::identity::IdentityInfo {
                 hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                     .to_string(),
@@ -919,7 +979,7 @@ mod tests {
             }),
         };
 
-        let resolved = resolve_profile(&profile, &opts).await.unwrap();
+        let resolved = resolve_profile(&profile, &mut opts).await.unwrap();
         assert_eq!(resolved.get("K").unwrap(), "v");
     }
 
@@ -933,14 +993,16 @@ mod tests {
         }"#;
         let profile = load_profile_from_str(json, &defaults()).unwrap();
         let backend = seeded_backend(&[("s", "v")]).await;
-        let km = key_manager();
-        let opts = ResolveOptions {
+        let host = TokenTestHost::new(false);
+        let mut vault = in_memory_vault(&host).await;
+        let mut opts = ResolveOptions {
             backend: &backend,
-            key_manager: &km,
+            vault: &mut vault,
+            host: &host,
             executable_identity: None,
         };
 
-        let err = resolve_profile(&profile, &opts).await.unwrap_err();
+        let err = resolve_profile(&profile, &mut opts).await.unwrap_err();
         assert_matches!(
             err,
             VaultError::ExecutableTrustRequired { ref message, .. } if message.contains('K')
@@ -957,14 +1019,16 @@ mod tests {
         }"#;
         let profile = load_profile_from_str(json, &defaults()).unwrap();
         let backend = seeded_backend(&[("s", "v")]).await;
-        let km = key_manager();
-        let opts = ResolveOptions {
+        let host = TokenTestHost::new(false);
+        let mut vault = in_memory_vault(&host).await;
+        let mut opts = ResolveOptions {
             backend: &backend,
-            key_manager: &km,
+            vault: &mut vault,
+            host: &host,
             executable_identity: None,
         };
 
-        let err = resolve_profile(&profile, &opts).await.unwrap_err();
+        let err = resolve_profile(&profile, &mut opts).await.unwrap_err();
         assert_matches!(err, VaultError::ExecutableTrustRequired { .. });
     }
 
@@ -978,10 +1042,12 @@ mod tests {
         }"#;
         let profile = load_profile_from_str(json, &defaults()).unwrap();
         let backend = seeded_backend(&[("s", "v")]).await;
-        let km = key_manager();
-        let opts = ResolveOptions {
+        let host = TokenTestHost::new(false);
+        let mut vault = in_memory_vault(&host).await;
+        let mut opts = ResolveOptions {
             backend: &backend,
-            key_manager: &km,
+            vault: &mut vault,
+            host: &host,
             executable_identity: Some(crate::identity::IdentityInfo {
                 hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                     .to_string(),
@@ -990,8 +1056,8 @@ mod tests {
             }),
         };
 
-        let resolved = resolve_profile(&profile, &opts).await.unwrap();
-        let current_key = km.get_current_key().unwrap();
+        let resolved = resolve_profile(&profile, &mut opts).await.unwrap();
+        let current_key = vault.key_manager().get_current_key().unwrap();
         let claims = decrypt_token(&current_key.key, resolved.get("K").unwrap()).unwrap();
         assert_eq!(claims.tid, TrustTier::Sigstore);
         assert_eq!(
@@ -1010,10 +1076,12 @@ mod tests {
         }"#;
         let profile = load_profile_from_str(json, &defaults()).unwrap();
         let backend = seeded_backend(&[("s", "v")]).await;
-        let km = key_manager();
-        let opts = ResolveOptions {
+        let host = TokenTestHost::new(false);
+        let mut vault = in_memory_vault(&host).await;
+        let mut opts = ResolveOptions {
             backend: &backend,
-            key_manager: &km,
+            vault: &mut vault,
+            host: &host,
             // A caller-supplied hash must not leak into a Dev-tier lease's
             // exe claim — Dev always keeps the "dev" sentinel.
             executable_identity: Some(crate::identity::IdentityInfo {
@@ -1024,8 +1092,8 @@ mod tests {
             }),
         };
 
-        let resolved = resolve_profile(&profile, &opts).await.unwrap();
-        let current_key = km.get_current_key().unwrap();
+        let resolved = resolve_profile(&profile, &mut opts).await.unwrap();
+        let current_key = vault.key_manager().get_current_key().unwrap();
         let claims = decrypt_token(&current_key.key, resolved.get("K").unwrap()).unwrap();
         assert_eq!(claims.tid, TrustTier::Dev);
         assert_eq!(claims.exe, "dev");
@@ -1045,10 +1113,12 @@ mod tests {
         // minTrust) resolves to Dev via the profile/config default.
         let profile = load_profile_from_str(json, &defaults()).unwrap();
         let backend = seeded_backend(&[("a", "va"), ("b", "vb"), ("c", "vc")]).await;
-        let km = key_manager();
-        let opts = ResolveOptions {
+        let host = TokenTestHost::new(false);
+        let mut vault = in_memory_vault(&host).await;
+        let mut opts = ResolveOptions {
             backend: &backend,
-            key_manager: &km,
+            vault: &mut vault,
+            host: &host,
             executable_identity: Some(crate::identity::IdentityInfo {
                 hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                     .to_string(),
@@ -1057,8 +1127,8 @@ mod tests {
             }),
         };
 
-        let resolved = resolve_profile(&profile, &opts).await.unwrap();
-        let current_key = km.get_current_key().unwrap();
+        let resolved = resolve_profile(&profile, &mut opts).await.unwrap();
+        let current_key = vault.key_manager().get_current_key().unwrap();
 
         let reg_claims = decrypt_token(&current_key.key, resolved.get("REG").unwrap()).unwrap();
         assert_eq!(reg_claims.tid, TrustTier::Tofu);
@@ -1083,19 +1153,19 @@ mod tests {
         let json = r#"{ "version": 1, "name": "empty", "entries": {} }"#;
         let profile = load_profile_from_str(json, &defaults()).unwrap();
         let backend = SpyBackend::new();
-        let km = key_manager();
-        let opts = ResolveOptions {
+        let host = TokenTestHost::new(false);
+        let mut vault = in_memory_vault(&host).await;
+        let mut opts = ResolveOptions {
             backend: &backend,
-            key_manager: &km,
+            vault: &mut vault,
+            host: &host,
             executable_identity: None,
         };
 
-        let resolved = resolve_profile(&profile, &opts).await.unwrap();
+        let resolved = resolve_profile(&profile, &mut opts).await.unwrap();
         assert!(resolved.is_empty());
         // No entry means the loop body never runs at all, so neither
-        // `SecretBackend::retrieve` nor `KeyManager::get_current_key` (which
-        // is only ever reached from within that loop, via
-        // `mint_secret_lease`) is ever called.
+        // `SecretBackend::retrieve` nor token issuance is called.
         assert!(backend.retrieve_calls().is_empty());
     }
 
@@ -1108,14 +1178,17 @@ mod tests {
         let profile = load_profile_from_str(json, &defaults()).unwrap();
         let backend = seeded_backend(&[("s", "v")]).await;
         // Deliberately uninitialized — `get_current_key()` fails.
-        let km = KeyManager::new();
-        let opts = ResolveOptions {
+        let host = TokenTestHost::new(false);
+        let mut vault = in_memory_vault(&host).await;
+        *vault.key_manager_mut() = KeyManager::new();
+        let mut opts = ResolveOptions {
             backend: &backend,
-            key_manager: &km,
+            vault: &mut vault,
+            host: &host,
             executable_identity: None,
         };
 
-        let err = resolve_profile(&profile, &opts).await.unwrap_err();
+        let err = resolve_profile(&profile, &mut opts).await.unwrap_err();
         assert_matches!(err, VaultError::Other(ref message) if message.contains("not initialized"));
     }
 
@@ -1131,15 +1204,17 @@ mod tests {
         }"#;
         let profile = load_profile_from_str(json, &config_defaults).unwrap();
         let backend = seeded_backend(&[("s", "v")]).await;
-        let km = key_manager();
-        let opts = ResolveOptions {
+        let host = TokenTestHost::new(false);
+        let mut vault = in_memory_vault(&host).await;
+        let mut opts = ResolveOptions {
             backend: &backend,
-            key_manager: &km,
+            vault: &mut vault,
+            host: &host,
             executable_identity: None,
         };
 
-        let resolved = resolve_profile(&profile, &opts).await.unwrap();
-        let current_key = km.get_current_key().unwrap();
+        let resolved = resolve_profile(&profile, &mut opts).await.unwrap();
+        let current_key = vault.key_manager().get_current_key().unwrap();
         let claims = decrypt_token(&current_key.key, resolved.get("K").unwrap()).unwrap();
         assert_eq!(claims.exp - claims.iat, 3600);
     }

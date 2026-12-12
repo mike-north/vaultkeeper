@@ -1227,7 +1227,7 @@ describe('persistent keys on the WASM host bridge', () => {
             for (const [index, token] of tokens.entries()) {
               const record = records[index] ?? 'unexpected'
               assert.equal(await reopened.retrieve(record), record)
-              const auth = reopened.authorize(token)
+              const auth = await reopened.authorize(token)
               try {
                 assert.equal(auth.readSecret(), record)
               } finally {

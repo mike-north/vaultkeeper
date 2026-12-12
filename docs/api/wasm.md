@@ -17,12 +17,12 @@ import { createVaultKeeper } from '@vaultkeeper/wasm';
 const vault = await createVaultKeeper({ skipDoctor: true });
 // setup() requires an explicit executable-trust choice. Bind the token to
 // the calling executable (the safe, production choice):
-const token = vault.setup('my-secret', 'secret-value', {
+const token = await vault.setup('my-secret', 'secret-value', {
   executablePath: process.argv[1],
 });
 // In tests/development you may instead deliberately skip the binding with
 // `{ skipTrust: true }`.
-const { claims, secret } = vault.authorize(token);
+const { claims, secret } = await vault.authorize(token);
 // `claims` never contains the raw secret; read it once via the accessor:
 const first4 = secret.read((value) => value.slice(0, 4));
 ```
@@ -543,6 +543,17 @@ Authorization result. Combines the validated claims (secret redacted), the respo
 </td><td>
 
 Options for [WasmHostPlatform.exec()](./wasm.wasmhostplatform.exec.md) (issue \#239). Every field is optional; omitting all of them reproduces the pre-\#239 2-argument `exec(cmd, args)` behavior exactly: no stdin, the child inherits the host process's environment unchanged, and the child inherits the host process's current working directory unchanged.
+
+
+</td></tr>
+<tr><td>
+
+[FileFingerprint](./wasm.filefingerprint.md)
+
+
+</td><td>
+
+Metadata identifying one published version of a file. Bigints preserve file identity and timestamp precision at the WASM boundary.
 
 
 </td></tr>

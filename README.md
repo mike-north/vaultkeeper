@@ -354,7 +354,7 @@ The WASM SDK exposes lower-level APIs than the TypeScript library's delegated pa
 
 **The WASM SDK always uses the file backend.** It reads the first enabled `file` entry in `backends` to select that entry's configured storage path, or uses the ordinary `<configDir>/file` directory when no file path is configured. It does not route secret operations to the platform-default credential store (Keychain, DPAPI, `secret-tool`) or to other configured backend types — secrets are always stored in the AES-256-GCM encrypted file backend regardless of platform.
 
-**`setup()` does not read from the backend.** `vault.setup(secretName, secretValue, options?)` mints a JWE directly from the `secretValue` argument you pass in — it never calls `store()`/`retrieve()` or looks at anything already persisted under `secretName`. This diverges from the TypeScript library's `vault.setup(secretName, options?)`, which has no `secretValue` parameter at all and always reads the current value from the configured backend. `store()` and `setup()` are independent operations here — calling `store()` first has no effect on what `setup()` encapsulates.
+**`setup()` does not read from the backend.** `vault.setup(secretName, secretValue, options)` mints a JWE directly from the `secretValue` argument you pass in — it never calls `store()`/`retrieve()` or looks at anything already persisted under `secretName`. This diverges from the TypeScript library's `vault.setup(secretName, options?)`, which has no `secretValue` parameter at all and always reads the current value from the configured backend. `store()` and `setup()` are independent operations here — calling `store()` first has no effect on what `setup()` encapsulates.
 
 ```ts
 import { createVaultKeeper } from '@vaultkeeper/wasm'
@@ -363,11 +363,13 @@ const vault = await createVaultKeeper()
 
 // Mint a JWE token directly from a value you already have — setup() does not
 // read from the backend (see above), so no prior store() call is needed.
-const jwe = vault.setup('MY_API_KEY', 'my-secret-value')
+const jwe = await vault.setup('MY_API_KEY', 'my-secret-value', {
+  executablePath: process.execPath,
+})
 
 // Authorize: decrypt and validate. The result's `claims` never contain the
 // raw secret — read it exactly once through the one-time accessor.
-const result = vault.authorize(jwe)
+const result = await vault.authorize(jwe)
 const apiKey = result.secret.read((value) => value)
 
 // store()/retrieve() are a separate, independent file-backend API — useful
@@ -378,8 +380,8 @@ const retrieved = await vault.retrieve('MY_API_KEY')
 console.log(retrieved === apiKey) // true — same value, via the independent store()/retrieve() path
 
 // Rotate or revoke keys
-vault.rotateKey()
-vault.revokeKey()
+await vault.rotateKey()
+await vault.revokeKey()
 
 // Clean up
 vault.dispose()
@@ -387,19 +389,19 @@ vault.dispose()
 
 ### `VaultKeeper` methods (`@vaultkeeper/wasm`)
 
-| Method                                     | Description                                                                                                             |
-| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
-| `static create(options?, configDir?)`      | Create a new instance (also available as the `createVaultKeeper()` convenience function)                                |
-| `doctor()`                                 | Run preflight checks                                                                                                    |
-| `setup(secretName, secretValue, options?)` | Create a JWE token encapsulating a secret                                                                               |
-| `authorize(jwe)`                           | Decrypt and validate a JWE token; returns `{ claims, response, secret }`, where `secret` is a one-time `SecretAccessor` |
-| `rotateKey()`                              | Rotate the encryption key (previous key stays valid during the grace period)                                            |
-| `revokeKey()`                              | Emergency key revocation — removes the previous key and generates a new current key                                     |
-| `config()`                                 | Get the current configuration                                                                                           |
-| `store(id, secret)`                        | Store a secret via the file backend                                                                                     |
-| `retrieve(id)`                             | Retrieve a secret via the file backend                                                                                  |
-| `delete(id)`                               | Delete a secret via the file backend                                                                                    |
-| `dispose()`                                | Free the underlying WASM resources                                                                                      |
+| Method                                    | Kind  | Description                                                                   |
+| ----------------------------------------- | ----- | ----------------------------------------------------------------------------- |
+| `static create(options?, configDir?)`     | Async | Create an instance. `createVaultKeeper()` is also available.                  |
+| `doctor()`                                | Async | Run preflight checks.                                                         |
+| `setup(secretName, secretValue, options)` | Async | Mint a JWE token from a secret value.                                         |
+| `authorize(jwe)`                          | Async | Validate a JWE and return claims, a response, and a one-time secret accessor. |
+| `rotateKey()`                             | Async | Rotate the token key and keep the previous key during grace.                  |
+| `revokeKey()`                             | Async | Replace the token key and retire existing keys immediately.                   |
+| `config()`                                | Sync  | Get the current configuration.                                                |
+| `store(id, secret)`                       | Async | Store a secret via the file backend.                                          |
+| `retrieve(id)`                            | Async | Retrieve a secret via the file backend.                                       |
+| `delete(id)`                              | Async | Delete a secret via the file backend.                                         |
+| `dispose()`                               | Sync  | Free the underlying WASM resources.                                           |
 
 ## Backends
 

@@ -3,21 +3,24 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use js_sys::{Function, Object, Promise, Reflect, Symbol, Uint8Array};
+use futures_util::lock::Mutex;
+use js_sys::{BigInt, Function, Object, Promise, Reflect, Symbol, Uint8Array};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use zeroize::Zeroizing;
 
 use vaultkeeper_core::backend::{
-    ApprovalContext, ExecOptions, ExecOutput, FileBackend, HostPlatform, HttpRequest, HttpResponse,
-    ListableBackend, Platform, SecretBackend,
+    ApprovalContext, ExecOptions, ExecOutput, FileBackend, FileFingerprint, FileFingerprintStatus,
+    HostPlatform, HttpRequest, HttpResponse, ListableBackend, Platform, SecretBackend,
 };
 use vaultkeeper_core::errors::{
     ALL_ERROR_CODES, all_variants_for_parity_test, vault_error_code, vault_error_fields,
 };
 use vaultkeeper_core::jwe::validate_claims;
 use vaultkeeper_core::vault::{SetupOptions, VaultKeeperOptions};
-use vaultkeeper_core::{ClaimsKind, ExecutableTrustRequiredReason, VaultClaims, VaultError};
+use vaultkeeper_core::{
+    ClaimsKind, ExecutableTrustRequiredReason, VaultClaims, VaultConfig, VaultError,
+};
 
 // The intrinsic typed-array brand getter works across realms and cannot be
 // fooled by an object's own Symbol.toStringTag or a different view type.
@@ -54,6 +57,8 @@ fn is_uint8_array(value: &JsValue) -> bool {
 /// - `deleteFile(path)` → `Promise<void>`
 /// - `tryCreateLockFile?(path, content)` → `Promise<void>` (see below)
 /// - `fileModifiedMs?(path)` → `Promise<number | undefined>` (see below)
+/// - `fileFingerprint(path)` → `Promise<{dev, ino, size, mtimeNs} | undefined>`
+///   (required for persisted tokens, with all four fields as JS bigints)
 /// - `publishFileIfAbsent(path, content)` → `Promise<boolean>`
 /// - `lockTrustManifest?(lockPath)` → `Promise<{ directory, release }>`, where
 ///   `directory` is the resolved directory holding the lock (used for all
@@ -294,6 +299,54 @@ fn fs_rejection_to_vault_error(rejected: &JsValue, path: &Path, permission: &str
         path: resolved_path,
         permission: permission.to_string(),
         code,
+    }
+}
+
+/// Decode metadata without rounding through JS numbers or accepting values
+/// outside the core's integer ranges.
+fn file_fingerprint_from_js(value: &JsValue) -> Option<FileFingerprint> {
+    let bigint = |name: &str| {
+        Reflect::get(value, &JsValue::from_str(name))
+            .ok()?
+            .dyn_into::<BigInt>()
+            .ok()
+    };
+    Some(FileFingerprint {
+        device: u64::try_from(bigint("dev")?).ok()?,
+        inode: u128::try_from(bigint("ino")?).ok()?,
+        size: u64::try_from(bigint("size")?).ok()?,
+        modified_ns: i128::try_from(bigint("mtimeNs")?).ok()?,
+    })
+}
+
+/// A failed host stat may carry an OS errno or Node's filesystem permission
+/// code. A callback exception without one of those codes needs a host fix.
+fn fingerprint_rejection(rejected: &JsValue, path: &Path) -> VaultError {
+    let (code, message, bridge_path) = read_fs_rejection(rejected);
+    let path = bridge_path.unwrap_or_else(|| path.display().to_string());
+    if code.as_deref().is_some_and(|code| {
+        code == "ERR_ACCESS_DENIED"
+            || (code.starts_with('E')
+                && code.len() > 1
+                && code
+                    .bytes()
+                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit()))
+    }) {
+        VaultError::Filesystem {
+            message: format!("Could not read file metadata: {message}"),
+            path,
+            permission: "read".into(),
+            code,
+        }
+    } else {
+        VaultError::ConfigValidation {
+            message: format!(
+                "Cannot check token keys at {path}: the host's fileFingerprint failed: {message}. \
+                 Fix the callback or use createNodeHost(), then retry."
+            ),
+            field: "WasmHostPlatform.fileFingerprint".into(),
+            config_file_path: None,
+        }
     }
 }
 
@@ -814,6 +867,33 @@ impl HostPlatform for JsHostPlatform {
         // Epoch milliseconds are far below 2^53, so truncation is exact.
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         Ok(Some(millis as u64))
+    }
+
+    /// Read metadata from the host without crossing into a file-content read.
+    async fn file_fingerprint(&self, path: &Path) -> Result<FileFingerprintStatus, VaultError> {
+        let callback = Reflect::get(&self.host, &JsValue::from_str("fileFingerprint"))
+            .map_err(|e| fingerprint_rejection(&e, path))?;
+        let Ok(callback) = callback.dyn_into::<Function>() else {
+            return Ok(FileFingerprintStatus::NotImplemented);
+        };
+        let result = callback
+            .call1(&self.host, &JsValue::from_str(&path.to_string_lossy()))
+            .map_err(|e| fingerprint_rejection(&e, path))?;
+        let result = JsFuture::from(Promise::from(result))
+            .await
+            .map_err(|e| fingerprint_rejection(&e, path))?;
+        if result.is_undefined() {
+            return Ok(FileFingerprintStatus::Absent);
+        }
+        file_fingerprint_from_js(&result).map(FileFingerprintStatus::Present).ok_or_else(|| VaultError::ConfigValidation {
+            message: format!(
+                "Cannot check token keys at {}: the host's fileFingerprint returned invalid metadata. \
+                 Return dev, ino, size and mtimeNs as bigints that fit their respective ranges, or use createNodeHost().",
+                path.display(),
+            ),
+            field: "WasmHostPlatform.fileFingerprint".into(),
+            config_file_path: None,
+        })
     }
 
     async fn publish_file_if_absent(
@@ -1705,7 +1785,10 @@ fn exec_output_to_js(output: &ExecOutput) -> Result<JsValue, JsError> {
 /// WASM-exposed VaultKeeper wrapper.
 #[wasm_bindgen]
 pub struct WasmVaultKeeper {
-    vault: vaultkeeper_core::VaultKeeper,
+    /// Serialize the core's cache and handle mutations across awaited host calls.
+    vault: Mutex<vaultkeeper_core::VaultKeeper>,
+    /// Immutable configuration stays available to backend-only methods during token I/O.
+    config: VaultConfig,
     host: Arc<JsHostPlatform>,
 }
 
@@ -1741,7 +1824,12 @@ pub async fn create_vault_keeper(
     .await
     .map_err(|e| vault_error_to_js(&e))?;
 
-    Ok(WasmVaultKeeper { vault, host })
+    let config = vault.config().clone();
+    Ok(WasmVaultKeeper {
+        vault: Mutex::new(vault),
+        host,
+        config,
+    })
 }
 
 #[wasm_bindgen]
@@ -1796,6 +1884,8 @@ impl WasmVaultKeeper {
         };
 
         self.vault
+            .lock()
+            .await
             .setup(
                 self.host.as_ref(),
                 secret_name,
@@ -1821,15 +1911,19 @@ impl WasmVaultKeeper {
     /// can additionally use the handle-based entry points below
     /// (`resolveSecretClaims`/`releaseHandle`) — the primitives a future
     /// engine swap would build directly on instead of this eager wrapper.
-    pub fn authorize(&mut self, jwe: &str) -> Result<WasmAuthorization, JsValue> {
+    pub async fn authorize(&self, jwe: &str) -> Result<WasmAuthorization, JsValue> {
         // Any non-typed (`Other`) failure while decrypting or validating a
         // token means the token itself is invalid or unprocessable, so it maps
         // to `invalid-token`. Typed variants (expiry, revocation, usage limit,
         // unknown key) keep their own codes.
-        let (handle_id, claims, response) = self.vault.authorize(jwe).map_err(|e| match &e {
-            VaultError::Other(msg) => coded_js_error("invalid-token", msg),
-            _ => vault_error_to_js(&e),
-        })?;
+        let mut vault = self.vault.lock().await;
+        let (handle_id, claims, response) = vault
+            .authorize(self.host.as_ref(), jwe)
+            .await
+            .map_err(|e| match &e {
+                VaultError::Other(msg) => coded_js_error("invalid-token", msg),
+                _ => vault_error_to_js(&e),
+            })?;
 
         // A JWE-based signing-key lease (`kty: 'signing-key'`) never carries a
         // secret at all — calling `read_secret` for one would return the same
@@ -1850,7 +1944,7 @@ impl WasmVaultKeeper {
             // see that function's doc comment). No extra unprotected Rust-side
             // copy of the secret exists between here and `read_secret()` below.
             Some(
-                self.vault
+                vault
                     .read_secret(&handle_id)
                     .map_err(|e| vault_error_to_js(&e))?,
             )
@@ -1881,11 +1975,13 @@ impl WasmVaultKeeper {
     /// above). Returns the claims as JSON, with `val` always absent. Refuses
     /// a signing-key handle.
     #[wasm_bindgen(js_name = "resolveSecretClaims")]
-    pub fn resolve_secret_claims(&mut self, handle_id: &str) -> Result<JsValue, JsValue> {
+    pub fn resolve_secret_claims(&self, handle_id: &str) -> Result<JsValue, JsValue> {
         validate_handle_id_shape(handle_id)?;
         let handle = vaultkeeper_core::HandleId::from(handle_id.to_string());
         let claims = self
             .vault
+            .try_lock()
+            .ok_or_else(vault_busy)?
             .resolve_secret_claims(&handle)
             .map_err(|e| vault_error_to_js(&e))?;
         let mut claims_value =
@@ -1904,16 +2000,22 @@ impl WasmVaultKeeper {
     /// is not even shaped like a real handle (see
     /// `validate_handle_id_shape`), rather than allocating/looking it up.
     #[wasm_bindgen(js_name = "releaseHandle")]
-    pub fn release_handle(&mut self, handle_id: &str) -> Result<bool, JsValue> {
+    pub fn release_handle(&self, handle_id: &str) -> Result<bool, JsValue> {
         validate_handle_id_shape(handle_id)?;
         let handle = vaultkeeper_core::HandleId::from(handle_id.to_string());
-        Ok(self.vault.release_handle(&handle))
+        Ok(self
+            .vault
+            .try_lock()
+            .ok_or_else(vault_busy)?
+            .release_handle(&handle))
     }
 
     /// Rotate the encryption key.
     #[wasm_bindgen(js_name = "rotateKey")]
-    pub async fn rotate_key(&mut self) -> Result<(), JsValue> {
+    pub async fn rotate_key(&self) -> Result<(), JsValue> {
         self.vault
+            .lock()
+            .await
             .rotate_key(self.host.as_ref())
             .await
             .map_err(|e| vault_error_to_js(&e))
@@ -1921,8 +2023,10 @@ impl WasmVaultKeeper {
 
     /// Emergency key revocation — removes previous key and generates a new current key.
     #[wasm_bindgen(js_name = "revokeKey")]
-    pub async fn revoke_key(&mut self) -> Result<(), JsValue> {
+    pub async fn revoke_key(&self) -> Result<(), JsValue> {
         self.vault
+            .lock()
+            .await
             .revoke_key(self.host.as_ref())
             .await
             .map_err(|e| vault_error_to_js(&e))
@@ -1930,14 +2034,14 @@ impl WasmVaultKeeper {
 
     /// Get the current configuration as JSON.
     pub fn config(&self) -> Result<JsValue, JsError> {
-        to_js_value(self.vault.config())
+        to_js_value(&self.config)
     }
 
     /// Store a secret via the file backend.
     ///
     /// The resolved configuration selects the file store for every operation.
     pub async fn store(&self, id: &str, secret: &str) -> Result<(), JsValue> {
-        let backend = FileBackend::from_config(self.host.clone(), self.vault.config())
+        let backend = FileBackend::from_config(self.host.clone(), &self.config)
             .map_err(|e| vault_error_to_js(&e))?;
         backend
             .store(id, secret)
@@ -1947,7 +2051,7 @@ impl WasmVaultKeeper {
 
     /// Retrieve a secret via the file backend.
     pub async fn retrieve(&self, id: &str) -> Result<String, JsValue> {
-        let backend = FileBackend::from_config(self.host.clone(), self.vault.config())
+        let backend = FileBackend::from_config(self.host.clone(), &self.config)
             .map_err(|e| vault_error_to_js(&e))?;
         backend
             .retrieve(id)
@@ -1957,10 +2061,18 @@ impl WasmVaultKeeper {
 
     /// Delete a secret via the file backend.
     pub async fn delete(&self, id: &str) -> Result<(), JsValue> {
-        let backend = FileBackend::from_config(self.host.clone(), self.vault.config())
+        let backend = FileBackend::from_config(self.host.clone(), &self.config)
             .map_err(|e| vault_error_to_js(&e))?;
         backend.delete(id).await.map_err(|e| vault_error_to_js(&e))
     }
+}
+
+/// Synchronous handle calls cannot wait for an in-flight token operation.
+fn vault_busy() -> JsValue {
+    coded_js_error(
+        "authorization-denied",
+        "Cannot access the capability handle while the vault is processing a token or key update. Await the pending operation and retry.",
+    )
 }
 
 /// Result of a successful [`WasmVaultKeeper::authorize`] call.

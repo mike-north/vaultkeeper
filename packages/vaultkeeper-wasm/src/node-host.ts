@@ -34,6 +34,7 @@ import { LockingNotSupportedError, VaultError } from './errors.js'
 import { PublicationLockTimeoutError, withPublicationLock } from './publication-lock.js'
 import type {
   ExecOptions,
+  FileFingerprint,
   HttpFetchRequest,
   HttpFetchResponse,
   VaultKeeperOptions,
@@ -950,6 +951,18 @@ export function createNodeHost(
         // `undefined`, so the core never reads through or opens one.
         const entry = await lstat(path)
         return entry.isFile() ? entry.mtimeMs : undefined
+      } catch (err) {
+        if (isErrnoException(err) && err.code === 'ENOENT') return undefined
+        throw toHostFilesystemError(err, path)
+      }
+    },
+
+    async fileFingerprint(path: string): Promise<FileFingerprint | undefined> {
+      try {
+        // This follows links just as the settled key-state read does. Keep
+        // inode and nanosecond time exact across the JS/WASM boundary.
+        const { dev, ino, size, mtimeNs } = await stat(path, { bigint: true })
+        return { dev, ino, size, mtimeNs }
       } catch (err) {
         if (isErrnoException(err) && err.code === 'ENOENT') return undefined
         throw toHostFilesystemError(err, path)

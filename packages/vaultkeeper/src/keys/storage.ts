@@ -44,6 +44,74 @@ import type { KeyMaterial, KeyStateSnapshot } from './types.js'
 const KEY_STATE_FILE = 'keys.enc'
 const KEY_WRAP_FILE = '.keys.wrap'
 
+/** Identity and attributes of the regular file published at the token-key path. */
+export interface KeyStateFingerprint {
+  readonly dev: bigint
+  readonly ino: bigint
+  readonly size: bigint
+  readonly mtimeNs: bigint
+}
+
+/**
+ * Sample the same target as the key-state reader in one stat. Atomic replacement
+ * changes the inode even when two envelopes have the same size and timestamp.
+ */
+export async function statKeyState(configDir: string): Promise<KeyStateFingerprint | undefined> {
+  const statePath = path.join(configDir, KEY_STATE_FILE)
+  let fingerprint: KeyStateFingerprint
+  try {
+    const { dev, ino, size, mtimeNs } = await fs.stat(statePath, { bigint: true })
+    fingerprint = { dev, ino, size, mtimeNs }
+  } catch (err) {
+    if (hasErrorCode(err, 'ENOENT')) return undefined
+    throw keyStateReadFailure(statePath, 'check', err)
+  }
+  if (fingerprint.ino === 0n) {
+    throw new FilesystemError(
+      `Cannot check token keys at ${statePath}: the filesystem did not report a file identity. ` +
+        'Use a filesystem that reports file identities for the vault configuration and retry.',
+      statePath,
+      'read',
+    )
+  }
+  return fingerprint
+}
+
+/** Read only published state. A disappeared store must never initialize a new key. */
+export async function reloadKeyState(configDir: string): Promise<KeyStateSnapshot> {
+  const statePath = path.join(configDir, KEY_STATE_FILE)
+  const snapshot = await loadKeyState(configDir).catch((err: unknown) => {
+    if (err instanceof FilesystemError) throw keyStateReadFailure(statePath, 'reload', err)
+    throw err
+  })
+  if (snapshot === undefined) throw keyStateReadFailure(statePath, 'reload')
+  return snapshot
+}
+
+/** Explain how to recover access without creating a replacement store on the read path. */
+function keyStateReadFailure(
+  statePath: string,
+  action: 'check' | 'reload',
+  cause?: unknown,
+): FilesystemError {
+  const detail = cause instanceof Error ? cause.message : 'the key state file is missing'
+  return new FilesystemError(
+    `Cannot ${action} token keys at ${statePath}: ${detail}. ` +
+      'Restore access to keys.enc and .keys.wrap, or restore both from the same backup, then retry.',
+    statePath,
+    'read',
+    cause,
+  )
+}
+
+/** Require an existing store for calls on an already-initialized vault. */
+export async function checkKeyState(configDir: string): Promise<KeyStateFingerprint> {
+  const fingerprint = await statKeyState(configDir)
+  if (fingerprint === undefined)
+    throw keyStateReadFailure(path.join(configDir, KEY_STATE_FILE), 'check')
+  return fingerprint
+}
+
 /** On-disk JSON shape for a single key (raw bytes base64-encoded). */
 interface RawKeyMaterial {
   id: string

@@ -242,6 +242,10 @@ raw secret or lease. `ResolveOptions::executable_identity` carries the identity
 and achieved tier; the caller must authenticate the evidence and ensure it
 applies to the receiving executable. Elevated identities carry a lowercase
 SHA-384 hex digest (96 characters); Dev-tier leases retain the `dev` sentinel.
+`resolve_profile` takes mutable `ResolveOptions` containing the open vault and
+its host. Each secret-backed lease goes through the vault's issuing path after
+the entry's presence checks and secret retrieval. The vault verifies its
+persisted keys before issuing the lease, using the same clock as `setup`.
 
 ### 2.1 Organizing principles (SHOULD BE, normative)
 
@@ -372,8 +376,24 @@ SHA-384 hex digest (96 characters); Dev-tier leases retain the `dev` sentinel.
   and `WasmHostPlatform.fileModifiedMs(path)`. Hosts without `tryCreateLockFile` can open and read key
   state, but rotation, revocation, and lease revocation fail with `LockingNotSupported`
   (`LockingNotSupportedError`). The native CLI host and `createNodeHost()` implement both.
-  Limits: an instance that is already open keeps honouring a key another process revoked until it
-  mutates key state itself or is reopened. The native CLI's `.token-admission.lock` is an OS
+  In an open vault, each token authorization and mint checks the metadata of `keys.enc` (issue #475).
+  The check compares device, inode, file length, and modification time. A matching file uses the
+  loaded keys. A change reloads and authenticates the replacement through the existing key-state
+  reader without acquiring `keys.enc.lock`. A failed check or load refuses the operation. Rotation
+  still allows a previous key during its configured grace period and refreshes its tokens using the
+  current key. Emergency revocation makes the retired key ineligible immediately on the next call.
+  Rust `authorize` is async and takes the vault's `HostPlatform`; Rust `setup` takes a mutable vault
+  reference to refresh its key cache. Persisted token operations require the Rust host's
+  `file_fingerprint` method or the WASM host's required `fileFingerprint` callback. Rust hosts
+  return `FileFingerprintStatus::Present` or `Absent` for successful checks. The trait default
+  returns `NotImplemented`; an implemented method reports filesystem failures as errors. The WASM callback
+  resolves to `{ dev, ino, size, mtimeNs }` as bigints, or to `undefined` for an absent target.
+  A host missing the capability gets a filesystem error with code `ENOTSUP` and guidance to
+  implement the method. An `ENOTSUP` from an implemented stat directs callers to a filesystem
+  that reports identities. A WASM callback exception without a filesystem error code points to
+  the callback. `createNodeHost()` supplies it. WASM `authorize` returns
+  a promise. Vaults initialized with in-memory token keys do not access `keys.enc` for those keys.
+  The native CLI's `.token-admission.lock` is an OS
   advisory lock (`flock`/`LockFileEx`), which Node.js and WASM hosts cannot take, so TypeScript and
   WASM key changes take only `keys.enc.lock`. Native token admission therefore re-reads `keys.enc`
   after durably committing a finite-use reservation and fails closed (`KeyRevoked`, the use stays

@@ -70,6 +70,34 @@ pub struct ApprovalContext<'a> {
     pub detail: &'a str,
 }
 
+/// Metadata that identifies one published version of a file.
+///
+/// Device and inode distinguish atomic replacements even when size and
+/// modification time coincide. Precision must come from the host filesystem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileFingerprint {
+    /// Device or volume on which the file identity is unique.
+    pub device: u64,
+    /// File identity on the device (up to 128 bits on Windows).
+    pub inode: u128,
+    /// File length in bytes.
+    pub size: u64,
+    /// Modification time in nanoseconds since the Unix epoch.
+    pub modified_ns: i128,
+}
+
+/// A host's metadata observation, including whether the host supplies the operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileFingerprintStatus {
+    /// Metadata for the file at the requested path.
+    Present(FileFingerprint),
+    /// The filesystem reported that the target does not exist.
+    Absent,
+    /// The host supplies no fingerprint operation. Filesystem failures from
+    /// an implemented operation are returned as errors instead.
+    NotImplemented,
+}
+
 /// Host platform abstraction for OS interactions.
 ///
 /// In native mode, implementations use `std::process::Command` and `std::fs`.
@@ -423,6 +451,15 @@ pub trait HostPlatform: Send + Sync {
     async fn file_modified_ms(&self, path: &Path) -> Result<Option<u64>, VaultError> {
         let _ = path;
         Ok(None)
+    }
+
+    /// Sample one file's metadata without reading its contents, following
+    /// links like [`HostPlatform::read_file`]. The default reports
+    /// [`FileFingerprintStatus::NotImplemented`]. An implemented metadata
+    /// read reports filesystem errors through `Err`, including `ENOTSUP`
+    /// from a filesystem that does not support the operation.
+    async fn file_fingerprint(&self, _path: &Path) -> Result<FileFingerprintStatus, VaultError> {
+        Ok(FileFingerprintStatus::NotImplemented)
     }
 
     /// Acquire the exclusive trust-manifest lock for this config directory.

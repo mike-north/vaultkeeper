@@ -82,6 +82,17 @@ Whether the directory entry exists, including a dangling symlink.
 </td></tr>
 <tr><td>
 
+[fileFingerprint(path)](./wasm.wasmhostplatform.filefingerprint.md)
+
+
+</td><td>
+
+Sample the target's device, inode, byte length and nanosecond mtime in one metadata query, following links like [WasmHostPlatform.readFile()](./wasm.wasmhostplatform.readfile.md)<!-- -->. Resolve to undefined only when the target is absent. The result uses the same fields as a Node stat with bigint enabled. [createNodeHost()](./wasm.createnodehost.md) supplies this method for persisted token authorization and issuance.
+
+
+</td></tr>
+<tr><td>
+
 [fileModifiedMs(path)?](./wasm.wasmhostplatform.filemodifiedms.md)
 
 
