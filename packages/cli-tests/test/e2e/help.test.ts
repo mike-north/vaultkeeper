@@ -27,11 +27,29 @@ describe('help and usage', () => {
     expect(result.stderr).toBe('')
   })
 
-  it('should print help and exit 0 for --help', async () => {
+  it('should exit 0 and advertise usage, --version, and commands for --help', async () => {
     env = await createCliTestEnv()
     const result = await env.run(['--help'])
     expect(result.exitCode).toBe(0)
     expect(result.stdout).toContain('Usage: vaultkeeper [--config-dir <path>] <command>')
+    // Issue #202: the top-level help makes the global version flag discoverable.
+    expect(result.stdout).toContain('Global options:')
+    expect(result.stdout).toContain('--version')
+
+    const commands = [
+      'exec',
+      'doctor',
+      'approve',
+      'dev-mode',
+      'store',
+      'delete',
+      'config',
+      'rotate-key',
+      'revoke-key',
+    ]
+    for (const cmd of commands) {
+      expect(result.stdout).toContain(cmd)
+    }
   })
 
   it('should print help and exit 0 for -h', async () => {
@@ -81,34 +99,5 @@ describe('help and usage', () => {
     const result = await env.run(['-v'])
     expect(result.exitCode).toBe(0)
     expect(result.stdout.trim()).toMatch(/^\d+\.\d+\.\d+/)
-  })
-
-  // Issue #202: --version must be listed in the top-level Global options so it
-  // is discoverable from --help, not only by guessing.
-  it('should list --version under Global options in --help', async () => {
-    env = await createCliTestEnv()
-    const result = await env.run(['--help'])
-    expect(result.exitCode).toBe(0)
-    expect(result.stdout).toContain('Global options:')
-    expect(result.stdout).toContain('--version')
-  })
-
-  it('should list all expected commands in help output', async () => {
-    env = await createCliTestEnv()
-    const result = await env.run(['--help'])
-    const commands = [
-      'exec',
-      'doctor',
-      'approve',
-      'dev-mode',
-      'store',
-      'delete',
-      'config',
-      'rotate-key',
-      'revoke-key',
-    ]
-    for (const cmd of commands) {
-      expect(result.stdout).toContain(cmd)
-    }
   })
 })
