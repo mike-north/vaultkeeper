@@ -3,6 +3,7 @@ import { VaultKeeper, defaultBackendType } from 'vaultkeeper'
 import { shouldSkipDoctor } from '../skip-doctor.js'
 import { formatError } from '../output.js'
 import { CONFIG_DIR_HELP_OPTION, CONFIG_DIR_HELP_ENV } from '../config-dir.js'
+import type { GlobalVaultOptions } from '../config-dir.js'
 import { configFileExists, noConfigMessage } from '../config-status.js'
 import { SECRET_NAME_PATTERN, SECRET_NAME_RULE } from '../secret-name.js'
 import { readStdinBytes } from '../stdin.js'
@@ -35,7 +36,11 @@ function printSignHelp(): void {
   )
 }
 
-export async function signCommand(args: string[], configDir: string): Promise<number> {
+export async function signCommand(
+  args: string[],
+  configDir: string,
+  vaultOptions: GlobalVaultOptions = {},
+): Promise<number> {
   if (args.includes('--help') || args.includes('-h')) {
     printSignHelp()
     return 0
@@ -81,7 +86,7 @@ export async function signCommand(args: string[], configDir: string): Promise<nu
     if (!(await configFileExists(configDir))) {
       process.stderr.write(noConfigMessage(defaultBackendType()))
     }
-    const vault = await VaultKeeper.init({ configDir, skipDoctor })
+    const vault = await VaultKeeper.init({ configDir, skipDoctor, ...vaultOptions })
     const token = await vault.authorizeSigningKey(name)
     const { result } = await vault.sign(
       token,

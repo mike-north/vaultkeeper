@@ -28,7 +28,7 @@ import {
   KeyRevokedError,
   RotationInProgressError,
 } from '../../src/errors.js'
-import { publishFile } from '../../src/util/publish-file.js'
+import { publishFile, publishKeyFile } from '../../src/util/publish-file.js'
 import { createToken } from '../../src/jwe/token.js'
 import type { VaultClaims } from '../../src/types.js'
 import { decodeProtectedHeader } from 'jose'
@@ -263,6 +263,32 @@ describe('token keys in an open vault', () => {
     await expect(reader.authorize(original)).rejects.toThrow(/key.*revoked.*new token/i)
   })
 
+  it.skipIf(process.platform !== 'darwin')(
+    'reloads a replacement key state published without inherited ACLs',
+    async () => {
+      const { reader, writer, mint, original } = await openReader()
+      const run = promisify(execFile)
+      await run('/bin/chmod', [
+        '+a',
+        'everyone allow read,file_inherit,directory_inherit',
+        configDir,
+      ])
+      await writer.revokeKey()
+
+      const state = path.join(configDir, 'keys.enc')
+      expect((await fs.stat(state)).mode & 0o777).toBe(0o600)
+      const { stdout } = await run('/bin/ls', ['-led', state])
+      expect(stdout).not.toMatch(/\n\s*\d+:/u)
+
+      const replacement = await mint()
+      expect(decodeProtectedHeader(replacement).kid).not.toBe(decodeProtectedHeader(original).kid)
+      await expect(writer.authorize(replacement)).resolves.toMatchObject({
+        vaultResponse: { keyStatus: 'current' },
+      })
+      await expect(reader.authorize(original)).rejects.toBeInstanceOf(KeyRevokedError)
+    },
+  )
+
   it('recognizes an atomic replacement with the same size and mtime and honors grace', async () => {
     const { writer } = await openReader()
     await writer.revokeKey()
@@ -333,6 +359,31 @@ describe('token keys in an open vault', () => {
 })
 
 describe('overlapping first use', () => {
+  it.skipIf(process.platform === 'win32')(
+    'refuses key bytes when the filesystem does not apply the required mode',
+    async () => {
+      const real = await vi.importActual<typeof fs>('node:fs/promises')
+      const dest = path.join(configDir, 'unsafe.key')
+      vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
+        const file = await real.open(...args)
+        if (args[1] === 'wx') {
+          await file.chmod(0o644)
+          vi.spyOn(file, 'chmod').mockResolvedValue(undefined)
+          vi.spyOn(file, 'writeFile').mockRejectedValue(
+            new Error('key bytes reached a non-private stage'),
+          )
+        }
+        return file
+      })
+      const result = await publishKeyFile(dest, Buffer.alloc(32), 'test key', 'atomic').catch(
+        (error: unknown) => error,
+      )
+      expect(result).toBeInstanceOf(FilesystemError)
+      expect(result).toHaveProperty('message', expect.stringContaining('owner-only mode'))
+      expect(await fs.readdir(configDir)).toEqual(['config.json'])
+    },
+  )
+
   it('does not change POSIX permissions on Windows', async () => {
     vi.spyOn(os, 'platform').mockReturnValue('win32')
     const real = await vi.importActual<typeof fs>('node:fs/promises')

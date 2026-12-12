@@ -44,6 +44,7 @@ import { shouldAutoApprove } from '../auto-approve.js'
 import { shellQuote } from '../shell-quote.js'
 import { formatError, secretNotFoundMessage } from '../output.js'
 import { CONFIG_DIR_HELP_OPTION, CONFIG_DIR_HELP_ENV } from '../config-dir.js'
+import type { GlobalVaultOptions } from '../config-dir.js'
 import { configFileExists, noConfigMessage } from '../config-status.js'
 
 /**
@@ -207,7 +208,11 @@ function printExecHelp(): void {
   )
 }
 
-export async function execCommand(args: string[], configDir: string): Promise<number> {
+export async function execCommand(
+  args: string[],
+  configDir: string,
+  vaultOptions: GlobalVaultOptions = {},
+): Promise<number> {
   const dashDashIdx = args.indexOf('--')
   const flagArgs = dashDashIdx === -1 ? args : args.slice(0, dashDashIdx)
 
@@ -329,7 +334,7 @@ export async function execCommand(args: string[], configDir: string): Promise<nu
       process.stderr.write(noConfigMessage(defaultBackendType()))
     }
 
-    const vault = await VaultKeeper.init({ configDir, skipDoctor })
+    const vault = await VaultKeeper.init({ configDir, skipDoctor, ...vaultOptions })
 
     // Validate input preconditions (secret existence) BEFORE the trust gate.
     // The trust gate's non-TTY path fails fast with an approval-required

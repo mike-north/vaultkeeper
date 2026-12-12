@@ -364,6 +364,11 @@ export interface HostSecretBackend {
 /** Options for creating a WasmVaultKeeper instance. */
 export interface VaultKeeperOptions {
   skipDoctor?: boolean
+  /**
+   * Permit the built-in Node host to write when it cannot clear a macOS staging ACL.
+   * Defaults to false. Each affected write warns that other users may be able to read the key.
+   */
+  dangerouslySkipAclCheck?: boolean
 }
 
 /**

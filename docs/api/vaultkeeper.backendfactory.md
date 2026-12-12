@@ -9,11 +9,11 @@ Factory function for creating a SecretBackend instance.
 **Signature:**
 
 ```typescript
-type BackendFactory = (config?: BackendConfig, configDir?: string) => SecretBackend;
+type BackendFactory = (config?: BackendConfig, configDir?: string, dangerouslySkipAclCheck?: boolean) => SecretBackend;
 ```
 **References:** [BackendConfig](./vaultkeeper.backendconfig.md)<!-- -->, [SecretBackend](./vaultkeeper.secretbackend.md)
 
 ## Remarks
 
-Factories may optionally accept a [BackendConfig](./vaultkeeper.backendconfig.md) to configure the backend from the user's vaultkeeper config file, and the resolved config directory (the same directory config and key material are read from) so file-based backends can default their storage under it. Factories that do not need either can ignore the parameters.
+Factories may optionally accept a [BackendConfig](./vaultkeeper.backendconfig.md) to configure the backend from the user's vaultkeeper config file, and the resolved config directory (the same directory config and key material are read from) so file-based backends can default their storage under it. The optional ACL bypass is an explicit caller decision for macOS staging. Factories may ignore arguments that do not apply to their backend.
 

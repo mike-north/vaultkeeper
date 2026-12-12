@@ -37,6 +37,7 @@ import type {
   FileFingerprint,
   HttpFetchRequest,
   HttpFetchResponse,
+  VaultKeeperOptions,
   WasmHostPlatform,
 } from './types.js'
 
@@ -76,7 +77,7 @@ function isErrnoException(err: unknown): err is NodeJS.ErrnoException {
 interface PublicationStage {
   readonly path: string
   readonly file: Awaited<ReturnType<typeof open>>
-  /** The ACL-free macOS directory holding `path`, removed with the stage. */
+  /** The macOS directory holding `path`, removed with the stage. */
   readonly dir: string | undefined
 }
 
@@ -91,7 +92,13 @@ interface PublicationStage {
  * place carries no inherited read grant despite its owner-only mode. The
  * compact two-byte directory plus `/c` still fits the `.key` budget.
  */
-async function openPublicationStage(parent: string, mode: number): Promise<PublicationStage> {
+async function openPublicationStage(
+  destination: string,
+  mode: number,
+  dangerouslySkipAclCheck: boolean,
+): Promise<PublicationStage> {
+  const destinationName = basename(destination)
+  const parent = destination.slice(0, destination.lastIndexOf(destinationName))
   const darwin = osPlatform() === 'darwin'
   let compact = false
   for (let attempt = 0; attempt < 16; attempt++) {
@@ -100,13 +107,16 @@ async function openPublicationStage(parent: string, mode: number): Promise<Publi
     const name = compact
       ? randomBytes(darwin ? 1 : 3).toString('base64url')
       : `.vk-${randomBytes(9).toString('base64url')}`
+    // A compact stage can share the destination's spelling on a
+    // case-insensitive volume. Its name must never claim the destination.
+    if (name.toLowerCase() === destinationName.toLowerCase()) continue
     const entry = `${parent}${name}`
     let dir: string | undefined
     try {
       if (darwin) {
         await mkdir(entry, { mode: 0o700 })
         dir = entry
-        await makeStagingDirPrivate(entry)
+        await makeStagingDirPrivate(entry, destination, dangerouslySkipAclCheck)
       }
       const stage = dir === undefined ? entry : `${dir}/c`
       return { path: stage, file: await open(stage, 'wx', mode), dir }
@@ -364,19 +374,45 @@ async function readRegularFileOnce(path: string, maxBytes: number): Promise<Buff
  * creating the file. Clearing the file's ACL would leave a window for other
  * users to open it and retain a descriptor that could read later writes.
  */
-async function makeStagingDirPrivate(directory: string): Promise<void> {
+async function makeStagingDirPrivate(
+  directory: string,
+  destination: string,
+  dangerouslySkipAclCheck: boolean,
+): Promise<void> {
   // Node has no macOS ACL API. Use the system utility and pass only the path.
   const operand = isAbsolute(directory) ? directory : `./${directory}`
-  const chmod = promisify(execFile)
-  // The ACL utility opens the directory, so restore any owner bits stripped
-  // by umask while the directory is still empty.
-  if (((await lstat(directory)).mode & 0o777) !== 0o700) {
-    await chmod('/bin/chmod', ['-h', '700', operand])
-  }
-  await chmod('/bin/chmod', ['-h', '-N', operand])
   const metadata = await lstat(directory)
-  if (!metadata.isDirectory() || (metadata.mode & 0o777) !== 0o700) {
-    throw new HostFilesystemError('Staging directory is not owner-only', directory, undefined)
+  // Mode checks still apply when ACL removal is explicitly bypassed. Restore
+  // owner bits even when the process can only use filesystem permissions.
+  if (metadata.isDirectory() && (metadata.mode & 0o777) !== 0o700) {
+    await chmod(directory, 0o700)
+  }
+  const verified = await lstat(directory)
+  if (!verified.isDirectory() || (verified.mode & 0o777) !== 0o700) {
+    throw new HostFilesystemError(
+      `Could not write ${destination} privately because its staging directory is not owner-only. ` +
+        'Check the vault directory permissions or move the vault to a folder you own.',
+      destination,
+      undefined,
+    )
+  }
+  try {
+    await promisify(execFile)('/bin/chmod', ['-h', '-N', operand])
+  } catch {
+    if (dangerouslySkipAclCheck) {
+      console.warn(
+        `Warning: Could not clear the staging ACL for ${destination}. A key written there may be readable by other users.`,
+      )
+      return
+    }
+    throw new HostFilesystemError(
+      `Could not write ${destination} privately. An inherited ACL on the vault folder ${dirname(destination)} ` +
+        '(possibly added by a sharing change) could expose key files to other users. ' +
+        'Remove it with chmod -N <dir>, move the vault to a folder you own, or allow the process ' +
+        'to run /bin/chmod (for example, use --allow-child-process with Node --permission).',
+      destination,
+      undefined,
+    )
   }
 }
 
@@ -530,6 +566,7 @@ async function writeFileSecureUnix(
   requested: string,
   content: Uint8Array,
   mode: number,
+  dangerouslySkipAclCheck: boolean,
 ): Promise<void> {
   const path = await resolveWriteTarget(requested)
   // Preserve the existing destination's write-access check without following
@@ -551,42 +588,23 @@ async function writeFileSecureUnix(
     }
   }
 
-  // A short name keeps the stage within the path budget of short key filenames.
-  let name: string
-  do {
-    name = `.vk-${randomBytes(9).toString('base64url')}`
-  } while (name === basename(path))
-  // Keep the kernel's resolution of parent components such as symlink/..
-  const sibling = `${dirname(path)}/${name}`
-  const stagingDir = osPlatform() === 'darwin' ? sibling : undefined
-  const staging = stagingDir === undefined ? sibling : `${stagingDir}/c`
-  if (stagingDir !== undefined) {
-    await mkdir(stagingDir, { mode: 0o700 })
-  }
+  const stage = await openPublicationStage(path, mode, dangerouslySkipAclCheck)
+  let renamed = false
   try {
-    if (stagingDir !== undefined) {
-      await makeStagingDirPrivate(stagingDir)
-    }
-    const file = await open(staging, 'wx', mode)
+    const { file } = stage
     try {
-      try {
-        await applyStagingMode(file, staging, mode)
-        await file.writeFile(content)
-        await syncStagedFile(file)
-      } catch (err) {
-        await file.close().catch(() => undefined)
-        throw err
-      }
-      await file.close()
-      await rename(staging, path)
+      await applyStagingMode(file, stage.path, mode)
+      await file.writeFile(content)
+      await syncStagedFile(file)
     } catch (err) {
-      await unlink(staging).catch(() => undefined)
+      await file.close().catch(() => undefined)
       throw err
     }
+    await file.close()
+    await rename(stage.path, path)
+    renamed = true
   } finally {
-    if (stagingDir !== undefined) {
-      await rmdir(stagingDir).catch(() => undefined)
-    }
+    await discardPublicationStage(stage, renamed)
   }
 }
 
@@ -666,9 +684,15 @@ async function afterRenameFallbackSettles<T>(dir: string, decide: () => Promise<
  * - Windows: `%APPDATA%/vaultkeeper`
  *
  * Override with `VAULTKEEPER_CONFIG_DIR` environment variable.
+ * Pass dangerouslySkipAclCheck in options to permit writes with a warning
+ * when the host cannot remove inherited macOS ACLs from its staging directory.
  */
-export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
+export function createNodeHost(
+  configDirOverride?: string,
+  options?: Pick<VaultKeeperOptions, 'dangerouslySkipAclCheck'>,
+): WasmHostPlatform {
   const configDir = configDirOverride ?? resolveConfigDir()
+  const dangerouslySkipAclCheck = options?.dangerouslySkipAclCheck === true
   const legacyFileStoreDir = sameConfigDir(configDir, resolvePlatformConfigDir())
     ? legacyFileStoreDirFor(homedir())
     : undefined
@@ -771,7 +795,7 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
         if (osPlatform() === 'win32') {
           await writeFile(path, content)
         } else {
-          await writeFileSecureUnix(path, content, mode)
+          await writeFileSecureUnix(path, content, mode, dangerouslySkipAclCheck)
         }
       } catch (err) {
         throw toHostFilesystemError(err, path)
@@ -780,9 +804,6 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
 
     async writeFileIfAbsent(path: string, content: Uint8Array, mode: number): Promise<boolean> {
       const dir = dirname(path)
-      // Reuse the destination's parent spelling so symlink/.. follows the
-      // filesystem and a short path stays within its original path budget.
-      const parent = path.slice(0, path.lastIndexOf(basename(path)))
       let stage: PublicationStage
       try {
         await makeOwnerOnlyDir(dir)
@@ -791,7 +812,7 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
         throw toHostFilesystemError(err, dir)
       }
       try {
-        stage = await openPublicationStage(parent, mode)
+        stage = await openPublicationStage(path, mode, dangerouslySkipAclCheck)
       } catch (err) {
         throw toHostFilesystemError(err, path)
       }
@@ -968,10 +989,7 @@ export function createNodeHost(configDirOverride?: string): WasmHostPlatform {
             this.deleteFile === builtInFilesystemMethods.deleteFile &&
             this.fileExists === builtInFilesystemMethods.fileExists
           if (builtInFilesystem) {
-            const stage = await openPublicationStage(
-              path.slice(0, path.lastIndexOf(basename(path))),
-              0o600,
-            )
+            const stage = await openPublicationStage(path, 0o600, dangerouslySkipAclCheck)
             let renamed = false
             try {
               // The Rust bridge owns and zeroes `content` after this Promise

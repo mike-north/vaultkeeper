@@ -9,6 +9,14 @@ on:
 permissions:
   contents: read
 
+env:
+  # Paths relative to packages/cli-tests. The independent suite excludes
+  # exactly the files that the native suite selects.
+  NATIVE_CLI_TEST_FILES: >-
+    test/conformance/run-conformance.test.ts
+    test/conformance/stub-tool-axes.test.ts
+    test/e2e/trust-manifest-alias.test.ts
+
 jobs:
   rust:
     name: Rust Build & Test
@@ -286,13 +294,11 @@ jobs:
         # change requiring a spec update in the same PR.
         run: bash scripts/rust-public-api.sh check
 
-  typescript:
-    name: TypeScript Build & Check (Node ${{ matrix.node-version }})
-    needs: rust
+  typescript-independent:
+    name: TypeScript Checks & Non-Native Tests (Node 24)
+    env:
+      VAULTKEEPER_REQUIRE_NATIVE_ARTIFACTS: '1'
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        node-version: [24]
     steps:
       - uses: actions/checkout@v4
 
@@ -300,7 +306,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: ${{ matrix.node-version }}
+          node-version: 24
           cache: pnpm
 
       - run: pnpm install --frozen-lockfile
@@ -319,24 +325,6 @@ jobs:
 
       - run: pnpm test:api-cache
 
-      - name: Download Rust binary
-        uses: actions/download-artifact@v4
-        with:
-          name: vaultkeeper-binary
-          path: target/release
-
-      - name: Make binary executable
-        run: chmod +x target/release/vaultkeeper
-
-      - name: Download vk-stub-* binaries
-        uses: actions/download-artifact@v4
-        with:
-          name: vk-stub-tools-binaries
-          path: target/debug
-
-      - name: Make vk-stub-* binaries executable
-        run: chmod +x target/debug/vk-stub-ykman target/debug/vk-stub-secret-tool target/debug/vk-stub-security target/debug/vk-stub-op target/debug/vk-stub-powershell
-
       # Standalone, non-workspace install of the pinned TypeScript compiler
       # versions used by the consumer-typecheck TS-version matrix (#125).
       # Kept out of pnpm-workspace.yaml — see that directory's package.json
@@ -344,5 +332,120 @@ jobs:
       - name: Install TS-version matrix compilers
         run: pnpm --dir packages/vaultkeeper/test/e2e/ts-version-fixtures install --frozen-lockfile --ignore-workspace
 
-      - name: Test (including conformance and TS-version matrix)
-        run: pnpm test
+      - name: Test TypeScript packages without native artifacts
+        shell: bash
+        # The build above supplies the test prerequisites normally built by
+        # Nx. Run the same package scripts with room for the CLI suite to run
+        # alongside them, and require both invocations to succeed.
+        run: |
+          read -r -a native_files <<< "${NATIVE_CLI_TEST_FILES:?Missing native test inventory}"
+          exclude=()
+          for test_file in "${native_files[@]}"; do
+            exclude+=(--exclude "$test_file")
+          done
+
+          pnpm -r --filter '!vaultkeeper-workspace' --filter '!@vaultkeeper/cli-tests' --fail-if-no-match \
+            --no-sort --no-bail --workspace-concurrency=2 run test &
+          workspace_tests=$!
+          status=0
+          pnpm --filter @vaultkeeper/cli-tests --fail-if-no-match test "${exclude[@]}" || status=1
+          wait "$workspace_tests" || status=1
+          exit "$status"
+
+      - name: Test workspace scripts
+        run: node --test scripts/*.test.mjs
+
+  typescript-native:
+    name: TypeScript Native CLI Tests (Node 24)
+    env:
+      VAULTKEEPER_REQUIRE_NATIVE_ARTIFACTS: '1'
+    needs: rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Rust binary
+        uses: actions/download-artifact@v4
+        with:
+          name: vaultkeeper-binary
+          path: target/release
+
+      - name: Download vk-stub-* binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: vk-stub-tools-binaries
+          path: target/debug
+
+      - name: Prepare native test executables
+        shell: bash
+        # Artifact transfer drops execute bits. Restore them and check that
+        # every expected binary can launch before Vitest can skip a suite.
+        run: |
+          stubs=(
+            target/debug/vk-stub-ykman
+            target/debug/vk-stub-secret-tool
+            target/debug/vk-stub-security
+            target/debug/vk-stub-op
+            target/debug/vk-stub-powershell
+          )
+          for binary in target/release/vaultkeeper "${stubs[@]}"; do
+            if [[ ! -f "$binary" ]] || ! chmod +x "$binary" || [[ ! -x "$binary" ]]; then
+              echo "::error::Missing or non-executable native test artifact: $binary"
+              exit 1
+            fi
+          done
+
+          target/release/vaultkeeper --version
+          for stub in "${stubs[@]}"; do
+            # A runnable stub refuses with exit 111 outside a test harness.
+            status=0
+            env -u VAULTKEEPER_STUB_TOOLS_SENTINEL "$stub" </dev/null || status=$?
+            if [[ "$status" != 111 ]]; then
+              echo "::error::Native test artifact did not start and refuse outside the test harness: $stub (exit $status)"
+              exit 1
+            fi
+          done
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      # The trust-manifest interop test imports the built TypeScript SDK.
+      - run: pnpm --filter vaultkeeper --fail-if-no-match build
+
+      - name: Test native CLI conformance and interoperability
+        shell: bash
+        env:
+          VAULTKEEPER_BIN: ${{ github.workspace }}/target/release/vaultkeeper
+        run: |
+          read -r -a native_files <<< "${NATIVE_CLI_TEST_FILES:?Missing native test inventory}"
+          for test_file in "${native_files[@]}"; do
+            if [[ ! -f "packages/cli-tests/$test_file" ]]; then
+              echo "::error::Native test file missing from packages/cli-tests: $test_file"
+              exit 1
+            fi
+          done
+          pnpm --filter @vaultkeeper/cli-tests --fail-if-no-match test "${native_files[@]}"
+
+  typescript:
+    # This name is required by branch protection. A failed, cancelled, or
+    # skipped lane must make the combined check fail.
+    name: TypeScript Build & Check (Node 24)
+    needs: [typescript-independent, typescript-native]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require both TypeScript lanes to pass
+        env:
+          INDEPENDENT_RESULT: ${{ needs.typescript-independent.result }}
+          NATIVE_RESULT: ${{ needs.typescript-native.result }}
+        run: |
+          if [[ "$INDEPENDENT_RESULT" != success || "$NATIVE_RESULT" != success ]]; then
+            echo "::error::TypeScript checks and non-native tests: $INDEPENDENT_RESULT; native CLI tests: $NATIVE_RESULT"
+            exit 1
+          fi

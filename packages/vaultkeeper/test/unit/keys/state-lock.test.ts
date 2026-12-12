@@ -480,7 +480,7 @@ describe('review of #480 (second round)', () => {
     const old = new Date(Date.now() - 120_000)
     const staleNames = ['keys.enc.lock.0123456789abcdef.tmp', 'keys.enc.lock.fedcba9876543210.tmp']
     const keptNames = [
-      'keys.enc.lock.0123456789ABCDEF.tmp',
+      'keys.enc.lock.1123456789ABCDEF.tmp', // Keep a distinct name on case-insensitive volumes.
       'keys.enc.lock.0123456789abcdef0.tmp',
       'keys.enc.lock.0123456789abcdef.tmpx',
     ]

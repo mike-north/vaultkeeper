@@ -509,10 +509,12 @@ guards creating or repairing `.keys.wrap` reads the entries of `signing/`
 without following links: a link or special file there counts as a dependent
 record, so the key is not created or repaired.
 
-On Unix, the native CLI and Node/WASM host create every new persistent key file with mode `0600`,
-re-apply that mode to the open staging file (restoring any bits the umask removed) and verify the
-mode bits before writing key bytes. This guarantee covers mode bits only; ACLs are handled per
-operation below. Two host operations publish keys:
+On Unix, Vaultkeeper gives new persistent key files mode `0600` before writing key bytes, restoring
+owner bits that the process umask removed. On macOS, the native CLI, Node/WASM host and TypeScript
+library create temporary key files inside a fresh owner-only directory. They remove inherited ACLs
+from that empty directory with `/bin/chmod -N`, so the temporary inode starts without inherited grants
+and keeps that protection after publication. The native and Node/WASM hosts publish keys through two
+operations:
 
 - `write_file` / `writeFile` (the file backend's `file/.key`, and also config, profiles, the trust
   manifest, YubiKey metadata and secret entries) writes a fresh staging file beside the destination,
@@ -528,17 +530,22 @@ operation below. Two host operations publish keys:
   error naming the link. As on Linux, a chain of up to 40 links resolves and a longer one fails
   with `ELOOP`. Replacement by
   rename breaks hard links to the destination and fails (`EBUSY`) when the destination is a
-  single-file bind mount. On macOS, both hosts stage inside a private directory and clear
-  its inherited ACLs with `/bin/chmod -N` before creating the file; if that fails they return a
-  filesystem error before writing any bytes. This runs for every `write_file`, not only key writes.
+  single-file bind mount.
 - `write_file_if_absent` / `writeFileIfAbsent` (the wrapping key `.keys.wrap` and signing keys)
-  publishes without replacing an existing file. Its staging file gets the same verified `0600` mode,
-  but its ACLs are not cleared: on macOS the new file can inherit an ACL entry from the storage
-  directory.
+  publishes by hard link without replacing an existing file. Ordinary storage can use its existing
+  lock-guarded rename fallback on a filesystem without hard links.
+
+When macOS ACL removal fails, staging stops before any bytes are written and the operation returns a
+filesystem error with remediation. Both CLIs accept the per-invocation `--dangerously-skip-acl-check`
+flag. The TypeScript and WASM SDKs accept `dangerouslySkipAclCheck` in their initialization options.
+These options default to false and cannot be supplied in `config.json`. If enabled, the operation may
+continue after ACL removal fails and emits a warning for each affected write. The TypeScript SDK passes
+the opt-in to the configured backend factory so its file backend can apply the same policy to file-store
+and signing keys.
 
 Under Node's permission model, the Node/WASM host uses its vault filesystem grant to set the mode when
-descriptor-based `chmod` is blocked, skips the staging `fsync` that the permission model disables, and
-on macOS requires the child-process grant for every `writeFile`.
+descriptor-based `chmod` is blocked and skips the staging `fsync` that the permission model disables.
+On macOS, clearing the ACL requires the child-process grant.
 This contract assumes the vault owner controls mutation of the storage directory. Reads preserve the
 permissions of legacy keys.
 

@@ -33,7 +33,7 @@ import {
 import {
   hasErrorCode,
   makeOwnerOnlyDir,
-  publishFile,
+  publishKeyFile,
   settleExistingFile,
 } from '../util/publish-file.js'
 import { DecryptionError, FilesystemError, toFilesystemError } from '../errors.js'
@@ -406,8 +406,9 @@ export async function saveKeyState(configDir: string, snapshot: KeyStateSnapshot
 export async function initializeKeyState(
   configDir: string,
   snapshot: KeyStateSnapshot,
+  dangerouslySkipAclCheck = false,
 ): Promise<KeyStateSnapshot> {
-  if (await persistKeyState(configDir, snapshot, false)) return snapshot
+  if (await persistKeyState(configDir, snapshot, false, dangerouslySkipAclCheck)) return snapshot
   const winner = await loadKeyState(configDir)
   if (winner === undefined) {
     throw new DecryptionError('Initial key state disappeared', path.join(configDir, KEY_STATE_FILE))
@@ -419,6 +420,7 @@ async function persistKeyState(
   configDir: string,
   snapshot: KeyStateSnapshot,
   replace: boolean,
+  dangerouslySkipAclCheck = false,
 ): Promise<boolean> {
   // Creating the config directory can fail (e.g. its parent is read-only) on
   // the first `store`, which persists key state before any secret is written.
@@ -459,24 +461,30 @@ async function persistKeyState(
       // config directory, every enrolled `signing/*.enc` and `signing/*.sig`
       // identity. A configured file store can share that directory; a secret
       // it sealed at an `.enc` name under its own `.key` does not count.
-      await openWrapKeyUnlessSealed(wrapPath, 'ordinary', `${wrapPath}.r`, {
-        files: [statePath],
-        dirs: [
-          {
-            path: path.join(configDir, 'signing'),
-            suffixes: ['.enc', '.sig'],
-            isForeign: async (entryPath) => {
-              if (!entryPath.endsWith('.enc')) return false
-              const entry = await readRegularFile(entryPath, 'signing entry')
-              if (entry === undefined) return false
-              return authenticatesUnderKeyFile(
-                path.join(path.dirname(entryPath), '.key'),
-                entry.toString('utf8'),
-              )
+      await openWrapKeyUnlessSealed(
+        wrapPath,
+        'ordinary',
+        `${wrapPath}.r`,
+        {
+          files: [statePath],
+          dirs: [
+            {
+              path: path.join(configDir, 'signing'),
+              suffixes: ['.enc', '.sig'],
+              isForeign: async (entryPath) => {
+                if (!entryPath.endsWith('.enc')) return false
+                const entry = await readRegularFile(entryPath, 'signing entry')
+                if (entry === undefined) return false
+                return authenticatesUnderKeyFile(
+                  path.join(path.dirname(entryPath), '.key'),
+                  entry.toString('utf8'),
+                )
+              },
             },
-          },
-        ],
-      })
+          ],
+        },
+        { dangerouslySkipAclCheck },
+      )
   let envelope: string
   try {
     envelope = encryptGcm(wrapKey, JSON.stringify(raw))
@@ -484,7 +492,13 @@ async function persistKeyState(
     wrapKey.fill(0)
   }
 
-  return publishFile(statePath, envelope, 'key state file', stateExists ? 'replace' : 'ordinary')
+  return publishKeyFile(
+    statePath,
+    envelope,
+    'key state file',
+    stateExists ? 'replace' : 'ordinary',
+    dangerouslySkipAclCheck,
+  )
 }
 
 /** Members of the key-state JSON object that this module owns. */
@@ -570,6 +584,7 @@ export async function mutateKeyManager(
   configDir: string,
   liveManager: KeyManager,
   mutate: (manager: KeyManager) => void,
+  dangerouslySkipAclCheck = false,
 ): Promise<void> {
   await withKeyStateLock(configDir, async (confirmHeld) => {
     const statePath = path.join(configDir, KEY_STATE_FILE)
@@ -596,6 +611,7 @@ export async function mutateKeyManager(
           await confirmHeld()
           await confirmUnchanged(statePath, loaded.sealed)
         },
+        dangerouslySkipAclCheck,
       )
       liveManager.hydrate(updated)
       published = true
@@ -647,6 +663,7 @@ async function writeExistingKeyState(
   snapshot: KeyStateSnapshot,
   metadata: string[],
   confirm: () => Promise<void>,
+  dangerouslySkipAclCheck: boolean,
 ): Promise<void> {
   const raw: RawKeyState = {
     version: 1,
@@ -668,5 +685,5 @@ async function writeExistingKeyState(
     wrapKey.fill(0)
   }
   await confirm()
-  await publishFile(statePath, envelope, 'key state file', 'replace')
+  await publishKeyFile(statePath, envelope, 'key state file', 'replace', dangerouslySkipAclCheck)
 }

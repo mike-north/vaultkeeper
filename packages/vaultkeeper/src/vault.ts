@@ -156,6 +156,11 @@ export interface VaultKeeperOptions {
   backend?: SecretBackend | undefined
   /** Skip the doctor preflight check. */
   skipDoctor?: boolean | undefined
+  /**
+   * Permit key publication when a macOS staging ACL cannot be cleared.
+   * Defaults to false. Each affected write warns that other users may be able to read the key.
+   */
+  dangerouslySkipAclCheck?: boolean | undefined
 }
 
 /**
@@ -371,6 +376,8 @@ export class VaultKeeper {
    * purely in memory so tests and embedders stay hermetic.
    */
   readonly #persistKeys: boolean
+  /** The caller's explicit policy for key state and built-in backend writes. */
+  readonly #dangerouslySkipAclCheck: boolean
   #backend: SecretBackend | undefined
   /**
    * Whether {@link #backend} was injected via `init({ backend })` rather than
@@ -386,12 +393,14 @@ export class VaultKeeper {
     keyManager: KeyManager,
     configDir: string,
     persistKeys: boolean,
+    dangerouslySkipAclCheck: boolean,
     backend?: SecretBackend,
   ) {
     this.#config = config
     this.#keyManager = keyManager
     this.#configDir = configDir
     this.#persistKeys = persistKeys
+    this.#dangerouslySkipAclCheck = dangerouslySkipAclCheck
     this.#backend = backend
     this.#backendInjected = backend !== undefined
   }
@@ -408,6 +417,7 @@ export class VaultKeeper {
    */
   static async init(options?: VaultKeeperOptions): Promise<VaultKeeper> {
     const configDir = options?.configDir ?? getDefaultConfigDir()
+    const dangerouslySkipAclCheck = options?.dangerouslySkipAclCheck === true
     const config =
       options?.config ??
       (options?.backend !== undefined
@@ -439,7 +449,7 @@ export class VaultKeeper {
         const candidate = keyManager.snapshot()
         let adopted = false
         try {
-          const winner = await initializeKeyState(configDir, candidate)
+          const winner = await initializeKeyState(configDir, candidate, dangerouslySkipAclCheck)
           adopted = winner === candidate
           if (!adopted) keyManager.hydrate(winner)
         } finally {
@@ -454,7 +464,14 @@ export class VaultKeeper {
       await keyManager.init()
     }
 
-    const vault = new VaultKeeper(config, keyManager, configDir, persistKeys, options?.backend)
+    const vault = new VaultKeeper(
+      config,
+      keyManager,
+      configDir,
+      persistKeys,
+      dangerouslySkipAclCheck,
+      options?.backend,
+    )
     vault.#keyFingerprint = fingerprint
     return vault
   }
@@ -1262,7 +1279,12 @@ export class VaultKeeper {
     await this.#queueKeyOperation(async () => {
       const before = this.#keyManager.getCurrentKey()
       try {
-        await mutateKeyManager(this.#configDir, this.#keyManager, mutate)
+        await mutateKeyManager(
+          this.#configDir,
+          this.#keyManager,
+          mutate,
+          this.#dangerouslySkipAclCheck,
+        )
       } finally {
         // Publication can succeed even when lock release fails. Invalidate
         // the old fingerprint whenever the writer installed a new snapshot.
@@ -1545,7 +1567,12 @@ export class VaultKeeper {
       throw new BackendUnavailableError('No enabled backends configured', 'none-enabled', [])
     }
 
-    return BackendRegistry.create(firstEnabled.type, firstEnabled, this.#configDir)
+    return BackendRegistry.create(
+      firstEnabled.type,
+      firstEnabled,
+      this.#configDir,
+      this.#dangerouslySkipAclCheck,
+    )
   }
 
   /**
