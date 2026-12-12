@@ -319,11 +319,15 @@ jobs:
 
       - run: pnpm check:format
 
+      # The docs drift check consumes the models produced on this Node leg.
       - run: pnpm check:api-report
+        if: matrix.node-version == 22
 
       - run: pnpm check:api-docs
+        if: matrix.node-version == 22
 
       - run: pnpm test:api-cache
+        if: matrix.node-version == 22
 
       # Standalone, non-workspace install of the pinned TypeScript compiler
       # versions used by the consumer-typecheck TS-version matrix (#125).
