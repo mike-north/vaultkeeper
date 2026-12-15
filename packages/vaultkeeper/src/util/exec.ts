@@ -6,7 +6,11 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { PluginNotFoundError, ExecError } from '../errors.js'
 import { collectUtf8 } from './collect-utf8.js'
 
-/** Options for command execution. */
+/**
+ * Options for command execution.
+ *
+ * @internal
+ */
 export interface ExecCommandOptions {
   /** Input to write to stdin */
   stdin?: string | undefined
@@ -14,7 +18,11 @@ export interface ExecCommandOptions {
   timeoutMs?: number | undefined
 }
 
-/** Result of a command execution. */
+/**
+ * Result of a command execution.
+ *
+ * @internal
+ */
 export interface ExecCommandResult {
   stdout: string
   stderr: string
@@ -27,6 +35,8 @@ export interface ExecCommandResult {
  *   process cannot be spawned for any reason other than the binary being
  *   missing (e.g. `EACCES`).
  * @throws {PluginNotFoundError} if the command binary is not found (`ENOENT`).
+ *
+ * @internal
  */
 export async function execCommand(
   command: string,
@@ -45,6 +55,8 @@ export async function execCommand(
 
 /**
  * Execute a command and return the full result.
+ *
+ * @internal
  */
 export function execCommandFull(
   command: string,

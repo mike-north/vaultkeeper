@@ -44,7 +44,11 @@ import type { KeyMaterial, KeyStateSnapshot } from './types.js'
 const KEY_STATE_FILE = 'keys.enc'
 const KEY_WRAP_FILE = '.keys.wrap'
 
-/** Identity and attributes of the regular file published at the token-key path. */
+/**
+ * Identity and attributes of the regular file published at the token-key path.
+ *
+ * @internal
+ */
 export interface KeyStateFingerprint {
   readonly dev: bigint
   readonly ino: bigint
@@ -55,6 +59,8 @@ export interface KeyStateFingerprint {
 /**
  * Sample the same target as the key-state reader in one stat. Atomic replacement
  * changes the inode even when two envelopes have the same size and timestamp.
+ *
+ * @internal
  */
 export async function statKeyState(configDir: string): Promise<KeyStateFingerprint | undefined> {
   const statePath = path.join(configDir, KEY_STATE_FILE)
@@ -77,7 +83,11 @@ export async function statKeyState(configDir: string): Promise<KeyStateFingerpri
   return fingerprint
 }
 
-/** Read only published state. A disappeared store must never initialize a new key. */
+/**
+ * Read only published state. A disappeared store must never initialize a new key.
+ *
+ * @internal
+ */
 export async function reloadKeyState(configDir: string): Promise<KeyStateSnapshot> {
   const statePath = path.join(configDir, KEY_STATE_FILE)
   const snapshot = await loadKeyState(configDir).catch((err: unknown) => {
@@ -104,7 +114,11 @@ function keyStateReadFailure(
   )
 }
 
-/** Require an existing store for calls on an already-initialized vault. */
+/**
+ * Require an existing store for calls on an already-initialized vault.
+ *
+ * @internal
+ */
 export async function checkKeyState(configDir: string): Promise<KeyStateFingerprint> {
   const fingerprint = await statKeyState(configDir)
   if (fingerprint === undefined)
@@ -402,7 +416,11 @@ export async function saveKeyState(configDir: string, snapshot: KeyStateSnapshot
   }
 }
 
-/** Publish initial token state and load the winner if another initializer got there first. */
+/**
+ * Publish initial token state and load the winner if another initializer got there first.
+ *
+ * @internal
+ */
 export async function initializeKeyState(
   configDir: string,
   snapshot: KeyStateSnapshot,

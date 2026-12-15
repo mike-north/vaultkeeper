@@ -17,6 +17,14 @@ function printDoctorHelp(): void {
   )
 }
 
+/**
+ * Runs `vaultkeeper doctor`: performs the preflight checks and reports whether the vault and
+ * its dependencies are ready.
+ *
+ * @returns The process exit code.
+ *
+ * @internal
+ */
 export async function doctorCommand(args: string[], configDir: string): Promise<number> {
   if (args.includes('--help') || args.includes('-h')) {
     printDoctorHelp()

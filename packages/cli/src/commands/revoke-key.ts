@@ -20,6 +20,14 @@ function printRevokeKeyHelp(): void {
   )
 }
 
+/**
+ * Runs `vaultkeeper revoke-key`: revokes the active encryption key at once, invalidating every
+ * token issued under it.
+ *
+ * @returns The process exit code.
+ *
+ * @internal
+ */
 export async function revokeKeyCommand(
   args: string[],
   configDir: string,

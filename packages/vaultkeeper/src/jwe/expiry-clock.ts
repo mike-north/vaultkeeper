@@ -5,6 +5,8 @@ let anchor: { wallMs: number; steadyMs: number } | undefined
  * Read the shared JWE expiry clock in epoch seconds, including fractions.
  * Elapsed monotonic time carries the clock forward while wall time is behind.
  * Expired state can be reclaimed safely, and new tokens still age normally.
+ *
+ * @internal
  */
 export function tokenExpiryTime(): number {
   const wallMs = Date.now()

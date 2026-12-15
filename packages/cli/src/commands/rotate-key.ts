@@ -20,6 +20,14 @@ function printRotateKeyHelp(): void {
   )
 }
 
+/**
+ * Runs `vaultkeeper rotate-key`: rotates the active encryption key, keeping the previous key
+ * readable for the grace period.
+ *
+ * @returns The process exit code.
+ *
+ * @internal
+ */
 export async function rotateKeyCommand(
   args: string[],
   configDir: string,

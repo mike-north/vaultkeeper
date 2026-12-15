@@ -33,7 +33,11 @@ function incompleteSuffix(bytes: Buffer): number {
   return 0
 }
 
-/** Collect subprocess text while wiping all owned copies of raw output bytes. */
+/**
+ * Collect subprocess text while wiping all owned copies of raw output bytes.
+ *
+ * @internal
+ */
 export function collectUtf8(stream: Readable | null) {
   const pending = Buffer.alloc(4)
   let pendingLength = 0

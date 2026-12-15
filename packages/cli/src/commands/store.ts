@@ -29,6 +29,13 @@ function printStoreHelp(): void {
   )
 }
 
+/**
+ * Runs `vaultkeeper store`: reads a secret from stdin and stores it under the given name.
+ *
+ * @returns The process exit code.
+ *
+ * @internal
+ */
 export async function storeCommand(
   args: string[],
   configDir: string,

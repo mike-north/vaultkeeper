@@ -27,6 +27,14 @@ function printApproveHelp(): void {
   )
 }
 
+/**
+ * Runs `vaultkeeper approve`: records a script's hash in the TOFU trust manifest so it is a
+ * trusted caller for `vaultkeeper exec`.
+ *
+ * @returns The process exit code.
+ *
+ * @internal
+ */
 export async function approveCommand(
   args: string[],
   configDir: string,

@@ -14,6 +14,8 @@ export type Platform = 'darwin' | 'win32' | 'linux'
  * Get the current platform.
  * @throws {SetupError} If `process.platform` is not one of the three
  * supported platforms.
+ *
+ * @internal
  */
 export function currentPlatform(): Platform {
   const p = process.platform
@@ -23,17 +25,29 @@ export function currentPlatform(): Platform {
   throw new SetupError(`Unsupported platform: ${p}`, 'platform')
 }
 
-/** Check if running on macOS. */
+/**
+ * Check if running on macOS.
+ *
+ * @internal
+ */
 export function isDarwin(): boolean {
   return process.platform === 'darwin'
 }
 
-/** Check if running on Windows. */
+/**
+ * Check if running on Windows.
+ *
+ * @internal
+ */
 export function isWindows(): boolean {
   return process.platform === 'win32'
 }
 
-/** Check if running on Linux. */
+/**
+ * Check if running on Linux.
+ *
+ * @internal
+ */
 export function isLinux(): boolean {
   return process.platform === 'linux'
 }

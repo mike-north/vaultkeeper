@@ -9,13 +9,21 @@
 
 import { VaultError } from '../errors.js'
 
-/** Literal placeholder for single-secret mode. */
+/**
+ * Literal placeholder for single-secret mode.
+ *
+ * @internal
+ */
 export const PLACEHOLDER = '{{secret}}'
 
 /** Regex matching `{{secret:name}}` named placeholders. */
 const NAMED_PLACEHOLDER_RE = /\{\{secret:([^}]+)\}\}/g
 
-/** Regex matching any secret placeholder (named or unnamed). */
+/**
+ * Regex matching any secret placeholder (named or unnamed).
+ *
+ * @internal
+ */
 export const ANY_PLACEHOLDER_RE = /\{\{secret(?::[^}]+)?\}\}/
 
 /**

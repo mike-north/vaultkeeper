@@ -208,6 +208,14 @@ function printExecHelp(): void {
   )
 }
 
+/**
+ * Runs `vaultkeeper exec`: enforces the caller trust gate, then launches a command with a
+ * secret injected as an environment variable.
+ *
+ * @returns The process exit code.
+ *
+ * @internal
+ */
 export async function execCommand(
   args: string[],
   configDir: string,

@@ -24,6 +24,14 @@ function printDevModeHelp(): void {
   )
 }
 
+/**
+ * Runs `vaultkeeper dev-mode`: enables or disables development mode for a script, which relaxes
+ * its executable hash check.
+ *
+ * @returns The process exit code.
+ *
+ * @internal
+ */
 export async function devModeCommand(
   args: string[],
   configDir: string,

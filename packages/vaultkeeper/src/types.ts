@@ -4,10 +4,18 @@
 
 import type { Buffer } from 'node:buffer'
 
-/** Trust tier for executable identity verification. */
+/**
+ * Trust tier for executable identity verification.
+ *
+ * @public
+ */
 export type TrustTier = 1 | 2 | 3
 
-/** Key status in the rotation lifecycle. */
+/**
+ * Key status in the rotation lifecycle.
+ *
+ * @public
+ */
 export type KeyStatus = 'current' | 'previous' | 'deprecated'
 
 /**
@@ -15,6 +23,8 @@ export type KeyStatus = 'current' | 'previous' | 'deprecated'
  *
  * `'invalid'` applies specifically to the `config` check: the config file
  * exists but fails to parse or fails schema validation (see issue #68).
+ *
+ * @public
  */
 export type PreflightCheckStatus = 'ok' | 'missing' | 'version-unsupported' | 'invalid'
 
@@ -29,6 +39,8 @@ export type PreflightCheckStatus = 'ok' | 'missing' | 'version-unsupported' | 'i
  * a permission failure on the file or its parent directory) — a different
  * remediation from parse/validation, since overwriting the file with
  * `config init --force` cannot fix a read-permission problem.
+ *
+ * @public
  */
 export type PreflightCheckErrorKind =
   | 'config-parse'
@@ -48,6 +60,8 @@ export type PreflightCheckErrorKind =
  * (which points a library consumer at installing the CLI); a consumer that
  * ships its own CLI should read this structured field instead and phrase the
  * remediation itself.
+ *
+ * @public
  */
 export interface PreflightCheckError {
   /** The kind of failure, as a stable machine-readable discriminant. */
@@ -97,7 +111,11 @@ export interface PreflightCheckError {
   code?: string | undefined
 }
 
-/** Result of a preflight check for a single dependency. */
+/**
+ * Result of a preflight check for a single dependency.
+ *
+ * @public
+ */
 export interface PreflightCheck {
   /** Human-readable name of the dependency being checked. */
   name: string
@@ -123,13 +141,19 @@ export interface PreflightCheck {
  * status there is informational, not a system-readiness blocker (issue
  * #116). They are promoted to `required: true` when their backend is
  * explicitly enabled (e.g. `--backend yubikey` requires `ykman`).
+ *
+ * @public
  */
 export interface ScopedPreflightCheck extends PreflightCheck {
   /** Whether this dependency is required by the active/configured backend(s). */
   required: boolean
 }
 
-/** Aggregated result from all preflight checks. */
+/**
+ * Aggregated result from all preflight checks.
+ *
+ * @public
+ */
 export interface PreflightResult {
   /** Individual check results, one per dependency inspected. */
   checks: ScopedPreflightCheck[]
@@ -227,7 +251,11 @@ export interface VaultClaims {
   pres?: LeasePresence | undefined
 }
 
-/** Response from a vault access operation. */
+/**
+ * Response from a vault access operation.
+ *
+ * @public
+ */
 export interface VaultResponse {
   /** Replacement JWE if key was rotated */
   rotatedJwt?: string | undefined
@@ -242,6 +270,8 @@ export interface VaultResponse {
  * `{{secret}}` (single-token mode) or `{{secret:name}}` (multi-token mode),
  * which are replaced with actual secret values immediately before the request
  * is sent.
+ *
+ * @public
  */
 export interface FetchRequest {
   /**
@@ -272,6 +302,8 @@ export interface FetchRequest {
  * replaced with actual secret values immediately before the command is
  * spawned. Placeholders are **not** supported in `command` or `args` —
  * `VaultKeeper.exec()` throws `ExecError` if one appears there.
+ *
+ * @public
  */
 export interface ExecRequest {
   /** The command (binary) to execute. */
@@ -305,7 +337,11 @@ export interface ExecRequest {
   redact?: boolean | undefined
 }
 
-/** Result from delegated command execution. */
+/**
+ * Result from delegated command execution.
+ *
+ * @public
+ */
 export interface ExecResult {
   /** Captured standard output from the process. */
   stdout: string
@@ -323,6 +359,8 @@ export interface ExecResult {
  * the callback, then zeroes the buffer after the callback returns and passes
  * the callback's return value through. The accessor can only be read once; a
  * second call throws.
+ *
+ * @public
  */
 export interface SecretAccessor {
   /**
@@ -363,6 +401,8 @@ export interface SecretAccessor {
  * keep a default branch.
  *
  * Requires Node.js 24 or newer (ML-DSA support in `node:crypto`).
+ *
+ * @public
  */
 export type SigningAlgorithm = 'ML-DSA-87'
 
@@ -371,6 +411,8 @@ export type SigningAlgorithm = 'ML-DSA-87'
  *
  * Returned by `key create` / `key export` and used to verify detached
  * signatures independently of vaultkeeper.
+ *
+ * @public
  */
 export interface SigningPublicKey {
   /** SPKI (SubjectPublicKeyInfo) PEM encoding of the public key. */
@@ -390,6 +432,8 @@ export interface SigningPublicKey {
  * The `payload` is arbitrary bytes to be signed with detachment (RFC 7797) —
  * it is never stored and never treated as a secret. Strings are UTF-8-encoded
  * before signing.
+ *
+ * @public
  */
 export interface SignRequest {
   /** The payload bytes to sign. Strings are treated as UTF-8. */
@@ -403,6 +447,8 @@ export interface SignRequest {
  * `b64:false`, `crit:["b64"]`): `<protected>..<signature>`, with the payload
  * omitted. Any standards-compliant JOSE library can verify it given the
  * detached payload and the public key.
+ *
+ * @public
  */
 export interface SignResult {
   /** The detached-payload compact JWS (`<protected>..<signature>`). */
@@ -414,6 +460,8 @@ export interface SignResult {
  *
  * This is a fully offline operation that only requires public key material —
  * no VaultKeeper instance, backend, config, or capability token is needed.
+ *
+ * @public
  */
 export interface VerifyRequest {
   /** The detached payload bytes that were signed. Strings are treated as UTF-8. */
@@ -454,7 +502,11 @@ export interface SigningClaims {
   backendRef: string
 }
 
-/** Vaultkeeper configuration file structure. */
+/**
+ * Vaultkeeper configuration file structure.
+ *
+ * @public
+ */
 export interface VaultConfig {
   /** Config schema version. Currently must be `1`. */
   version: number
@@ -484,7 +536,11 @@ export interface VaultConfig {
     | undefined
 }
 
-/** Configuration for a single backend. */
+/**
+ * Configuration for a single backend.
+ *
+ * @public
+ */
 export interface BackendConfig {
   /** Backend type identifier (e.g. `'keychain'`, `'file'`, `'1password'`). */
   type: string

@@ -61,7 +61,11 @@ import {
   isModuleNotFoundError,
 } from './one-password-constants.js'
 
-/** Options accepted by `OnePasswordBackend`. */
+/**
+ * Options accepted by `OnePasswordBackend`.
+ *
+ * @internal
+ */
 export interface OnePasswordBackendOptions {
   /** Vault ID to store/retrieve secrets from. */
   vault: string

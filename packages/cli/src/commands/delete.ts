@@ -28,6 +28,13 @@ function printDeleteHelp(): void {
   )
 }
 
+/**
+ * Runs `vaultkeeper delete`: removes a named secret from the active backend.
+ *
+ * @returns The process exit code.
+ *
+ * @internal
+ */
 export async function deleteCommand(
   args: string[],
   configDir: string,

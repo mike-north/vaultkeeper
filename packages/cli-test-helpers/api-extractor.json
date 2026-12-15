@@ -37,7 +37,10 @@
         "logLevel": "warning"
       },
       "ae-missing-release-tag": {
-        "logLevel": "none"
+        "logLevel": "error"
+      },
+      "ae-internal-missing-underscore": {
+        "logLevel": "error"
       },
       "ae-misplaced-package-tag": {
         "logLevel": "none"

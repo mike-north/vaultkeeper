@@ -50,6 +50,14 @@ async function readFileForVerify(filePath: string, label: string): Promise<strin
 /** Marker for an operational fault that must map to exit 1. */
 class OperationalFault extends Error {}
 
+/**
+ * Runs `vaultkeeper verify`: checks a detached signature against a public key and the payload
+ * on stdin, fully offline.
+ *
+ * @returns The process exit code.
+ *
+ * @internal
+ */
 export async function verifyCommand(args: string[]): Promise<number> {
   if (args.includes('--help') || args.includes('-h')) {
     printVerifyHelp()

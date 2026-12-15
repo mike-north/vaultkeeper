@@ -38,6 +38,8 @@ function isEnoent(err: unknown): boolean {
  * unreadable config dir (issue #181). The original errno is preserved as the
  * cause, so `FilesystemError.code` carries `EACCES`/`EPERM`/etc. for the
  * message to key on.
+ *
+ * @internal
  */
 export async function configFileExists(configDir: string): Promise<boolean> {
   const configPath = path.join(configDir, 'config.json')
@@ -65,6 +67,8 @@ export async function configFileExists(configDir: string): Promise<boolean> {
  * explicitly, never a bare `config init`, so following the hint verbatim can
  * never silently persist a different (e.g. OS-native) backend than the one the
  * fallback just reported (issue #98).
+ *
+ * @internal
  */
 export function noConfigMessage(activeBackendType: string): string {
   return (

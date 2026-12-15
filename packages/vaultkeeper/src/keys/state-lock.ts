@@ -67,12 +67,18 @@ import { FilesystemError, VaultError, toFilesystemError } from '../errors.js'
 import { LOCK_WAIT_BUDGET_MS, retryPauseMs } from '../util/publication-lock.js'
 import { hasErrorCode, makeOwnerOnlyDir } from '../util/publish-file.js'
 
-/** Name of the lock file, beside `keys.enc`. */
+/**
+ * Name of the lock file, beside `keys.enc`.
+ *
+ * @internal
+ */
 export const KEY_STATE_LOCK_FILE = 'keys.enc.lock'
 
 /**
  * Age after which a lock is treated as abandoned. Matches
  * `LOCK_STALE_AFTER_MS` in the Rust core.
+ *
+ * @internal
  */
 export const LOCK_STALE_AFTER_MS = 30_000
 

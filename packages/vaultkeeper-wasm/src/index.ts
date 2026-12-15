@@ -218,6 +218,8 @@ class WasmSecretAccessor implements SecretAccessor {
  *
  * Provides the same API as the pure TypeScript VaultKeeper but with
  * the Rust core handling all crypto, token lifecycle, and business logic.
+ *
+ * @public
  */
 export class VaultKeeper {
   #inner: WasmVaultKeeperInstance
@@ -429,6 +431,8 @@ export class VaultKeeper {
  * Convenience function to create a VaultKeeper instance.
  *
  * Equivalent to `VaultKeeper.create(options, configDir)`.
+ *
+ * @public
  */
 export async function createVaultKeeper(
   options?: VaultKeeperOptions,

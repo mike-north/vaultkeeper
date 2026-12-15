@@ -3,6 +3,7 @@ import tseslint from 'typescript-eslint'
 import prettierConfig from 'eslint-config-prettier'
 import nodePlugin from 'eslint-plugin-n'
 import securityPlugin from 'eslint-plugin-security'
+import apiExtractor from '@api-extractor-tools/eslint-plugin'
 import eslintComments from '@eslint-community/eslint-plugin-eslint-comments'
 
 export default tseslint.config(
@@ -58,6 +59,25 @@ export default tseslint.config(
       'security/detect-non-literal-fs-filename': 'off',
       'security/detect-non-literal-require': 'error',
       'security/detect-possible-timing-attacks': 'warn',
+    },
+  },
+  {
+    // The modules API Extractor reports on. Release-tag mistakes surface in the
+    // editor and in `pnpm check:lint-ts`, before `pnpm check:api-report` runs.
+    files: ['packages/*/src/**/*.ts'],
+    ignores: ['packages/*/src/test/**'],
+    plugins: { '@api-extractor-tools': apiExtractor },
+    rules: {
+      '@api-extractor-tools/missing-release-tag': 'error',
+      '@api-extractor-tools/override-keyword': 'error',
+      // Checked per file, this rule would force internal modules to export their private helper
+      // types. API Extractor reports forgotten exports at each package entry point instead.
+      '@api-extractor-tools/forgotten-export': 'off',
+      '@api-extractor-tools/incompatible-release-tags': 'error',
+      '@api-extractor-tools/extra-release-tag': 'error',
+      '@api-extractor-tools/public-on-private-member': 'error',
+      '@api-extractor-tools/public-on-non-exported': 'error',
+      '@api-extractor-tools/valid-enum-type': 'error',
     },
   },
   prettierConfig,
