@@ -11,10 +11,18 @@
 import { getDefaultConfigDir } from 'vaultkeeper'
 import type { VaultKeeperOptions } from 'vaultkeeper'
 
-/** Thrown when `--config-dir` is given without a following value. */
+/**
+ * Thrown when `--config-dir` is given without a following value.
+ *
+ * @internal
+ */
 export class ConfigDirFlagError extends Error {}
 
-/** SDK options that can be set explicitly by a CLI invocation. */
+/**
+ * SDK options that can be set explicitly by a CLI invocation.
+ *
+ * @internal
+ */
 export type GlobalVaultOptions = Pick<VaultKeeperOptions, 'dangerouslySkipAclCheck'>
 
 /** Invocation-only options and the arguments that belong to the command. */
@@ -33,6 +41,8 @@ interface GlobalOptions {
  * Scanning stops at the first bare `--` token so that a wrapped command's
  * own `--config-dir` (e.g. after `vaultkeeper exec ... -- --config-dir X`)
  * is left untouched and passed through to the child process.
+ *
+ * @internal
  */
 export function extractGlobalOptions(argv: string[]): GlobalOptions {
   const rest: string[] = []
@@ -93,6 +103,8 @@ export function extractGlobalOptions(argv: string[]): GlobalOptions {
  * `flagValue` is assumed non-empty — `extractGlobalOptions` rejects an
  * empty/whitespace-only `--config-dir` value as a usage error before this
  * function is ever called.
+ *
+ * @internal
  */
 export function resolveConfigDir(flagValue: string | undefined): string {
   if (flagValue !== undefined) {
@@ -101,9 +113,17 @@ export function resolveConfigDir(flagValue: string | undefined): string {
   return getDefaultConfigDir()
 }
 
-/** Help text fragment shared by every command that supports `--config-dir`. */
+/**
+ * Help text fragment shared by every command that supports `--config-dir`.
+ *
+ * @internal
+ */
 export const CONFIG_DIR_HELP_OPTION = '  --config-dir <path>  Override the config directory\n'
 
-/** Help text fragment for the `VAULTKEEPER_CONFIG_DIR` env var. */
+/**
+ * Help text fragment for the `VAULTKEEPER_CONFIG_DIR` env var.
+ *
+ * @internal
+ */
 export const CONFIG_DIR_HELP_ENV =
   '  VAULTKEEPER_CONFIG_DIR=<path>   Override the config directory\n'

@@ -369,7 +369,11 @@ function withPeriods(forms: readonly string[]): IForm[] {
   return forms.map((text) => ({ text, period: smallestPeriod(text) }))
 }
 
-/** Redacts secret forms from metadata text. */
+/**
+ * Redacts secret forms from metadata text.
+ *
+ * @internal
+ */
 export interface IMetadataRedactor {
   /** Replace every occurrence of a secret form with {@link REDACTED}. */
   redact(text: string): string
@@ -385,6 +389,8 @@ export interface IMetadataRedactor {
  * ignored, as in `redactSecrets`, and each secret's whitespace-trimmed forms
  * are redacted as secrets of their own. Every form is computed here, so a
  * caller can build the redactor before dispatching a request.
+ *
+ * @internal
  */
 export function createMetadataRedactor(secrets: readonly string[]): IMetadataRedactor {
   const usable = [

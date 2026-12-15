@@ -9,6 +9,11 @@ import { promisify } from 'node:util'
 import { AclStagingError, FilesystemError, toFilesystemError } from '../errors.js'
 import { PublicationLockTimeoutError, withPublicationLock } from './publication-lock.js'
 
+/**
+ * Reports whether a caught value is an `Error` carrying the given Node.js error `code`, such as `ENOENT`.
+ *
+ * @internal
+ */
 export function hasErrorCode(error: unknown, code: string): boolean {
   return error instanceof Error && 'code' in error && error.code === code
 }
@@ -22,6 +27,8 @@ export function hasErrorCode(error: unknown, code: string): boolean {
  * or world access). Directories that already existed keep their permissions,
  * so an existing unlistable directory still fails closed. Mirrors the native
  * CLI's `create_dir_all_secure`.
+ *
+ * @internal
  */
 export async function makeOwnerOnlyDir(dir: string): Promise<void> {
   const first = await fs.mkdir(dir, { recursive: true, mode: 0o700 })
@@ -132,6 +139,8 @@ async function openStage(
  * `ERROR_INVALID_FUNCTION`, which volumes without flush support return, to
  * `EISDIR`, and `ERROR_NOT_SUPPORTED` to `ENOTSUP`. The stage is a regular
  * file this writer just created, so `EISDIR` there can only mean the former.
+ *
+ * @internal
  */
 export function fsyncUnsupported(error: unknown, onWindows = platform() === 'win32'): boolean {
   return (
@@ -237,6 +246,8 @@ async function afterRenameFallbackSettles<T>(dir: string, decide: () => Promise<
  * to be replaced. It is always discarded: once `.vkl` is seen free the file
  * is read again, and while `.vkl` is held the read happens inside the lock
  * (see {@link afterRenameFallbackSettles}).
+ *
+ * @internal
  */
 export async function settleExistingFile<T>(
   destination: string,
@@ -274,7 +285,11 @@ export function publishKeyFile(
   return publishFile(destination, content, description, mode, { dangerouslySkipAclCheck })
 }
 
-/** Publish a complete file. Replacement is reserved for updates to existing state. */
+/**
+ * Publish a complete file. Replacement is reserved for updates to existing state.
+ *
+ * @internal
+ */
 export async function publishFile(
   destination: string,
   content: Buffer | string,

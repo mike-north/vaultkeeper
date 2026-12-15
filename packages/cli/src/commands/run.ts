@@ -43,7 +43,10 @@ import { configFileExists, noConfigMessage } from '../config-status.js'
 
 /** The default env var a redeemed token's secret is injected under — the
  * same default `exec` has always used, so `run --token <jwe>` (no `--as`)
- * matches `exec --token <jwe>` (issue #333 AC1). */
+ * matches `exec --token <jwe>` (issue #333 AC1).
+ *
+ * @internal
+ */
 export const DEFAULT_TOKEN_VAR = 'VAULTKEEPER_SECRET'
 
 /** `[A-Z_][A-Z0-9_]*` — the same env-var-name shape the native Rust CLI's
@@ -80,6 +83,14 @@ function signalNumber(signal: NodeJS.Signals): number {
   return table[signal] ?? 1
 }
 
+/**
+ * Runs `vaultkeeper run`: redeems a vault token and launches a command with the secret in its
+ * environment.
+ *
+ * @returns The process exit code.
+ *
+ * @internal
+ */
 export async function runCommand(
   args: string[],
   configDir: string,

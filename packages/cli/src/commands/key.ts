@@ -53,6 +53,14 @@ function printKeyHelp(): void {
   )
 }
 
+/**
+ * Runs the `vaultkeeper key` command group: `create` provisions a signing keypair and `export`
+ * prints its public key as SPKI PEM.
+ *
+ * @returns The process exit code.
+ *
+ * @internal
+ */
 export async function keyCommand(
   args: string[],
   configDir: string,

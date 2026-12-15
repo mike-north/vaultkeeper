@@ -148,6 +148,14 @@ async function capabilitiesSubcommand(args: string[], configDir: string): Promis
   }
 }
 
+/**
+ * Runs the `vaultkeeper backend` command group, which reports each registered backend's
+ * security capabilities.
+ *
+ * @returns The process exit code.
+ *
+ * @internal
+ */
 export async function backendCommand(args: string[], configDir: string): Promise<number> {
   if (args.includes('--help') || args.includes('-h')) {
     printBackendHelp()

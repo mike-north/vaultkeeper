@@ -8,6 +8,7 @@
 // .d.ts and docs.
 import type { Buffer } from 'node:buffer'
 
+// Inline import() avoids a circular dependency: ../types.js imports from this barrel.
 /**
  * Factory function for creating a SecretBackend instance.
  *
@@ -21,7 +22,6 @@ import type { Buffer } from 'node:buffer'
  *
  * @public
  */
-// Inline import() avoids a circular dependency: ../types.js imports from this barrel.
 export type BackendFactory = (
   config?: import('../types.js').BackendConfig,
   configDir?: string,

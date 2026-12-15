@@ -117,7 +117,11 @@ function createBody(source: DetachedBodySource): ReadableStream<Uint8Array> {
   return stream
 }
 
-/** Separate a transport body from response metadata while retaining the upstream response for reads. */
+/**
+ * Separate a transport body from response metadata while retaining the upstream response for reads.
+ *
+ * @internal
+ */
 export function detachBody(
   transport: Response,
   body: ReadableStream<Uint8Array>,
@@ -138,7 +142,11 @@ function forkDetachedBody(
   return { source, copy: createBody(copy) }
 }
 
-/** Give the ordinary clone its own input after native Fetch has moved the original body. */
+/**
+ * Give the ordinary clone its own input after native Fetch has moved the original body.
+ *
+ * @internal
+ */
 export function splitDetachedBody(
   previousBody: ReadableStream<Uint8Array>,
   original: ReadableStream<Uint8Array>,
@@ -151,7 +159,11 @@ export function splitDetachedBody(
   return branches.copy
 }
 
-/** Replace an unused body without invoking older Fetch implementations' native tee. */
+/**
+ * Replace an unused body without invoking older Fetch implementations' native tee.
+ *
+ * @internal
+ */
 export function replaceDetachedBody(
   previousBody: ReadableStream<Uint8Array>,
 ): { original: ReadableStream<Uint8Array>; copy: ReadableStream<Uint8Array> } | undefined {

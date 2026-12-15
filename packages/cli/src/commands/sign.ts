@@ -36,6 +36,14 @@ function printSignHelp(): void {
   )
 }
 
+/**
+ * Runs `vaultkeeper sign`: signs the payload read from stdin with a named key and writes the
+ * detached signature to stdout.
+ *
+ * @returns The process exit code.
+ *
+ * @internal
+ */
 export async function signCommand(
   args: string[],
   configDir: string,

@@ -313,6 +313,14 @@ async function configShow(rest: string[], configDir: string): Promise<number> {
   }
 }
 
+/**
+ * Runs the `vaultkeeper config` command group: `init` creates a default config file and `show`
+ * prints the current one.
+ *
+ * @returns The process exit code.
+ *
+ * @internal
+ */
 export async function configCommand(args: string[], configDir: string): Promise<number> {
   const subcommand = args[0]
   const rest = args.slice(1)

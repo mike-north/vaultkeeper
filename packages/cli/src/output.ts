@@ -20,12 +20,20 @@ function isTTY(): boolean {
   return process.stdout.isTTY
 }
 
-/** Wrap text in ANSI bold if stdout is a TTY. */
+/**
+ * Wrap text in ANSI bold if stdout is a TTY.
+ *
+ * @internal
+ */
 export function bold(text: string): string {
   return isTTY() ? `\x1b[1m${text}\x1b[22m` : text
 }
 
-/** Wrap text in ANSI dim if stdout is a TTY. */
+/**
+ * Wrap text in ANSI dim if stdout is a TTY.
+ *
+ * @internal
+ */
 export function dim(text: string): string {
   return isTTY() ? `\x1b[2m${text}\x1b[22m` : text
 }
@@ -211,6 +219,8 @@ function formatConfigReadError(err: FilesystemError): string {
  * and every other command speak with one voice — and, like it, never repeats
  * the library's "install @vaultkeeper/cli" text to a user already running
  * the CLI.
+ *
+ * @internal
  */
 export function formatPreflightConfigError(error: PreflightCheckError, configDir: string): string {
   // A read failure (permission/EISDIR/etc.) has a different remediation from a
@@ -366,6 +376,8 @@ function formatFilesystemError(err: FilesystemError, configDir: string): string 
  * - `'delete'` — the user is trying to *remove* the secret. Telling them to
  *   run `store` to *create* the very thing they are deleting is nonsensical
  *   (issue #183), so the delete hint is neutral and suggests no creation.
+ *
+ * @internal
  */
 export type SecretLookupContext = 'access' | 'delete'
 
@@ -383,6 +395,8 @@ export type SecretLookupContext = 'access' | 'delete'
  * The recovery hint is chosen by `context` (issue #183): the shared diagnostic
  * sentence is identical, but `delete` must not be told to `store` (create) the
  * secret it is trying to remove — the old shared wording did exactly that.
+ *
+ * @internal
  */
 export function secretNotFoundMessage(
   name: string,
@@ -418,7 +432,11 @@ export function secretNotFoundMessage(
   return `${diagnostic} Run \`vaultkeeper store --name ${shellQuote(name)}\` to create it.`
 }
 
-/** Format an error for display on stderr. */
+/**
+ * Format an error for display on stderr.
+ *
+ * @internal
+ */
 export function formatError(err: unknown, configDir: string): string {
   if (err instanceof ConfigParseError || err instanceof ConfigValidationError) {
     return formatConfigError(err, configDir)

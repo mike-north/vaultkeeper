@@ -126,6 +126,8 @@ function createDefaultInjectedBackendConfig(): VaultConfig {
  * separate `@vaultkeeper/cli` package (see {@link platformNativeBackendType}).
  * When `backend` is set instead, see that option's own JSDoc for the fallback
  * config used in its place.
+ *
+ * @public
  */
 export interface VaultKeeperOptions {
   /** Override the config directory. */
@@ -357,6 +359,8 @@ export function clearUsageCounts(): void {
 /**
  * Main entry point for vaultkeeper. Orchestrates backends, keys, JWE tokens,
  * identity verification, and access patterns.
+ *
+ * @public
  */
 export class VaultKeeper {
   /** Binds in-process capabilities to this instance, even when vaults share storage or configuration. */

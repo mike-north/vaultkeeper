@@ -189,7 +189,11 @@ interface KeyWriteOptions extends KeyReadOptions {
   readonly dangerouslySkipAclCheck?: boolean
 }
 
-/** Read an existing key without creating a replacement. */
+/**
+ * Read an existing key without creating a replacement.
+ *
+ * @internal
+ */
 export async function readWrapKey(keyPath: string, options: KeyReadOptions = {}): Promise<Buffer> {
   const key = await readKeyIfPresent(keyPath, options)
   if (key === undefined) throw new DecryptionError('Missing key material', keyPath)

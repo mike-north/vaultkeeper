@@ -2,7 +2,11 @@
  * Error hierarchy for vaultkeeper.
  */
 
-/** Base error for all vaultkeeper errors. */
+/**
+ * Base error for all vaultkeeper errors.
+ *
+ * @public
+ */
 export class VaultError extends Error {
   constructor(message: string) {
     super(message)
@@ -16,6 +20,8 @@ export class VaultError extends Error {
  * Thrown when the backend keychain or credential store is locked and requires
  * user interaction (e.g. biometric prompt or password entry) before access can
  * be granted.
+ *
+ * @public
  */
 export class BackendLockedError extends VaultError {
   /**
@@ -34,6 +40,8 @@ export class BackendLockedError extends VaultError {
 /**
  * Thrown when a hardware device (e.g. YubiKey or smart card) required for
  * authentication is not currently connected.
+ *
+ * @public
  */
 export class DeviceNotPresentError extends VaultError {
   /**
@@ -52,6 +60,8 @@ export class DeviceNotPresentError extends VaultError {
 /**
  * Thrown when the user explicitly denies an authorization request for a
  * secret access operation (e.g. cancels an OS permission dialog).
+ *
+ * @public
  */
 export class AuthorizationDeniedError extends VaultError {
   constructor(message: string) {
@@ -149,6 +159,8 @@ export class PresenceTimeoutError extends VaultError {
  * Thrown when no configured backend is available or reachable.
  * Inspect `reason` for a machine-readable cause and `attempted` for the list
  * of backend types that were tried.
+ *
+ * @public
  */
 export class BackendUnavailableError extends VaultError {
   /**
@@ -174,6 +186,8 @@ export class BackendUnavailableError extends VaultError {
 /**
  * Thrown when a required backend plugin (e.g. a third-party credential
  * manager) is not installed on the current system.
+ *
+ * @public
  */
 export class PluginNotFoundError extends VaultError {
   /**
@@ -196,6 +210,8 @@ export class PluginNotFoundError extends VaultError {
 
 /**
  * Thrown when a requested secret does not exist in the backend store.
+ *
+ * @public
  */
 export class SecretNotFoundError extends VaultError {
   constructor(message: string) {
@@ -208,6 +224,8 @@ export class SecretNotFoundError extends VaultError {
 
 /**
  * Thrown when a JWE token has passed its expiration time (`exp` claim).
+ *
+ * @public
  */
 export class TokenExpiredError extends VaultError {
   /**
@@ -227,6 +245,8 @@ export class TokenExpiredError extends VaultError {
 /**
  * Thrown when the encryption key that was used to create a JWE has since been
  * rotated out of the grace period and can no longer be used for decryption.
+ *
+ * @public
  */
 export class KeyRotatedError extends VaultError {
   constructor(message: string) {
@@ -238,6 +258,8 @@ export class KeyRotatedError extends VaultError {
 /**
  * Thrown when the encryption key referenced by a JWE's `kid` header has been
  * explicitly revoked and is no longer available for decryption.
+ *
+ * @public
  */
 export class KeyRevokedError extends VaultError {
   constructor(message: string) {
@@ -249,6 +271,8 @@ export class KeyRevokedError extends VaultError {
 /**
  * Thrown when a JWE token has been explicitly blocked (e.g. after a single-use
  * token has already been consumed).
+ *
+ * @public
  */
 export class TokenRevokedError extends VaultError {
   constructor(message: string) {
@@ -260,6 +284,8 @@ export class TokenRevokedError extends VaultError {
 /**
  * Thrown when a token with a finite `use` limit has been presented more times
  * than the limit allows.
+ *
+ * @public
  */
 export class UsageLimitExceededError extends VaultError {
   constructor(message: string) {
@@ -276,6 +302,8 @@ export class UsageLimitExceededError extends VaultError {
  *
  * Callers must re-approve the executable before a new token can be issued for
  * it.
+ *
+ * @public
  */
 export class IdentityMismatchError extends VaultError {
   /**
@@ -587,6 +615,8 @@ export class FetchError extends VaultError {
 /**
  * Thrown when a config value fails structural or semantic validation (e.g. a
  * whitespace-only `BackendConfig.path`).
+ *
+ * @public
  */
 export class ConfigValidationError extends VaultError {
   /**
@@ -627,6 +657,8 @@ export class ConfigValidationError extends VaultError {
  * a config with an unknown backend type parsed as valid JSON and passed
  * `doctor` with a false "System ready.", only for the next real command to
  * throw {@link BackendUnavailableError} (issue #215).
+ *
+ * @public
  */
 export class UnknownBackendTypeError extends ConfigValidationError {
   /** The unregistered backend type named in the config. */
@@ -663,6 +695,8 @@ export class UnknownBackendTypeError extends ConfigValidationError {
  * `path` and `location` are also exposed individually for callers (e.g.
  * `doctor`) that want to report them as structured fields rather than
  * re-parsing the message.
+ *
+ * @public
  */
 export class ConfigParseError extends VaultError {
   /**
@@ -690,6 +724,8 @@ export class ConfigParseError extends VaultError {
 /**
  * Thrown during initialization when a required system dependency (e.g. OpenSSL
  * or a native credential helper) is missing or incompatible.
+ *
+ * @public
  */
 export class SetupError extends VaultError {
   /**
@@ -711,6 +747,8 @@ export class SetupError extends VaultError {
  * for example the disk is full or a file was expected but a directory was
  * found. Inspect the code property for the specific errno code when one is
  * available.
+ *
+ * @public
  */
 export class FilesystemError extends VaultError {
   /**
@@ -835,6 +873,8 @@ export class AclStagingError extends FilesystemError {
 /**
  * Thrown when a key rotation is requested while a previous rotation is still
  * within its grace period (i.e. the previous key has not yet been retired).
+ *
+ * @public
  */
 export class RotationInProgressError extends VaultError {
   constructor(message: string) {

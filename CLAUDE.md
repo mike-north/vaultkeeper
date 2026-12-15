@@ -261,6 +261,8 @@ Workflow:
 
 Every exported symbol in a package's `src/index.ts` must have a `@public` or `@packageDocumentation` JSDoc tag (or be marked `@internal` / `@alpha` / `@beta` if not yet stable).
 
+This is enforced twice. API Extractor treats `ae-missing-release-tag` and `ae-internal-missing-underscore` as errors in every package's `api-extractor.json`. ESLint (`@api-extractor-tools/eslint-plugin`) requires a release tag on every `export` under `packages/*/src/`, so a module-level export that is not re-exported from `src/index.ts` carries `@internal`. The TSDoc block must be the last comment before the declaration: a `//` comment between the two hides the tag from the lint rule.
+
 API Extractor writes its release-tag declaration rollups under each package's `tmp/api-extractor/rollups/` directory. Published declarations come from the build's `dist/` output. The dual ESM/CJS packages (`vaultkeeper`, `@vaultkeeper/test-helpers`, `@vaultkeeper/cli-test-helpers`) resolve types through the conditional `exports` map (`import.types` / `require.types`), which points at the per-format `tsup` declarations. The packed-install and pack-contents tests in `packages/cli-tests/test/packaging/` verify these entry points.
 
 ### Generated API docs (`docs/api/`)

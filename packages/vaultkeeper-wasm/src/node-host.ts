@@ -686,6 +686,8 @@ async function afterRenameFallbackSettles<T>(dir: string, decide: () => Promise<
  * Override with `VAULTKEEPER_CONFIG_DIR` environment variable.
  * Pass dangerouslySkipAclCheck in options to permit writes with a warning
  * when the host cannot remove inherited macOS ACLs from its staging directory.
+ *
+ * @public
  */
 export function createNodeHost(
   configDirOverride?: string,
