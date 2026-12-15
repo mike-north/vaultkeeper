@@ -20,7 +20,7 @@ import { BackendUnavailableError } from '../errors.js'
  * Note: This class is used as a namespace for static methods.
  * @public
  */
-// eslint-disable-next-line @typescript-eslint/no-extraneous-class
+// eslint-disable-next-line @typescript-eslint/no-extraneous-class -- the registry is a static-only namespace that is part of the public API
 export class BackendRegistry {
   private static backends = new Map<string, BackendFactory>()
   private static setups = new Map<string, BackendSetupFactory>()

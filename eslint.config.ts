@@ -3,6 +3,7 @@ import tseslint from 'typescript-eslint'
 import prettierConfig from 'eslint-config-prettier'
 import nodePlugin from 'eslint-plugin-n'
 import securityPlugin from 'eslint-plugin-security'
+import eslintComments from '@eslint-community/eslint-plugin-eslint-comments'
 
 export default tseslint.config(
   eslint.configs.recommended,
@@ -20,11 +21,17 @@ export default tseslint.config(
         tsconfigRootDir: import.meta.dirname,
       },
     },
+    // A directive that no longer suppresses anything is itself an error.
+    linterOptions: { reportUnusedDisableDirectives: 'error' },
     plugins: {
       n: nodePlugin,
       security: securityPlugin,
+      '@eslint-community/eslint-comments': eslintComments,
     },
     rules: {
+      // Every suppression states why it exists (`-- reason`).
+      '@eslint-community/eslint-comments/require-description': 'error',
+      '@eslint-community/eslint-comments/no-unused-disable': 'error',
       '@typescript-eslint/no-unused-vars': [
         'error',
         {
