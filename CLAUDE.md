@@ -70,10 +70,11 @@ All workspace-level scripts use Nx for dependency-graph-aware execution with cac
 | `pnpm clean`               | Clean all packages                                                           |
 | `pnpm test`                | Run all tests across all packages                                            |
 | `pnpm test:watch`          | Run tests in watch mode (vitest workspace)                                   |
-| `pnpm check`               | Run typecheck + lint + API report validation                                 |
+| `pnpm check`               | Run typecheck + lint + API report validation + dependency direction          |
 | `pnpm check:typecheck`     | `tsc --noEmit` in all packages                                               |
 | `pnpm check:lint-ts`       | `eslint .` in all packages                                                   |
 | `pnpm check:api-report`    | Validate API reports                                                         |
+| `pnpm check:syncpack`      | Enforce dependency direction between workspace packages (`.syncpackrc.json`) |
 | `pnpm generate:api-report` | Update API reports                                                           |
 | `pnpm check:api-docs`      | Validate `docs/api/` is not stale (CI-enforced)                              |
 | `pnpm generate:api-docs`   | Regenerate `docs/api/` markdown                                              |
