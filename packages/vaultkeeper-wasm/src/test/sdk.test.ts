@@ -8,7 +8,6 @@
  */
 
 /* eslint-disable @typescript-eslint/no-floating-promises -- node:test it() returns Promise but is not meant to be awaited inside describe() */
-/* eslint-disable n/no-unsupported-features/node-builtins -- test.describe is stable in our CI Node version */
 
 import { spawn } from 'node:child_process'
 import { describe, it } from 'node:test'
