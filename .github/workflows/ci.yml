@@ -319,6 +319,8 @@ jobs:
 
       - run: pnpm check:format
 
+      - run: pnpm check:syncpack
+
       - run: pnpm check:api-report
 
       - run: pnpm check:api-docs

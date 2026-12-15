@@ -1,0 +1,42 @@
+{
+  "source": ["package.json", "packages/*/package.json"],
+  "versionGroups": [
+    {
+      "label": "Nothing depends on the private acceptance suite: @vaultkeeper/cli-tests sits at the top of the workspace and is never published",
+      "dependencies": ["@vaultkeeper/cli-tests"],
+      "dependencyTypes": ["!local"],
+      "isBanned": true
+    },
+    {
+      "label": "The SDK is the bottom layer: vaultkeeper depends on no other workspace package",
+      "packages": ["vaultkeeper"],
+      "dependencies": ["@vaultkeeper/**"],
+      "isBanned": true
+    },
+    {
+      "label": "The WASM SDK is the bottom layer: @vaultkeeper/wasm depends on no other workspace package",
+      "packages": ["@vaultkeeper/wasm"],
+      "dependencies": ["vaultkeeper", "@vaultkeeper/**"],
+      "dependencyTypes": ["!local"],
+      "isBanned": true
+    },
+    {
+      "label": "Consumer test utilities build on the SDK only: @vaultkeeper/test-helpers never depends on the CLI or its test harness",
+      "packages": ["@vaultkeeper/test-helpers"],
+      "dependencies": ["@vaultkeeper/cli", "@vaultkeeper/cli-test-helpers"],
+      "isBanned": true
+    },
+    {
+      "label": "The CLI never depends on the harness that launches it: @vaultkeeper/cli-test-helpers sits above @vaultkeeper/cli",
+      "packages": ["@vaultkeeper/cli"],
+      "dependencies": ["@vaultkeeper/cli-test-helpers"],
+      "isBanned": true
+    },
+    {
+      "label": "Version alignment is out of scope here: this file enforces dependency direction between workspace packages only",
+      "dependencies": ["**"],
+      "isIgnored": true
+    }
+  ],
+  "semverGroups": []
+}
