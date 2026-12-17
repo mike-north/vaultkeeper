@@ -156,6 +156,29 @@ pub(crate) fn audit_refusal() -> VaultError {
     }
 }
 
+/// Record a decision without including the value or host diagnostics.
+pub(crate) async fn acknowledge_administration(
+    audit: &dyn AuditSink,
+    digest: RequestDigest,
+    decision: Decision,
+    reason: Reason,
+) -> Result<(), VaultError> {
+    audit
+        .record(&AuditRecord::new(
+            digest,
+            decision,
+            reason,
+            Outcome::Decision,
+        ))
+        .await
+        .map_err(|_| VaultError::AuthorizationDenied {
+            message:
+                "The custody operation was refused because the audit record was not acknowledged. \
+                      Restore a working audit sink and retry."
+                    .into(),
+        })
+}
+
 /// Acknowledges a record only when it has been accepted by the audit system.
 /// Errors are deliberately not propagated because sink diagnostics may be sensitive.
 // A JavaScript-backed sink awaits futures that are not `Send` on wasm32.

@@ -1,4 +1,4 @@
-//! The public embedding boundary records both decisions and releases.
+//! The secret keeper records decisions before each call into its owned backend.
 use std::sync::{Arc, Mutex};
 use vaultkeeper_custody::{
     BackendCapabilities, CustodyOutcome, PresenceCapableBackend, SecretValue, VaultError,
@@ -54,14 +54,17 @@ impl SecretBackend for Backend {
     async fn is_available(&self) -> bool {
         true
     }
-    async fn store(&self, _: &str, _: &SecretValue) -> Result<(), VaultError> {
-        unreachable!()
+    async fn store(&self, id: &str, value: &SecretValue) -> Result<(), VaultError> {
+        assert_eq!(value.as_bytes(), SECRET);
+        self.0.lock().unwrap().events.push(format!("store:{id}"));
+        Ok(())
     }
     async fn retrieve(&self, _: &str) -> Result<SecretValue, VaultError> {
         panic!("outcome must be retained")
     }
-    async fn delete(&self, _: &str) -> Result<(), VaultError> {
-        unreachable!()
+    async fn delete(&self, id: &str) -> Result<(), VaultError> {
+        self.0.lock().unwrap().events.push(format!("delete:{id}"));
+        Ok(())
     }
     async fn exists(&self, _: &str) -> Result<bool, VaultError> {
         unreachable!()
@@ -128,12 +131,97 @@ async fn profile_read_preserves_capability_probe_failure() {
         if path == "probe-path" && code.as_deref() == Some("EIO"))
     );
     let state = state.lock().unwrap();
-    assert_eq!(state.events, ["probe", "decision"]);
-    assert_eq!(state.records.len(), 1);
-    assert_eq!(state.records[0].decision, Decision::Deny);
-    assert_eq!(state.records[0].reason, Reason::PresenceUnavailable);
-    assert_eq!(state.records[0].outcome, Outcome::Decision);
+    assert_eq!(state.events, ["decision", "probe", "decision"]);
+    let [probe, read] = state.records.as_slice() else {
+        panic!("expected two distinct decisions")
+    };
+    assert_eq!(probe.decision, Decision::Allow);
+    assert_eq!(read.decision, Decision::Deny);
+    assert_eq!(read.reason, Reason::PresenceUnavailable);
+    assert_eq!(read.outcome, Outcome::Decision);
 }
+
+/// Each operation sees its own allow, and custody sees the exact asset that
+/// was selected. No two operation/target pairs share a digest.
+#[tokio::test]
+async fn administration_admits_each_custody_call_once() {
+    let state = Arc::new(Mutex::new(State {
+        presence_capable: true,
+        ..State::default()
+    }));
+    let keeper = keeper(&state);
+    let value = SecretValue::from(SECRET.to_vec());
+    keeper.store_secret("asset-a", &value, true).await.unwrap();
+    keeper.store_secret("asset-b", &value, false).await.unwrap();
+    keeper.delete_secret("asset-b", false).await.unwrap();
+    let (kind, _, capabilities) = keeper.inspect_capabilities().await.unwrap();
+    assert_eq!(kind, "test");
+    assert!(capabilities.presence_per_use);
+    let state = state.lock().unwrap();
+    assert_eq!(
+        state.events,
+        [
+            "decision",
+            "probe",
+            "decision",
+            "store:asset-a",
+            "decision",
+            "store:asset-b",
+            "decision",
+            "delete:asset-b",
+            "decision",
+            "probe",
+        ]
+    );
+    let digests: std::collections::HashSet<_> =
+        state.records.iter().map(|r| r.request_digest).collect();
+    assert_eq!(digests.len(), state.records.len());
+    for record in &state.records {
+        assert_eq!(record.decision, Decision::Allow);
+        assert!(record.evidence.is_none());
+        assert!(!record.to_json_line().contains("sentinel-secret"));
+    }
+}
+
+/// A failed acknowledgement prevents the operation whose decision failed.
+#[tokio::test]
+async fn read_presence_probe_requires_its_own_acknowledgement() {
+    let state = Arc::new(Mutex::new(State {
+        fail_audit: 1,
+        ..State::default()
+    }));
+    let error = keeper(&state)
+        .read_profile_secret("asset-a", true)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("audit record was not acknowledged")
+    );
+    let state = state.lock().unwrap();
+    assert!(state.events.iter().all(|event| event == "decision"));
+}
+
+/// Acknowledging a capability probe grants no authority to perform the write.
+#[tokio::test]
+async fn store_needs_an_acknowledgement_after_its_presence_probe() {
+    let state = Arc::new(Mutex::new(State {
+        fail_audit: 2,
+        presence_capable: true,
+        ..State::default()
+    }));
+    let error = keeper(&state)
+        .store_secret("asset-a", &SecretValue::from(SECRET.to_vec()), true)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, VaultError::AuthorizationDenied { .. }));
+    assert_eq!(
+        state.lock().unwrap().events,
+        ["decision", "probe", "decision"]
+    );
+}
+
 fn request() -> ReadRequest {
     ReadRequest::new(
         "test".into(),
@@ -179,11 +267,12 @@ async fn profile_read_requires_capability_and_evidence_for_this_call() {
     ));
     {
         let mut state = state.lock().unwrap();
-        assert_eq!(state.events, ["probe", "decision"]);
-        assert_eq!(state.records[0].decision, Decision::Deny);
-        assert_eq!(state.records[0].reason.as_str(), "presence-unavailable");
+        assert_eq!(state.events, ["decision", "probe", "decision"]);
+        assert_eq!(state.records[1].decision, Decision::Deny);
+        assert_eq!(state.records[1].reason.as_str(), "presence-unavailable");
         state.presence_capable = true;
         state.events.clear();
+        state.records.clear();
     }
     assert_eq!(
         keeper
@@ -197,7 +286,13 @@ async fn profile_read_requires_capability_and_evidence_for_this_call() {
         let mut state = state.lock().unwrap();
         assert_eq!(
             state.events,
-            ["probe", "decision", "retrieve:asset-a", "release"]
+            [
+                "decision",
+                "probe",
+                "decision",
+                "retrieve:asset-a",
+                "release"
+            ]
         );
         assert_ne!(
             state.records[1].request_digest,
@@ -207,6 +302,7 @@ async fn profile_read_requires_capability_and_evidence_for_this_call() {
         assert!(state.records[2].evidence.is_some());
         state.omit_evidence = true;
         state.events.clear();
+        state.records.clear();
     }
     let error = keeper
         .read_profile_secret("asset-a", true)
@@ -217,11 +313,17 @@ async fn profile_read_requires_capability_and_evidence_for_this_call() {
     let state = state.lock().unwrap();
     assert_eq!(
         state.events,
-        ["probe", "decision", "retrieve:asset-a", "release"]
+        [
+            "decision",
+            "probe",
+            "decision",
+            "retrieve:asset-a",
+            "release"
+        ]
     );
-    assert_eq!(state.records[4].reason.as_str(), "presence-not-proven");
-    assert_eq!(state.records[4].outcome, Outcome::Voided);
-    assert!(state.records[4].evidence.is_none());
+    assert_eq!(state.records[2].reason.as_str(), "presence-not-proven");
+    assert_eq!(state.records[2].outcome, Outcome::Voided);
+    assert!(state.records[2].evidence.is_none());
 }
 
 #[tokio::test]

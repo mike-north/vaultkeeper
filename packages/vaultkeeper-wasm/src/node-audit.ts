@@ -9,17 +9,20 @@ import {
   fstatSync,
   fsyncSync,
   linkSync,
+  mkdirSync,
   mkdtempSync,
   openSync,
   readSync,
   rmSync,
   writeSync,
 } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, isAbsolute, resolve, sep, win32 } from 'node:path'
 import { AuthorizationDeniedError } from './errors.js'
 
 /** Separate from the native CLI so concurrent writers need no shared lock. */
 const auditFile = 'keeper-audit-node.jsonl'
+/** A short name in the same directory when the normal filename exceeds the filesystem's path limit. */
+const compactAuditFile = '.vka'
 const flags =
   constants.O_RDWR |
   constants.O_APPEND |
@@ -34,14 +37,31 @@ function errno(error: unknown, code: string): boolean {
   return error instanceof Error && 'code' in error && error.code === code
 }
 
+/** First-time key creation records its decision before any key files can
+ * create the vault directory. Keep new directories owner-only even under a
+ * restrictive umask and preserve permissions on existing directories. */
+function ensureAuditDirectory(dir: string): void {
+  const first = mkdirSync(dir, { recursive: true, mode: 0o700 })
+  if (first === undefined || process.platform === 'win32') return
+  const created = resolve(first)
+  for (let current = dir; ; current = dirname(current)) {
+    chmodSync(current, 0o700)
+    if (resolve(current) === created) return
+  }
+}
+
 /** Publish an empty file created beneath an ACL-free private staging directory. */
 function publishEmpty(path: string): void {
-  const stage = mkdtempSync(join(dirname(path), '.vk-audit-'))
+  const parent = dirname(path)
+  ensureAuditDirectory(parent)
+  // Keep room for mkdtemp's six characters and the staged file even when
+  // the configured directory is at the key store's path limit.
+  const stage = mkdtempSync(`${parent}${sep}.a`)
   try {
     chmodSync(stage, 0o700)
     if (process.platform === 'darwin' && spawnSync('/bin/chmod', ['-h', '-N', stage]).status !== 0)
       throw refusal(path)
-    const source = join(stage, 'audit')
+    const source = `${stage}${sep}a`
     const fd = openSync(source, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600)
     try {
       try {
@@ -75,6 +95,17 @@ function publishEmpty(path: string): void {
   }
 }
 
+/** Create a missing audit file without replacing an established log. */
+function openAuditFile(path: string): number {
+  try {
+    return openSync(path, flags)
+  } catch (error) {
+    if (!errno(error, 'ENOENT')) throw error
+    publishEmpty(path)
+    return openSync(path, flags)
+  }
+}
+
 /** Flush a descriptor. The permission model disables `fsync`; on POSIX the
  * audit descriptor is already synchronous, so only that refusal is tolerated. */
 function sync(fd: number): void {
@@ -103,19 +134,39 @@ function refusal(path: string): AuthorizationDeniedError {
   )
 }
 
+/** @internal Resolve the audit directory using the host platform's path semantics. */
+export function auditDirectory(
+  configDir: string,
+  platform: 'win32' | 'posix',
+  cwd: string,
+): string {
+  // Drive-relative paths use Windows' per-drive working directory semantics.
+  if (platform === 'win32' && /^[a-zA-Z]:(?![\\/])/.test(configDir))
+    return win32.resolve(cwd, configDir)
+  const path = platform === 'win32' ? win32 : { isAbsolute, sep }
+  return path.isAbsolute(configDir) ? configDir : `${cwd}${path.sep}${configDir}`
+}
+
 /** @internal Append a complete record in one operation and acknowledge its sync. */
 export function appendKeeperAudit(configDir: string, line: string): true {
-  const path = resolve(configDir, auditFile)
+  // Preserve the kernel's meaning of a parent segment after a symlink.
+  // Lexical normalization could send the decision to a different vault.
+  const dir = auditDirectory(
+    configDir,
+    process.platform === 'win32' ? 'win32' : 'posix',
+    process.cwd(),
+  )
+  let path = `${dir}${sep}${auditFile}`
   const bytes = Buffer.from(line)
   if (line.indexOf('\n') !== line.length - 1 || bytes.length < 2) throw refusal(path)
   try {
     let fd: number
     try {
-      fd = openSync(path, flags)
+      fd = openAuditFile(path)
     } catch (error) {
-      if (!errno(error, 'ENOENT')) throw error
-      publishEmpty(path)
-      fd = openSync(path, flags)
+      if (!errno(error, 'ENAMETOOLONG')) throw error
+      path = `${dir}${sep}${compactAuditFile}`
+      fd = openAuditFile(path)
     }
     try {
       let metadata = fstatSync(fd)

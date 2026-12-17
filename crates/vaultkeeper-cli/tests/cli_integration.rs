@@ -48,12 +48,100 @@ fn cli_test_env_no_config() -> (Command, TempDir) {
     (cmd, dir)
 }
 
+/// Audit refusal precedes secret storage, deletion, backend inspection, and
+/// first-time sealed-key publication through the native command surface.
+#[test]
+fn administrative_operations_refuse_before_custody_when_audit_is_unavailable() {
+    let (mut seed, dir) = cli_test_env();
+    seed.args(["store", "--name", "keep"])
+        .write_stdin("retained credential")
+        .assert()
+        .success();
+    let entry = dir.path().join("file/6b656570.enc");
+    let original = fs::read(&entry).unwrap();
+    let audit = dir.path().join("keeper-audit.jsonl");
+    if audit.is_file() {
+        fs::remove_file(&audit).unwrap();
+    }
+    fs::create_dir(&audit).unwrap();
+    for args in [
+        &["store", "--name", "keep"][..],
+        &["delete", "--name", "keep"],
+        &["backend", "capabilities", "--json"],
+        &["rotate-key"],
+    ] {
+        let mut command = Command::cargo_bin("vaultkeeper").unwrap();
+        command
+            .env("VAULTKEEPER_CONFIG_DIR", dir.path())
+            .env("HOME", dir.path())
+            .env("USERPROFILE", dir.path())
+            .args(args);
+        if args[0] == "store" {
+            command.write_stdin("withheld replacement");
+        }
+        command.assert().failure().stdout("").stderr(
+            predicate::str::contains("audit record was not acknowledged")
+                .and(predicate::str::contains("retry"))
+                .and(predicate::str::contains("withheld replacement").not()),
+        );
+        assert_eq!(fs::read(&entry).unwrap(), original);
+        assert!(!dir.path().join("keys.enc").exists());
+        assert!(!dir.path().join(".keys.wrap").exists());
+    }
+}
+
+/// A broken recorder cannot leave an existing vault key or its leases live.
+/// Rotation must leave the same authoritative bytes untouched in that state.
+#[test]
+fn administrative_revocation_survives_audit_outage_but_rotation_does_not() {
+    let (mut seed, dir) = cli_test_env();
+    seed.arg("rotate-key").assert().success();
+    let keys = dir.path().join("keys.enc");
+    let original = fs::read(&keys).unwrap();
+    let audit = dir.path().join("keeper-audit.jsonl");
+    let records = fs::read_to_string(&audit).unwrap();
+    assert_eq!(
+        records.lines().count(),
+        2,
+        "initialization and rotation each record an allow"
+    );
+    fs::remove_file(&audit).unwrap();
+    fs::create_dir(&audit).unwrap();
+    let command = || {
+        let mut command = Command::cargo_bin("vaultkeeper").unwrap();
+        command.env("VAULTKEEPER_CONFIG_DIR", dir.path());
+        command
+    };
+    command()
+        .arg("rotate-key")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "audit record was not acknowledged",
+        ));
+    assert_eq!(fs::read(&keys).unwrap(), original);
+    for args in [
+        &["session", "revoke", "--jti", "lease-id"][..],
+        &["session", "revoke", "--key", "signer"],
+        &["revoke-key"],
+    ] {
+        let before = fs::read(&keys).unwrap();
+        command().args(args).assert().success();
+        assert_ne!(fs::read(&keys).unwrap(), before);
+    }
+}
+
 /// Deny just the ACL utility. The vault remains writable, making ACL removal
 /// the reason to refuse staging rather than an ordinary filesystem failure.
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_acl_failure_requires_a_per_invocation_bypass() {
-    let (_, dir) = cli_test_env();
+    let (mut cmd, dir) = cli_test_env();
+    // Establish a private audit file first, so the denied chmod exercises
+    // custody key staging and the separate profile publication path.
+    cmd.args(["backend", "capabilities", "--json"])
+        .assert()
+        .success();
     let config_path = dir.path().join("config.json");
     let mut config: serde_json::Value =
         serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
@@ -1554,6 +1642,18 @@ mod session_mint {
     #[tokio::test]
     async fn signing_lease_is_withheld_when_audit_cannot_acknowledge() {
         let (mut cmd, dir) = cli_test_env();
+        let host = RealFsHost {
+            config_dir: dir.path().to_path_buf(),
+        };
+        vaultkeeper_core::VaultKeeper::init(
+            &host,
+            Some(vaultkeeper_core::vault::VaultKeeperOptions {
+                skip_doctor: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
         // Leave the key absent. A lookup before audit would surface a key
         // error instead of refusing at the audit boundary.
         write_profile(
@@ -1994,10 +2094,17 @@ mod session_mint {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(records.len(), 1, "issuance only looked up the public key");
-        assert_eq!(records[0]["outcome"], "decision");
-        assert_eq!(records[0]["decision"], "allow");
-        assert!(records[0]["evidence"].is_null());
+        assert_eq!(
+            records.len(),
+            2,
+            "first issuance initializes vault keys and looks up the public key"
+        );
+        for record in &records {
+            assert_eq!(record["outcome"], "decision");
+            assert_eq!(record["decision"], "allow");
+            assert!(record["evidence"].is_null());
+        }
+        assert_ne!(records[0]["requestDigest"], records[1]["requestDigest"]);
 
         // Exercise the trusted Rust adapter with a lease produced by the
         // shipping native command. The same sealed key supplies the JWS and

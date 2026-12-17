@@ -7,7 +7,10 @@ mod native_token;
 #[cfg(not(target_arch = "wasm32"))]
 pub use native_token::{NativeToken, NativeTokenAdmission};
 
-use vaultkeeper_keeper::{AuditSink, SignRequest, SigningKeeper, Sink};
+use std::{future::Future, sync::Arc};
+use vaultkeeper_keeper::{
+    AuditSink, SignRequest, SigningKeeper, Sink, VaultKeyOperation, apply_vault_key_operation,
+};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::backend::{
@@ -25,19 +28,6 @@ use crate::types::{
     ClaimsKind, KeyStatus, LeasePresence, PreflightResult, SigningAlgorithm, TrustTier,
     VaultClaims, VaultConfig, VaultResponse,
 };
-
-/// A qualifying description of backends that can satisfy a presence-per-use
-/// requirement. Surfaced in [`VaultError::NotCapable`] messages so a caller
-/// whose configured backend cannot provide the guarantee is pointed at ones
-/// that can. Deliberately describes qualifying *configurations* (not a fixed
-/// type list), since the capability is per configured instance — a custom
-/// backend may also qualify. Mirrors the TypeScript library's
-/// `PRESENCE_PER_USE_QUALIFYING_BACKENDS` (`packages/vaultkeeper/src/vault.ts`).
-const PRESENCE_PER_USE_QUALIFYING_BACKENDS: &str = "A qualifying backend forces a distinct, fresh human action per operation — \
-     e.g. a YubiKey slot with a touch-per-operation policy or a gpg smartcard with \
-     touch-to-sign (both cover every operation), or 1Password in per-access mode \
-     (which enforces presence for reads only today, not writes). Switch to (or \
-     reconfigure) such a backend, or drop the presence requirement.";
 
 /// Shared capability check for custody operations outside the keeper read path.
 ///
@@ -80,44 +70,11 @@ pub async fn enforce_presence_requirement(
         return Ok(());
     }
     let capabilities = get_backend_capabilities(backend).await?;
-    if !capabilities.presence_per_use {
-        return Err(VaultError::NotCapable {
-            message: format!(
-                "This operation required presence-per-use, but the active backend \
-                 ('{}') cannot guarantee it. {PRESENCE_PER_USE_QUALIFYING_BACKENDS}",
-                backend.backend_type(),
-            ),
-            backend_type: backend.backend_type().to_string(),
-            capability: "presencePerUse".to_string(),
-        });
-    }
-    // Operation-aware, fail-closed: a capable instance that only forces presence
-    // for some operations (an explicit `presence_enforced_operations` list) must
-    // refuse a flagged operation it does not cover, rather than passing without a
-    // fresh action. A `None` list means "all keyed operations" (a touch device).
-    if !capabilities.enforces(operation) {
-        let enforced_list = capabilities
-            .presence_enforced_operations
-            .as_ref()
-            .map(|ops| {
-                ops.iter()
-                    .map(|op| op.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .unwrap_or_default();
-        return Err(VaultError::NotCapable {
-            message: format!(
-                "This '{operation}' operation required presence-per-use, but the active backend \
-                 ('{}') only enforces a fresh per-use action for [{enforced_list}] — not \
-                 '{operation}'. {PRESENCE_PER_USE_QUALIFYING_BACKENDS}",
-                backend.backend_type(),
-            ),
-            backend_type: backend.backend_type().to_string(),
-            capability: "presencePerUse".to_string(),
-        });
-    }
-    Ok(())
+    vaultkeeper_keeper::require_presence_capability(
+        backend.backend_type(),
+        &capabilities,
+        operation,
+    )
 }
 
 /// Secret and policy ready for issuance. Profile callers resolve trust and
@@ -286,6 +243,9 @@ pub struct VaultKeeper {
     /// stay in memory only and never touch the config dir — mirroring the TS
     /// `VaultKeeper.init`'s `persistKeys` flag.
     persist_keys: bool,
+    /// Required admission for key-state writes in governed embeddings. Legacy
+    /// Rust embedders may open the vault without a keeper-managed key store.
+    key_audit: Option<Arc<dyn AuditSink>>,
     /// Metadata sampled before the last load and the lease data authenticated
     /// alongside the manager's token keys. Unset after a local publication.
     token_store: Option<(FileFingerprint, RevocationState)>,
@@ -297,13 +257,52 @@ pub struct VaultKeeper {
     revocation_high_water_mark: u64,
 }
 
+/// All key writes in a governed vault cross the keeper once. The original
+/// Rust embedding API is the compatibility path for callers supplying no sink.
+async fn with_key_admission<'a, T, F>(
+    audit: Option<&dyn AuditSink>,
+    host: &'a dyn HostPlatform,
+    operation: VaultKeyOperation<'a>,
+    adapter: impl FnOnce(&'a dyn HostPlatform, VaultKeyOperation<'a>) -> F,
+) -> Result<T, VaultError>
+where
+    F: Future<Output = Result<T, VaultError>>,
+{
+    match audit {
+        Some(audit) => apply_vault_key_operation(audit, host, operation, adapter).await,
+        None => adapter(host, operation).await,
+    }
+}
+
 impl VaultKeeper {
-    /// Initialize a new VaultKeeper instance.
+    /// Initialize a legacy Rust embedding without keeper-managed key writes.
     ///
-    /// Runs doctor checks (unless skipped), loads config, and sets up the key manager.
+    /// Governed deployments use [Self::init_governed].
     pub async fn init(
         host: &dyn HostPlatform,
         options: Option<VaultKeeperOptions>,
+    ) -> Result<Self, VaultError> {
+        Self::open(host, options, None).await
+    }
+
+    /// Open a governed vault with an audit sink for sealed-token key changes.
+    /// A fresh store needs acknowledgement before its initial key is created.
+    /// An existing store can still open when recording is unavailable, so its
+    /// live authority can be revoked.
+    pub async fn init_governed(
+        host: &dyn HostPlatform,
+        options: Option<VaultKeeperOptions>,
+        audit: Arc<dyn AuditSink>,
+    ) -> Result<Self, VaultError> {
+        Self::open(host, options, Some(audit)).await
+    }
+
+    /// Load the sealed-token state while keeping the existing open and
+    /// publication checks around first-time initialization.
+    async fn open(
+        host: &dyn HostPlatform,
+        options: Option<VaultKeeperOptions>,
+        key_audit: Option<Arc<dyn AuditSink>>,
     ) -> Result<Self, VaultError> {
         let opts = options.unwrap_or_default();
         // Persist key material to disk only when operating against a real
@@ -339,9 +338,22 @@ impl VaultKeeper {
                     token_store = fingerprint.map(|file| (file, revocations));
                 }
                 None => {
-                    key_manager.init()?;
-                    let snapshot = key_manager.snapshot()?;
-                    let winner = storage::initialize_key_state(host, snapshot).await?;
+                    let winner = with_key_admission(
+                        key_audit.as_deref(),
+                        host,
+                        VaultKeyOperation::Initialize,
+                        |host, operation| async move {
+                            let VaultKeyOperation::Initialize = operation else {
+                                unreachable!(
+                                    "initial key publication requires initialization authority"
+                                );
+                            };
+                            let mut manager = KeyManager::new();
+                            manager.init()?;
+                            storage::initialize_key_state(host, manager.snapshot()?).await
+                        },
+                    )
+                    .await?;
                     key_manager.hydrate(winner);
                     // Capture metadata before reading the published winner.
                     if let Ok(file) = storage::check_key_state(host).await {
@@ -352,7 +364,20 @@ impl VaultKeeper {
                 }
             }
         } else {
-            key_manager.init()?;
+            key_manager = with_key_admission(
+                key_audit.as_deref(),
+                host,
+                VaultKeyOperation::Initialize,
+                |_, operation| async move {
+                    let VaultKeyOperation::Initialize = operation else {
+                        unreachable!("initial key creation requires initialization authority");
+                    };
+                    let mut manager = KeyManager::new();
+                    manager.init()?;
+                    Ok(manager)
+                },
+            )
+            .await?;
         }
 
         Ok(Self {
@@ -361,6 +386,7 @@ impl VaultKeeper {
             _backend: None,
             handle_table: HandleTable::new(),
             persist_keys,
+            key_audit,
             token_store,
             revocation_high_water_mark: 0,
         })
@@ -421,7 +447,7 @@ impl VaultKeeper {
             )));
         }
         let grace_period_ms = u64::from(grace_period_days) * 24 * 60 * 60 * 1000;
-        self.update_key_manager(host, |manager| manager.rotate_key(grace_period_ms))
+        self.update_key_manager(host, VaultKeyOperation::Rotate { grace_period_ms })
             .await
     }
 
@@ -430,25 +456,46 @@ impl VaultKeeper {
     /// revokes the key currently on disk, under the shared key-state lock,
     /// and this instance adopts the result.
     pub async fn revoke_key(&mut self, host: &dyn HostPlatform) -> Result<(), VaultError> {
-        self.update_key_manager(host, KeyManager::revoke_key).await
+        self.update_key_manager(host, VaultKeyOperation::Revoke)
+            .await
     }
 
-    /// Apply `mutate` to the authoritative key state: the persisted store
-    /// when persistence is enabled, otherwise this instance's in-memory keys.
+    /// Apply the admitted operation to the authoritative key state and adopt
+    /// any snapshot that was published before a lock release failure.
     async fn update_key_manager(
         &mut self,
         host: &dyn HostPlatform,
-        mutate: impl FnOnce(&mut KeyManager) -> Result<(), VaultError>,
+        operation: VaultKeyOperation<'_>,
     ) -> Result<(), VaultError> {
-        if !self.persist_keys {
-            return mutate(&mut self.key_manager);
-        }
-        let (manager, released) = crate::keys::storage::mutate_key_state(host, mutate).await?;
-        // The update was published even if releasing the lock failed: adopt
-        // it first, so this instance never keeps using a key it just revoked.
-        self.key_manager = manager;
-        self.token_store = None;
-        released
+        let Self {
+            key_audit,
+            key_manager,
+            token_store,
+            persist_keys,
+            ..
+        } = self;
+        with_key_admission(
+            key_audit.as_deref(),
+            host,
+            operation,
+            |host, operation| async move {
+                let mutate = |manager: &mut KeyManager| match operation {
+                    VaultKeyOperation::Rotate { grace_period_ms } => {
+                        manager.rotate_key(grace_period_ms)
+                    }
+                    VaultKeyOperation::Revoke => manager.revoke_key(),
+                    _ => unreachable!("vault key update requires rotation or revocation authority"),
+                };
+                if !*persist_keys {
+                    return mutate(key_manager);
+                }
+                let (manager, released) = storage::mutate_key_state(host, mutate).await?;
+                *key_manager = manager;
+                *token_store = None;
+                released
+            },
+        )
+        .await
     }
 
     /// Check the backing file before using any token keys. Only authenticated
@@ -492,14 +539,14 @@ impl VaultKeeper {
         jti: &str,
         exp: u64,
     ) -> Result<(), VaultError> {
-        let jti = jti.to_string();
-        let now = crate::util::time::now_secs();
-        crate::keys::mutate_revocation_state(host, move |state| {
-            state.revoke_jti(jti, exp);
-            state.sweep_expired(now);
-        })
-        .await?;
-        Ok(())
+        self.update_lease_revocations(
+            host,
+            VaultKeyOperation::RevokeLease {
+                jti,
+                expires_at: exp,
+            },
+        )
+        .await
     }
 
     /// `session revoke --key <NAME>` — revoke every outstanding lease for a
@@ -511,12 +558,40 @@ impl VaultKeeper {
         host: &dyn HostPlatform,
         key_name: &str,
     ) -> Result<(), VaultError> {
-        let key_name = key_name.to_string();
-        crate::keys::mutate_revocation_state(host, move |state| {
-            state.revoke_key(key_name);
-        })
-        .await?;
-        Ok(())
+        self.update_lease_revocations(
+            host,
+            VaultKeyOperation::RevokeSigningLeases { key: key_name },
+        )
+        .await
+    }
+
+    /// Apply the admitted selector under the existing revocation-store lock.
+    async fn update_lease_revocations(
+        &self,
+        host: &dyn HostPlatform,
+        operation: VaultKeyOperation<'_>,
+    ) -> Result<(), VaultError> {
+        with_key_admission(
+            self.key_audit.as_deref(),
+            host,
+            operation,
+            |host, operation| async move {
+                let now = crate::util::time::now_secs();
+                crate::keys::mutate_revocation_state(host, |state| match operation {
+                    VaultKeyOperation::RevokeLease { jti, expires_at } => {
+                        state.revoke_jti(jti.to_string(), expires_at);
+                        state.sweep_expired(now);
+                    }
+                    VaultKeyOperation::RevokeSigningLeases { key } => {
+                        state.revoke_key(key.to_string())
+                    }
+                    _ => unreachable!("a lease-store update requires a lease revocation selector"),
+                })
+                .await?;
+                Ok(())
+            },
+        )
+        .await
     }
 
     /// Validate a signing-key lease's revocation status against the

@@ -526,6 +526,7 @@ pub async fn vaultkeeper_core::vault::VaultKeeper::authorize(&mut self, &dyn vau
 pub fn vaultkeeper_core::vault::VaultKeeper::config(&self) -> &vaultkeeper_core::types::VaultConfig
 pub async fn vaultkeeper_core::vault::VaultKeeper::doctor(&dyn vaultkeeper_custody::backend::types::HostPlatform) -> vaultkeeper_core::types::PreflightResult
 pub async fn vaultkeeper_core::vault::VaultKeeper::init(&dyn vaultkeeper_custody::backend::types::HostPlatform, core::option::Option<vaultkeeper_core::vault::VaultKeeperOptions>) -> core::result::Result<Self, vaultkeeper_custody::errors::VaultError>
+pub async fn vaultkeeper_core::vault::VaultKeeper::init_governed(&dyn vaultkeeper_custody::backend::types::HostPlatform, core::option::Option<vaultkeeper_core::vault::VaultKeeperOptions>, alloc::sync::Arc<dyn vaultkeeper_keeper::audit::AuditSink>) -> core::result::Result<Self, vaultkeeper_custody::errors::VaultError>
 pub fn vaultkeeper_core::vault::VaultKeeper::key_manager(&self) -> &vaultkeeper_core::keys::KeyManager
 pub fn vaultkeeper_core::vault::VaultKeeper::key_manager_mut(&mut self) -> &mut vaultkeeper_core::keys::KeyManager
 pub async fn vaultkeeper_core::vault::VaultKeeper::mint_signing_lease(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform, &vaultkeeper_keeper::signing::SigningKeeper<impl vaultkeeper_keeper::audit::AuditSink>, &vaultkeeper_core::vault::MintLeaseOptions<'_>) -> core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>
@@ -669,6 +670,7 @@ pub async fn vaultkeeper_core::vault::VaultKeeper::authorize(&mut self, &dyn vau
 pub fn vaultkeeper_core::vault::VaultKeeper::config(&self) -> &vaultkeeper_core::types::VaultConfig
 pub async fn vaultkeeper_core::vault::VaultKeeper::doctor(&dyn vaultkeeper_custody::backend::types::HostPlatform) -> vaultkeeper_core::types::PreflightResult
 pub async fn vaultkeeper_core::vault::VaultKeeper::init(&dyn vaultkeeper_custody::backend::types::HostPlatform, core::option::Option<vaultkeeper_core::vault::VaultKeeperOptions>) -> core::result::Result<Self, vaultkeeper_custody::errors::VaultError>
+pub async fn vaultkeeper_core::vault::VaultKeeper::init_governed(&dyn vaultkeeper_custody::backend::types::HostPlatform, core::option::Option<vaultkeeper_core::vault::VaultKeeperOptions>, alloc::sync::Arc<dyn vaultkeeper_keeper::audit::AuditSink>) -> core::result::Result<Self, vaultkeeper_custody::errors::VaultError>
 pub fn vaultkeeper_core::vault::VaultKeeper::key_manager(&self) -> &vaultkeeper_core::keys::KeyManager
 pub fn vaultkeeper_core::vault::VaultKeeper::key_manager_mut(&mut self) -> &mut vaultkeeper_core::keys::KeyManager
 pub async fn vaultkeeper_core::vault::VaultKeeper::mint_signing_lease(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform, &vaultkeeper_keeper::signing::SigningKeeper<impl vaultkeeper_keeper::audit::AuditSink>, &vaultkeeper_core::vault::MintLeaseOptions<'_>) -> core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>

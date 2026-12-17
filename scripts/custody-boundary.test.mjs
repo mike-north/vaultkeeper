@@ -37,9 +37,7 @@ test('keeper owns the governed custody edge above the workspace store format lea
   assert.ok(
     core.dependencies.some((dep) => dep.name === 'vaultkeeper-custody' && dep.kind === null),
   )
-  assert.ok(
-    core.dependencies.some((dep) => dep.name === 'vaultkeeper-keeper' && dep.kind === null),
-  )
+  assert.ok(core.dependencies.some((dep) => dep.name === 'vaultkeeper-keeper' && dep.kind === null))
 })
 
 test('keeper source does not use a SHA-256 hasher', () => {
@@ -53,4 +51,26 @@ test('keeper source does not use a SHA-256 hasher', () => {
     }
   }
   checkDirectory('crates/vaultkeeper-keeper/src')
+})
+
+test('native and WASM entry points dispatch administrative custody through the keeper', () => {
+  const native = readFileSync('crates/vaultkeeper-cli/src/main.rs', 'utf8')
+  const wasm = readFileSync('crates/vaultkeeper-wasm/src/wasm_impl.rs', 'utf8')
+  // Bridge diagnostics exercise raw adapter contracts without exporting an SDK
+  // method. Limit the exception to the specific existing diagnostic functions.
+  const publicBindings = wasm.replace(
+    /^pub async fn __test_(?:js_secret_backend_(?:is_available|store|retrieve|delete|exists|list)|yubikey_list)\b[\s\S]*?^}/gm,
+    '',
+  )
+  for (const source of [native.replace('config_path.exists()', ''), publicBindings]) {
+    assert.doesNotMatch(
+      source,
+      /\.\s*(?:store|delete|exists|list|is_available|signing_suites|get_public_key|generate_signing_key)(?:_with_outcome)?\s*\(/,
+    )
+    assert.doesNotMatch(
+      source,
+      /\b(?:get_backend_capabilities|initialize_key_state|mutate_key_state|mutate_revocation_state|save_key_state)\b|VaultKeeper\s*::\s*init\s*\(/,
+    )
+    assert.match(source, /VaultKeeper::init_governed\(/)
+  }
 })

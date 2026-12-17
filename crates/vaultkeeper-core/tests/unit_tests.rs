@@ -938,6 +938,31 @@ mod vault_keeper {
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
 
+    /// A refusing sink proves initialization cannot create even an in-memory key.
+    struct RefusingAudit;
+
+    #[async_trait::async_trait]
+    impl vaultkeeper_keeper::AuditSink for RefusingAudit {
+        async fn record(&self, _: &vaultkeeper_keeper::AuditRecord) -> Result<(), VaultError> {
+            Err(VaultError::Other("audit unavailable".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn injected_config_requires_initial_key_admission() {
+        let host = TestHost::with_config();
+        let result = VaultKeeper::init_governed(
+            &host,
+            Some(VaultKeeperOptions {
+                config: Some(default_config()),
+                skip_doctor: true,
+            }),
+            Arc::new(RefusingAudit),
+        )
+        .await;
+        assert!(result.is_err(), "an unacknowledged key must not be created");
+    }
+
     /// A test host that provides config from memory.
     struct TestHost {
         files: Mutex<HashMap<PathBuf, Vec<u8>>>,

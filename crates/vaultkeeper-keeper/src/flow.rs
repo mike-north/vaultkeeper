@@ -1,9 +1,13 @@
 //! One lease-free use: decide, record, retrieve, and record before release.
+mod administration;
 mod governed_backend;
 use crate::audit::{AuditRecord, AuditSink, Decision, Outcome, Reason};
 use governed_backend::GovernedBackend;
 use sha2::{Digest, Sha384};
-use vaultkeeper_custody::{SecretValue, VaultError, backend::SecretBackend};
+use vaultkeeper_custody::{
+    SecretValue, VaultError,
+    backend::{PresenceOperation, SecretBackend},
+};
 
 /// Operation named by the request and bound to its authorization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -298,7 +302,7 @@ impl<A: AuditSink> Keeper<A> {
             Reason::PolicyError
         } else {
             if request.require_presence {
-                presence_error = self.backend.check_read_presence().await.err();
+                presence_error = self.check_read_presence(&request.asset).await.err();
             }
             if presence_error.is_some() {
                 Reason::PresenceUnavailable
@@ -361,6 +365,27 @@ impl<A: AuditSink> Keeper<A> {
                 Err(ReadFailure::Custody(error))
             }
         }
+    }
+
+    /// Inspect live read capability before the read decision. A probe never
+    /// stands in for the evidence required from the actual retrieval.
+    async fn check_read_presence(&self, asset: &str) -> Result<(), VaultError> {
+        let capabilities = self
+            .capability_probe(Some((asset, PresenceOperation::Read)))
+            .await?;
+        if capabilities.enforces(PresenceOperation::Read) {
+            return Ok(());
+        }
+        let backend = self.backend_type();
+        Err(VaultError::NotCapable {
+            message: format!(
+                "Profile read refused because the active backend ('{backend}') cannot guarantee \
+                 presence-per-use for reads. Use a backend configured to require a fresh human \
+                 action for each read, then retry."
+            ),
+            backend_type: backend.into(),
+            capability: "presencePerUse".into(),
+        })
     }
 
     /// Audit is a gate at both boundaries. Sink diagnostics never cross it.

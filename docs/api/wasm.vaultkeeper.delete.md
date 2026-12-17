@@ -4,7 +4,7 @@
 
 ## VaultKeeper.delete() method
 
-Delete a secret via the file backend.
+Delete a secret via the file backend after keeper audit acknowledgement.
 
 **Signature:**
 
@@ -51,6 +51,8 @@ string
 Promise&lt;void&gt;
 
 ## Exceptions
+
+[AuthorizationDeniedError](./wasm.authorizationdeniederror.md) If the keeper cannot acknowledge the delete record.
 
 TypeError If `id` is not a string (guards the WASM boundary against a native memory fault).
 
