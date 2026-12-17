@@ -48,7 +48,8 @@ const DEFAULT_ITERATIONS: u32 = 2;
 /// or a different passphrase never hits. Holds a few keys, oldest dropped
 /// first, and zeroes them when evicted. They live until evicted or the
 /// process ends, so a long-lived host holds up to eight unwrapped keys.
-static KEY_CACHE: Mutex<Vec<([u8; 32], Zeroizing<Vec<u8>>)>> = Mutex::new(Vec::new());
+type CachedKey = ([u8; 32], Zeroizing<Vec<u8>>);
+static KEY_CACHE: Mutex<Vec<CachedKey>> = Mutex::new(Vec::new());
 const KEY_CACHE_ENTRIES: usize = 8;
 
 fn cache_id(file: &[u8], passphrase: &str) -> [u8; 32] {
