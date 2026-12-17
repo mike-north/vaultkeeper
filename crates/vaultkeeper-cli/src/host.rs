@@ -4354,7 +4354,7 @@ mod tests {
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::PermissionsExt;
-                        fs::set_permissions(&entry, fs::Permissions::from_mode(0)).unwrap();
+                        fs::set_permissions(&entry, fs::Permissions::from_mode(0o000)).unwrap();
                     }
                     mutate().await.unwrap();
                 } else {
