@@ -127,8 +127,8 @@ pub enum ClaimsKind {
     SigningKey,
 }
 
-/// A signing lease's most recent presence-per-use action, if the backend
-/// enforces one. Informational only — not validated by `validate_claims`.
+/// Evidence of a fresh action at signing lease issuance. Redemption refuses
+/// legacy evidence that could have come from a capability probe.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LeasePresence {
@@ -138,7 +138,7 @@ pub struct LeasePresence {
     pub at: u64,
     /// The presence mechanism used (e.g. `"touch"`).
     pub method: String,
-    /// The backend type that enforced the presence action.
+    /// The configured signing backend the approval covered.
     pub backend: String,
 }
 
@@ -168,8 +168,8 @@ pub struct VaultClaims {
     /// Trust tier.
     #[serde(deserialize_with = "deserialize_claim_tier")]
     pub tid: TrustTier,
-    /// Backend identifier hint. Required (non-empty) for a secret claim;
-    /// absent for a signing-key lease.
+    /// Required backend identifier for a secret claim. New signing leases
+    /// use it to bind authorization to the configured signing backend type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bkd: Option<String>,
     /// Encrypted secret value. Required (non-empty) for a secret claim; MUST
@@ -194,24 +194,9 @@ pub struct VaultClaims {
     /// being an explicit, honest claim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kgen: Option<u64>,
-    /// The lease's most recent presence-per-use action, if any.
+    /// Evidence recorded when issuance required a fresh human action.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pres: Option<LeasePresence>,
-}
-
-/// Claims for a signing-key capability handle: `{ kid, backendRef }`, never
-/// any key material. Mirrors the TypeScript `SigningClaims`
-/// (`packages/vaultkeeper/src/types.ts`), minus the `keyType: 'signing-key'`
-/// discriminator field — the Rust side discriminates via
-/// [`crate::identity::handles::StoredClaims`]'s enum variant instead of an
-/// inline tag.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SigningClaims {
-    /// The signing key's stable identifier (see [`SigningPublicKey::kid`]).
-    pub kid: String,
-    /// The backend key identifier used to invoke `signWithKey` (never the key).
-    pub backend_ref: String,
 }
 
 /// Response from a vault access operation.
@@ -322,7 +307,7 @@ pub struct VerifyRequest {
     /// The detached payload bytes that were signed.
     pub payload: Vec<u8>,
     /// The detached-payload compact JWS (`<protected>..<signature>`) produced
-    /// by [`crate::signing::create_detached_jws`].
+    /// by [`crate::VaultKeeper::sign_with_handle`].
     pub jws: String,
     /// PEM-encoded public key (SPKI format).
     pub public_key: String,

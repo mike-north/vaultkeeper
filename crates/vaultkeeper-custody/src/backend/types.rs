@@ -872,6 +872,27 @@ pub trait SigningBackend: SecretBackend {
     ) -> Result<CustodyOutcome<Vec<u8>>, VaultError> {
         self.sign_with_key(id, data).await.map(CustodyOutcome::new)
     }
+
+    /// Sign with the key at `id` only if its fingerprint and suite match the
+    /// authorization. The identity check and signature must use the same
+    /// key instance, even if the key can be replaced at `id` concurrently.
+    /// Return evidence only for an action enforced by this call.
+    /// Implementations without a key-bound operation refuse by default.
+    async fn sign_for_key(
+        &self,
+        _id: &str,
+        _kid: &str,
+        _algorithm: SigningAlgorithm,
+        _data: &[u8],
+    ) -> Result<CustodyOutcome<Vec<u8>>, VaultError> {
+        Err(VaultError::NotCapable {
+            message: "Signing was refused because the backend cannot bind a signature to the \
+                      authorized key and suite. Use a backend that supports key-bound signing."
+                .into(),
+            backend_type: self.backend_type().into(),
+            capability: "keyBoundSigning".into(),
+        })
+    }
 }
 
 /// Refuse an unadvertised suite before generating or persisting key material.

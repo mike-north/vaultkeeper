@@ -29,6 +29,7 @@ use pkcs8::{DecodePrivateKey, EncodePrivateKey};
 use zeroize::Zeroizing;
 
 use crate::errors::VaultError;
+use crate::types::SigningAlgorithm;
 
 /// An ML-DSA-87 signing (private) key.
 pub type SigningKey = ml_dsa::SigningKey<MlDsa87>;
@@ -38,6 +39,25 @@ pub type VerifyingKey = ml_dsa::VerifyingKey<MlDsa87>;
 
 /// Length in bytes of an encoded ML-DSA-87 signature (FIPS 204 Table 2).
 pub const SIGNATURE_LEN: usize = 4627;
+
+/// Check the loaded ML-DSA key itself before signing, so a replaced backend
+/// entry cannot be used under authority granted to the old key.
+pub(crate) fn sign_for_identity(
+    key: &SigningKey,
+    kid: &str,
+    algorithm: SigningAlgorithm,
+    data: &[u8],
+) -> Result<Vec<u8>, VaultError> {
+    crate::backend::require_signing_suite(algorithm, &[SigningAlgorithm::MlDsa87])?;
+    if kid_for_verifying_key(&verifying_key(key)) != kid {
+        return Err(VaultError::AuthorizationDenied {
+            message: "Signing was refused because the enrolled key does not match the authorized \
+                      key. Confirm the current enrollment and obtain a new signing lease."
+                .into(),
+        });
+    }
+    Ok(sign(key, data))
+}
 
 /// Generate a fresh ML-DSA-87 signing key from 32 bytes of OS randomness.
 ///

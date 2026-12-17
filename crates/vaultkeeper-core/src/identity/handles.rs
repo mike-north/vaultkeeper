@@ -10,96 +10,19 @@
 //! the claims live in a module-private `WeakMap`, and reading the secret is a
 //! separate, explicit, one-time step (`getSecret`/`SecretAccessor`).
 //!
-//! [`HandleTable`] is the core-side equivalent: `authorize()` (and, in the
-//! future, a signing-key authorize path) retains validated claims — including
-//! the secret, held in a [`Zeroizing`] buffer — behind an opaque [`HandleId`].
-//! Callers resolve non-secret claims for fetch/exec/sign consumers via
-//! [`HandleTable::resolve_secret_claims`]/[`HandleTable::resolve_signing_claims`]
-//! (no secret egress), and read the secret exactly once via
-//! [`HandleTable::read_secret`] — a second read returns
-//! [`VaultError::AccessorConsumed`] (issue #236).
-//! Native launchers use the same finite-use authorization accounting and
-//! expiry clock, with material held by the keeper instead of a readable handle.
+//! A secret handle separates metadata from its one-time zeroizing secret.
+//! `resolve_secret_claims` and `read_secret` refuse signing handles. A signing
+//! handle can only be consumed within the core, where its authenticated lease
+//! scope and eligibility are checked by the vault and keeper before release.
 //!
-//! # Signing vs. secret discrimination (AC3)
+//! Explicit release, lazy expiry, sweeping and capacity eviction bound the
+//! handle table. Signing handles always inherit the authenticated lease's
+//! finite deadline. Removing or consuming a handle does not erase its token's
+//! separate admission charge.
 //!
-//! A handle wraps either [`StoredClaims::Secret`] or [`StoredClaims::Signing`]
-//! claims, mirroring the TypeScript union's `isSigningClaims` discriminator.
-//! `resolve_secret_claims`/`read_secret` refuse a signing-key handle, and
-//! `resolve_signing_claims` refuses a secret handle — both with
-//! [`VaultError::AuthorizationDenied`], matching
-//! `AuthorizationDeniedError` on the TypeScript side exactly (`getSecret()`
-//! rejecting a signing token, `sign()` rejecting a secret token).
-//!
-//! # Lifetime / eviction policy (AC4 — flagged open design item)
-//!
-//! Handles leave the table by explicit release, expiry, or capacity eviction:
-//!
-//! 1. **Explicit release** ([`HandleTable::release`]) — the primary, cheap
-//!    path. A caller that is done with a handle (e.g. the TS wasm bridge,
-//!    once its `CapabilityToken` wrapper is finished with it) releases it
-//!    immediately rather than waiting on the paths below.
-//! 2. **Expiry sweep** — each handle carries an `expires_at: Option<u64>`
-//!    (Unix seconds) supplied by the caller at insert time.
-//!    [`HandleTable::resolve_secret_claims`]/`resolve_signing_claims`/
-//!    `read_secret` all check it lazily (no background timer — this table
-//!    is embedded in several sync/async host runtimes with no shared clock
-//!    thread), and [`HandleTable::sweep_expired`] is exposed for a host that
-//!    wants to sweep proactively (e.g. a CLI daemon loop). A stale handle is
-//!    never resolvable past its `expires_at`, whether or not anyone calls
-//!    `sweep_expired` first.
-//!
-//! 3. **Capacity eviction** — [`HANDLE_TABLE_MAX_SIZE`] bounds handle storage.
-//!    A new handle evicts the oldest inserted handle when the table is full.
-//!
-//! A token's `use_limit` governs future authorizations. Already-issued
-//! handles retain their own lifetime, and removing a handle leaves its token's
-//! finite-use budget in place through expiry.
-//!
-//! ## Why `expires_at` must stay caller-supplied, not hardcoded — and where
-//! ## that stops applying to signing handles (issue #282)
-//!
-//! There is an open product decision (issue #261) about custody of an
-//! automation agent's signing key — an agent that signs non-interactively,
-//! with no human present, over a long-lived identity. This policy
-//! deliberately does **not** assume every handle belongs to a short,
-//! human-approved, interactive session:
-//!
-//! - `expires_at` is **not** derived from "when did the approving human's
-//!   session end" — there is no such concept here. It is bound to whatever
-//!   lifetime the *caller* chose for the underlying token (`authorize()`
-//!   passes the JWE's own `exp` claim, which `setup()`'s `ttl_minutes` fully
-//!   controls, including very long TTLs for a long-lived automation
-//!   identity).
-//! - Refreshing a handle never requires an interactive re-prompt. A
-//!   non-interactive caller re-authorizes by presenting its token again
-//!   (`authorize()`), which is exactly how a long-lived, machine-driven
-//!   caller with an unlimited or high `use_limit` keeps working — no human
-//!   in the loop, no forced short expiry.
-//! - This lifetime model stays structurally open for the **secret** path
-//!   (`insert_secret`/`authorize()`): nothing here hardcodes a short-lived-
-//!   only assumption, and #261 only has to decide *how* a long-lived
-//!   automation identity is provisioned, not fight this table's lifetime
-//!   model to do it.
-//!
-//! The **signing** path is deliberately narrower. Key-material
-//! non-extractability is already provided end-to-end —
-//! [`SigningBackend`](crate::backend::SigningBackend) never returns private
-//! key bytes, whether the caller reaches it through a
-//! handle or not. What is *not* provided anywhere in the system today is
-//! caller non-invocability: there is no invocation-time principal check (no
-//! executable-hash/trust/presence re-check) at the point a handle is
-//! resolved or used. `resolve_signing_claims` is non-consuming — a signing
-//! handle is repeatable, not one-shot — so a `None`-expiry, high-`use_limit`
-//! signing handle would be a durable ambient signing capability redeemable
-//! by mere possession of the [`HandleId`], strictly worse than no handle at
-//! all. Until the issuance-side principal check — an open product decision
-//! tracked in issue #261 — exists, [`crate::vault::VaultKeeper::register_signing_handle`]
-//! (gated as part of issue #282) refuses to mint a
-//! signing handle with `expires_at: None` (see its doc comment and
-//! [`VaultError::AuthorizationDenied`]). A caller-supplied finite
-//! `expires_at` is unaffected and works exactly as described above; only the
-//! never-expiring case is gated, and only for signing handles.
+//! Secret handles inherit a caller-supplied deadline, ordinarily the JWE's
+//! `exp`. The secret-only insertion API also accepts an unbounded deadline
+//! for callers that manage lifetime through explicit release.
 //!
 //! # Usage-limit accounting: single authority (AC5)
 //!
@@ -138,7 +61,7 @@ use zeroize::Zeroizing;
 
 use super::expiry_clock::ExpiryClock;
 use crate::errors::VaultError;
-use crate::types::{SigningClaims, VaultClaims};
+use crate::types::VaultClaims;
 
 /// Independent entry cap for the handle map, legacy JTI counters, and finite
 /// authorization budgets. The handle map and legacy counters evict their
@@ -146,19 +69,14 @@ use crate::types::{SigningClaims, VaultClaims};
 /// and refuse new entries while all slots are live.
 pub const HANDLE_TABLE_MAX_SIZE: usize = 10_000;
 
-/// Opaque handle identifier returned by [`HandleTable::insert_secret`] or by
-/// the crate-internal signing-handle insertion path (see
-/// `crate::vault::VaultKeeper::register_signing_handle`, the sole gated
-/// entry point for signing handles — issue #282).
+/// Opaque identifier for access admitted by this vault.
 ///
 /// Carries no claims data itself — it is a bare, unguessable (UUID v4)
 /// lookup key. **It is bearer capability material, not a public
 /// identifier**: this table has no secondary check beyond a `HashMap`
-/// lookup by id, so whoever presents a
-/// `HandleId` can resolve its claims and read its secret (until the secret
-/// is consumed) for as long as the handle stays live — mere possession is
-/// sufficient, exactly like presenting the JWE token this handle was minted
-/// from. Treat it with the same handling discipline: never log it or
+/// lookup by id. Possession allows a live secret handle to be read once or
+/// an admitted signing handle to be presented to the keeper's use flow.
+/// Treat it with the same handling discipline as its JWE: never log it or
 /// otherwise expose it to an untrusted party, and pass it only across
 /// trusted boundaries (e.g. the WASM FFI boundary within the same trust
 /// domain, as `wasm_impl.rs` does). This deliberately differs from the
@@ -252,27 +170,23 @@ impl From<String> for HandleId {
     }
 }
 
-/// The claims a capability handle can wrap: either an ordinary secret's
-/// [`VaultClaims`] or a signing key's [`SigningClaims`]. Mirrors the
-/// TypeScript `StoredClaims` union (`packages/vaultkeeper/src/identity/session.ts`).
-///
-/// A [`StoredClaims::Secret`] entry's [`VaultClaims::val`] is always empty —
-/// the real secret is held out-of-band in the handle's own `secret` field
-/// (see [`HandleTable::read_secret`]), never inside `StoredClaims` itself, so
-/// a caller that only needs metadata (`resolve_secret_claims`) can never
-/// accidentally observe it.
-#[derive(Debug, Clone)]
-pub enum StoredClaims {
-    /// Claims for an ordinary secret-access handle. Boxed: `VaultClaims` grew
-    /// past clippy's `large_enum_variant` threshold once the signing-lease
-    /// fields (`kty`/`kid`/`kgen`/`pres`, issue #280) were added, and the much
-    /// smaller `Signing(SigningClaims)` variant would otherwise pad every
-    /// `StoredClaims` value (including every `Signing` one) up to the larger
-    /// variant's size.
+/// Signing authority admitted from a sealed token. The authenticating vault
+/// key identifies the key eligible for this existing lease, including the
+/// actual current key used to authenticate a legacy header without `kid`.
+#[derive(Debug)]
+pub(crate) struct SigningLease {
+    /// Authenticated lease scope, expiry, and persisted revocation coordinates.
+    pub(crate) claims: VaultClaims,
+    /// Identifier of the vault key that authenticated these claims.
+    pub(crate) vault_key_id: String,
+}
+
+/// A handle retains its kind; only a secret entry can carry readable material.
+enum StoredClaims {
+    /// The value is held in the entry's one-use zeroizing buffer.
     Secret(Box<VaultClaims>),
-    /// Claims for a signing-key handle. Carries only references (`kid`,
-    /// `backend_ref`) — never key material.
-    Signing(SigningClaims),
+    /// Holds the authenticated scope and revocation coordinates for signing.
+    Signing(Box<SigningLease>),
 }
 
 impl StoredClaims {
@@ -307,10 +221,8 @@ struct HandleEntry {
     /// has consumed it, or always for a [`StoredClaims::Signing`] entry
     /// (which never carries a secret).
     secret: Option<Zeroizing<String>>,
-    /// Unix-seconds absolute expiry. `None` means this handle carries no
-    /// core-imposed expiry of its own (see the module-level "Why
-    /// `expires_at` must stay caller-supplied" note) — eviction then relies
-    /// on explicit release or the FIFO size cap.
+    /// Unix-seconds absolute expiry. `None` is reserved for secret handles
+    /// whose owners rely on explicit release or the FIFO size cap.
     expires_at: Option<u64>,
 }
 
@@ -411,38 +323,20 @@ impl HandleTable {
     /// must not be hardcoded here) — `authorize()` passes the token's own
     /// `exp` claim.
     pub fn insert_secret(&mut self, mut claims: VaultClaims, expires_at: Option<u64>) -> HandleId {
-        // A JWE-based signing-key lease reuses this same `VaultClaims` shape
-        // but never carries a `val` (enforced by `validate_claims`) — its
-        // `secret` is `None` from the start, exactly like a signing handle,
-        // even though it is still stored as `StoredClaims::Secret` (the
-        // dedicated `StoredClaims::Signing`/`insert_signing` path is reserved
-        // for the separate, not-yet-wired engine-swap primitive — see
-        // `VaultKeeper::register_signing_handle`).
+        // This API creates only secret handles. Signing authority enters the
+        // table separately, after the vault validates and admits its lease.
         let secret = claims.val.take().map(Zeroizing::new);
         self.insert(StoredClaims::Secret(Box::new(claims)), secret, expires_at)
     }
 
-    /// Register a signing-key handle. Carries no secret — a signing-key
-    /// handle's `read_secret` is always refused (see [`wrong_kind_error`]).
-    ///
-    /// Deliberately `pub(crate)`, not `pub`, even though [`HandleTable`]
-    /// itself is re-exported from this crate's root (`vaultkeeper-core` is
-    /// published to crates.io). This method performs no `expires_at`
-    /// validation of its own — [`crate::vault::VaultKeeper::register_signing_handle`]
-    /// is the sole gate that refuses a never-expiring (`None`) signing
-    /// handle (issue #282). If this method were `pub`, any downstream crate
-    /// could construct a bare [`HandleTable`] and call it directly with
-    /// `expires_at: None`, minting the exact durable ambient signing
-    /// capability that gate exists to prevent — bypassing
-    /// `register_signing_handle` entirely rather than merely calling it. Keep
-    /// this crate-internal until the issuance-side principal check (issue
-    /// #261) makes a public, ungated `insert_signing` safe to expose again.
-    pub(crate) fn insert_signing(
-        &mut self,
-        claims: SigningClaims,
-        expires_at: Option<u64>,
-    ) -> HandleId {
-        self.insert(StoredClaims::Signing(claims), None, expires_at)
+    /// Register only admitted lease authority, which has a mandatory expiry.
+    pub(crate) fn insert_signing(&mut self, lease: SigningLease) -> HandleId {
+        let expires_at = lease.claims.exp;
+        self.insert(
+            StoredClaims::Signing(Box::new(lease)),
+            None,
+            Some(expires_at),
+        )
     }
 
     fn insert(
@@ -506,16 +400,25 @@ impl HandleTable {
         }
     }
 
-    /// Resolve claims for a `sign()`-style consumer. Refuses a secret handle
-    /// with [`VaultError::AuthorizationDenied`] (AC3), mirroring the
-    /// TypeScript `sign()`'s `isSigningClaims` check.
-    pub fn resolve_signing_claims(&mut self, id: &HandleId) -> Result<SigningClaims, VaultError> {
+    /// Take admitted signing authority once, without exposing its backend
+    /// reference outside core. Taking a handle of the wrong kind leaves it live.
+    pub(crate) fn take_signing(&mut self, id: &HandleId) -> Result<SigningLease, VaultError> {
         self.ensure_live(id)?;
-        let entry = self.entries.get(id).expect("checked live above");
-        match &entry.claims {
-            StoredClaims::Signing(claims) => Ok(claims.clone()),
-            StoredClaims::Secret(_) => Err(wrong_kind_error("signing key", "secret")),
+        if !self
+            .entries
+            .get(id)
+            .expect("checked live above")
+            .claims
+            .is_signing()
+        {
+            return Err(wrong_kind_error("signing key", "secret"));
         }
+        self.entry_order.retain(|existing| existing != id);
+        let entry = self.entries.remove(id).expect("checked live above");
+        let StoredClaims::Signing(lease) = entry.claims else {
+            unreachable!("checked kind above")
+        };
+        Ok(*lease)
     }
 
     /// Read the raw secret behind `id` exactly once (AC2). A second call —
@@ -616,10 +519,16 @@ mod tests {
         }
     }
 
-    fn signing_claims() -> SigningClaims {
-        SigningClaims {
-            kid: "kid-1".to_string(),
-            backend_ref: "signing-key:test".to_string(),
+    fn signing_lease(exp: u64) -> SigningLease {
+        let mut claims = secret_claims("signing-jti", "");
+        claims.val = None;
+        claims.kid = Some("kid-1".to_owned());
+        claims.reference = "signing-key:test".to_owned();
+        claims.kty = Some(crate::types::ClaimsKind::SigningKey);
+        claims.exp = exp;
+        SigningLease {
+            claims,
+            vault_key_id: "vault-key".to_owned(),
         }
     }
 
@@ -752,7 +661,7 @@ mod tests {
     #[test]
     fn signing_handle_refuses_secret_reads() {
         let mut table = HandleTable::new();
-        let id = table.insert_signing(signing_claims(), None);
+        let id = table.insert_signing(signing_lease(u64::MAX));
 
         let err = table.read_secret(&id).unwrap_err();
         assert!(matches!(err, VaultError::AuthorizationDenied { .. }));
@@ -766,17 +675,18 @@ mod tests {
     fn secret_handle_refuses_signing_resolution() {
         let mut table = HandleTable::new();
         let id = table.insert_secret(secret_claims("jti-1", "s3cret"), None);
-        let err = table.resolve_signing_claims(&id).unwrap_err();
+        let err = table.take_signing(&id).unwrap_err();
         assert!(matches!(err, VaultError::AuthorizationDenied { .. }));
     }
 
     #[test]
-    fn resolve_signing_claims_returns_kid_and_backend_ref() {
+    fn taking_a_signing_handle_consumes_it() {
         let mut table = HandleTable::new();
-        let id = table.insert_signing(signing_claims(), None);
-        let claims = table.resolve_signing_claims(&id).unwrap();
-        assert_eq!(claims.kid, "kid-1");
-        assert_eq!(claims.backend_ref, "signing-key:test");
+        let id = table.insert_signing(signing_lease(u64::MAX));
+        let claims = table.take_signing(&id).unwrap();
+        assert_eq!(claims.claims.kid.as_deref(), Some("kid-1"));
+        assert_eq!(claims.claims.reference, "signing-key:test");
+        assert!(table.take_signing(&id).is_err());
     }
 
     /// AC7: expired handle.

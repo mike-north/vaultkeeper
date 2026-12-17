@@ -25,7 +25,7 @@ use vaultkeeper_core::run::{
 };
 use vaultkeeper_core::vault::{MintLeaseOptions, enforce_presence_requirement};
 use vaultkeeper_core::{SecretValue, VaultError};
-use vaultkeeper_keeper::Keeper;
+use vaultkeeper_keeper::{Keeper, SigningKeeper};
 use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Parser)]
@@ -1655,6 +1655,22 @@ async fn cmd_session_mint(host: &Arc<NativeHostPlatform>, profile: &str, entry: 
         return 1;
     }
 
+    // The native issuer uses file custody. A lease for this backend cannot
+    // satisfy a profile that requires a fresh action for every signature.
+    if profile_entry.require_presence_per_use {
+        let error = VaultError::NotCapable {
+            message: format!(
+                "Signing lease for profile '{profile}' entry '{entry}' was refused \
+                              because the file backend cannot prove fresh presence per signature. \
+                              Use a profile that permits file-backed signing, if your policy allows it."
+            ),
+            backend_type: "file".into(),
+            capability: "presencePerUse".into(),
+        };
+        eprintln!("Error: {error}");
+        return 1;
+    }
+
     let ttl_seconds = profile_entry
         .ttl_seconds
         .unwrap_or(vaultkeeper_core::profile::SIGNING_LEASE_DEFAULT_TTL_SECONDS);
@@ -1685,8 +1701,12 @@ async fn cmd_session_mint(host: &Arc<NativeHostPlatform>, profile: &str, entry: 
         interactive,
     };
 
+    let signer = SigningKeeper::new(
+        Box::new(backend),
+        native_audit::NativeAudit::new(host.config_dir()),
+    );
     match vault
-        .mint_signing_lease(host.as_ref(), &backend, &options)
+        .mint_signing_lease(host.as_ref(), &signer, &options)
         .await
     {
         Ok(jwe) => {

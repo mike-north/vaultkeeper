@@ -27,7 +27,7 @@ pub use backend::{
     get_backend_capabilities, is_presence_capable_backend,
 };
 pub use errors::{ExecutableTrustRequiredReason, VaultError};
-pub use identity::{HANDLE_TABLE_MAX_SIZE, HandleId, HandleTable, StoredClaims};
+pub use identity::{HANDLE_TABLE_MAX_SIZE, HandleId, HandleTable};
 pub use resolve::{ResolveOptions, ResolvedEnv, resolve_profile};
 pub use run::{
     FILE_ONLY_DEGRADATION_NOTICE, RunPlan, SetEntry, apply_set_overlay,
@@ -36,7 +36,7 @@ pub use run::{
 pub use types::{
     BackendConfig, ClaimsKind, ExecRequest, ExecResult, FetchRequest, KeyStatus, LeasePresence,
     PreflightCheck, PreflightCheckStatus, PreflightResult, ScopedPreflightCheck, SecretAccessor,
-    SigningAlgorithm, SigningClaims, SigningPublicKey, TrustTier, VaultClaims, VaultConfig,
-    VaultResponse, VerifyRequest,
+    SigningAlgorithm, SigningPublicKey, TrustTier, VaultClaims, VaultConfig, VaultResponse,
+    VerifyRequest,
 };
 pub use vault::{VaultKeeper, enforce_presence_requirement};
