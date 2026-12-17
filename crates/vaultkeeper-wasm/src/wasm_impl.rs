@@ -128,6 +128,7 @@ struct JsHostPlatform {
     config_dir: PathBuf,
     legacy_file_store_dir: Option<PathBuf>,
     platform: Platform,
+    key_unlock: vaultkeeper_core::backend::KeyUnlock,
 }
 
 // SAFETY: In single-threaded WASM, JsValue is never accessed from multiple threads.
@@ -200,13 +201,46 @@ impl JsHostPlatform {
             }
         }
 
+        let key_unlock = read_key_unlock(&host)?;
+
         Ok(Self {
             host,
             config_dir: PathBuf::from(config_dir_str),
             legacy_file_store_dir,
             platform,
+            key_unlock,
         })
     }
+}
+
+/// Read the optional `keyUnlock()` host method: `{ passphrase?, allowPlainKey? }`.
+/// A host without it stays locked, so no store key can be created or opened.
+fn read_key_unlock(host: &JsValue) -> Result<vaultkeeper_core::backend::KeyUnlock, JsError> {
+    use vaultkeeper_core::backend::KeyUnlock;
+    let method = Reflect::get(host, &JsValue::from_str("keyUnlock"))
+        .map_err(|error| JsError::new(&format!("keyUnlock lookup failed: {error:?}")))?;
+    if method.is_undefined() {
+        return Ok(KeyUnlock::locked());
+    }
+    let callback = method
+        .dyn_into::<Function>()
+        .map_err(|_| JsError::new("keyUnlock is not a function"))?;
+    let value = callback
+        .call0(host)
+        .map_err(|error| JsError::new(&format!("keyUnlock() failed: {error:?}")))?;
+    let passphrase = Reflect::get(&value, &JsValue::from_str("passphrase"))
+        .ok()
+        .and_then(|v| v.as_string())
+        .filter(|v| !v.is_empty());
+    let allow_plain = Reflect::get(&value, &JsValue::from_str("allowPlainKey"))
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let unlock = match passphrase {
+        Some(passphrase) => KeyUnlock::with_passphrase(passphrase),
+        None => KeyUnlock::locked(),
+    };
+    Ok(unlock.allowing_plain_key(allow_plain))
 }
 
 fn get_method(obj: &JsValue, name: &str) -> Result<Function, JsError> {
@@ -1025,6 +1059,10 @@ impl HostPlatform for JsHostPlatform {
 
     fn config_dir(&self) -> &Path {
         &self.config_dir
+    }
+
+    fn key_unlock(&self) -> vaultkeeper_core::backend::KeyUnlock {
+        self.key_unlock.clone()
     }
 
     fn legacy_file_store_dir(&self) -> Option<&Path> {

@@ -719,7 +719,8 @@ export function createNodeHost(
           args,
           {
             encoding: 'buffer',
-            env: options?.env ? { ...process.env, ...options.env } : undefined,
+            // The store passphrase never reaches a child process.
+            env: { ...process.env, VAULTKEEPER_PASSPHRASE: undefined, ...options?.env },
             cwd: options?.cwd,
           },
           (error, stdout, stderr) => {
@@ -1106,6 +1107,17 @@ export function createNodeHost(
       return configDir
     },
 
+    /**
+     * Store key unlock: `VAULTKEEPER_PASSPHRASE` wraps store keys, and
+     * `VAULTKEEPER_DEV_PLAIN_KEY=1` permits plain key files (development only).
+     */
+    keyUnlock(): { passphrase?: string; allowPlainKey: boolean } {
+      const passphrase = process.env.VAULTKEEPER_PASSPHRASE
+      return {
+        ...(passphrase === undefined || passphrase === '' ? {} : { passphrase }),
+        allowPlainKey: process.env.VAULTKEEPER_DEV_PLAIN_KEY === '1',
+      }
+    },
     /**
      * Issue #239: bridges `HostPlatform::http_fetch` to Node's global
      * `fetch` (stable since Node 20, this package's minimum supported

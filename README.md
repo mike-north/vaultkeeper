@@ -427,6 +427,18 @@ satisfied from a cached or session unlock. Inspect it with `vaultkeeper backend 
 [library README](packages/vaultkeeper/README.md#presence-per-use-require-a-fresh-human-action) for the
 per-backend truth basis and the cached-OS-unlock caveat.
 
+## Unlocking file stores
+
+The file backend's key never rests as a plain file. It is wrapped under a passphrase
+(Argon2id, then AES-256-GCM) and read back with the same passphrase. Set `VAULTKEEPER_PASSPHRASE`
+in the environment of the process that opens the store; the TypeScript library, the native CLI and
+the WASM SDK read the same wrapped format. A missing or wrong passphrase raises
+`BackendLockedError` and never replaces the key.
+
+For development only, `VAULTKEEPER_DEV_PLAIN_KEY=1` permits a plain key file. `doctor` warns while
+it is set. A plain key left by an earlier version needs that flag until the store is re-created
+under a passphrase.
+
 ## Platforms
 
 The **zero-config default is the `file` backend on every platform** — a bare `VaultKeeper.init()` or `vaultkeeper config init` (no `--backend`) never silently writes to your real OS credential store. Each platform additionally offers a native credential store you can **opt into** explicitly (`--backend <type>`, or an explicit config):

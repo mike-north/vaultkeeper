@@ -4,6 +4,7 @@ use std::path::Path;
 
 use zeroize::Zeroizing;
 
+use crate::util::key_unlock::{decode_key, encode_key};
 use crate::{VaultError, backend::HostPlatform};
 
 const KEY_BYTES: usize = 32;
@@ -12,6 +13,10 @@ const KEY_BYTES: usize = 32;
 /// links, matching the TypeScript library's `MAX_KEY_FILE_BYTES`. A larger
 /// file is malformed key material and is never buffered whole.
 pub(crate) const KEY_FILE_MAX_BYTES: u64 = 1024;
+
+/// Decode the bytes of a key file already read, for callers that prove
+/// ownership of a record against a key. See [`decode_key`].
+pub(crate) use crate::util::key_unlock::decode_key as decode_key_file;
 
 /// The most bytes read from a file-store entry or sealed record without
 /// following links. Envelopes are far smaller; the cap only stops a planted
@@ -131,7 +136,8 @@ async fn read_key_if_present(
         }) if code == "EFBIG" => return Err(invalid()),
         Err(err) => return Err(err),
     };
-    let key = Zeroizing::new(bytes);
+    let bytes = Zeroizing::new(bytes);
+    let key = decode_key(&host.key_unlock(), &bytes, &path.display().to_string())?;
     if key.len() != KEY_BYTES {
         return Err(invalid());
     }
@@ -407,9 +413,10 @@ async fn publish(
     key: &[u8],
     publication: Publication,
 ) -> Result<bool, VaultError> {
+    let contents = encode_key(&host.key_unlock(), key, &path.display().to_string())?;
     match publication {
-        Publication::Ordinary => host.publish_file_if_absent(path, key).await,
-        Publication::Signing => host.write_file_if_absent(path, key, 0o600).await,
+        Publication::Ordinary => host.publish_file_if_absent(path, &contents).await,
+        Publication::Signing => host.write_file_if_absent(path, &contents, 0o600).await,
     }
 }
 
@@ -506,6 +513,9 @@ mod tests {
 
     #[async_trait::async_trait]
     impl HostPlatform for UnreadableOnRecheck {
+        fn key_unlock(&self) -> crate::backend::KeyUnlock {
+            crate::backend::KeyUnlock::development_plain_key()
+        }
         async fn exec(
             &self,
             _cmd: &str,

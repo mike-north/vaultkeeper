@@ -968,7 +968,20 @@ async fn read_proving_key(
     match persistent_key::read_if_present_with(host, key_path, Links::Refuse, KEY_FILE_MAX_BYTES)
         .await
     {
-        Ok(key) => Ok(key.map(Zeroizing::new)),
+        Ok(Some(bytes)) => {
+            let bytes = Zeroizing::new(bytes);
+            match persistent_key::decode_key_file(
+                &host.key_unlock(),
+                &bytes,
+                &key_path.display().to_string(),
+            ) {
+                Ok(key) => Ok(Some(key)),
+                // Malformed key material proves nothing.
+                Err(VaultError::Decryption { .. }) => Ok(None),
+                Err(err) => Err(err),
+            }
+        }
+        Ok(None) => Ok(None),
         Err(err) if has_fs_code(&err, "EFBIG") => Ok(None),
         Err(err) => Err(err),
     }
@@ -1556,6 +1569,9 @@ mod tests {
 
     #[async_trait::async_trait]
     impl HostPlatform for TestHost {
+        fn key_unlock(&self) -> crate::backend::KeyUnlock {
+            crate::backend::KeyUnlock::development_plain_key()
+        }
         async fn exec(
             &self,
             _cmd: &str,

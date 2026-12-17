@@ -465,6 +465,10 @@ export interface WasmHostPlatform {
     fileFingerprint(path: string): Promise<FileFingerprint | undefined>;
     fileModifiedMs?(path: string): Promise<number | undefined>;
     httpFetch(request: HttpFetchRequest): Promise<HttpFetchResponse>;
+    keyUnlock?(): {
+        passphrase?: string;
+        allowPlainKey?: boolean;
+    };
     legacyFileStoreDir?(): string;
     // (undocumented)
     listDir(path: string): Promise<string[]>;

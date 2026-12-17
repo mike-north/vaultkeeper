@@ -91,6 +91,9 @@ struct RealFsHost {
 
 #[async_trait::async_trait]
 impl HostPlatform for RealFsHost {
+    fn key_unlock(&self) -> vaultkeeper_core::backend::KeyUnlock {
+        vaultkeeper_core::backend::KeyUnlock::development_plain_key()
+    }
     /// These fixtures are only used for minting in an isolated directory
     /// before the CLI starts. No fixture replaces an initialized key store.
     async fn file_fingerprint(

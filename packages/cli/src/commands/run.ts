@@ -212,7 +212,8 @@ async function launchWithFullTransparency(
     process.on('SIGTERM', forward)
 
     const child = spawn(commandName, command.slice(1), {
-      env: { ...process.env, ...env },
+      // The store passphrase never reaches a child process.
+      env: { ...process.env, VAULTKEEPER_PASSPHRASE: undefined, ...env },
       stdio: 'inherit',
     })
     handle.child = child

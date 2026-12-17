@@ -14,6 +14,7 @@ import {
 } from './checks.js'
 import { currentPlatform } from '../util/platform.js'
 import { loadConfig } from '../config.js'
+import { currentKeyUnlock } from '../util/key-unlock.js'
 import {
   ConfigParseError,
   ConfigValidationError,
@@ -168,6 +169,11 @@ export async function runDoctor(options?: RunDoctorOptions): Promise<PreflightRe
     ...resolved.map(({ required, result }) => ({ ...result, required })),
   ]
 
+  if (currentKeyUnlock().allowPlainKey) {
+    warnings.push(
+      'Development mode: plain store key files are allowed (VAULTKEEPER_DEV_PLAIN_KEY=1). Store keys may rest unprotected; unset it and set VAULTKEEPER_PASSPHRASE outside development',
+    )
+  }
   return { checks, ready, warnings, nextSteps }
 }
 

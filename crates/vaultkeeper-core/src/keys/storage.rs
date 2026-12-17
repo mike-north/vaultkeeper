@@ -2695,6 +2695,9 @@ mod tests {
 
     #[async_trait::async_trait]
     impl HostPlatform for TestHost {
+        fn key_unlock(&self) -> crate::backend::KeyUnlock {
+            crate::backend::KeyUnlock::development_plain_key()
+        }
         async fn exec(
             &self,
             _cmd: &str,
@@ -4515,6 +4518,9 @@ mod tests {
 
     #[async_trait::async_trait]
     impl HostPlatform for DefaultLockHost {
+        fn key_unlock(&self) -> crate::backend::KeyUnlock {
+            crate::backend::KeyUnlock::development_plain_key()
+        }
         async fn exec(
             &self,
             _cmd: &str,
@@ -4598,6 +4604,9 @@ mod tests {
 
         #[async_trait::async_trait]
         impl HostPlatform for OtherErrorHost {
+            fn key_unlock(&self) -> crate::backend::KeyUnlock {
+                crate::backend::KeyUnlock::development_plain_key()
+            }
             async fn exec(
                 &self,
                 _cmd: &str,
@@ -4684,6 +4693,9 @@ mod tests {
 
     #[async_trait::async_trait]
     impl HostPlatform for ContendedFreshHost {
+        fn key_unlock(&self) -> crate::backend::KeyUnlock {
+            crate::backend::KeyUnlock::development_plain_key()
+        }
         async fn exec(
             &self,
             _cmd: &str,
@@ -4844,6 +4856,9 @@ mod tests {
 
         #[async_trait::async_trait]
         impl HostPlatform for NoLockHost {
+            fn key_unlock(&self) -> crate::backend::KeyUnlock {
+                crate::backend::KeyUnlock::development_plain_key()
+            }
             async fn exec(
                 &self,
                 cmd: &str,
@@ -5125,6 +5140,9 @@ mod tests {
 
     #[async_trait::async_trait]
     impl HostPlatform for RaceDuringTakeoverHost {
+        fn key_unlock(&self) -> crate::backend::KeyUnlock {
+            crate::backend::KeyUnlock::development_plain_key()
+        }
         async fn exec(
             &self,
             cmd: &str,
@@ -5323,6 +5341,9 @@ mod tests {
 
     #[async_trait::async_trait]
     impl HostPlatform for InterleaveHost {
+        fn key_unlock(&self) -> crate::backend::KeyUnlock {
+            crate::backend::KeyUnlock::development_plain_key()
+        }
         async fn exec(
             &self,
             cmd: &str,
@@ -5828,6 +5849,9 @@ mod tests {
 
         #[async_trait::async_trait]
         impl HostPlatform for CopyRenameHost {
+            fn key_unlock(&self) -> crate::backend::KeyUnlock {
+                crate::backend::KeyUnlock::development_plain_key()
+            }
             async fn exec(
                 &self,
                 cmd: &str,

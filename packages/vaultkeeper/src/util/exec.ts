@@ -67,6 +67,8 @@ export function execCommandFull(
     let proc: ChildProcess
     try {
       proc = spawn(command, args, {
+        // The store passphrase never reaches a child process.
+        env: { ...process.env, VAULTKEEPER_PASSPHRASE: undefined },
         stdio: [options?.stdin !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       })
     } catch {

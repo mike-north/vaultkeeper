@@ -291,6 +291,14 @@ export interface WasmHostPlatform {
    */
   legacyFileStoreDir?(): string
   /**
+   * How store keys are opened: the passphrase that wraps them, and whether a
+   * plain key file may be used (development only). A host without this method
+   * is locked: no file store or signing key can be created or opened.
+   * {@link createNodeHost} reads `VAULTKEEPER_PASSPHRASE` and
+   * `VAULTKEEPER_DEV_PLAIN_KEY=1` from the environment.
+   */
+  keyUnlock?(): { passphrase?: string; allowPlainKey?: boolean }
+  /**
    * Perform an HTTP request through the host's networking stack (issue
    * #239). {@link createNodeHost} implements this over the global `fetch`.
    *

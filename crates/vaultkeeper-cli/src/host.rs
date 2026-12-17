@@ -1503,6 +1503,19 @@ fn write_file_secure_unix(
 
 #[async_trait::async_trait]
 impl HostPlatform for NativeHostPlatform {
+    /// The passphrase comes from `VAULTKEEPER_PASSPHRASE`. A plain key file is
+    /// used only when `VAULTKEEPER_DEV_PLAIN_KEY=1`, for development.
+    fn key_unlock(&self) -> vaultkeeper_core::backend::KeyUnlock {
+        use vaultkeeper_core::backend::KeyUnlock;
+        let unlock = match std::env::var("VAULTKEEPER_PASSPHRASE") {
+            Ok(passphrase) if !passphrase.is_empty() => KeyUnlock::with_passphrase(passphrase),
+            _ => KeyUnlock::locked(),
+        };
+        unlock.allowing_plain_key(
+            std::env::var("VAULTKEEPER_DEV_PLAIN_KEY").is_ok_and(|value| value == "1"),
+        )
+    }
+
     async fn exec(
         &self,
         cmd: &str,
@@ -1513,6 +1526,8 @@ impl HostPlatform for NativeHostPlatform {
 
         let mut command = Command::new(cmd);
         command.args(args);
+        // The store passphrase never reaches a child process.
+        command.env_remove("VAULTKEEPER_PASSPHRASE");
         if let Some(env) = options.env {
             for (key, value) in env {
                 command.env(key, value);
@@ -5058,6 +5073,9 @@ mod tests {
 
     #[async_trait::async_trait]
     impl HostPlatform for SlowLockIo {
+        fn key_unlock(&self) -> vaultkeeper_core::backend::KeyUnlock {
+            vaultkeeper_core::backend::KeyUnlock::development_plain_key()
+        }
         async fn exec(
             &self,
             cmd: &str,
@@ -6581,6 +6599,9 @@ mod tests {
     #[cfg(unix)]
     #[async_trait::async_trait]
     impl HostPlatform for SwappedAfterCheck {
+        fn key_unlock(&self) -> vaultkeeper_core::backend::KeyUnlock {
+            vaultkeeper_core::backend::KeyUnlock::development_plain_key()
+        }
         async fn exec(
             &self,
             cmd: &str,

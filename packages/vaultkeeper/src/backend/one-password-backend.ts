@@ -375,6 +375,7 @@ export class OnePasswordBackend implements ListableBackend, PresenceCapableBacke
 
       const accountArg = this.account ?? ''
       const child = spawn(process.execPath, [workerPath, accountArg, this.vaultId, id], {
+        env: { ...process.env, VAULTKEEPER_PASSPHRASE: undefined },
         stdio: ['ignore', 'pipe', 'pipe'],
       })
 
@@ -487,6 +488,7 @@ export class OnePasswordBackend implements ListableBackend, PresenceCapableBacke
       const accountArg = this.account ?? ''
       const needsStdin = secret !== undefined
       const child = spawn(process.execPath, [workerPath, accountArg, this.vaultId, id, op], {
+        env: { ...process.env, VAULTKEEPER_PASSPHRASE: undefined },
         stdio: [needsStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       })
 
