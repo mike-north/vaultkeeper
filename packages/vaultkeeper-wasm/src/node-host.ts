@@ -696,6 +696,9 @@ function legacyFileStoreDirFor(home: string): string | undefined {
  * Override with `VAULTKEEPER_CONFIG_DIR` environment variable.
  * Pass dangerouslySkipAclCheck in options to permit writes with a warning
  * when the host cannot remove inherited macOS ACLs from its staging directory.
+ * With the Node permission model on macOS, the audit sink requires
+ * --allow-child-process to maintain audit file privacy even when the custody
+ * staging option is set.
  *
  * @public
  */

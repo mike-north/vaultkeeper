@@ -346,6 +346,10 @@ describe('@vaultkeeper/wasm SDK', () => {
           executable.hash,
         ])
         assert.ok((await stat(join(real, 'config', '.keys.wrap'))).isFile())
+        assert.match(
+          await readFile(join(real, 'config', 'keeper-audit-node.jsonl'), 'utf8'),
+          /"outcome":"decision"/,
+        )
         assert.ok(!(await readdir(dir)).includes('config'))
       })
     },
@@ -945,7 +949,7 @@ describe('@vaultkeeper/wasm SDK', () => {
         ),
         { vaultErrorCode: 'filesystem', code: 'ENOSPC', message: /disk full/ },
       )
-      assert.deepEqual(await readdir(dir), [])
+      assert.deepEqual(await readdir(dir), ['keeper-audit-node.jsonl'])
     })
   })
 
@@ -1090,6 +1094,7 @@ describe('@vaultkeeper/wasm SDK', () => {
             const key = await readFile(keyPath)
             assert.equal(key.byteLength, 32)
             if (state === 'repair') assert.deepEqual(key, candidate)
+            assert.match(await readFile(join(target, '.vka'), 'utf8'), /"outcome":"decision"/)
           } finally {
             vault.dispose()
           }

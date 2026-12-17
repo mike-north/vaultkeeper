@@ -86,6 +86,21 @@ fn single_secret_profile() -> serde_json::Value {
     })
 }
 
+/// Seed the vault separately so launch tests exercise the read boundary
+/// independently of first-time key publication and its audit record.
+fn seed_launch_test_keys(dir: &TempDir) {
+    let output = Command::new(vk_bin())
+        .env("VAULTKEEPER_CONFIG_DIR", dir.path())
+        .arg("rotate-key")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// A mixed launch audits all backend reads, including a read used only to mint a JWE.
 #[test]
 fn profile_and_set_audit_each_read_before_launch() {
@@ -98,8 +113,10 @@ fn profile_and_set_audit_each_read_before_launch() {
     store_secret(&dir, "greeting", "sentinel-greeting");
     store_secret(&dir, "lease-input", "sentinel-sealed-input");
     store_secret(&dir, "extra", "sentinel-extra");
+    seed_launch_test_keys(&dir);
 
     let audit = dir.path().join("keeper-audit.jsonl");
+    let provisioned = fs::read_to_string(&audit).unwrap();
     let launch = |dry_run| {
         let mut command = Command::new(vk_bin());
         command.env("VAULTKEEPER_CONFIG_DIR", dir.path());
@@ -118,13 +135,17 @@ fn profile_and_set_audit_each_read_before_launch() {
             "--",
             "sh",
             "-c",
-            "test \"$(wc -l < \"$VAULTKEEPER_CONFIG_DIR/keeper-audit.jsonl\")\" -ge 6 && \
+            "test \"$(grep -c '\"outcome\":\"released\"' \"$VAULTKEEPER_CONFIG_DIR/keeper-audit.jsonl\")\" -ge 3 && \
              printf '%s\n' \"$GREETING\" \"$LEASE\" \"$EXTRA\"",
         ]);
         command.output().unwrap()
     };
     assert!(launch(true).status.success());
-    assert!(!audit.exists(), "planning does not open an audit file");
+    assert_eq!(
+        fs::read_to_string(&audit).unwrap(),
+        provisioned,
+        "planning does not append"
+    );
 
     let first = launch(false);
     assert!(
@@ -151,6 +172,8 @@ fn profile_and_set_audit_each_read_before_launch() {
     );
     assert!(!bytes.contains("sentinel-"));
     let records: Vec<serde_json::Value> = bytes
+        .strip_prefix(&provisioned)
+        .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
@@ -172,7 +195,9 @@ fn profile_and_set_audit_each_read_before_launch() {
 fn profile_refuses_an_unsafe_audit_file() {
     for unsafe_target in ["directory", "symlink", "hardlink", "shared", "read-only"] {
         let dir = run_test_env(&single_secret_profile());
+        seed_launch_test_keys(&dir);
         let audit = dir.path().join("keeper-audit.jsonl");
+        fs::remove_file(&audit).unwrap();
         let other = dir.path().join("untouched");
         fs::write(&other, b"untouched").unwrap();
         fs::set_permissions(&other, fs::Permissions::from_mode(0o600)).unwrap();
@@ -213,6 +238,7 @@ fn profile_refuses_an_unsafe_audit_file() {
 fn profile_launch_preserves_a_torn_audit_tail() {
     let dir = run_test_env(&single_secret_profile());
     store_secret(&dir, "greeting", "private");
+    seed_launch_test_keys(&dir);
     let audit = dir.path().join("keeper-audit.jsonl");
     fs::write(&audit, b"{\"outcome\":").unwrap();
     fs::set_permissions(&audit, fs::Permissions::from_mode(0o600)).unwrap();
@@ -244,6 +270,9 @@ fn profile_launch_preserves_a_torn_audit_tail() {
 fn concurrent_profile_launches_append_each_audit_record() {
     let dir = run_test_env(&single_secret_profile());
     store_secret(&dir, "greeting", "private");
+    seed_launch_test_keys(&dir);
+    let audit = dir.path().join("keeper-audit.jsonl");
+    let provisioned = fs::read_to_string(&audit).unwrap();
     let children: Vec<_> = (0..4)
         .map(|_| {
             Command::new(vk_bin())
@@ -262,8 +291,10 @@ fn concurrent_profile_launches_append_each_audit_record() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    let lines = fs::read_to_string(dir.path().join("keeper-audit.jsonl")).unwrap();
+    let lines = fs::read_to_string(audit).unwrap();
     let records: Vec<serde_json::Value> = lines
+        .strip_prefix(&provisioned)
+        .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
@@ -291,6 +322,9 @@ fn concurrent_profile_launches_append_each_audit_record() {
 fn profile_audit_rejects_extended_acl_grants() {
     let dir = run_test_env(&single_secret_profile());
     store_secret(&dir, "greeting", "private");
+    seed_launch_test_keys(&dir);
+    let audit = dir.path().join("keeper-audit.jsonl");
+    fs::remove_file(&audit).unwrap();
     let grant = |path: &Path, acl: &str| {
         assert!(
             Command::new("/bin/chmod")
@@ -306,7 +340,6 @@ fn profile_audit_rejects_extended_acl_grants() {
         "everyone allow list,search,read,file_inherit,directory_inherit",
     );
     assert_profile_secret(&dir, b"private");
-    let audit = dir.path().join("keeper-audit.jsonl");
     grant(&audit, "everyone allow read");
     let output = Command::new(vk_bin())
         .env("VAULTKEEPER_CONFIG_DIR", dir.path())

@@ -310,6 +310,32 @@ presence is absent from the signing outcome, the signature stays inside the
 keeper and the audit uses `voided`. An admitted use remains spent. Signing
 records use an `attemptId` and the same last-outcome rule as sealed releases.
 
+The native CLI and WASM SDK use the keeper for secret storage and deletion,
+and the native CLI also uses it to inspect the configured backend's capabilities.
+Each operation needs its own acknowledged decision before calling custody.
+An operation that requires presence first has a separate decision for the live
+capability probe. A probe establishes no presence evidence, and a failed or
+insufficient probe prevents the requested operation.
+
+The native CLI and WASM bridge open sealed-token state with
+`VaultKeeper::init_governed` and an audit sink. Initial creation and rotation
+require acknowledgement before generating and publishing a key. Opening existing
+key state only authenticates the sealed-token adapter's state. The adapter still
+owns atomic publication, locking and the existing revocation checks. Emergency
+vault-key revocation and both native lease revocation selectors attempt their
+own records and proceed on audit failure, so an unavailable log cannot keep
+existing authority live. Secret deletion requires acknowledgement because deleting
+the stored entry leaves already-issued sealed tokens usable.
+
+Administrative records describe admission. They contain no values, key bytes,
+or bearer tokens. The keeper length-frames the request digest inputs as it
+does for reads. The secret administration domain is
+`vaultkeeper-secret-administration-v1`, followed by the backend type, operation
+and target. A write or delete includes its presence requirement, and a scoped
+probe includes the operation it supports. The sealed-key administration domain
+is `vaultkeeper-sealed-key-administration-v1`, followed by the vault directory,
+operation, selector and numeric parameter where applicable.
+
 The WASM SDK routes `retrieve()` and the secret accessor's `read()` through the keeper.
 For `retrieve()`, the keeper requires an acknowledged allow before custody access and an
 acknowledged release before the UTF-8 handoff. If the stored bytes cannot be returned as
@@ -327,14 +353,16 @@ The keeper supplies a schema-versioned JSON line with its newline and no secret 
 bearer token. The callback returns literal `true` synchronously after durable acceptance.
 A missing callback prevents vault creation with `AuthorizationDeniedError`. A sink that
 throws or fails to acknowledge prevents release with the same error type. The Node host
-uses its own owner-only `keeper-audit-node.jsonl`, separate from the native CLI's audit file
+uses its own owner-only `keeper-audit-node.jsonl`, using `.vka` in the same directory
+when the full name exceeds the filesystem's path limit. The Node sink has its own file
 and lock. Each record is appended in one write and synced before acknowledgement. On POSIX,
 the directory is also opened and synced; inability to open it refuses acknowledgement.
 Node's permission model disables fsync, so in that mode the host relies on synchronous file
 writes and cannot guarantee directory-entry durability. On Windows directory sync is unavailable.
-On macOS
-the sink removes ACLs with `/bin/chmod`; on Windows it relies on the vault directory's
-protection, as do the host's other private files. Unsafe files are refused.
+On macOS the sink removes ACLs with `/bin/chmod`. Node's permission model requires
+`--allow-child-process` for this audit sink, including when the custody staging
+option `dangerouslySkipAclCheck` is set. On Windows the sink relies on the vault
+directory's protection, as do the host's other private files. Unsafe files are refused.
 A write cut short leaves an unterminated fragment; the next record starts on a new line, and
 readers MUST skip a line that is not a complete JSON record.
 
@@ -364,6 +392,11 @@ failures. `AuditRecord::to_json_line` defines the shared native and WASM record 
   `SealedToken`. The keeper's request digest length-frames the domain `vaultkeeper-sealed-env-v1`,
   compact JWE and destination variable using big-endian 64-bit byte lengths. The file stores only
   the digest and attempt metadata. `lease-ended` voids the release on key revocation or expiry.
+  `Keeper::store_secret`, `delete_secret` and `inspect_capabilities` dispatch
+  typed administrative operations on the owned backend. `apply_vault_key_operation`
+  admits a `VaultKeyOperation` and passes the same host and operation to the
+  trusted sealed-token adapter. The pre-existing Rust `VaultKeeper::init` and
+  custody-only interfaces remain available for legacy or standalone embedding.
   Its public Rust surface is recorded in `crates/vaultkeeper-keeper/public-api.txt` and checked alongside
   the custody and core listings under the surface-artifact gate (§3.5).
 - **Rust custody outcomes.** `SecretBackend::{retrieve_with_outcome,store_with_outcome,delete_with_outcome}`

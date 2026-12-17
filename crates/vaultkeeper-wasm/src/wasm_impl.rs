@@ -1927,12 +1927,13 @@ pub async fn create_vault_keeper(
         false
     };
 
-    let vault = vaultkeeper_core::VaultKeeper::init(
+    let vault = vaultkeeper_core::VaultKeeper::init_governed(
         host.as_ref(),
         Some(VaultKeeperOptions {
             skip_doctor,
             ..Default::default()
         }),
+        Arc::new(audit.clone()),
     )
     .await
     .map_err(|e| vault_error_to_js(&e))?;
@@ -2111,14 +2112,12 @@ impl WasmVaultKeeper {
         to_js_value(&self.config)
     }
 
-    /// Store a secret via the file backend.
+    /// Store a secret after keeper acknowledgement for the configured file backend.
     ///
     /// The resolved configuration selects the file store for every operation.
     pub async fn store(&self, id: &str, secret: &str) -> Result<(), JsValue> {
-        let backend = FileBackend::from_config(self.host.clone(), &self.config)
-            .map_err(|e| vault_error_to_js(&e))?;
-        backend
-            .store(id, &SecretValue::from(secret))
+        self.secret_keeper()?
+            .store_secret(id, &SecretValue::from(secret), false)
             .await
             .map_err(|e| vault_error_to_js(&e))
     }
@@ -2126,9 +2125,7 @@ impl WasmVaultKeeper {
     /// Retrieve a file-backed secret through the keeper, then decode for the
     /// SDK's text boundary while the custody allocation remains zeroizing.
     pub async fn retrieve(&self, id: &str) -> Result<JsString, JsValue> {
-        let backend = FileBackend::from_config(self.host.clone(), &self.config)
-            .map_err(|e| vault_error_to_js(&e))?;
-        Keeper::new(Box::new(backend), self.audit.clone())
+        self.secret_keeper()?
             .read_embedded_secret(id, *uuid::Uuid::new_v4().as_bytes(), |secret| {
                 secret_text(&secret).map(JsString::from)
             })
@@ -2136,11 +2133,21 @@ impl WasmVaultKeeper {
             .map_err(|e| vault_error_to_js(&e))
     }
 
-    /// Delete a secret via the file backend.
+    /// Delete a secret after keeper acknowledgement for the configured file backend.
     pub async fn delete(&self, id: &str) -> Result<(), JsValue> {
+        self.secret_keeper()?
+            .delete_secret(id, false)
+            .await
+            .map_err(|e| vault_error_to_js(&e))
+    }
+}
+
+impl WasmVaultKeeper {
+    /// Binding methods receive an audited keeper that owns the file backend.
+    fn secret_keeper(&self) -> Result<Keeper<JsAuditSink>, JsValue> {
         let backend = FileBackend::from_config(self.host.clone(), &self.config)
             .map_err(|e| vault_error_to_js(&e))?;
-        backend.delete(id).await.map_err(|e| vault_error_to_js(&e))
+        Ok(Keeper::new(Box::new(backend), self.audit.clone()))
     }
 }
 

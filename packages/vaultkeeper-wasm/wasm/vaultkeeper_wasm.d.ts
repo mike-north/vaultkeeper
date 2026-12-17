@@ -52,7 +52,7 @@ export class WasmVaultKeeper {
      */
     config(): any;
     /**
-     * Delete a secret via the file backend.
+     * Delete a secret after keeper acknowledgement for the configured file backend.
      */
     delete(id: string): Promise<void>;
     /**
@@ -96,7 +96,7 @@ export class WasmVaultKeeper {
      */
     setup(secret_name: string, secret_value: string, options: any): Promise<string>;
     /**
-     * Store a secret via the file backend.
+     * Store a secret after keeper acknowledgement for the configured file backend.
      *
      * The resolved configuration selects the file store for every operation.
      */

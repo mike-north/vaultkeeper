@@ -944,6 +944,8 @@ async fn run_token_combines_with_set_into_the_same_environment() {
         .unwrap();
     assert!(store.wait().unwrap().success());
 
+    let audit = dir.path().join("keeper-audit.jsonl");
+    let provisioned = fs::read_to_string(&audit).unwrap();
     let output = Command::new(vk_bin())
         .env("VAULTKEEPER_CONFIG_DIR", dir.path())
         .args([
@@ -968,10 +970,11 @@ async fn run_token_combines_with_set_into_the_same_environment() {
     );
 
     // The token and the custody-backed overlay are separate keeper releases.
-    let audit = dir.path().join("keeper-audit.jsonl");
     let contents = fs::read_to_string(&audit).unwrap();
     assert!(!contents.contains("extra-secret-value") && !contents.contains("token-value"));
     let records: Vec<serde_json::Value> = contents
+        .strip_prefix(&provisioned)
+        .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
