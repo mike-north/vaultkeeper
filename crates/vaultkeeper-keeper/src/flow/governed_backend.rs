@@ -3,10 +3,10 @@ use super::Authorization;
 use vaultkeeper_custody::{CustodyOutcome, SecretValue, VaultError, backend::SecretBackend};
 
 /// Owns custody without giving the embedding caller a route back to it.
-pub(super) struct GovernedBackend<B>(B);
+pub(super) struct GovernedBackend(Box<dyn SecretBackend>);
 
-impl<B: SecretBackend> GovernedBackend<B> {
-    pub(super) fn new(backend: B) -> Self {
+impl GovernedBackend {
+    pub(super) fn new(backend: Box<dyn SecretBackend>) -> Self {
         Self(backend)
     }
     pub(super) fn backend_type(&self) -> &str {

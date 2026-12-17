@@ -84,7 +84,9 @@ impl AuditRecord {
 
 /// Acknowledges a record only when it has been accepted by the audit system.
 /// Errors are deliberately not propagated because sink diagnostics may be sensitive.
-#[async_trait::async_trait]
+// A JavaScript-backed sink awaits futures that are not `Send` on wasm32.
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 pub trait AuditSink: Send + Sync {
     async fn record(&self, record: &AuditRecord) -> Result<(), VaultError>;
 }

@@ -88,8 +88,8 @@ fn request() -> ReadRequest {
         Sink::TrustedEmbedder,
     )
 }
-fn keeper(state: &Arc<Mutex<State>>) -> Keeper<Backend, Audit> {
-    Keeper::new(Backend(state.clone()), Audit(state.clone()))
+fn keeper(state: &Arc<Mutex<State>>) -> Keeper<Audit> {
+    Keeper::new(Box::new(Backend(state.clone())), Audit(state.clone()))
 }
 
 #[tokio::test]

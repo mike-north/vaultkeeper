@@ -139,16 +139,17 @@ const _: fn() = || {
 /// ```
 /// ```compile_fail
 /// use vaultkeeper_keeper::Keeper;
-/// fn take_backend<B, A>(keeper: Keeper<B, A>) { let _ = keeper.backend; }
+/// fn take_backend<A>(keeper: Keeper<A>) { let _ = keeper.backend; }
 /// ```
-pub struct Keeper<B, A> {
-    backend: GovernedBackend<B>,
+pub struct Keeper<A> {
+    backend: GovernedBackend,
     audit: A,
 }
 
-impl<B: SecretBackend, A: AuditSink> Keeper<B, A> {
-    /// Transfer custody and audit ownership to the keeper.
-    pub fn new(backend: B, audit: A) -> Self {
+impl<A: AuditSink> Keeper<A> {
+    /// Transfer custody and audit ownership to the keeper. The backend is
+    /// boxed, as `BackendRegistry::create` returns it.
+    pub fn new(backend: Box<dyn SecretBackend>, audit: A) -> Self {
         Self {
             backend: GovernedBackend::new(backend),
             audit,
