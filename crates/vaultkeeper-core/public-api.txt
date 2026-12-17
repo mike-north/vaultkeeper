@@ -512,6 +512,10 @@ pub vaultkeeper_core::types::VerifyRequest::jws: alloc::string::String
 pub vaultkeeper_core::types::VerifyRequest::payload: alloc::vec::Vec<u8>
 pub vaultkeeper_core::types::VerifyRequest::public_key: alloc::string::String
 pub mod vaultkeeper_core::vault
+pub struct vaultkeeper_core::vault::EmbeddedToken
+impl vaultkeeper_core::vault::EmbeddedToken
+pub fn vaultkeeper_core::vault::EmbeddedToken::handle_id(&self) -> &vaultkeeper_core::identity::handles::HandleId
+pub fn vaultkeeper_core::vault::EmbeddedToken::release(self, &mut vaultkeeper_core::vault::VaultKeeper, impl core::ops::function::FnMut(&vaultkeeper_keeper::audit::AuditRecord) -> core::result::Result<(), vaultkeeper_custody::errors::VaultError>) -> core::result::Result<zeroize::Zeroizing<alloc::string::String>, vaultkeeper_custody::errors::VaultError>
 pub struct vaultkeeper_core::vault::MintLeaseOptions<'a>
 pub vaultkeeper_core::vault::MintLeaseOptions::entry_name: &'a str
 pub vaultkeeper_core::vault::MintLeaseOptions::interactive: bool
@@ -553,6 +557,8 @@ pub async fn vaultkeeper_core::vault::VaultKeeper::rotate_key(&mut self, &dyn va
 pub async fn vaultkeeper_core::vault::VaultKeeper::setup(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform, &str, &str, core::option::Option<&vaultkeeper_core::vault::SetupOptions>) -> core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>
 pub fn vaultkeeper_core::vault::VaultKeeper::sweep_expired_handles(&mut self) -> usize
 pub async fn vaultkeeper_core::vault::VaultKeeper::validate_lease_revocation(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform, &vaultkeeper_core::types::VaultClaims) -> core::result::Result<(), vaultkeeper_custody::errors::VaultError>
+impl vaultkeeper_core::vault::VaultKeeper
+pub async fn vaultkeeper_core::vault::VaultKeeper::authorize_embedded_token(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform, &str) -> core::result::Result<(vaultkeeper_core::vault::EmbeddedToken, vaultkeeper_core::types::VaultClaims, vaultkeeper_core::types::VaultResponse), vaultkeeper_custody::errors::VaultError>
 impl vaultkeeper_core::vault::VaultKeeper
 pub async fn vaultkeeper_core::vault::VaultKeeper::authorize_native_token<'a>(&'a mut self, &'a dyn vaultkeeper_custody::backend::types::HostPlatform, &'a str, &str) -> core::result::Result<vaultkeeper_core::vault::NativeToken<'a>, vaultkeeper_custody::errors::VaultError>
 pub struct vaultkeeper_core::vault::VaultKeeperOptions
@@ -703,6 +709,8 @@ pub async fn vaultkeeper_core::vault::VaultKeeper::rotate_key(&mut self, &dyn va
 pub async fn vaultkeeper_core::vault::VaultKeeper::setup(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform, &str, &str, core::option::Option<&vaultkeeper_core::vault::SetupOptions>) -> core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>
 pub fn vaultkeeper_core::vault::VaultKeeper::sweep_expired_handles(&mut self) -> usize
 pub async fn vaultkeeper_core::vault::VaultKeeper::validate_lease_revocation(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform, &vaultkeeper_core::types::VaultClaims) -> core::result::Result<(), vaultkeeper_custody::errors::VaultError>
+impl vaultkeeper_core::vault::VaultKeeper
+pub async fn vaultkeeper_core::vault::VaultKeeper::authorize_embedded_token(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform, &str) -> core::result::Result<(vaultkeeper_core::vault::EmbeddedToken, vaultkeeper_core::types::VaultClaims, vaultkeeper_core::types::VaultResponse), vaultkeeper_custody::errors::VaultError>
 impl vaultkeeper_core::vault::VaultKeeper
 pub async fn vaultkeeper_core::vault::VaultKeeper::authorize_native_token<'a>(&'a mut self, &'a dyn vaultkeeper_custody::backend::types::HostPlatform, &'a str, &str) -> core::result::Result<vaultkeeper_core::vault::NativeToken<'a>, vaultkeeper_custody::errors::VaultError>
 pub struct vaultkeeper_core::VaultResponse

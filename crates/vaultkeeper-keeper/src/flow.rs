@@ -92,7 +92,7 @@ impl RequestDigest {
     }
 
     /// Length-frame every field so adjacent inputs cannot be substituted.
-    fn from_fields<'a>(fields: impl IntoIterator<Item = &'a [u8]>) -> Self {
+    pub(crate) fn from_fields<'a>(fields: impl IntoIterator<Item = &'a [u8]>) -> Self {
         let mut hash = Sha384::new();
         for field in fields {
             hash.update((field.len() as u64).to_be_bytes());
@@ -152,6 +152,7 @@ enum ReadFailure {
     Denied(Reason),
     Audit,
     Custody(VaultError),
+    Handoff(VaultError),
     PresenceUnavailable(VaultError),
     PresenceNotProven,
 }
@@ -194,12 +195,12 @@ impl<A: AuditSink> Keeper<A> {
 
     /// Return zeroizing bytes only after both records have been acknowledged.
     pub async fn read(&self, request: ReadRequest) -> Result<SecretValue, KeeperError> {
-        self.read_governed(request)
+        self.read_governed(request, None, Ok)
             .await
             .map_err(|failure| match failure {
                 ReadFailure::Denied(reason) => KeeperError::Denied(reason),
                 ReadFailure::Audit => KeeperError::AuditUnacknowledged,
-                ReadFailure::Custody(_) => KeeperError::CustodyFailed,
+                ReadFailure::Custody(_) | ReadFailure::Handoff(_) => KeeperError::CustodyFailed,
                 ReadFailure::PresenceUnavailable(_) => {
                     KeeperError::Denied(Reason::PresenceUnavailable)
                 }
@@ -210,6 +211,39 @@ impl<A: AuditSink> Keeper<A> {
     /// Backend identifier for claims issued from this keeper's reads.
     pub fn backend_type(&self) -> &str {
         self.backend.backend_type()
+    }
+
+    /// Reveal a named secret to the trusted embedder through its handoff. The
+    /// handoff runs only after audit acknowledgement and can refuse material
+    /// that the destination cannot represent. Preserve typed custody refusals.
+    pub async fn read_embedded_secret<T>(
+        &self,
+        asset: &str,
+        attempt_id: [u8; 16],
+        handoff: impl FnOnce(SecretValue) -> Result<T, VaultError>,
+    ) -> Result<T, VaultError> {
+        let request = ReadRequest::new(
+            self.backend_type().to_owned(),
+            asset.to_owned(),
+            Operation::Reveal,
+            Sink::TrustedEmbedder,
+        );
+        self.read_governed(request, Some(attempt_id), handoff)
+            .await
+            .map_err(|failure| match failure {
+                ReadFailure::Audit => crate::audit::audit_refusal(),
+                ReadFailure::Handoff(error) => error,
+                ReadFailure::Custody(error) if !matches!(error, VaultError::Other(_)) => error,
+                ReadFailure::Custody(_) => VaultError::AuthorizationDenied {
+                    message: KeeperError::CustodyFailed.to_string(),
+                },
+                _ => VaultError::AuthorizationDenied {
+                    message:
+                        "Keeper read refused because the secret name or destination is invalid. \
+                          Select a named secret in the configured backend and retry."
+                            .into(),
+                },
+            })
     }
 
     /// Reveal one named secret to the trusted profile resolver, which has
@@ -229,7 +263,7 @@ impl<A: AuditSink> Keeper<A> {
             Sink::TrustedEmbedder,
         );
         request.require_presence = require_presence;
-        self.read_governed(request).await.map_err(|failure| match failure {
+        self.read_governed(request, None, Ok).await.map_err(|failure| match failure {
             ReadFailure::Denied(reason) => VaultError::Other(KeeperError::Denied(reason).to_string()),
             ReadFailure::Audit => VaultError::Other(
                 "Profile read failed and nothing was released because the audit record could not \
@@ -237,7 +271,7 @@ impl<A: AuditSink> Keeper<A> {
                  directory and retry.".into(),
             ),
             ReadFailure::Custody(VaultError::Other(_)) => VaultError::Other(KeeperError::CustodyFailed.to_string()),
-            ReadFailure::Custody(error) | ReadFailure::PresenceUnavailable(error) => error,
+            ReadFailure::Custody(error) | ReadFailure::PresenceUnavailable(error) | ReadFailure::Handoff(error) => error,
             ReadFailure::PresenceNotProven => VaultError::NotCapable {
                 message: "Profile read was withheld because the backend returned no fresh presence \
                           evidence for this read. Use a backend that attests each required human \
@@ -249,7 +283,12 @@ impl<A: AuditSink> Keeper<A> {
     }
 
     /// The only path from the decision floor to custody and back to an embedder.
-    async fn read_governed(&self, request: ReadRequest) -> Result<SecretValue, ReadFailure> {
+    async fn read_governed<T>(
+        &self,
+        request: ReadRequest,
+        attempt_id: Option<[u8; 16]>,
+        handoff: impl FnOnce(SecretValue) -> Result<T, VaultError>,
+    ) -> Result<T, ReadFailure> {
         let mut presence_error = None;
         let reason = if request.sink != Sink::TrustedEmbedder {
             Reason::SinkNotAllowed
@@ -278,6 +317,7 @@ impl<A: AuditSink> Keeper<A> {
             reason,
             Outcome::Decision,
         );
+        record.attempt_id = attempt_id;
         self.acknowledge(&record).await?;
         if decision == Decision::Deny {
             return Err(presence_error.map_or(
@@ -302,8 +342,18 @@ impl<A: AuditSink> Keeper<A> {
                     return Err(ReadFailure::PresenceNotProven);
                 }
                 record.outcome = Outcome::Released;
-                self.acknowledge(&record).await?;
-                Ok(outcome.value)
+                let result = self
+                    .acknowledge(&record)
+                    .await
+                    .and_then(|()| handoff(outcome.value).map_err(ReadFailure::Handoff));
+                if result.is_err() && attempt_id.is_some() {
+                    // An attempted release may already be in the log even when
+                    // the acknowledgement or the destination refused the value.
+                    record.outcome = Outcome::Voided;
+                    record.reason = Reason::PolicyError;
+                    let _ = self.acknowledge(&record).await;
+                }
+                result
             }
             Err(error) => {
                 record.outcome = Outcome::BackendFailed;

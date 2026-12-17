@@ -30,8 +30,8 @@ impl NativeAudit {
 #[async_trait::async_trait]
 impl AuditSink for NativeAudit {
     async fn record(&self, record: &AuditRecord) -> Result<(), VaultError> {
-        let bytes = encode(record)?;
-        append(&self.path, &bytes)
+        let line = record.to_json_line();
+        append(&self.path, line.as_bytes())
             .await
             .map_err(|_| VaultError::Filesystem {
                 message: format!(
@@ -44,66 +44,6 @@ impl AuditSink for NativeAudit {
                 code: None,
             })
     }
-}
-
-/// Stable names for the current JSON Lines schema. The allowlist limits the
-/// output to keeper metadata, independently of debug or error formatting.
-fn encode(record: &AuditRecord) -> Result<Vec<u8>, VaultError> {
-    use vaultkeeper_keeper::{Decision, Outcome};
-
-    let unsupported = || {
-        VaultError::Other(
-            "Could not record this keeper use because its audit event is unsupported. Update \
-         the native CLI and retry."
-                .into(),
-        )
-    };
-    let hex = |bytes: &[u8]| -> String {
-        use std::fmt::Write;
-        let mut out = String::with_capacity(bytes.len() * 2);
-        for byte in bytes {
-            write!(out, "{byte:02x}").expect("writing to a String cannot fail");
-        }
-        out
-    };
-    let decision = match record.decision {
-        Decision::Allow => "allow",
-        Decision::Deny => "deny",
-        _ => return Err(unsupported()),
-    };
-    let outcome = match record.outcome {
-        Outcome::Decision => "decision",
-        Outcome::Released => "released",
-        Outcome::BackendFailed => "backend-failed",
-        Outcome::Voided => "voided",
-        _ => return Err(unsupported()),
-    };
-    let evidence = record.evidence.as_ref().map(|evidence| {
-        serde_json::json!({
-            "mechanism": evidence.mechanism,
-            "at": evidence.at,
-            "vouchedBy": match evidence.vouched_by {
-                vaultkeeper_core::backend::VouchingParty::Vaultkeeper => "vaultkeeper",
-            },
-            "perApprovalAction": evidence.per_approval_action(),
-        })
-    });
-    let mut fields = serde_json::json!({
-        "schemaVersion": 1,
-        "requestDigest": hex(record.request_digest.as_bytes()),
-        "decision": decision,
-        "reason": record.reason.as_str(),
-        "outcome": outcome,
-        "policyHash": record.policy_hash.as_ref().map(|value| hex(value)),
-        "assetVersion": record.version,
-        "evidence": evidence,
-    });
-    if let Some(attempt_id) = record.attempt_id.as_ref() {
-        fields["attemptId"] = serde_json::Value::String(hex(attempt_id));
-    }
-    let mut line = serde_json::to_vec(&fields).map_err(|_| unsupported())?;
-    line.push(b'\n');
-    Ok(line)
 }
 
 /// A single advisory lock serializes appends across launches. If an interrupted
@@ -331,6 +271,6 @@ mod tests {
         first.unwrap();
         second.unwrap();
         let contents = std::fs::read(&audit.path).unwrap();
-        assert_eq!(contents, encode(&record).unwrap().repeat(2));
+        assert_eq!(contents, record.to_json_line().repeat(2).as_bytes());
     }
 }

@@ -1,0 +1,445 @@
+/** Exercises the shipped SDK and its raw WASM host contract at secret release. */
+import * as assert from 'node:assert/strict'
+import { execFile, execFileSync } from 'node:child_process'
+import { createCipheriv, randomBytes } from 'node:crypto'
+import { chmod, link, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { promisify } from 'node:util'
+import { appendKeeperAudit } from '../node-audit.js'
+import type { TestContext } from 'node:test'
+import {
+  createNodeHost,
+  VaultKeeper,
+  AuthorizationDeniedError,
+  TokenExpiredError,
+  AccessorConsumedError,
+  KeyRevokedError,
+} from '@vaultkeeper/wasm'
+import { createVaultKeeper } from '../../wasm/vaultkeeper_wasm.js'
+
+/** Each test owns its vault so both the audit file and the admission ledger are isolated. */
+async function fixture(t: TestContext) {
+  const dir = await mkdtemp(join(tmpdir(), 'vk-keeper-release-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const vault = await VaultKeeper.create({ skipDoctor: true }, dir)
+  t.after(() => {
+    vault.dispose()
+  })
+  return { dir, vault, path: join(dir, 'keeper-audit-node.jsonl') }
+}
+
+/** Extract only the fields this contract checks from each independent record. */
+function events(lines: string) {
+  return lines
+    .trimEnd()
+    .split('\n')
+    .map((line) => {
+      const event: unknown = JSON.parse(line)
+      assert.ok(typeof event === 'object' && event !== null)
+      assert.ok('outcome' in event && 'decision' in event && 'reason' in event)
+      return [event.decision, event.outcome, event.reason]
+    })
+}
+
+await test('store and sealed-token reads acknowledge both records before returning text', async (t) => {
+  const { vault, path } = await fixture(t)
+  const secret = 'sentinel\0🙈'
+  await vault.store('stored', secret)
+  assert.equal(await vault.retrieve('stored'), secret)
+  const direct = await readFile(path, 'utf8')
+  const allowedRelease = [
+    ['allow', 'decision', 'allowed'],
+    ['allow', 'released', 'allowed'],
+  ]
+  assert.deepEqual(events(direct), allowedRelease)
+
+  const jwe = await vault.setup('sealed', secret, { skipTrust: true, useLimit: 1 })
+  const { secret: accessor, claims } = await vault.authorize(jwe)
+  assert.equal(Object.hasOwn(claims, 'val'), false)
+  assert.equal(await readFile(path, 'utf8'), direct, 'the accessor is still pending')
+  assert.equal(
+    accessor.read((value) => value),
+    secret,
+  )
+  assert.throws(
+    () => accessor.read(() => assert.fail('accessor called twice')),
+    AccessorConsumedError,
+  )
+  const both = await readFile(path, 'utf8')
+  assert.ok(both.startsWith(direct))
+  assert.deepEqual(events(both), [...allowedRelease, ...allowedRelease])
+  assert.ok(!both.includes('sentinel') && !both.includes(jwe))
+  if (process.platform !== 'win32') assert.equal((await stat(path)).mode & 0o777, 0o600)
+})
+
+await test('a missing host audit sink is a typed refusal', async (t) => {
+  const { dir } = await fixture(t)
+  const host = createNodeHost(dir)
+  Reflect.deleteProperty(host, 'recordAudit')
+  await assert.rejects(createVaultKeeper(host, { skipDoctor: true }), {
+    vaultErrorCode: 'authorization-denied',
+    message: /audit sink.*recordAudit.*retry/i,
+  })
+})
+
+await test('the keeper records allow before custody reads and refuses custody without it', async (t) => {
+  const { dir, vault } = await fixture(t)
+  await vault.store('present', 'withhold-this')
+  const host = createNodeHost(dir)
+  const read = host.readRegularFile?.bind(host)
+  assert.ok(read)
+  const trace: string[] = []
+  let accept = false
+  host.recordAudit = (line) => {
+    trace.push(line)
+    if (!accept) throw new Error('unavailable audit fixture')
+    return true
+  }
+  host.readRegularFile = (path, maxBytes) => {
+    trace.push('custody')
+    return read(path, maxBytes)
+  }
+  const raw = await createVaultKeeper(host, { skipDoctor: true })
+  try {
+    trace.length = 0
+    await assert.rejects(raw.retrieve('present'), { vaultErrorCode: 'authorization-denied' })
+    assert.deepEqual(events(trace.join('')), [['allow', 'decision', 'allowed']])
+    accept = true
+    trace.length = 0
+    assert.equal(await raw.retrieve('present'), 'withhold-this')
+    assert.ok(trace.includes('custody'))
+    assert.deepEqual(events(trace[0] ?? ''), [['allow', 'decision', 'allowed']])
+    assert.deepEqual(events(trace.at(-1) ?? ''), [['allow', 'released', 'allowed']])
+  } finally {
+    raw.free()
+  }
+})
+
+await test('explicit handle cancellation withholds pending plaintext', async (t) => {
+  const { dir, vault } = await fixture(t)
+  const token = await vault.setup('sealed', 'withhold-this', { skipTrust: true })
+  const raw = await createVaultKeeper(createNodeHost(dir), { skipDoctor: true })
+  try {
+    const auth = await raw.authorize(token)
+    try {
+      assert.equal(raw.releaseHandle(auth.handleId), true)
+      assert.throws(() => auth.readSecret(), { vaultErrorCode: 'authorization-denied' })
+    } finally {
+      auth.free()
+    }
+  } finally {
+    raw.free()
+  }
+})
+
+await test('freeing an accessor during a vault operation eventually releases its handle', async (t) => {
+  const { dir, vault } = await fixture(t)
+  const token = await vault.setup('sealed', 'pending plaintext', { skipTrust: true })
+  const host = createNodeHost(dir)
+  const original = host.tryCreateLockFile?.bind(host)
+  assert.ok(original)
+  let unblock!: () => void
+  let entered!: () => void
+  const blocked = new Promise<void>((resolve) => {
+    unblock = resolve
+  })
+  const started = new Promise<void>((resolve) => {
+    entered = resolve
+  })
+  let pause = false
+  host.tryCreateLockFile = async (path, content) => {
+    if (pause) {
+      pause = false
+      entered()
+      await blocked
+    }
+    return original(path, content)
+  }
+  const raw = await createVaultKeeper(host, { skipDoctor: true })
+  try {
+    const auth = await raw.authorize(token)
+    const id = auth.handleId
+    pause = true
+    const operation = raw.rotateKey()
+    await started
+    auth.free()
+    unblock()
+    await operation
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    assert.throws(() => raw.resolveSecretClaims(id), { vaultErrorCode: 'authorization-denied' })
+  } finally {
+    unblock()
+    raw.free()
+  }
+})
+
+await test('audit creation works when hard links are unsupported', async (t) => {
+  const { dir, path } = await fixture(t)
+  if (process.platform === 'darwin')
+    execFileSync('/bin/chmod', ['+a', 'everyone allow read,file_inherit,directory_inherit', dir])
+  const moduleUrl = new URL('../node-audit.js', import.meta.url).href
+  const code = `
+    import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module';
+    fs.linkSync = () => { throw Object.assign(new Error('unsupported'), { code: 'ENOTSUP' }) };
+    syncBuiltinESMExports();
+    const { appendKeeperAudit } = await import(${JSON.stringify(moduleUrl)});
+    appendKeeperAudit(process.argv[1], '{}\\n');
+  `
+  await promisify(execFile)(process.execPath, ['--input-type=module', '-e', code, dir])
+  assert.equal(await readFile(path, 'utf8'), '{}\n')
+  if (process.platform !== 'win32') assert.equal((await stat(path)).mode & 0o777, 0o600)
+  if (process.platform === 'darwin')
+    assert.doesNotMatch(execFileSync('/bin/ls', ['-led', path], { encoding: 'utf8' }), /\n\s*\d+:/)
+})
+
+await test('audit refuses acknowledgement if the directory cannot be opened for sync', async (t) => {
+  const { dir } = await fixture(t)
+  const moduleUrl = new URL('../node-audit.js', import.meta.url).href
+  const code = `
+    import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module';
+    const original = fs.openSync;
+    fs.openSync = (path, ...args) => { if (path === process.argv[1]) throw Object.assign(new Error('denied'), { code: 'EACCES' }); return original(path, ...args) };
+    syncBuiltinESMExports();
+    const { appendKeeperAudit } = await import(${JSON.stringify(moduleUrl)});
+    try { appendKeeperAudit(process.argv[1], '{}\\n'); process.exitCode = 1 } catch (error) { if (error.name !== 'AuthorizationDeniedError') throw error }
+  `
+  await promisify(execFile)(process.execPath, ['--input-type=module', '-e', code, dir])
+})
+
+await test('audit failures and false acknowledgements withhold the value', async (t) => {
+  const { dir, vault } = await fixture(t)
+  await vault.store('present', 'withhold-this')
+  const jwe = await vault.setup('sealed', 'withhold-this', { skipTrust: true })
+  const host = createNodeHost(dir)
+  let count = 0
+  Object.assign(host, {
+    recordAudit: () => {
+      count++
+      if (count === 2) throw new Error('private sink detail')
+      if (count === 4) return Promise.reject(new Error('asynchronous sink detail'))
+      return true
+    },
+  })
+  const raw = await createVaultKeeper(host, { skipDoctor: true })
+  try {
+    const denied = {
+      vaultErrorCode: 'authorization-denied',
+      message: /audit record.*retry/i,
+    }
+    await assert.rejects(raw.retrieve('present'), denied)
+    count = 2
+    const auth = await raw.authorize(jwe)
+    try {
+      assert.throws(() => auth.readSecret(), denied)
+      assert.throws(() => auth.readSecret(), { vaultErrorCode: 'accessor-consumed' })
+    } finally {
+      auth.free()
+    }
+  } finally {
+    raw.free()
+  }
+})
+
+await test('expiry after the release acknowledgement voids the keeper attempt', async (t) => {
+  const { dir, vault } = await fixture(t)
+  const jwe = await vault.setup('sealed', 'withhold-this', { skipTrust: true })
+  const { claims } = await vault.authorize(jwe)
+  const lines: string[] = []
+  const host = createNodeHost(dir)
+  Object.assign(host, {
+    recordAudit(line: string) {
+      lines.push(line)
+      if (lines.length === 2) t.mock.method(Date, 'now', () => claims.exp * 1_000)
+      return true
+    },
+  })
+  const raw = await createVaultKeeper(host, { skipDoctor: true })
+  try {
+    const auth = await raw.authorize(jwe)
+    try {
+      assert.throws(() => auth.readSecret(), { vaultErrorCode: 'token-expired' })
+      assert.deepEqual(events(lines.join('')), [
+        ['allow', 'decision', 'allowed'],
+        ['allow', 'released', 'allowed'],
+        ['allow', 'voided', 'lease-ended'],
+      ])
+    } finally {
+      auth.free()
+    }
+  } finally {
+    raw.free()
+  }
+})
+
+await test('a signing lease presented for secret release is refused before any audit or accessor', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'vk-keeper-wrong-kind-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const keys = new URL(
+    '../../../../crates/vaultkeeper-core/tests/fixtures/ts-written-keystate/',
+    import.meta.url,
+  )
+  for (const name of ['.keys.wrap', 'keys.enc']) {
+    await writeFile(join(dir, name), await readFile(new URL(name, keys)), { mode: 0o600 })
+  }
+  const vault = await VaultKeeper.create({ skipDoctor: true }, dir)
+  t.after(() => {
+    vault.dispose()
+  })
+  const key = Buffer.from(Array.from({ length: 32 }, (_, index) => 0x10 + index))
+  const header = Buffer.from(
+    JSON.stringify({ alg: 'dir', enc: 'A256GCM', kid: 'k-fixture-1705314600000-abcd' }),
+  ).toString('base64url')
+  const iv = randomBytes(12)
+  const cipher = createCipheriv('aes-256-gcm', key, iv)
+  key.fill(0)
+  cipher.setAAD(Buffer.from(header, 'ascii'))
+  const iat = Math.floor(Date.now() / 1_000)
+  const payload = {
+    jti: 'wrong-kind',
+    iat,
+    exp: iat + 60,
+    sub: 'signer',
+    exe: 'dev',
+    tid: 3,
+    ref: 'signer',
+    kty: 'signing-key',
+    kid: 'signer',
+    kgen: 1,
+  }
+  const ciphertext = Buffer.concat([cipher.update(JSON.stringify(payload)), cipher.final()])
+  const token = [
+    header,
+    '',
+    iv.toString('base64url'),
+    ciphertext.toString('base64url'),
+    cipher.getAuthTag().toString('base64url'),
+  ].join('.')
+  await assert.rejects(vault.authorize(token), (error: unknown) => {
+    assert.ok(error instanceof AuthorizationDeniedError)
+    assert.match(error.message, /signing-key lease.*secret token.*path/i)
+    return true
+  })
+  await assert.rejects(readFile(join(dir, 'keeper-audit-node.jsonl')), { code: 'ENOENT' })
+})
+
+await test('the public accessor checks expiry at the synchronous read boundary', async (t) => {
+  const { vault } = await fixture(t)
+  const jwe = await vault.setup('sealed', 'withhold-this', { skipTrust: true })
+  const { secret, claims } = await vault.authorize(jwe)
+  t.mock.method(Date, 'now', () => claims.exp * 1_000)
+  assert.throws(() => secret.read(() => assert.fail('expired token released')), TokenExpiredError)
+})
+
+await test('same-vault key revocation voids a pending release', async (t) => {
+  const { vault, path } = await fixture(t)
+  const jwe = await vault.setup('sealed', 'withhold-this', { skipTrust: true })
+  const { secret } = await vault.authorize(jwe)
+  await vault.revokeKey()
+  assert.throws(() => secret.read(() => assert.fail('revoked key released')), KeyRevokedError)
+  const records = events(await readFile(path, 'utf8'))
+  assert.deepEqual(records.at(-1), ['allow', 'voided', 'lease-ended'])
+})
+
+await test(
+  'the Node sink refuses to append to unsafe files',
+  { skip: process.platform === 'win32' },
+  async (t) => {
+    const { dir, path, vault } = await fixture(t)
+    await vault.store('present', 'withhold-this')
+    const target = join(dir, 'other-file')
+    await writeFile(target, 'seed\n', { mode: 0o600 })
+    await symlink(target, path)
+    await assert.rejects(vault.retrieve('present'), AuthorizationDeniedError)
+    await rm(path)
+    await link(target, path)
+    await assert.rejects(vault.retrieve('present'), AuthorizationDeniedError)
+    assert.equal(await readFile(target, 'utf8'), 'seed\n')
+    await rm(path)
+    await writeFile(path, 'seed\n', { mode: 0o600 })
+    await chmod(path, 0o644)
+    await assert.rejects(vault.retrieve('present'), AuthorizationDeniedError)
+    assert.equal(await readFile(path, 'utf8'), 'seed\n')
+  },
+)
+
+await test(
+  'macOS audit creation and append remove ACL grants',
+  { skip: process.platform !== 'darwin' },
+  async (t) => {
+    const { dir, path, vault } = await fixture(t)
+    await vault.store('present', 'kept-private')
+    execFileSync('/bin/chmod', ['+a', 'everyone allow read,file_inherit,directory_inherit', dir])
+    assert.equal(await vault.retrieve('present'), 'kept-private')
+    const first = await readFile(path, 'utf8')
+    assert.doesNotMatch(execFileSync('/bin/ls', ['-led', path], { encoding: 'utf8' }), /\n\s*\d+:/)
+    execFileSync('/bin/chmod', ['+a', 'everyone allow read', path])
+    assert.equal(await vault.retrieve('present'), 'kept-private')
+    assert.ok((await readFile(path, 'utf8')).startsWith(first))
+    assert.doesNotMatch(execFileSync('/bin/ls', ['-led', path], { encoding: 'utf8' }), /\n\s*\d+:/)
+  },
+)
+
+await test('Node audit is independent of the native CLI audit file', async (t) => {
+  const { dir, path } = await fixture(t)
+  const native = join(dir, 'keeper-audit.jsonl')
+  await writeFile(native, 'native incomplete', { mode: 0o600 })
+  assert.equal(appendKeeperAudit(dir, '{"node":true}\n'), true)
+  assert.equal(await readFile(native, 'utf8'), 'native incomplete')
+  assert.equal(await readFile(path, 'utf8'), '{"node":true}\n')
+})
+
+await test('concurrent processes append whole independent records', async (t) => {
+  const { dir, path } = await fixture(t)
+  const moduleUrl = new URL('../node-audit.js', import.meta.url).href
+  const code = `import { appendKeeperAudit } from ${JSON.stringify(moduleUrl)}; for (let i = 0; i < 50; i++) appendKeeperAudit(process.argv[1], JSON.stringify({ process: process.pid, i }) + '\\n')`
+  await Promise.all(
+    Array.from({ length: 6 }, () =>
+      promisify(execFile)(process.execPath, ['--input-type=module', '-e', code, dir]),
+    ),
+  )
+  const lines = (await readFile(path, 'utf8')).trimEnd().split('\n')
+  assert.equal(lines.length, 300)
+  assert.equal(new Set(lines.map((line) => JSON.stringify(JSON.parse(line)))).size, 300)
+})
+
+await test(
+  'a search-only directory refuses an audit acknowledgement',
+  { skip: process.platform === 'win32' },
+  async (t) => {
+    const { dir } = await fixture(t)
+    assert.equal(appendKeeperAudit(dir, '{}\n'), true)
+    await chmod(dir, 0o300)
+    try {
+      assert.throws(() => appendKeeperAudit(dir, '{"second":true}\n'), AuthorizationDeniedError)
+    } finally {
+      await chmod(dir, 0o700)
+    }
+  },
+)
+
+await test('the sink spawns only the macOS chmod helper', async (t) => {
+  const { dir } = await fixture(t)
+  const moduleUrl = new URL('../node-audit.js', import.meta.url).href
+  const code = `
+    import child from 'node:child_process'
+    import { syncBuiltinESMExports } from 'node:module'
+    const original = child.spawnSync
+    child.spawnSync = (command, ...args) => {
+      if (command !== '/bin/chmod') throw new Error('unexpected process: ' + command)
+      return original(command, ...args)
+    }
+    syncBuiltinESMExports()
+    const { appendKeeperAudit } = await import(${JSON.stringify(moduleUrl)})
+    appendKeeperAudit(process.argv[1], '{}\\n')
+  `
+  await promisify(execFile)(process.execPath, ['--input-type=module', '-e', code, dir])
+})
+
+await test('a record after a torn append starts on its own line', async (t) => {
+  const { dir, path } = await fixture(t)
+  await writeFile(path, '{"torn":', { mode: 0o600 })
+  assert.equal(appendKeeperAudit(dir, '{"next":true}\n'), true)
+  assert.equal(await readFile(path, 'utf8'), '{"torn":\n{"next":true}\n')
+})

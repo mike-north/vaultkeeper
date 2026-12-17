@@ -4,7 +4,7 @@
 
 ## VaultKeeper.retrieve() method
 
-Retrieve a secret via the file backend.
+Retrieve a UTF-8 secret via the file backend after keeper audit acknowledgement.
 
 **Signature:**
 
@@ -51,6 +51,8 @@ string
 Promise&lt;string&gt;
 
 ## Exceptions
+
+[AuthorizationDeniedError](./wasm.authorizationdeniederror.md) If the keeper cannot acknowledge an audit record.
 
 TypeError If `id` is not a string (guards the WASM boundary against a native memory fault).
 

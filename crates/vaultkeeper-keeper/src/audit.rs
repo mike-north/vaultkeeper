@@ -23,7 +23,6 @@ pub enum Reason {
     /// Custody yielded material without evidence of the required action.
     PresenceNotProven,
     /// The sealed token expired or lost key eligibility before handoff.
-    #[cfg(not(target_arch = "wasm32"))]
     LeaseEnded,
 }
 
@@ -37,7 +36,6 @@ impl Reason {
             Self::PolicyError => "policy-error",
             Self::PresenceUnavailable => "presence-unavailable",
             Self::PresenceNotProven => "presence-not-proven",
-            #[cfg(not(target_arch = "wasm32"))]
             Self::LeaseEnded => "lease-ended",
         }
     }
@@ -61,8 +59,7 @@ pub enum Outcome {
 pub struct AuditRecord {
     /// Digest of the complete request evaluated by the floor.
     pub request_digest: RequestDigest,
-    /// Correlates records of one sealed release when identical requests overlap.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Correlates one attempt's records when identical requests overlap.
     pub attempt_id: Option<[u8; 16]>,
     /// The decision that governs this attempt.
     pub decision: Decision,
@@ -88,7 +85,6 @@ impl AuditRecord {
     ) -> Self {
         Self {
             request_digest,
-            #[cfg(not(target_arch = "wasm32"))]
             attempt_id: None,
             decision,
             reason,
@@ -97,6 +93,66 @@ impl AuditRecord {
             version: None,
             outcome,
         }
+    }
+}
+
+impl AuditRecord {
+    /// Render one schema-versioned JSON Lines record, including its trailing newline.
+    /// The field allowlist is shared by the native CLI and embedded hosts.
+    pub fn to_json_line(&self) -> String {
+        let hex = |bytes: &[u8]| -> String {
+            use std::fmt::Write;
+            let mut out = String::with_capacity(bytes.len() * 2);
+            for byte in bytes {
+                write!(out, "{byte:02x}").expect("writing to a String cannot fail");
+            }
+            out
+        };
+        let decision = match self.decision {
+            Decision::Allow => "allow",
+            Decision::Deny => "deny",
+        };
+        let outcome = match self.outcome {
+            Outcome::Decision => "decision",
+            Outcome::Released => "released",
+            Outcome::BackendFailed => "backend-failed",
+            Outcome::Voided => "voided",
+        };
+        let evidence = self.evidence.as_ref().map(|evidence| {
+            serde_json::json!({
+                "mechanism": evidence.mechanism,
+                "at": evidence.at,
+                "vouchedBy": match evidence.vouched_by {
+                    vaultkeeper_custody::backend::VouchingParty::Vaultkeeper => "vaultkeeper",
+                },
+                "perApprovalAction": evidence.per_approval_action(),
+            })
+        });
+        let mut fields = serde_json::json!({
+            "schemaVersion": 1,
+            "requestDigest": hex(self.request_digest.as_bytes()),
+            "decision": decision,
+            "reason": self.reason.as_str(),
+            "outcome": outcome,
+            "policyHash": self.policy_hash.as_ref().map(|value| hex(value)),
+            "assetVersion": self.version,
+            "evidence": evidence,
+        });
+        if let Some(attempt_id) = self.attempt_id.as_ref() {
+            fields["attemptId"] = serde_json::Value::String(hex(attempt_id));
+        }
+        let mut line = fields.to_string();
+        line.push('\n');
+        line
+    }
+}
+
+/// Sink failures must never expose underlying host diagnostics.
+pub(crate) fn audit_refusal() -> VaultError {
+    VaultError::AuthorizationDenied {
+        message: "Secret release was refused because the audit record was not acknowledged. \
+                  Restore a working audit sink and retry with a new authorization."
+            .into(),
     }
 }
 

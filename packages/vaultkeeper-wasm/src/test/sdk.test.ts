@@ -1016,6 +1016,8 @@ describe('@vaultkeeper/wasm SDK', () => {
 
       host.fileExists = (path: string) => Promise.resolve(files.has(path))
       host.fileFingerprint = memoryFingerprints(files)
+      // Keep the file adapter virtual while acknowledging its keeper records.
+      host.recordAudit = () => true
       host.readFile = (path: string): Promise<Uint8Array> => {
         const content = files.get(path)
         if (content !== undefined) return Promise.resolve(content)
@@ -3101,6 +3103,8 @@ describe('@vaultkeeper/wasm security parity (issue #66)', () => {
             err instanceof VaultError &&
             /Cannot return secret as text.*requires UTF-8.*Use a UTF-8 secret/.test(err.message),
         )
+        const audit = await readFile(join(dir, 'keeper-audit-node.jsonl'), 'utf8')
+        assert.match(audit.trimEnd().split('\n').at(-1) ?? '', /"outcome":"voided"/)
       } finally {
         key.fill(0)
         vault.dispose()

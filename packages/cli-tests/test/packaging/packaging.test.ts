@@ -174,6 +174,19 @@ const publishablePackageDirs = [
   'cli-test-helpers',
 ]
 
+describe('WASM Node audit packaging', () => {
+  it('ships no non-JavaScript host helpers', async () => {
+    const pack = await runNpmPackDryRun('vaultkeeper-wasm')
+    expect(
+      pack.files.filter(
+        (file) =>
+          (file.path.startsWith('host/') && !file.path.endsWith('.js')) ||
+          /\.(?:rb|ps1|sh|exe|dll|so|dylib)$/i.test(file.path),
+      ),
+    ).toEqual([])
+  })
+})
+
 async function readPackageJson(packageDir: string): Promise<PackageJson> {
   const raw = await readFile(path.join(repoRoot, 'packages', packageDir, 'package.json'), 'utf8')
   const parsed: unknown = JSON.parse(raw)

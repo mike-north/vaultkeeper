@@ -4,7 +4,7 @@
 
 ## SecretAccessor.read() method
 
-Invoke `fn` with the raw secret exactly once and return its result. The secret must not be retained beyond `fn`<!-- -->'s execution.
+Invoke `fn` synchronously with the raw secret after audit acknowledgement and a final expiry check. The secret must not be retained beyond `fn`<!-- -->'s execution.
 
 **Signature:**
 
@@ -52,5 +52,9 @@ T
 
 ## Exceptions
 
-AccessorConsumedError if called after the secret has been read.
+AccessorConsumedError after the one-time release request is consumed.
+
+AuthorizationDeniedError if the audit sink cannot acknowledge the release.
+
+TokenExpiredError if the token expires before release.
 
