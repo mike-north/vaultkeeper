@@ -176,7 +176,8 @@ ListEntries(m) ==
                /\ UNCHANGED <<listed, unread>>
           ELSE /\ listed' = [listed EXCEPT ![m] = present \ omitted]
                /\ unread' = [unread EXCEPT ![m] = present \ omitted]
-               /\ pc' = [pc EXCEPT ![m] = "read"]
+               /\ pc' = [pc EXCEPT ![m] =
+                    IF present \ omitted = {} THEN "report" ELSE "read"]
   /\ UNCHANGED
        <<disk, backup, marker, committed, everStored, runs, crashes,
          captured, original, replacement, backupTodo, writeTodo, checked,
@@ -599,6 +600,11 @@ Next ==
   \/ \E id \in CurrentStoreIds : CurrentStore(id)
   \/ \E id \in CurrentDeleteIds : CurrentDelete(id)
   \/ \E id \in OldStoreIds : OldStore(id)
+
+(* No execution is silently trapped: a state with no next step has every    *)
+(* migration finished. TLC runs with -deadlock, so this is checked here.    *)
+NoStuck ==
+  (~ENABLED Next) => \A m \in Migrators : pc[m] \in {"succeeded", "failed", "crashed"}
 
 Spec == Init /\ [][Next]_vars
 

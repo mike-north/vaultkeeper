@@ -139,6 +139,9 @@ stutters: a stage name is neither returned by readers nor consumed by
 migration, while the intervening rename is the modeled entry-publication
 boundary.
 
+Every configuration also checks `NoStuck`: a state with no next step has every
+migration finished, so no execution is silently cut short.
+
 ## Run
 
 Needs Java 11 or later and `tla2tools.jar`. From this directory, substitute a
@@ -158,6 +161,7 @@ Every row below is an observed TLC result with one worker.
 |---|---|---|
 | `crash_rerun` | one process crash, including interrupted backup or marker writes, then a second run over surviving state | passes P1–P4; 215 distinct states |
 | `failure_restore` | one injected I/O or verification failure, including a failed restore publication | passes P1–P4; 93 distinct states |
+| `empty_store` | a store with no entries | passes P1–P4; 4 distinct states |
 | `post_failure_delete` | a failed run retains completed backups; an ordinary delete runs only after failure | fails P2; 27 distinct states reached before the counterexample |
 | `cleanup_failure_delete` | one ignored backup-unlink error, migration success, then an ordinary delete | fails P2; 40 distinct states reached before the counterexample |
 | `cleanup_crash_rerun` | crash strictly between two cleanup steps, delete the id whose backup survived, then an all-v2 rerun that did not list that id | fails `P2AfterRerun`; 42 distinct states reached before the counterexample |
