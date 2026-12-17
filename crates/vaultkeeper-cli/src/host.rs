@@ -5424,22 +5424,19 @@ mod tests {
     }
 
     /// Issue #459 regression: a lock left by a crashed holder turns stale
-    /// while many writers are queued on it. Every waiter observes the same
-    /// stale marker at about the same time, so several of them try to take
-    /// it over at once. Before takeover was made atomic, one taker could
-    /// delete the fresh lock another writer had just created, admitting two
-    /// holders, and a revocation whose call returned `Ok` was lost (about 1
-    /// in 250 iterations of this shape on the native host). Every revocation
-    /// that reports success must be on disk afterwards. The native host runs
-    /// behind [`SlowLockIo`], which widens the race windows.
+    /// while many writers are queued. Without the OS lock, several waiters
+    /// can observe the same stale marker and try to take it over at once.
+    /// Before takeover was made atomic, one taker could delete the fresh lock
+    /// another writer had just created, admitting two holders and losing a
+    /// revocation whose call returned `Ok`. [`SlowLockIo`] widens the marker
+    /// race windows.
     ///
     /// The native host holds its OS-level lock (`keys.enc.oslock`) around
-    /// the marker protocol, so these 48 writers never run the protocol at
-    /// the same time and no revocation can be lost, not even in the residual
-    /// fence-to-rename window documented on `LockFence` (before the OS lock,
-    /// this shape lost one revocation in about 1,540 iterations). The default
-    /// 25 iterations therefore cannot fail on that window. Set
-    /// `VAULTKEEPER_LOCK_STRESS_ITERATIONS` to run it longer.
+    /// the marker protocol and state update, closing the fence-to-rename
+    /// window among these 48 writers. Every acknowledged revocation must be
+    /// on disk afterwards. A waiter can exhaust its OS-lock wait budget,
+    /// which must report a timeout before it modifies state. Set
+    /// `VAULTKEEPER_LOCK_STRESS_ITERATIONS` to run more rounds.
     ///
     /// It also checks that every iteration lets at least one writer through
     /// and leaves no lock and no `.stale`/`.rel` aside file behind (a phantom
@@ -5545,41 +5542,64 @@ mod tests {
                 }));
             }
             let mut succeeded = Vec::new();
+            let mut failed = Vec::new();
             for task in tasks {
                 let (jti, outcome) = task.await.unwrap();
                 match outcome {
                     Ok(_) => succeeded.push(jti),
-                    // Fencing may refuse a writer that lost its lock; that is
-                    // reported, so it is not a lost revocation.
-                    Err(VaultError::Filesystem { permission, .. }) if permission == "lock" => {}
-                    Err(other) => panic!("iteration {iteration}: unexpected error {other:?}"),
+                    Err(error) => failed.push((jti, error)),
                 }
             }
 
             let revocation = load_revocation_for_validation(host.as_ref(), 0)
                 .await
-                .unwrap();
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "iteration {iteration}: cannot read persisted revocations: {error:?}; \
+                         writer errors: {failed:#?}"
+                    )
+                });
             for jti in &succeeded {
                 assert!(
                     revocation.is_jti_revoked(jti),
                     "iteration {iteration}: {jti} was reported revoked but is not on disk \
-                     ({} of {writers} writers succeeded)",
+                     ({} of {writers} writers succeeded); writer errors: {failed:#?}",
                     succeeded.len()
                 );
             }
+            // Native waiters may time out before entering the marker protocol.
+            // This fixture expects no fence or release failures under the OS
+            // lock. Marker-only writers can report lock errors.
+            let os_lock_path = dir.path().join("keys.enc.oslock").display().to_string();
+            for (jti, error) in &failed {
+                let expected = match error {
+                    VaultError::Filesystem {
+                        permission,
+                        path,
+                        code,
+                        ..
+                    } if permission == "lock" => {
+                        !os_lock || (path == &os_lock_path && code.as_deref() == Some("EEXIST"))
+                    }
+                    _ => false,
+                };
+                assert!(
+                    expected,
+                    "iteration {iteration}: unexpected error for {jti}; writer errors: {failed:#?}"
+                );
+                if os_lock {
+                    assert!(
+                        !revocation.is_jti_revoked(jti),
+                        "iteration {iteration}: {jti} timed out on the OS lock and was found on disk; \
+                         writer errors: {failed:#?}"
+                    );
+                }
+            }
             assert!(
                 !succeeded.is_empty(),
-                "iteration {iteration}: no writer got past the stale lock"
+                "iteration {iteration}: no writer got past the stale lock; \
+                 writer errors: {failed:#?}"
             );
-            if os_lock {
-                // Under the OS lock no writer can lose its marker to a
-                // mistaken taker, so fencing never has to refuse one.
-                assert_eq!(
-                    succeeded.len(),
-                    writers,
-                    "iteration {iteration}: a writer failed under the OS lock"
-                );
-            }
             // Every writer has finished: no lock, and no aside file a taker
             // or releaser moved it to, may be left behind (a phantom lock
             // would block the next writer until it went stale).
@@ -5592,8 +5612,16 @@ mod tests {
                 .collect();
             assert!(
                 leftovers.is_empty(),
-                "iteration {iteration}: lock files left behind: {leftovers:?}"
+                "iteration {iteration}: lock files left behind: {leftovers:?}; writer errors: {failed:#?}"
             );
+            // No writer may still hold a lock: one more write gets through.
+            mutate_revocation_state(host.as_ref(), |state| {
+                state.revoke_jti("jti-after".to_string(), 9_999_999_999)
+            })
+            .await
+            .unwrap_or_else(|error| {
+                panic!("iteration {iteration}: a lock was never released: {error:?}")
+            });
         }
     }
 
