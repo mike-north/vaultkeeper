@@ -151,6 +151,16 @@ impl<A: AuditSink> Keeper<A> {
         ))
     }
 
+    /// Inspect live capabilities for a named operation, binding its audit record
+    /// to the target and operation without asserting that presence occurred.
+    pub async fn inspect_capabilities_for(
+        &self,
+        id: &str,
+        operation: PresenceOperation,
+    ) -> Result<BackendCapabilities, VaultError> {
+        self.capability_probe(Some((id, operation))).await
+    }
+
     /// An obligation check inspects live backend metadata under its own allow.
     pub(super) async fn capability_probe(
         &self,

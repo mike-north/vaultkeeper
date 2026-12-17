@@ -128,6 +128,7 @@ export class HostCustody {
     delete(id: string, requirePresence?: boolean): Promise<void>;
     exists(id: string): Promise<boolean>;
     getCapabilities(): Promise<HostCustodyCapabilities>;
+    getCapabilitiesFor(id: string, operation: 'read' | 'sign'): Promise<HostCustodyCapabilities>;
     store(id: string, value: Uint8Array, requirePresence?: boolean): Promise<void>;
 }
 

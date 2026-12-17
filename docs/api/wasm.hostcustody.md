@@ -108,6 +108,20 @@ Inspect the live instance after the keeper acknowledges the capability probe.
 </td></tr>
 <tr><td>
 
+[getCapabilitiesFor(id, operation)](./wasm.hostcustody.getcapabilitiesfor.md)
+
+
+</td><td>
+
+
+</td><td>
+
+Inspect capabilities for a named read or signing operation, binding the audit record to it.
+
+
+</td></tr>
+<tr><td>
+
 [store(id, value, requirePresence)](./wasm.hostcustody.store.md)
 
 

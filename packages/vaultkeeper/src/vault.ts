@@ -740,7 +740,12 @@ export class VaultKeeper {
     // resolution above (which throws for a missing choice), so `options` is
     // guaranteed present here and no credential has been touched yet. The
     // operation is 'read' — setup reads the stored secret to mint a token.
-    await this.#enforcePresenceRequirement(backend, 'read', options.requirePresencePerUse)
+    await this.#enforcePresenceRequirement(
+      backend,
+      secretName,
+      'read',
+      options.requirePresencePerUse,
+    )
 
     const backendType = VaultKeeper.#resolveBackendTypeHint(backend, options.backendType)
     const ttlMinutes = options.ttlMinutes ?? this.#config.defaults.ttlMinutes
@@ -1144,7 +1149,12 @@ export class VaultKeeper {
   ): Promise<{ result: SignResult; vaultResponse: VaultResponse }> {
     const claims = requireSigningCapabilityClaims(token, this.#capabilityOwner)
     const backend = this.#requireSigningBackend()
-    await this.#enforcePresenceRequirement(backend, 'sign', options?.requirePresencePerUse)
+    await this.#enforcePresenceRequirement(
+      backend,
+      claims.backendRef,
+      'sign',
+      options?.requirePresencePerUse,
+    )
     const jws = await createDetachedJws(claims, request.payload, (data) =>
       backend.signWithKey(claims.backendRef, data),
     )
@@ -1225,6 +1235,7 @@ export class VaultKeeper {
    */
   async #enforcePresenceRequirement(
     backend: SecretBackend,
+    target: string,
     operation: Extract<PresenceOperation, 'read' | 'sign'>,
     require: boolean | undefined,
   ): Promise<void> {
@@ -1232,7 +1243,7 @@ export class VaultKeeper {
       return
     }
     const capabilities = await useKeeperCustody(backend, this.#configDir, (custody) =>
-      custody.getCapabilities(),
+      custody.getCapabilitiesFor(target, operation),
     )
     if (!capabilities.presencePerUse) {
       throw new NotCapableError(

@@ -71,6 +71,8 @@ pub enum HostCustodyOperation {
     Delete,
     Exists,
     Capabilities,
+    ReadCapabilities,
+    SignCapabilities,
 }
 
 /// Bridge byte payloads and a synchronous audit callback into the keeper.
@@ -105,6 +107,14 @@ pub async fn run_host_custody(
         HostCustodyOperation::Exists => keeper.secret_exists(&id).await.map(JsValue::from_bool),
         HostCustodyOperation::Capabilities => keeper
             .inspect_capabilities()
+            .await
+            .map(|_| JsValue::UNDEFINED),
+        HostCustodyOperation::ReadCapabilities => keeper
+            .inspect_capabilities_for(&id, PresenceOperation::Read)
+            .await
+            .map(|_| JsValue::UNDEFINED),
+        HostCustodyOperation::SignCapabilities => keeper
+            .inspect_capabilities_for(&id, PresenceOperation::Sign)
             .await
             .map(|_| JsValue::UNDEFINED),
     };

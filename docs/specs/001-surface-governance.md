@@ -321,8 +321,10 @@ insufficient probe prevents the requested operation.
 
 The root `@vaultkeeper/wasm` export `HostCustody` takes a configured
 `HostCustodyBackend` and a Node audit directory. It drives only store, delete,
-existence and capability inspection. It opens no sealed-token state. Store
-accepts bytes in the host backend's encoding, and the callback may use those
+existence and capability inspection. It opens no sealed-token state. Capability
+inspection can be instance-wide or scoped to a named read or signing operation;
+scoped inspection records the target and operation in its digest. Store accepts
+bytes in the host backend's encoding, and the callback may use those
 bytes until it settles. The TypeScript SDK preserves its string-based backend
 API and translates engine refusals to its own error classes. Failure to
 acknowledge a custody decision surfaces as `AuthorizationDeniedError`.

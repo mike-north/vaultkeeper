@@ -9,6 +9,8 @@ export enum HostCustodyOperation {
     Delete = 1,
     Exists = 2,
     Capabilities = 3,
+    ReadCapabilities = 4,
+    SignCapabilities = 5,
 }
 
 /**

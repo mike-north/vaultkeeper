@@ -198,6 +198,28 @@ export class HostCustody {
   /** Inspect the live instance after the keeper acknowledges the capability probe. */
   async getCapabilities(): Promise<HostCustodyCapabilities> {
     const { capabilities } = await this.#run((operations) => operations.Capabilities, '')
+    return this.#requireCapabilities(capabilities)
+  }
+
+  /** Inspect capabilities for a named read or signing operation, binding the audit record to it. */
+  async getCapabilitiesFor(
+    id: string,
+    operation: 'read' | 'sign',
+  ): Promise<HostCustodyCapabilities> {
+    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Untyped callers must not turn an unknown operation into a sign probe.
+    if (operation !== 'read' && operation !== 'sign') {
+      throw new VaultError('The capability probe needs a read or sign operation.')
+    }
+    const { capabilities } = await this.#run(
+      (operations) =>
+        operation === 'read' ? operations.ReadCapabilities : operations.SignCapabilities,
+      id,
+    )
+    return this.#requireCapabilities(capabilities)
+  }
+
+  /** Refuse a missing host report for either kind of capability inspection. */
+  #requireCapabilities(capabilities: HostCustodyCapabilities | undefined): HostCustodyCapabilities {
     if (capabilities === undefined) {
       throw new VaultError(
         'The host capability probe did not return metadata. Check the backend and retry.',

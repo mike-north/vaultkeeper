@@ -2,13 +2,15 @@
 
 /**
  * An operation can only select its corresponding keeper entry point.
- * @enum {0 | 1 | 2 | 3}
+ * @enum {0 | 1 | 2 | 3 | 4 | 5}
  */
 const HostCustodyOperation = Object.freeze({
     Store: 0, "0": "Store",
     Delete: 1, "1": "Delete",
     Exists: 2, "2": "Exists",
     Capabilities: 3, "3": "Capabilities",
+    ReadCapabilities: 4, "4": "ReadCapabilities",
+    SignCapabilities: 5, "5": "SignCapabilities",
 });
 exports.HostCustodyOperation = HostCustodyOperation;
 
