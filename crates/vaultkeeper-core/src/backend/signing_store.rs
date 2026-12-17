@@ -41,6 +41,7 @@ use crate::errors::VaultError;
 use crate::keys::storage::KEY_WRAP_FILE;
 use crate::signing::ml_dsa::{self, SigningKey};
 use crate::types::{SigningAlgorithm, SigningPublicKey};
+use crate::util::key_unlock::decode_key;
 use crate::util::persistent_key::{
     FileStoreSecrets, Links, Publication, RECORD_MAX_BYTES, SealedDir, SealedRecords,
     open_key_for_write_unless_sealed, read_if_present, read_if_present_with, read_key,
@@ -241,10 +242,9 @@ pub(super) async fn authenticates_envelope(
     let Some(wrap_key) = read_if_present(host, &wrap_path).await? else {
         return Ok(false);
     };
-    let wrap_key = Zeroizing::new(wrap_key);
-    if wrap_key.len() != GCM_KEY_BYTES {
+    let Some(wrap_key) = decode_proof_key(host, &wrap_path, wrap_key)? else {
         return Ok(false);
-    }
+    };
     let seal_key = derive_signing_seal_key(&wrap_key)?;
     if decrypt_gcm(&seal_key, envelope).is_ok() {
         return Ok(true);
@@ -300,8 +300,78 @@ async fn read_repair_candidate(
     let Some(wrap_key) = read_if_present(host, &candidate_path).await? else {
         return Ok(None);
     };
-    let wrap_key = Zeroizing::new(wrap_key);
-    Ok((wrap_key.len() == GCM_KEY_BYTES).then_some(wrap_key))
+    decode_proof_key(host, &candidate_path, wrap_key)
+}
+
+/// Invalid material cannot prove ownership; a locked key remains an error.
+fn decode_proof_key(
+    host: &dyn HostPlatform,
+    path: &Path,
+    bytes: Vec<u8>,
+) -> Result<Option<Zeroizing<Vec<u8>>>, VaultError> {
+    let bytes = Zeroizing::new(bytes);
+    match decode_key(&host.key_unlock(), &bytes, &path.display().to_string()) {
+        Ok(key) => Ok(Some(key)),
+        Err(VaultError::Decryption { .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Classify an ambiguous entry for deletion without treating unavailable key
+/// material as evidence against signing ownership. A repair key can prove
+/// ownership even when the active key cannot be opened.
+pub(super) async fn authenticates_for_delete(
+    host: &dyn HostPlatform,
+    envelope: &str,
+) -> Result<bool, VaultError> {
+    let active = host.config_dir().join(KEY_WRAP_FILE);
+    let repair = host.config_dir().join(format!("{KEY_WRAP_FILE}.r"));
+    let current = delete_key_proof(host, &active, envelope, true).await;
+    let candidate = delete_key_proof(host, &repair, envelope, false).await;
+    if matches!(current, Ok(Some(true))) || matches!(candidate, Ok(Some(true))) {
+        return Ok(true);
+    }
+    current?;
+    candidate?;
+    Ok(false)
+}
+
+/// A missing repair candidate is normal; an occupied but invalid candidate
+/// leaves ownership uncertain. Errors name the key that needs attention.
+async fn delete_key_proof(
+    host: &dyn HostPlatform,
+    path: &Path,
+    envelope: &str,
+    required: bool,
+) -> Result<Option<bool>, VaultError> {
+    let result = async {
+        let Some(bytes) = read_if_present(host, path).await? else {
+            return if required {
+                Err(VaultError::Decryption {
+                    message: "Missing key material".to_string(),
+                    path: path.display().to_string(),
+                })
+            } else {
+                Ok(None)
+            };
+        };
+        let key = decode_proof_key(host, path, bytes)?.ok_or_else(|| VaultError::Decryption {
+            message: "Invalid key material".to_string(),
+            path: path.display().to_string(),
+        })?;
+        let seal = derive_signing_seal_key(&key)?;
+        Ok(Some(
+            decrypt_gcm(&seal, envelope).is_ok() || authenticates_legacy_envelope(&key, envelope),
+        ))
+    }
+    .await;
+    result.map_err(|error| {
+        let code = match &error { VaultError::Filesystem { code, .. } => code.clone(), _ => None };
+        VaultError::Filesystem {
+            message: format!("Cannot classify older entry because signing wrapping key {} is missing, invalid, unreadable, or locked ({error}). Restore .keys.wrap if needed, restore or repair the named key, check access and the passphrase, then retry deletion.", path.display()),
+            path: path.display().to_string(), permission: "read".to_string(), code,
+        }
+    })
 }
 
 /// Metadata evidence available before classifying an ambiguous `.enc` entry.

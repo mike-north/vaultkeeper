@@ -119,8 +119,10 @@ export function isGcmEnvelope(encoded: string): boolean {
  * padding) yields a non-empty IV and a 16-byte tag. Broader than
  * {@link isGcmEnvelope}, so a key-dependency scan never skips a record this
  * runtime can still decrypt.
+ *
+ * @internal
  */
-function mayDecryptAsGcmEnvelope(encoded: string): boolean {
+export function mayDecryptAsGcmEnvelope(encoded: string): boolean {
   const parts = encoded.split(':')
   if (parts.length !== 3) return false
   const [iv = '', authTag = ''] = parts
