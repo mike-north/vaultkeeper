@@ -241,19 +241,19 @@ java -XX:+UseParallelGC -Xmx4g \
   -config Budgets_ok.cfg Budgets.tla
 ```
 
-| Configuration | Generated | Distinct | Result |
-| --- | ---: | ---: | --- |
-| `Budgets_ok.cfg` | 394,403 | 127,304 | Pass |
-| `Budgets_instances_ok.cfg` | 9,980 | 5,423 | Pass |
-| `Budgets_bad_leaf_only.cfg` | 52 | 32 | `AdmissionSafety` violated |
-| `Budgets_bad_nonatomic.cfg` | 332 | 183 | `AdmissionSafety` violated |
-| `Budgets_bad_share.cfg` | 2 | 2 | `ShareBacked` violated |
-| `Budgets_bad_missing_report.cfg` | 80 | 51 | `MissingReportCharged` violated |
-| `Budgets_bad_restart.cfg` | 460 | 244 | `StatementLimit` violated |
-| `Budgets_instances_reachable.cfg` | 157 | 109 | `BeforeRestartReissueShare` violated: witness reached |
-| `Budgets_tight_live.cfg` | 8,031 | 3,564 | `BelowLiveMaximum` violated: witness reached |
-| `Budgets_tight_unknown.cfg` | 109,970 | 40,248 | `BelowUnknownMaximum` violated: witness reached |
-| `Budgets_literal_inflight.cfg` | 218 | 134 | `LiteralInFlightBound` violated |
+| Configuration                     | Generated | Distinct | Result                                                |
+| --------------------------------- | --------: | -------: | ----------------------------------------------------- |
+| `Budgets_ok.cfg`                  |   394,403 |  127,304 | Pass                                                  |
+| `Budgets_instances_ok.cfg`        |     9,980 |    5,423 | Pass                                                  |
+| `Budgets_bad_leaf_only.cfg`       |        52 |       32 | `AdmissionSafety` violated                            |
+| `Budgets_bad_nonatomic.cfg`       |       332 |      183 | `AdmissionSafety` violated                            |
+| `Budgets_bad_share.cfg`           |         2 |        2 | `ShareBacked` violated                                |
+| `Budgets_bad_missing_report.cfg`  |        80 |       51 | `MissingReportCharged` violated                       |
+| `Budgets_bad_restart.cfg`         |       460 |      244 | `StatementLimit` violated                             |
+| `Budgets_instances_reachable.cfg` |       157 |      109 | `BeforeRestartReissueShare` violated: witness reached |
+| `Budgets_tight_live.cfg`          |     8,031 |    3,564 | `BelowLiveMaximum` violated: witness reached          |
+| `Budgets_tight_unknown.cfg`       |   109,970 |   40,248 | `BelowUnknownMaximum` violated: witness reached       |
+| `Budgets_literal_inflight.cfg`    |       218 |      134 | `LiteralInFlightBound` violated                       |
 
 The restart fault omits the start-generation check while retaining keeper
 routing. Its trace spends the child's one-unit share, restarts that keeper,
