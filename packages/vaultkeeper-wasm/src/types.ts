@@ -129,6 +129,11 @@ export interface WasmHostPlatform {
    * hard links, and `EFBIG` for a file larger than `maxBytes`. If publication
    * temporarily adds a staging link, wait for publication to settle before retrying.
    *
+   * When maxBytes is zero, check the final component's metadata without
+   * opening it for data access. A nonempty regular file with at most one hard
+   * link reports `EFBIG`. This lets a caller check an unreadable record
+   * before replacing or removing it.
+   *
    * The file backend reads each of its entries and its `.key` with this
    * method, so that a writer of a configured storage directory cannot swap a
    * checked entry for a link to another file, or for a FIFO that blocks the

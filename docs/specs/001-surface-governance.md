@@ -764,6 +764,12 @@ publication before adopting bytes that an older fallback writer might replace.
 The separate revocation-state lock marker is coordination metadata and can have
 a temporary staging name.
 
+Replacing or deleting a file-store record also checks for multiple hard links,
+including when the filename alone establishes secret ownership. This probe
+needs metadata access and does not read the ciphertext. Legacy retirement
+checks each record before unlinking it. Mutations that encounter a transient
+staging link wait for the publisher to finish before checking again.
+
 When an interrupted publication leaves two names, stop vaultkeeper writers
 for the storage directory. Compare the file identity (device and inode, or
 volume and file ID on Windows) of the reported path and suspect staging file.

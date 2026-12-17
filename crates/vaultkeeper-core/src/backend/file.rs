@@ -257,8 +257,10 @@ impl FileBackend {
     }
 
     /// Attempt one unlink and distinguish a genuine absence from a failure.
-    /// Unlinking never follows a link at the final component.
+    /// Unlinking never follows a symbolic link at the final component. A
+    /// regular record with another name cannot be retired by unlinking only this one.
     async fn delete_entry_if_present(&self, entry_path: &Path) -> Result<bool, VaultError> {
+        self.check_record_links(entry_path).await?;
         match self.host.delete_file(entry_path).await {
             Ok(()) => Ok(true),
             Err(delete_error) => match self.host.file_exists(entry_path).await {
@@ -402,6 +404,9 @@ impl FileBackend {
             self.delete_entry_if_present(legacy)
                 .await
                 .map_err(|error| {
+                    if is_hard_link_refusal(&error) {
+                        return error;
+                    }
                     let code = match &error {
                         VaultError::Filesystem { code, .. } => code.clone(),
                         _ => None,
@@ -760,12 +765,41 @@ impl FileBackend {
         stage_path: &Path,
         target_path: &Path,
     ) -> Result<(), VaultError> {
-        match self.host.rename_file(stage_path, target_path).await {
+        let check = if target_path
+            .extension()
+            .is_some_and(|ext| ext == "enc" || ext == "sec")
+        {
+            self.check_record_links(target_path).await
+        } else {
+            // Sentinels and suppression markers carry no secret data.
+            Ok(())
+        };
+        let renamed = match check {
+            Ok(()) => self.host.rename_file(stage_path, target_path).await,
+            Err(error) => Err(error),
+        };
+        match renamed {
             Ok(()) => Ok(()),
             Err(error) => {
                 let _ = self.host.delete_file(stage_path).await;
                 Err(error)
             }
+        }
+    }
+
+    /// Inspect record links without reading ciphertext or following a symlink.
+    /// Non-regular leaves retain the caller's existing selection and cleanup policy.
+    async fn check_record_links(&self, path: &Path) -> Result<(), VaultError> {
+        match self.host.read_regular_file(path, 0).await {
+            Ok(_) => Ok(()),
+            Err(VaultError::Filesystem {
+                code: Some(code), ..
+            }) if matches!(code.as_str(), "ENOENT" | "EFBIG" | "ELOOP") => Ok(()),
+            Err(error) if is_hard_link_refusal(&error) => Err(error),
+            Err(error) => match self.host.file_exists(path).await {
+                Ok(false) => Ok(()),
+                _ => Err(error),
+            },
         }
     }
 
@@ -877,7 +911,12 @@ fn same_location(host: &dyn HostPlatform, a: &Path, b: &Path) -> bool {
     fold(a).eq_ignore_ascii_case(&fold(b))
 }
 
-/// Whether `error` is the link refusal for one of `id`'s current entries.
+/// A multi-name inode refusal is distinct from a symlink refusal.
+/// The host has positively observed multiple names for this inode.
+fn is_hard_link_refusal(error: &VaultError) -> bool {
+    matches!(error, VaultError::Filesystem { code: Some(code), .. } if code == "EMLINK")
+}
+/// Whether `error` is the symlink refusal for one of `id`'s current entries.
 fn is_linked_entry_refusal(error: &VaultError, layout: &StorageLayout, id: &str) -> bool {
     let VaultError::Filesystem {
         path,
@@ -1187,6 +1226,7 @@ impl SecretBackend for FileBackend {
         self.ensure_storage_dir().await?;
         let layout = self.storage_layout().await?;
         let entry_path = self.select_entry(&layout, id).await?;
+        self.check_record_links(&entry_path).await?;
         let key = self.open_key_for_store(&layout, &entry_path).await?;
         let encrypted = encrypt_gcm(&key, secret)?;
         self.publish_file(&entry_path, encrypted.as_bytes()).await
@@ -1246,6 +1286,8 @@ impl SecretBackend for FileBackend {
                 };
             }
         };
+        // Refuse the selected record before retiring a shadow or fallback copy.
+        self.check_record_links(&entry_path).await?;
         let legacy_paths = match legacy_paths {
             Some(paths) => paths,
             None => {
@@ -1361,9 +1403,9 @@ impl SigningBackend for FileBackend {
 
 impl FileBackend {
     /// Whether a secret-only entry names a secret. An entry that is gone, a
-    /// link (dangling or not) and a special file such as a FIFO or socket
-    /// are omitted, as the TypeScript backend omits them; the entry is read
-    /// without following a link or blocking (see
+    /// symbolic link, multiply linked file or special file such as a FIFO
+    /// is omitted, as in the TypeScript backend. Inspect the leaf
+    /// without opening its ciphertext (see
     /// [`HostPlatform::read_regular_file`]). One that exists but cannot be
     /// read (for example, permission denied, or larger than the entry cap)
     /// is still listed, as the TypeScript backend lists it, so its retrieval
@@ -1371,11 +1413,11 @@ impl FileBackend {
     /// links (`ENOTSUP`) fails the listing, as does a failure to probe the
     /// entry's existence.
     ///
-    /// Only presence matters here, so the read is capped at zero bytes: a
-    /// conforming host opens the entry without following a link, checks the
-    /// opened handle with `fstat`, and refuses any non-empty regular file
-    /// with `EFBIG` before reading it. `EFBIG` therefore means a regular file
-    /// is present, and listing never reads an entry's contents.
+    /// Only presence matters here. With a zero-byte cap the host checks
+    /// the leaf's type and link count before its size. `EFBIG` therefore
+    /// establishes that a non-empty regular file passed the metadata
+    /// checks. The host can make that decision without opening the file
+    /// for reading.
     async fn secret_only_entry_present(&self, path: &Path) -> Result<bool, VaultError> {
         match self.host.read_regular_file(path, 0).await {
             Ok(_) => Ok(true),
@@ -1384,7 +1426,7 @@ impl FileBackend {
             }) if code == "EFBIG" => Ok(true),
             Err(VaultError::Filesystem {
                 code: Some(code), ..
-            }) if code == "ENOENT" || code == "ELOOP" => Ok(false),
+            }) if code == "ENOENT" || code == "ELOOP" || code == "EMLINK" => Ok(false),
             Err(err) if is_unsupported_read(&err) => Err(err),
             Err(_) => self.host.file_exists(path).await,
         }
@@ -1736,6 +1778,26 @@ mod tests {
                     permission: "read".to_string(),
                     code: Some("ELOOP".to_string()),
                 });
+            }
+            if max_len == 0 {
+                // Metadata is available without reading the record, even when
+                // the test denies data access to that ciphertext.
+                let len = self.files.lock().unwrap().get(path).map(Vec::len);
+                return match len {
+                    Some(0) => Ok(Vec::new()),
+                    Some(_) => Err(VaultError::Filesystem {
+                        message: format!("Too large: {}", path.display()),
+                        path: path.display().to_string(),
+                        permission: "read".into(),
+                        code: Some("EFBIG".into()),
+                    }),
+                    None => Err(VaultError::Filesystem {
+                        message: format!("Not found: {}", path.display()),
+                        path: path.display().to_string(),
+                        permission: "read".into(),
+                        code: Some("ENOENT".into()),
+                    }),
+                };
             }
             let bytes = self.read_file(path).await?;
             if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_len {

@@ -1538,6 +1538,74 @@ describe('@vaultkeeper/wasm SDK', () => {
     })
   })
 
+  for (const suffix of ['enc', 'sec']) {
+    for (const operation of ['store', 'delete']) {
+      it(`refuses to ${operation} a hard-linked .${suffix} record in a keyed store`, async () => {
+        await withTempDir(async (dir) => {
+          const config = join(dir, 'config')
+          const vault = await VaultKeeper.create({ skipDoctor: true }, config)
+          try {
+            await vault.store('victim', 'original')
+            // This vault has a file-store key and no signing state. Removing
+            // the test's token wrap makes the default .enc namespace secret-only.
+            await unlink(join(config, '.keys.wrap'))
+            const established = join(config, 'file', '76696374696d.enc')
+            const entry = join(config, 'file', `76696374696d.${suffix}`)
+            if (entry !== established) await rename(established, entry)
+            const ciphertext = await readFile(entry)
+            const outside = join(dir, 'outside.enc')
+            await promises.link(entry, outside)
+            const mutate = () =>
+              operation === 'store' ? vault.store('victim', 'replacement') : vault.delete('victim')
+
+            await assert.rejects(mutate, {
+              name: 'FilesystemError',
+              code: 'EMLINK',
+              path: entry,
+              message: /hard link.*outside the store/,
+            })
+            assert.deepEqual(await readFile(entry), ciphertext)
+            assert.deepEqual(await readFile(outside), ciphertext)
+            await unlink(outside)
+            await mutate()
+          } finally {
+            vault.dispose()
+          }
+        })
+      })
+    }
+  }
+
+  it('waits for stage cleanup before deleting a .sec record', async () => {
+    await withTempDir(async (dir) => {
+      const vault = await VaultKeeper.create({ skipDoctor: true }, dir)
+      try {
+        await vault.store('victim', 'original')
+        const storage = join(dir, 'file')
+        const stage = join(storage, '76696374696d.enc')
+        const entry = join(storage, '76696374696d.sec')
+        const { deleting, observed } = await withPublicationLock(storage, async () => {
+          await promises.link(stage, entry)
+          const deleting = vault.delete('victim')
+          const observed = await Promise.race([
+            deleting.then(
+              () => 'returned',
+              () => 'refused',
+            ),
+            sleep(100, 'waiting'),
+          ])
+          await unlink(stage)
+          return { deleting, observed }
+        })
+        await deleting
+        assert.equal(observed, 'waiting')
+        await assert.rejects(vault.retrieve('victim'), SecretNotFoundError)
+      } finally {
+        vault.dispose()
+      }
+    })
+  })
+
   it(
     'refuses a file-store entry or .key swapped for a link after the alias check',
     { skip: process.platform === 'win32' },

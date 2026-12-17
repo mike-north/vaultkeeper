@@ -117,6 +117,8 @@ fn is_uint8_array(value: &JsValue) -> bool {
 /// reads every entry and its `.key` this way. A host without it gets a
 /// `FilesystemError` with code `ENOTSUP` from those reads rather than a read
 /// that follows links. `createNodeHost()` implements it.
+/// A zero cap checks only final-component metadata, so the type and link
+/// checks still work when a mutation can write the directory without reading the file.
 ///
 /// # No-reentrancy contract
 ///

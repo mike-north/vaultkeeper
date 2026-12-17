@@ -321,6 +321,10 @@ fn read_regular_file_once(path: &Path, max_len: u64, follow: bool) -> std::io::R
     use std::io::Read;
     use zeroize::Zeroize;
 
+    if max_len == 0 && !follow {
+        return probe_regular_metadata(path);
+    }
+
     let file = if follow {
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
@@ -372,6 +376,48 @@ fn read_regular_file_once(path: &Path, max_len: u64, follow: bool) -> std::io::R
             bytes.zeroize();
             result.map(|_| RegularRead::HardLinked)
         }
+    }
+}
+
+/// A zero-cap probe can supply a mutation check without access to read ciphertext.
+#[cfg(unix)]
+fn probe_regular_metadata(path: &Path) -> std::io::Result<RegularRead> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(path)?;
+    Ok(regular_metadata_result(
+        metadata.is_file(),
+        metadata.nlink() > 1,
+        metadata.len(),
+    ))
+}
+
+/// Read only attributes from the leaf itself, even when data access is denied.
+#[cfg(windows)]
+fn probe_regular_metadata(path: &Path) -> std::io::Result<RegularRead> {
+    let inspected = open_leaf_attributes(path)?;
+    let metadata = inspected.metadata()?;
+    let regular = metadata.is_file() && windows::is_plain_or_data_reparse_point(&inspected)?;
+    let has_alias = regular && windows::number_of_links(&inspected)? > 1;
+    Ok(regular_metadata_result(regular, has_alias, metadata.len()))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn probe_regular_metadata(_path: &Path) -> std::io::Result<RegularRead> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// Link refusal takes precedence over the size cap so an occupied name with
+/// multiple links cannot be mistaken for a verified regular record by a probe.
+#[cfg(any(unix, windows))]
+fn regular_metadata_result(regular: bool, has_alias: bool, size: u64) -> RegularRead {
+    if !regular {
+        RegularRead::NotRegular
+    } else if has_alias {
+        RegularRead::HardLinked
+    } else if size > 0 {
+        RegularRead::TooLarge
+    } else {
+        RegularRead::File(Vec::new())
     }
 }
 
@@ -453,18 +499,7 @@ fn open_no_follow(path: &Path) -> std::io::Result<NoFollowOpen> {
 /// than as a link.
 #[cfg(windows)]
 fn open_no_follow(path: &Path) -> std::io::Result<NoFollowOpen> {
-    use std::os::windows::fs::OpenOptionsExt;
-    /// `FILE_READ_ATTRIBUTES` from `winnt.h`.
-    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
-    /// `FILE_FLAG_OPEN_REPARSE_POINT` from `winbase.h`.
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    /// `FILE_FLAG_BACKUP_SEMANTICS` from `winbase.h`: lets a directory open.
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-
-    let inspected = std::fs::OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)?;
+    let inspected = open_leaf_attributes(path)?;
     // `is_file` is false for a symbolic link or junction (std reports a
     // name-surrogate reparse point as a symlink) and for a directory.
     if !inspected.metadata()?.is_file() || !windows::is_plain_or_data_reparse_point(&inspected)? {
@@ -486,6 +521,23 @@ fn open_no_follow(path: &Path) -> std::io::Result<NoFollowOpen> {
     } else {
         NoFollowOpen::NotRegular
     })
+}
+
+/// Open a leaf for metadata without following a reparse point or requesting data access.
+#[cfg(windows)]
+fn open_leaf_attributes(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    /// `FILE_READ_ATTRIBUTES` from `winnt.h`.
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    /// `FILE_FLAG_OPEN_REPARSE_POINT` from `winbase.h`.
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    /// `FILE_FLAG_BACKUP_SEMANTICS` from `winbase.h`: lets a directory open.
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+    std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -4251,6 +4303,144 @@ mod tests {
         fs::remove_file(&entry).unwrap();
         backend.store("victim", "value").await.unwrap();
         assert_eq!(backend.retrieve("victim").await.unwrap(), "value");
+    }
+
+    /// Mutation must inspect links even when ownership follows from the name
+    /// and the store already has a wrapping key.
+    #[tokio::test]
+    async fn keyed_store_refuses_hard_linked_presence_only_mutations() {
+        use std::sync::Arc;
+        use vaultkeeper_core::backend::{FileBackend, SecretBackend};
+
+        let mut refusals = Vec::new();
+        for suffix in ["enc", "sec"] {
+            for operation in ["store", "delete"] {
+                let dir = tempfile::tempdir().unwrap();
+                let config = dir.path().join("config");
+                let storage = config.join("file");
+                let backend = FileBackend::new(Arc::new(NativeHostPlatform::new(config)));
+                backend.store("victim", "original").await.unwrap();
+                let established = storage.join("76696374696d.enc");
+                let entry = established.with_extension(suffix);
+                if entry != established {
+                    fs::rename(&established, &entry).unwrap();
+                }
+                let ciphertext = fs::read(&entry).unwrap();
+                let outside = dir.path().join("outside.enc");
+                fs::hard_link(&entry, &outside).unwrap();
+                let mutate = || async {
+                    if operation == "store" {
+                        backend.store("victim", "new").await
+                    } else {
+                        backend.delete("victim").await
+                    }
+                };
+                let result = mutate().await;
+                let expected = hard_linked_file_error(&entry);
+                if let Err(VaultError::Filesystem {
+                    code: Some(code),
+                    path,
+                    message,
+                    ..
+                }) = &result
+                    && code == "EMLINK"
+                    && Path::new(path) == entry
+                    && message == &expected.to_string()
+                {
+                    assert_eq!(fs::read(&entry).unwrap(), ciphertext);
+                    assert_eq!(fs::read(&outside).unwrap(), ciphertext);
+                    fs::remove_file(outside).unwrap();
+                    // An owner can still replace or unlink unreadable ciphertext.
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        fs::set_permissions(&entry, fs::Permissions::from_mode(0)).unwrap();
+                    }
+                    mutate().await.unwrap();
+                } else {
+                    refusals.push(format!("{operation} on .{suffix}: {result:?}"));
+                }
+            }
+        }
+        assert!(
+            refusals.is_empty(),
+            "expected hard-link refusals: {refusals:?}"
+        );
+    }
+
+    /// Retiring both a shadow .enc and a pre-#99 record must check the old
+    /// name even when the store can determine its ownership without a read.
+    #[tokio::test]
+    async fn retiring_older_records_refuses_a_persistent_hard_link() {
+        use std::sync::Arc;
+        use vaultkeeper_core::backend::{FileBackend, SecretBackend};
+
+        for fallback in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = dir.path().join("config");
+            let storage = config.join("file");
+            let legacy = dir.path().join("legacy");
+            let mut host = NativeHostPlatform::new(config);
+            host.legacy_file_store_dir = Some(legacy.clone());
+            let backend = FileBackend::new(Arc::new(host));
+            backend.store("victim", "original").await.unwrap();
+            let established = storage.join("76696374696d.enc");
+            let current = established.with_extension("sec");
+            let old = if fallback {
+                fs::create_dir(&legacy).unwrap();
+                let old = legacy.join(established.file_name().unwrap());
+                fs::rename(established, &old).unwrap();
+                old
+            } else {
+                fs::copy(&established, &current).unwrap();
+                established
+            };
+            let outside = dir.path().join("outside.enc");
+            fs::hard_link(&old, &outside).unwrap();
+            let original = fs::read(&old).unwrap();
+            let err = backend.delete("victim").await.unwrap_err();
+            assert!(
+                matches!(err, VaultError::Filesystem { code: Some(code), path, .. }
+                if code == "EMLINK" && Path::new(&path) == old)
+            );
+            assert_eq!(fs::read(&old).unwrap(), original);
+            assert_eq!(fs::read(&outside).unwrap(), original);
+            if !fallback {
+                assert_eq!(fs::read(&current).unwrap(), original);
+            }
+            fs::remove_file(outside).unwrap();
+            backend.delete("victim").await.unwrap();
+        }
+    }
+
+    /// A reader of record metadata can wait for the publisher's staging link,
+    /// then complete the mutation without reading the old ciphertext.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn record_mutation_waits_for_staging_link_cleanup() {
+        use std::sync::Arc;
+        use vaultkeeper_core::backend::{FileBackend, SecretBackend};
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(NativeHostPlatform::new(dir.path().to_path_buf()));
+        let backend = Arc::new(FileBackend::new(host));
+        backend.store("victim", "original").await.unwrap();
+        let storage = dir.path().join("file");
+        let lock =
+            PublicationLock::acquire(&storage, |err| VaultError::Other(err.to_string())).unwrap();
+        let stage = storage.join("76696374696d.enc");
+        let entry = storage.join("76696374696d.sec");
+        fs::hard_link(&stage, &entry).unwrap();
+        let updating = {
+            let backend = Arc::clone(&backend);
+            tokio::spawn(async move { backend.store("victim", "new").await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let finished_early = updating.is_finished();
+        fs::remove_file(&stage).unwrap();
+        drop(lock);
+        assert!(!finished_early);
+        updating.await.unwrap().unwrap();
+        assert_eq!(backend.retrieve("victim").await.unwrap(), "new");
     }
 
     /// Non-Unix (Windows) sanity check: `create_dir_all_secure` still

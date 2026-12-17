@@ -233,6 +233,7 @@ export function publishKeyFile(
 
 /**
  * Publish a complete file. Replacement is reserved for updates to existing state.
+ * A supplied destination check runs with the stage ready, before replacing its target.
  *
  * @internal
  */
@@ -242,6 +243,7 @@ export async function publishFile(
   description: string,
   mode: PublicationMode = 'atomic',
   keyPolicy?: KeyPublicationPolicy,
+  beforeReplace?: () => Promise<void>,
 ): Promise<boolean> {
   let stage: string | undefined
   let stageDir: string | undefined
@@ -281,6 +283,7 @@ export async function publishFile(
 
     const privatePath = stage
     const replace = async (): Promise<boolean> => {
+      if (beforeReplace !== undefined) await beforeReplace()
       await fs.rename(privatePath, destination)
       stage = undefined
       return true

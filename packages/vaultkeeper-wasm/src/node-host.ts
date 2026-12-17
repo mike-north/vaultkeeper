@@ -347,6 +347,15 @@ async function readRegularFileOnce(
   maxBytes?: number,
   follow = false,
 ): Promise<Buffer> {
+  // A zero-byte probe decides from leaf metadata alone. Deleting or replacing
+  // ciphertext requires access to its directory, not access to read its payload.
+  if (maxBytes === 0 && !follow) {
+    const entry = await lstat(path, { bigint: true })
+    if (!entry.isFile()) throw notRegularFile(path)
+    if (entry.nlink > 1n) throw hardLinkedFile(path)
+    if (entry.size > 0n) throw fileTooLarge(path, 0)
+    return Buffer.alloc(0)
+  }
   // Windows cannot open without following a link, so the regular file that
   // `lstat` inspected is pinned by identity and the opened handle must match.
   let inspected: { readonly dev: bigint; readonly ino: bigint } | undefined

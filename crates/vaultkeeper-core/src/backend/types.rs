@@ -183,7 +183,11 @@ pub trait HostPlatform: Send + Sync {
     /// (issues #467, #471). Checking a path and then reading it by name
     /// leaves a window in which a writer of the store directory can swap in
     /// a link to another file, or plant a FIFO that blocks the read forever.
-    /// Implementations must therefore:
+    /// When `max_len` is zero, check the leaf's metadata without opening it
+    /// for data access. File-store mutations use this probe so unreadable
+    /// records can still be replaced or removed once their link count is checked.
+    /// An otherwise valid nonempty file reports `EFBIG` after the type and link checks.
+    /// For a positive cap, implementations must:
     ///
     /// - open the path without following a link at its final component
     ///   (POSIX `O_NOFOLLOW`; on Windows, refuse a path whose `lstat` is not

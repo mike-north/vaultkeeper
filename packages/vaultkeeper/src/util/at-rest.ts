@@ -410,14 +410,16 @@ export async function authenticatesUnderKeyFile(
  * @remarks
  * The rename replaces whatever directory entry `dest` names, including a
  * symbolic or hard link, instead of writing through it to another file.
+ * Callers can supply a destination check that runs once the stage is ready.
  * @internal
  */
 export async function replaceFile(
   dest: string,
   content: string | Buffer,
   resource: string,
+  beforeReplace?: () => Promise<void>,
 ): Promise<void> {
-  await publishFile(dest, content, resource, 'replace')
+  await publishFile(dest, content, resource, 'replace', undefined, beforeReplace)
 }
 
 /**
