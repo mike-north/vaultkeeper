@@ -24,10 +24,14 @@ three states.
 | For the crawl stage the policy is embedded in a signed policy document (a JWS). There is no policy database and no lookup by reference; those are revisited for later stages. | 2026-12-16 | §5.5.3, §5.5.4 |
 | An embedded policy is at most 4 KB. A larger one is a hard error at configuration time and is not accepted. | 2026-12-16 | §5.5.3 |
 | The lease decision of 2026-12-14 holds. The JWS is the policy document and not the lease. | 2026-12-16 | §5.5.5 |
+| The default needs no ceremony. Stronger protection is opt-in, is never required and does not change how a library builds on vaultkeeper. | 2026-12-16 | §1.1 |
+| Human presence is supported and never required. | 2026-12-16 | §1.1 |
+| The trust anchor is a custody capability: sign and verify, with an identity that an agent cannot silently replace. | 2026-12-16 | §2.4 |
 
 **Proposed by this spec.** The building blocks and invariants (§2 to §4), the use flow and obligations (§5), the
 reason codes (§5.3), the field names of the attempt context (§5.5.2), which key signs a policy document
-(§5.5.3), the target layout and order of work (§8),
+(§5.5.3), what is sealed and how a seal fails (§2.4), the anchor tiers and their order (§2.5), the target
+layout and order of work (§8),
 and every term in §9 that is marked proposed.
 Merging this spec accepts them as the design to build against. It does not ratify the proposed terms as
 glossary entries; that stays an owner edit of spec 001 §3.3.
@@ -59,6 +63,36 @@ backends it was given.
 "Governed" below means a deployment where a keeper is present. In a governed deployment every custody call is
 made by the keeper (KP1).
 
+### 1.1 Design principle: adoption before strength (NORMATIVE)
+
+The purpose of vaultkeeper is to be used. It is meant to be far better than what people do today, which is an
+unlocked password manager that any process can query, or keys in plaintext on disk. It is not meant to be
+unbreakable.
+
+The property sought is this: **a person goes from nothing to a governed use with one command and the backend
+they already have.** The rules that follow from it:
+
+- **AD1. No ceremony by default.** `npx` and an existing backend, such as 1Password or the operating system's
+  keychain, are enough. The default asks for no enrollment, no hardware, no background process to install and
+  no policy to write. Whatever the keeper needs for itself it creates on first use.
+- **AD2. Stronger is opt-in.** No stronger tier is ever required to use vaultkeeper.
+- **AD3. One way to build on it.** Choosing a stronger tier adds protection and changes nothing in the code of
+  a library or tool that builds on vaultkeeper. A library author never has to ask their users to set something
+  up first.
+- **AD4. Presence is supported and never required.** Vaultkeeper can demand that a person approve a use, and
+  reports honestly when one did (CU4). No default and no tier makes a person's presence a condition of using
+  the product. A policy or a key that a user has set to require presence does.
+
+Adoption inside an organisation usually starts with a few people and reaches security review later. A step
+that has to be completed before the first use stops that before it starts.
+
+**What this is worth against an agent.** An agent that runs as the user can ask the backend directly and go
+around the keeper. Vaultkeeper adds protection when the agent is blocked from doing that, for example by
+tool-use permissions that forbid the `op` command. That block is a **soft wall**: it stops an agent that
+follows its permissions and does not stop one that finds another way to the same backend. Documentation says
+so wherever it recommends the block. A keeper that runs where the sandbox cannot reach the backend (§6.3,
+sidecar) is a harder boundary.
+
 ## §2 Custody
 
 ### 2.1 Building blocks
@@ -85,6 +119,79 @@ made by the keeper (KP1).
 
 Custody's only port to the machine is a backend host: files, a lock for the file backend, and running a helper
 tool such as `security` or `ykman`. Custody makes no network request and shows no prompt of its own.
+
+### 2.4 The trust anchor
+
+The keeper reads files that decide what it allows: its configuration, including the keys it pins, its policy
+documents and the pin set. An agent running as the same user, unsandboxed, can write any of them. A file that
+is checked against a key kept in another writable file proves nothing, because both can be replaced together.
+
+The **trust anchor** is the signing key that the check starts from. It is a custody capability: a key that
+signs and verifies (CU3 applies), with an identity, its public key, that an agent cannot silently replace:
+replacing it changes the fingerprint the keeper shows (TA3). This is a narrower sense than spec 002 §0, which
+calls vaultkeeper as a whole the product's trust anchor.
+
+- **TA1. Sealed or detected.** Each file above is sealed by the anchor, meaning it carries or is covered by a
+  signature that verifies against the anchor. The keeper checks the seal before it acts on the contents.
+- **TA2. A broken seal is a refusal.** A missing or unverifiable seal found while loading is a configuration
+  error and the keeper does not start (as in §5.5.3). One found while deciding a use is a deny with reason
+  `policy-error` (KP3). The keeper never reseals a file that failed its check.
+- **TA3. The fingerprint is shown at every start.** The keeper also says when it has just created an anchor.
+  A person who compares the fingerprint with one they recorded can tell that the anchor changed.
+
+What seals do not do:
+
+- **They do not stop resealing where signing needs no person.** In the Default tier, and in the Dedicated
+  keychain tier while the keychain is unlocked, a process running as the user that can reach the keeper or
+  the backend can obtain a valid seal for contents it chose. There, seals detect edits made without the
+  keeper and nothing more. Forbidding `op` does not forbid running vaultkeeper.
+- **They do not survive deletion.** Deleting the anchor and every sealed file returns the keeper to first use
+  (AD1). Only the new fingerprint shows it, and only where a person, not the agent, reads the output.
+- **They do not show that a file is the newest one.** An older file with a valid seal still verifies.
+- **They do not protect a keeper whose own executable the agent can replace.**
+
+The pinned policy key of §5.5.3 is held in the keeper's configuration, so by TA1 the configuration is sealed.
+
+Not settled here:
+
+- How the pin set, which the keeper itself writes on a first use (§3.1), is sealed. The answer must not make
+  an ordinary use wait for a person (AD4) and must not hand an agent a way to seal its own entries.
+- Whether the policy signing key may be the anchor itself, and how an anchor is rotated or revoked.
+
+### 2.5 Anchor tiers (PROPOSED, including the order)
+
+Where the anchor key is held decides what it takes to replace it. All tiers give the same sign and verify
+capability (AD3).
+
+| Tier | Where the anchor lives | What an agent running as the user can still do | What the user does |
+|---|---|---|---|
+| **Default** | The backend the user already has. | Sign with the anchor, or replace it, if it can reach that backend, for instance through an unlocked password manager. | Nothing. |
+| **Dedicated keychain** (macOS) | A keychain of its own, unlocked once when the keeper starts and locked again. | Delete or substitute the keychain. It cannot read the key from the locked keychain without its password. | Enters a password at start. |
+| **Touch ID** (macOS) | A Secure Enclave key, used by a signed native binary. | Ask for a signature, which raises a prompt that a person can refuse. It cannot extract the key. | Installs the signed app and touches the sensor. |
+| **YubiKey** | A key generated on the device, touch policy always. | Ask for a signature, which waits for a touch. It cannot extract the key. | Owns and touches the key. |
+
+In every tier an agent can point a keeper it controls at an anchor it made. The fingerprint is what
+distinguishes that keeper from the user's.
+
+Notes on the tiers:
+
+- **A prompt does not show what is signed.** A Touch ID prompt or a YubiKey touch does not let a person check
+  the contents, so an agent's request that arrives beside the user's own can be approved by mistake. A cached
+  touch or a reused authentication context does not qualify (CU4).
+- **Signed binary.** Direction under consideration: ship the native binary signed, in a minimal app bundle
+  with a provisioning profile. Keeping a Secure Enclave key in the keychain needs a restricted entitlement
+  (`keychain-access-groups`), which macOS honours only with such a profile. A key kept as a Secure
+  Enclave-wrapped blob may need none. A prototype decides which route. Signing needs Apple Developer Program
+  membership for whoever builds the release, and none for users. A stable Team ID also lets tools such as
+  Santa allow the binary by publisher.
+- **Password entry.** How often the Dedicated keychain password is entered depends on the keeper shape
+  (§10, question 1). It must be entered where the agent cannot read it.
+- **Dedicated keychain interfaces.** macOS has deprecated the programming interfaces for file keychains.
+  Confirm that what the tier needs still works before building on it.
+- **Signing suite.** The anchor is a signing key and follows §7. The Secure Enclave offers ML-DSA only from
+  macOS 26, and a device without it needs the opt-in that §7 requires, or is not offered. That opt-in cannot
+  rest on a policy that the same anchor seals. Where it is recorded is specified with the keeper's
+  configuration (§8.2 step 2).
 
 ## §3 Keeper
 
@@ -462,6 +569,8 @@ Ratified terms are in spec 001 §3.3. This spec uses these additional terms.
 | **attempt** | One request for a use, whether or not it is allowed. | Proposed |
 | **attempt context** | What the keeper knows about an attempt, as the fields a policy can read. Never material. | Proposed |
 | **policy document** | A signed JWS that carries one policy as text. | Proposed |
+| **trust anchor** | The signing key that the keeper's seal checks start from (§2.4). | Decided as a concept. Glossary row proposed. |
+| **seal** | A signature over a file the keeper depends on, checked against the trust anchor. | Proposed |
 
 **Backend** keeps its ratified meaning and is the only noun for a storage adapter. This spec does not use
 "store" as a noun or "gate" for the decision point; the second would collide with the term of the same name in
