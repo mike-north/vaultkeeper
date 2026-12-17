@@ -44,7 +44,7 @@ const _: fn() = || {
         fn check() {}
     }
     impl<T: ?Sized> AmbiguousIfClone<()> for T {}
-    impl<T: ?Sized + Clone> AmbiguousIfClone<u8> for T {}
+    impl<T: Clone> AmbiguousIfClone<u8> for T {}
     let _ = <Authorization as AmbiguousIfClone<_>>::check;
 };
 
