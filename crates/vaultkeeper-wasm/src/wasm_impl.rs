@@ -329,8 +329,14 @@ fn publication_rejection_to_vault_error(e: &JsValue, path: &Path) -> VaultError 
 fn fs_rejection_to_vault_error(rejected: &JsValue, path: &Path, permission: &str) -> VaultError {
     let (code, message, bridge_path) = read_fs_rejection(rejected);
     let resolved_path = bridge_path.unwrap_or_else(|| path.display().to_string());
+    // The hard-link refusal already explains the read, the path and its recovery.
+    let message = if permission == "read" && code.as_deref() == Some("EMLINK") {
+        message
+    } else {
+        format!("Failed to {permission} {resolved_path}: {message}")
+    };
     VaultError::Filesystem {
-        message: format!("Failed to {permission} {resolved_path}: {message}"),
+        message,
         path: resolved_path,
         permission: permission.to_string(),
         code,
@@ -368,7 +374,11 @@ fn fingerprint_rejection(rejected: &JsValue, path: &Path) -> VaultError {
                     .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit()))
     }) {
         VaultError::Filesystem {
-            message: format!("Could not read file metadata: {message}"),
+            message: if code.as_deref() == Some("EMLINK") {
+                message
+            } else {
+                format!("Could not read file metadata: {message}")
+            },
             path,
             permission: "read".into(),
             code,

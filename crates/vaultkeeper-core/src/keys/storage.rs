@@ -477,6 +477,14 @@ pub(crate) async fn check_key_state(
 
 /// Give a read or metadata failure the recovery context of the token store.
 fn key_state_io_failure(action: &str, path: &Path, cause: Option<VaultError>) -> VaultError {
+    // Preserve the file's own path and remediation, which differ for an alias.
+    let cause = match cause {
+        Some(err) if matches!(&err, VaultError::Filesystem { code: Some(code), .. } if code == "EMLINK") =>
+        {
+            return err;
+        }
+        cause => cause,
+    };
     let code = match &cause {
         Some(VaultError::Filesystem { code, .. }) => code.clone(),
         None => Some("ENOENT".into()),
@@ -494,8 +502,9 @@ fn key_state_io_failure(action: &str, path: &Path, cause: Option<VaultError>) ->
     };
     VaultError::Filesystem {
         message: format!(
-            "Cannot {action} token keys at {}: {detail}. {recovery}",
-            path.display()
+            "Cannot {action} token keys at {}: {}. {recovery}",
+            path.display(),
+            detail.trim_end_matches('.')
         ),
         path: path.display().to_string(),
         permission: "read".into(),
@@ -2513,6 +2522,39 @@ mod tests {
         assert!(message.contains("Use a filesystem that reports file identities"));
         assert!(!message.contains("Implement"));
         assert!(!message.contains("Restore"));
+    }
+
+    /// A hard-link refusal identifies the exact file to recover. Wrapping a
+    /// refusal on `.keys.wrap` as a generic `keys.enc` error loses that path.
+    #[test]
+    fn hard_link_refusal_keeps_the_source_path_and_recovery() {
+        let state = Path::new("/config/keys.enc");
+        let wrap = "/config/.keys.wrap";
+        let refusal = "The wrapping key has an extra hard link. Remove the verified staging link.";
+        for action in ["check", "reload"] {
+            let err = key_state_io_failure(
+                action,
+                state,
+                Some(VaultError::Filesystem {
+                    message: refusal.into(),
+                    path: wrap.into(),
+                    permission: "read".into(),
+                    code: Some("EMLINK".into()),
+                }),
+            );
+            let VaultError::Filesystem {
+                message,
+                path,
+                code,
+                ..
+            } = err
+            else {
+                panic!("expected a filesystem refusal, got {err:?}");
+            };
+            assert_eq!(code.as_deref(), Some("EMLINK"));
+            assert_eq!(path, wrap);
+            assert_eq!(message, refusal);
+        }
     }
 
     /// Decrypted state remains in a zeroizing owner even on parse failures.

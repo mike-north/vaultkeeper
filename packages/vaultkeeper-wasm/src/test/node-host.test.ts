@@ -809,7 +809,8 @@ await test('checked reads wait for publication cleanup and refuse a leftover sta
     const error = {
       name: 'HostFilesystemError',
       code: 'EMLINK',
-      message: /\.keys\.wrap.*hard link.*remove the extra/,
+      message:
+        /\.keys\.wrap.*hard link.*outside the store.*(?:-samefile|fsutil hardlink list).*remove the extra/,
     }
     await assert.rejects(readRegular(key, 32), error)
     await assert.rejects(host.readFile(key), error)

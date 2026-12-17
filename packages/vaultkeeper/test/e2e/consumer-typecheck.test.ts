@@ -58,6 +58,7 @@
 import { describe, it, expect, afterEach } from 'vitest'
 import { Project } from 'fixturify-project'
 import { execFile } from 'node:child_process'
+import { lstat } from 'node:fs/promises'
 import { promisify } from 'node:util'
 import { createRequire } from 'node:module'
 import { resolve, dirname } from 'node:path'
@@ -212,10 +213,12 @@ describe('published .d.ts typechecks across the supported TypeScript version mat
 
         // Link the local builds (requires `pnpm build` to have run for
         // these three packages).
-        const vaultkeeperRoot = resolve(__dirname, '..', '..')
+        const cliRoot = resolve(__dirname, '..', '..', '..', 'cli')
         const testHelpersRoot = resolve(__dirname, '..', '..', '..', 'test-helpers')
         const cliTestHelpersRoot = resolve(__dirname, '..', '..', '..', 'cli-test-helpers')
-        project.linkDependency('vaultkeeper', { target: vaultkeeperRoot })
+        // Discover workspace packages before linking. Their package file lists
+        // exclude source-only fixtures from the hard-linked consumer tree.
+        project.linkDependency('vaultkeeper', { baseDir: cliRoot })
         project.linkDependency('@vaultkeeper/test-helpers', { target: testHelpersRoot })
         project.linkDependency('@vaultkeeper/cli-test-helpers', { target: cliTestHelpersRoot })
 
@@ -228,6 +231,15 @@ describe('published .d.ts typechecks across the supported TypeScript version mat
         project.linkDependency('@types/node', { target: typesNodeRoot })
 
         await project.write()
+        // Source-only key fixtures do not belong in the packaged consumer.
+        await expect(
+          lstat(
+            resolve(
+              project.baseDir,
+              'node_modules/vaultkeeper/test/fixtures/rust-written-keystate',
+            ),
+          ),
+        ).rejects.toMatchObject({ code: 'ENOENT' })
 
         const tscBin = resolve(typescriptRoot, 'bin', 'tsc')
 

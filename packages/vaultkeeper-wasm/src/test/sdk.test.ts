@@ -2497,6 +2497,28 @@ describe('@vaultkeeper/wasm SDK', () => {
     })
   })
 
+  it('preserves the host recovery message when a running vault sees a hard-linked key state', async () => {
+    await withTempDir(async (dir) => {
+      const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+      const host = createNodeHost(dir)
+      const vault = await createVaultKeeper(host, { skipDoctor: true })
+      try {
+        const state = join(dir, 'keys.enc')
+        await promises.link(state, join(dir, 'keys.enc.alias'))
+        const refusal: unknown = await host.fileFingerprint(state).catch((err: unknown) => err)
+        assert.ok(refusal instanceof Error)
+        await assert.rejects(() => vault.setup('shared', 'value', { skipTrust: true }), {
+          vaultErrorCode: 'filesystem',
+          code: 'EMLINK',
+          path: state,
+          message: refusal.message,
+        })
+      } finally {
+        vault.free()
+      }
+    })
+  })
+
   it('tells untyped hosts to implement fileFingerprint when token operations require it', async () => {
     await withTempDir(async (dir) => {
       const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')

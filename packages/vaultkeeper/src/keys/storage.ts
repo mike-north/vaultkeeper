@@ -117,9 +117,11 @@ function keyStateReadFailure(
   action: 'check' | 'reload',
   cause?: unknown,
 ): FilesystemError {
+  // A hard-link refusal already names the affected inode's path and how to recover it.
+  if (cause instanceof FilesystemError && cause.code === 'EMLINK') return cause
   const detail = cause instanceof Error ? cause.message : 'the key state file is missing'
   return new FilesystemError(
-    `Cannot ${action} token keys at ${statePath}: ${detail}. ` +
+    `Cannot ${action} token keys at ${statePath}: ${detail.replace(/\.+$/, '')}. ` +
       'Restore access to keys.enc and .keys.wrap, or restore both from the same backup, then retry.',
     statePath,
     'read',

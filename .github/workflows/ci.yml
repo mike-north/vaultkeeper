@@ -302,8 +302,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - run: bash scripts/trace-vault-fixture.sh checkout
-
       - uses: pnpm/action-setup@v4
 
       - uses: actions/setup-node@v4
@@ -311,15 +309,9 @@ jobs:
           node-version: 24
           cache: pnpm
 
-      - run: bash scripts/trace-vault-fixture.sh setup-node
-
       - run: pnpm install --frozen-lockfile
 
-      - run: bash scripts/trace-vault-fixture.sh install
-
       - run: pnpm build
-
-      - run: bash scripts/trace-vault-fixture.sh build
 
       - run: pnpm check:typecheck
 
@@ -335,8 +327,6 @@ jobs:
 
       - run: pnpm test:api-cache
 
-      - run: bash scripts/trace-vault-fixture.sh api-cache
-
       # Standalone, non-workspace install of the pinned TypeScript compiler
       # versions used by the consumer-typecheck TS-version matrix (#125).
       # Kept out of pnpm-workspace.yaml — see that directory's package.json
@@ -350,7 +340,6 @@ jobs:
         # Nx. Run the same package scripts with room for the CLI suite to run
         # alongside them, and require both invocations to succeed.
         run: |
-          bash scripts/trace-vault-fixture.sh before-tests
           read -r -a native_files <<< "${NATIVE_CLI_TEST_FILES:?Missing native test inventory}"
           exclude=()
           for test_file in "${native_files[@]}"; do
@@ -363,7 +352,6 @@ jobs:
           status=0
           pnpm --filter @vaultkeeper/cli-tests --fail-if-no-match test "${exclude[@]}" || status=1
           wait "$workspace_tests" || status=1
-          bash scripts/trace-vault-fixture.sh after-tests
           exit "$status"
 
       - name: Test workspace scripts

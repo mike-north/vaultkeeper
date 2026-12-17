@@ -1049,7 +1049,7 @@ fn unusable_key_state_cases() -> Vec<ConformanceCase> {
                 ));
                 files
             },
-            r"\.keys\.wrap because it has more than one hard link\..*remove the extra link",
+            r"\.keys\.wrap because it has more than one hard link\..*outside the store.*(?:-samefile|fsutil hardlink list).*remove the extra link",
         ),
         ConformanceCase {
             name: "a fractional grace expiry written by older TypeScript is accepted".into(),

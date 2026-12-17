@@ -241,10 +241,15 @@ function notRegularFile(path: string): HostFilesystemError {
 
 /** A second name can expose or modify the same inode outside the vault. */
 function hardLinkedFile(path: string): HostFilesystemError {
+  const locate =
+    osPlatform() === 'win32'
+      ? 'run `fsutil hardlink list "<file>"` using the resolved file path.'
+      : 'run `find "<mount-point>" -xdev -samefile "<file>" -print` using the filesystem mount point and the resolved file path.'
   return new HostFilesystemError(
     `Refusing to read ${path} because it has more than one hard link. ` +
-      'Stop vaultkeeper writers and remove the extra link if it is a verified staging file; ' +
-      'otherwise restore the original file from a trusted backup as an independent copy.',
+      'A second name can expose secret material or let the file be changed from outside the store. ' +
+      `Stop vaultkeeper writers. To find the other name, ${locate} ` +
+      'Then remove the extra link if it is a verified staging file. Otherwise restore the original file from a trusted backup as an independent copy.',
     path,
     'EMLINK',
   )

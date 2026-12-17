@@ -767,6 +767,10 @@ a temporary staging name.
 When an interrupted publication leaves two names, stop vaultkeeper writers
 for the storage directory. Compare the file identity (device and inode, or
 volume and file ID on Windows) of the reported path and suspect staging file.
+Resolve any symbolic links in the reported path before searching. On macOS or
+Linux, `find "<mount-point>" -xdev -samefile "<file>" -print` lists names on
+the same filesystem that the current user can discover. On Windows,
+`fsutil hardlink list "<file>"` lists names on the volume.
 If the second name is a verified staging alias of a trusted file, remove
 only that alias and retry. Otherwise restore the original from a trusted
 backup as an independent file. For key material, use the matching backup for

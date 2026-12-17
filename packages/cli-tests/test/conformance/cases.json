@@ -1132,7 +1132,7 @@
     },
     "expectedStderr": {
       "type": "Regex",
-      "value": "\\.keys\\.wrap because it has more than one hard link\\..*remove the extra link"
+      "value": "\\.keys\\.wrap because it has more than one hard link\\..*outside the store.*(?:-samefile|fsutil hardlink list).*remove the extra link"
     },
     "expectedConfigFile": null,
     "extraFiles": [

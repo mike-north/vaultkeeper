@@ -20,6 +20,7 @@ import {
   initializeKeyState,
   loadKeyState,
   mutateKeyManager,
+  reloadKeyState,
   saveKeyState,
   statKeyState,
 } from '../../../src/keys/storage.js'
@@ -153,11 +154,26 @@ it('refuses to reuse a fingerprint once another name points to the token state i
   const error: unknown = await statKeyState(dir).catch((err: unknown) => err)
   expect(error).toBeInstanceOf(FilesystemError)
   expect(error).toMatchObject({ code: 'EMLINK' })
-  expect(error instanceof Error ? error.message : '').toMatch(
-    /keys\.enc.*hard link.*remove the extra/,
-  )
+  const message = error instanceof Error ? error.message : ''
+  expect(message).toMatch(/keys\.enc.*hard link.*outside the store.*remove the extra/)
+  expect(message).toContain(process.platform === 'win32' ? 'fsutil hardlink list' : '-samefile')
+  expect(message).not.toContain('..')
+  expect(message).not.toContain('Restore access to keys.enc')
   await fs.unlink(alias)
   await expect(statKeyState(dir)).resolves.toEqual(fingerprint)
+})
+
+it('preserves the wrapping key path and its single recovery instruction when reloading state', async () => {
+  await saveKeyState(dir, { current: makeKey('current', 1) })
+  const wrap = path.join(dir, '.keys.wrap')
+  await fs.link(wrap, path.join(dir, 'wrap.alias'))
+  const original: unknown = await loadKeyState(dir).catch((err: unknown) => err)
+  const reloaded: unknown = await reloadKeyState(dir).catch((err: unknown) => err)
+  expect(reloaded).toBeInstanceOf(FilesystemError)
+  expect(reloaded).toMatchObject({ code: 'EMLINK', path: wrap })
+  expect(reloaded instanceof Error ? reloaded.message : '').toBe(
+    original instanceof Error ? original.message : '',
+  )
 })
 
 describe('saveKeyState / loadKeyState round-trip', () => {

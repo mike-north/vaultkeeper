@@ -933,9 +933,17 @@ fn checked_file_read(path: &Path, max_len: u64, follow: bool) -> Result<Vec<u8>,
 
 /// An extra name can expose the same inode outside the vault, including after a crash.
 fn hard_linked_file_error(path: &Path) -> VaultError {
+    let locate = if cfg!(windows) {
+        "run `fsutil hardlink list \"<file>\"` using the resolved file path."
+    } else {
+        "run `find \"<mount-point>\" -xdev -samefile \"<file>\" -print` using the filesystem mount point and the resolved file path."
+    };
     VaultError::Filesystem {
         message: format!(
-            "Refusing to read {} because it has more than one hard link. Stop vaultkeeper writers and remove the extra link if it is a verified staging file; otherwise restore the original file from a trusted backup as an independent copy.",
+            "Refusing to read {} because it has more than one hard link. \
+             A second name can expose secret material or let the file be changed from outside the store. \
+             Stop vaultkeeper writers. To find the other name, {locate} \
+             Then remove the extra link if it is a verified staging file. Otherwise restore the original file from a trusted backup as an independent copy.",
             path.display()
         ),
         path: path.display().to_string(),
@@ -2605,6 +2613,13 @@ mod tests {
             assert_eq!(code.as_deref(), Some("EMLINK"));
             assert_eq!(Path::new(&path), key);
             assert!(message.contains("hard link"), "{message}");
+            assert!(message.contains("outside the store"), "{message}");
+            let locator = if cfg!(windows) {
+                "fsutil hardlink list"
+            } else {
+                "-samefile"
+            };
+            assert!(message.contains(locator), "{message}");
             assert!(message.contains("remove the extra"), "{message}");
         }
         assert!(stage.exists());
