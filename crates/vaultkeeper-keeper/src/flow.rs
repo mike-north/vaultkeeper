@@ -96,9 +96,17 @@ pub enum KeeperError {
 impl std::fmt::Display for KeeperError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Denied(reason) => write!(f, "keeper denied the request: {}", reason.as_str()),
-            Self::AuditUnacknowledged => f.write_str("audit record was not acknowledged"),
-            Self::CustodyFailed => f.write_str("custody retrieval failed"),
+            Self::Denied(reason) => write!(
+                f,
+                "keeper denied the request ({}); check the requested backend, asset and sink",
+                reason.as_str()
+            ),
+            Self::AuditUnacknowledged => f.write_str(
+                "nothing was released because the audit record was not acknowledged; restore the audit sink and retry",
+            ),
+            Self::CustodyFailed => f.write_str(
+                "the custody backend could not retrieve the asset; check the backend and asset, then retry",
+            ),
         }
     }
 }
