@@ -252,6 +252,19 @@ persisted keys before issuing the lease, using the same clock as `setup`.
 - **Rust custody boundary.** `vaultkeeper-custody` provides secret and signing backends and their host
   interfaces independently of vault orchestration. `vaultkeeper-core` re-exports custody backends,
   host interfaces and shared types for consumers of the core crate.
+- **Rust custody outcomes.** `SecretBackend::{retrieve_with_outcome,store_with_outcome,delete_with_outcome}`
+  and `SigningBackend::sign_with_outcome` return `CustodyOutcome<T>` on success with the value and optional
+  asset version and presence evidence. The default methods forward to the existing operations and leave
+  both fields empty. Existing capability checks continue to describe what an instance can enforce before
+  the call. `PresenceEvidence` records the mechanism, Unix seconds of observation, and `vouched_by`, a
+  `VouchingParty` from spec 002. The exhaustive custody enum currently permits only Vaultkeeper; other parties
+  require a re-checkable evidence payload. `PresenceEvidence` and `CustodyOutcome<T>` are non-exhaustive and
+  provide constructors for downstream backends. `PresenceEvidence::per_approval_action()` is true by construction. Custody supplies
+  evidence only when the successful operation established that it required its own fresh human action.
+  The YubiKey read and store paths report `hardware-touch` vouched for by Vaultkeeper when the successful
+  challenge-response reported waiting for a touch and `HostPlatform::unix_time_secs` supplied an observation
+  time. Hosts that leave the clock at its default cannot supply this evidence. Asset versions describe revisions,
+  so envelope format versions do not populate that field.
 - **L1 — Everything through `index.ts`.** The public API is exactly the re-exports of `src/index.ts`; a
   symbol not re-exported is not public regardless of file visibility. API Extractor's report is the mechanical
   witness (§2.5).
