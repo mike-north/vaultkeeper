@@ -46,42 +46,6 @@ impl AuditSink for ProfileAudit {
     }
 }
 
-#[cfg(all(test, windows))]
-mod tests {
-    use super::*;
-    use vaultkeeper_keeper::{
-        Decision, Operation, Outcome, ReadRequest, Reason, RequestDigest, Sink,
-    };
-
-    /// A new audit file uses an explicit private DACL. A preexisting file
-    /// with ordinary inherited permissions must never receive a record.
-    #[tokio::test]
-    async fn only_owner_only_windows_files_receive_records() {
-        let dir = tempfile::tempdir().unwrap();
-        let audit = ProfileAudit::new(dir.path());
-        let request = ReadRequest::new(
-            "test".into(),
-            "test".into(),
-            Operation::Reveal,
-            Sink::TrustedEmbedder,
-        );
-        let record = AuditRecord::new(
-            RequestDigest::for_request(&request),
-            Decision::Allow,
-            Reason::Allowed,
-            Outcome::Decision,
-        );
-        audit.record(&record).await.unwrap();
-        let first = std::fs::read(&audit.path).unwrap();
-        audit.record(&record).await.unwrap();
-        assert_eq!(std::fs::read(&audit.path).unwrap(), first.repeat(2));
-        std::fs::remove_file(&audit.path).unwrap();
-        std::fs::write(&audit.path, b"initial\n").unwrap();
-        assert!(audit.record(&record).await.is_err());
-        assert_eq!(std::fs::read(&audit.path).unwrap(), b"initial\n");
-    }
-}
-
 /// Stable names for the current JSON Lines schema. The allowlist limits the
 /// output to keeper metadata, independently of debug or error formatting.
 fn encode(record: &AuditRecord) -> Result<Vec<u8>, VaultError> {
@@ -175,12 +139,36 @@ async fn append(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.sync_all()?;
     // The first record must survive loss of the newly published directory entry.
     #[cfg(unix)]
-    std::fs::File::open(
-        path.parent()
-            .expect("audit file is inside the config directory"),
-    )?
-    .sync_all()?;
+    sync_audit_directory(path, &file)?;
     Ok(())
+}
+
+/// Persist the published name without requiring permission to list its parent.
+/// Linux cannot fsync an O_PATH directory descriptor, so sync the containing
+/// filesystem through the audit file instead. Other Unix hosts sync the
+/// searchable directory descriptor used by the publication lock.
+#[cfg(unix)]
+fn sync_audit_directory(path: &Path, file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+
+        let _ = path;
+        // SAFETY: file owns a live descriptor on the filesystem to be synced.
+        if unsafe { libc::syncfs(file.as_raw_fd()) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = file;
+        crate::publication_lock::open_searchable_directory(
+            path.parent()
+                .expect("audit file is inside the config directory"),
+        )?
+        .sync_all()
+    }
 }
 
 /// Open without following links and validate permissions on the handle that
@@ -275,4 +263,71 @@ fn require_no_extended_acl(file: &std::fs::File) -> std::io::Result<()> {
 #[cfg(not(any(unix, windows)))]
 fn open_private_append(_: &Path) -> std::io::Result<std::fs::File> {
     Err(std::io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vaultkeeper_keeper::{
+        Decision, Operation, Outcome, ReadRequest, Reason, RequestDigest, Sink,
+    };
+
+    /// A new audit file uses an explicit private DACL. A preexisting file
+    /// with ordinary inherited permissions must never receive a record.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn only_owner_only_windows_files_receive_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let audit = ProfileAudit::new(dir.path());
+        let request = ReadRequest::new(
+            "test".into(),
+            "test".into(),
+            Operation::Reveal,
+            Sink::TrustedEmbedder,
+        );
+        let record = AuditRecord::new(
+            RequestDigest::for_request(&request),
+            Decision::Allow,
+            Reason::Allowed,
+            Outcome::Decision,
+        );
+        audit.record(&record).await.unwrap();
+        let first = std::fs::read(&audit.path).unwrap();
+        audit.record(&record).await.unwrap();
+        assert_eq!(std::fs::read(&audit.path).unwrap(), first.repeat(2));
+        std::fs::remove_file(&audit.path).unwrap();
+        std::fs::write(&audit.path, b"initial\n").unwrap();
+        assert!(audit.record(&record).await.is_err());
+        assert_eq!(std::fs::read(&audit.path).unwrap(), b"initial\n");
+    }
+
+    /// Audit publication and subsequent appends require search, not listing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn audit_appends_in_non_listable_config_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let audit = ProfileAudit::new(dir.path());
+        let request = ReadRequest::new(
+            "test".into(),
+            "test".into(),
+            Operation::Reveal,
+            Sink::TrustedEmbedder,
+        );
+        let record = AuditRecord::new(
+            RequestDigest::for_request(&request),
+            Decision::Allow,
+            Reason::Allowed,
+            Outcome::Decision,
+        );
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o300)).unwrap();
+        let first = audit.record(&record).await;
+        let second = audit.record(&record).await;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        first.unwrap();
+        second.unwrap();
+        let contents = std::fs::read(&audit.path).unwrap();
+        assert_eq!(contents, encode(&record).unwrap().repeat(2));
+    }
 }

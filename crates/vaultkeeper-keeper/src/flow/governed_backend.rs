@@ -20,8 +20,8 @@ impl GovernedBackend {
     pub(super) async fn check_read_presence(&self) -> Result<(), VaultError> {
         let backend = self.backend_type();
         if get_backend_capabilities(self.0.as_ref())
-            .await
-            .is_ok_and(|capabilities| capabilities.enforces(PresenceOperation::Read))
+            .await?
+            .enforces(PresenceOperation::Read)
         {
             Ok(())
         } else {

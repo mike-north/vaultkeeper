@@ -18,6 +18,7 @@ struct State {
     fail_audit: usize,
     backend_fails: bool,
     presence_capable: bool,
+    probe_fails: bool,
     omit_evidence: bool,
 }
 struct Audit(Arc<Mutex<State>>);
@@ -96,11 +97,42 @@ impl PresenceCapableBackend for Backend {
     async fn get_capabilities(&self) -> Result<BackendCapabilities, VaultError> {
         let mut state = self.0.lock().unwrap();
         state.events.push("probe".into());
+        if state.probe_fails {
+            return Err(VaultError::Filesystem {
+                message: "capability probe failed".into(),
+                path: "probe-path".into(),
+                permission: "read".into(),
+                code: Some("EIO".into()),
+            });
+        }
         Ok(BackendCapabilities {
             presence_per_use: state.presence_capable,
             presence_enforced_operations: None,
         })
     }
+}
+
+/// Probe failures retain their diagnostics and still produce an audited denial.
+#[tokio::test]
+async fn profile_read_preserves_capability_probe_failure() {
+    let state = Arc::new(Mutex::new(State {
+        probe_fails: true,
+        ..State::default()
+    }));
+    let error = keeper(&state)
+        .read_profile_secret("asset-a", true)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, VaultError::Filesystem { ref path, ref code, .. }
+        if path == "probe-path" && code.as_deref() == Some("EIO"))
+    );
+    let state = state.lock().unwrap();
+    assert_eq!(state.events, ["probe", "decision"]);
+    assert_eq!(state.records.len(), 1);
+    assert_eq!(state.records[0].decision, Decision::Deny);
+    assert_eq!(state.records[0].reason, Reason::PresenceUnavailable);
+    assert_eq!(state.records[0].outcome, Outcome::Decision);
 }
 fn request() -> ReadRequest {
     ReadRequest::new(
