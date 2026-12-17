@@ -823,7 +823,8 @@ create or repair its wrapping key. Repair of a malformed key during a write
 selects one complete candidate atomically. A write never repairs a malformed
 key, nor creates one in place of a missing key, while a record sealed under it
 exists (`file/*.enc` and `file/signing-keys/*.enc` for the file store's `.key`;
-`keys.enc` and `signing/*.enc` for `.keys.wrap`), or while a record location
+`keys.enc`, legacy `signing/*.enc` identities, and current `signing/*.sig`
+identities for `.keys.wrap`), or while a record location
 cannot be inspected; it fails with a typed decryption error instead, in every
 runtime. Opening existing sealed state
 never triggers repair. A later writer can finish an interrupted repair

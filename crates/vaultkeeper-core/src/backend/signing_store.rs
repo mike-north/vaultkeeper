@@ -17,6 +17,8 @@
 //! key and a stored secret share the same caller-facing `id` without any
 //! collision: they are sealed under unrelated keys and use distinct filenames
 //! even if the configured secret directory resolves to `signing/`.
+//! New signing identities always use `<hex id>.sig`; `<hex id>.enc` remains a
+//! read-only legacy location whose ownership must be classified conservatively.
 //!
 //! Mirrors [`super::file::FileBackend`]'s `aes-gcm` + `base64ct` envelope
 //! discipline exactly: `iv:authTag:ciphertext` (each part base64). Enrollment
@@ -54,11 +56,10 @@ const SIGNING_DIR: &str = "signing";
 const GCM_IV_BYTES: usize = 12;
 const GCM_KEY_BYTES: usize = 32;
 const GCM_TAG_BYTES: usize = 16;
-/// Established signing filename suffix retained for existing identities and
-/// for new identities when no secret already owns that name.
+/// Established signing filename suffix retained only for identities enrolled
+/// by earlier releases. New identities never publish into the secret name.
 const LEGACY_SIGNING_SUFFIX: &str = ".enc";
-/// Signing-only suffix selected when an established `.enc` entry is proven to
-/// be a file-backend secret with the same caller-facing id.
+/// Signing-only suffix used for every newly enrolled identity.
 const SIGNING_ONLY_SUFFIX: &str = ".sig";
 
 /// Distinct HKDF namespace label for the signing-key seal key. Any other
@@ -75,8 +76,8 @@ const HKDF_INFO: &[u8] = b"vaultkeeper-core/backend/file/signing-key/v2";
 /// replacement guidance. Nothing is ever sealed or signed under it.
 const LEGACY_HKDF_INFO_V1: &[u8] = b"vaultkeeper-core/backend/file/signing-key/v1";
 
-/// The reserved directory containing signing identities. Established `.enc`
-/// entries and collision-safe `.sig` entries are both part of this store.
+/// The reserved directory containing signing identities. Legacy `.enc`
+/// entries remain readable, while every new identity is published at `.sig`.
 pub(super) fn signing_dir(host: &dyn HostPlatform) -> PathBuf {
     host.config_dir().join(SIGNING_DIR)
 }
@@ -535,6 +536,11 @@ async fn load_signing_key(host: &dyn HostPlatform, id: &str) -> Result<SigningKe
 
 /// Enroll a new ML-DSA-87 signing keypair under `id`.
 ///
+/// New private-key envelopes are published only at `<hex id>.sig`. The
+/// established `<hex id>.enc` name is inspected solely to refuse an existing
+/// legacy identity, unknown or damaged state, while permitting a proven
+/// same-name secret to coexist.
+///
 /// # Errors
 /// [`VaultError::SigningKeyAlreadyExists`] if a signing key already exists
 /// under `id`; [`VaultError::InvalidAlgorithm`] if `algorithm` is not
@@ -566,34 +572,29 @@ pub(crate) async fn generate_signing_key(
     }
 
     let established_path = signing_key_path(host, id);
-    let path = match read_record(host, &established_path).await? {
-        Some(data) => {
-            let Ok(envelope) = std::str::from_utf8(&data) else {
-                return Err(VaultError::SigningKeyAlreadyExists {
-                    message: format!("Signing key already exists: {id}"),
-                    id: id.to_string(),
-                });
-            };
-            if authenticates_envelope(host, envelope).await? {
-                return Err(VaultError::SigningKeyAlreadyExists {
-                    message: format!("Signing key already exists: {id}"),
-                    id: id.to_string(),
-                });
-            }
-            if authenticates_secret_envelope(host, &established_path, envelope).await? {
-                signing_only_path.clone()
-            } else {
-                // Unknown or damaged established-name state may be a signing
-                // identity whose wrapping material is temporarily unavailable.
-                // Preserve it instead of silently enrolling a replacement.
-                return Err(VaultError::SigningKeyAlreadyExists {
-                    message: format!("Signing key already exists: {id}"),
-                    id: id.to_string(),
-                });
-            }
+    if let Some(data) = read_record(host, &established_path).await? {
+        let Ok(envelope) = std::str::from_utf8(&data) else {
+            return Err(VaultError::SigningKeyAlreadyExists {
+                message: format!("Signing key already exists: {id}"),
+                id: id.to_string(),
+            });
+        };
+        if authenticates_envelope(host, envelope).await? {
+            return Err(VaultError::SigningKeyAlreadyExists {
+                message: format!("Signing key already exists: {id}"),
+                id: id.to_string(),
+            });
         }
-        None => established_path.clone(),
-    };
+        if !authenticates_secret_envelope(host, &established_path, envelope).await? {
+            // Unknown or damaged established-name state may be a signing
+            // identity whose wrapping material is temporarily unavailable.
+            // Preserve it instead of silently enrolling a replacement.
+            return Err(VaultError::SigningKeyAlreadyExists {
+                message: format!("Signing key already exists: {id}"),
+                id: id.to_string(),
+            });
+        }
+    }
 
     let signing_key = ml_dsa::generate_signing_key()?;
     let pem = ml_dsa::private_key_to_pem(&signing_key)?;
@@ -604,7 +605,7 @@ pub(crate) async fn generate_signing_key(
     drop(seal_key);
 
     if !host
-        .write_file_if_absent(&path, envelope.as_bytes(), 0o600)
+        .write_file_if_absent(&signing_only_path, envelope.as_bytes(), 0o600)
         .await?
     {
         return Err(VaultError::SigningKeyAlreadyExists {
@@ -613,18 +614,15 @@ pub(crate) async fn generate_signing_key(
         });
     }
 
-    // Selection and publication are not atomic across the two filenames. If a
-    // same-id secret is deleted between selection and publication, another
-    // enrollment can choose the other filename, and lookup would then prefer
-    // `.sig` and silently shadow one of them. Each publisher re-checks the
-    // other filename after publishing: since both publish before checking, at
-    // least one of two overlapping enrollments sees the other and withdraws
-    // its own file. Both may withdraw, which fails closed (retry enrolls).
-    match sole_identity_after_publication(host, &path, &established_path, &signing_only_path).await
-    {
+    // An older release can publish at `.enc` while this release publishes at
+    // `.sig`. Re-check the legacy name after publication so the new identity
+    // cannot shadow an enrollment that won that mixed-version race. Both
+    // publishers check after publishing, so at least one overlapping attempt
+    // withdraws; both may withdraw, which fails closed (retry enrolls).
+    match sole_identity_after_publication(host, &established_path).await {
         Ok(true) => Ok(()),
         Ok(false) => {
-            host.delete_file(&path).await?;
+            host.delete_file(&signing_only_path).await?;
             Err(VaultError::SigningKeyAlreadyExists {
                 message: format!(
                     "Signing key already exists or is being enrolled concurrently: {id}"
@@ -633,27 +631,21 @@ pub(crate) async fn generate_signing_key(
             })
         }
         Err(error) => {
-            host.delete_file(&path).await?;
+            host.delete_file(&signing_only_path).await?;
             Err(error)
         }
     }
 }
 
-/// Whether the identity just published at `published` is the only signing
-/// identity for its id, i.e. no concurrent enrollment published under the
-/// other filename.
+/// Whether the identity just published at `.sig` is the only signing identity
+/// for its id, i.e. no older release enrolled at `.enc` concurrently.
 async fn sole_identity_after_publication(
     host: &dyn HostPlatform,
-    published: &Path,
     established_path: &Path,
-    signing_only_path: &Path,
 ) -> Result<bool, VaultError> {
-    if published == established_path {
-        return Ok(!host.file_exists(signing_only_path).await?);
-    }
-    // `.sig` was chosen because a secret owned `.enc`. Anything other than a
-    // secret there now (and not merely its absence, which a later `.enc`
-    // publisher detects by finding this `.sig`) may be a concurrent identity.
+    // Anything other than a proven secret at `.enc` may be an identity
+    // published concurrently by an older release. Absence is safe because a
+    // later legacy publisher detects the already-published `.sig` identity.
     match read_record(host, established_path).await? {
         Some(data) => match std::str::from_utf8(&data) {
             Ok(envelope) => authenticates_secret_envelope(host, established_path, envelope).await,
@@ -984,12 +976,12 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_creation_has_one_winner_whose_public_key_is_persisted() {
-        // Gate both the absent identity probe and the absent wrapping-key probe.
+        // Gate both the absent signing-only probe and the absent wrapping-key probe.
         let id = "concurrent-key";
         let mut host = TestHost::new();
         host.missing_key_barrier = Some(tokio::sync::Barrier::new(2));
         host.barrier_missing_paths = HashSet::from([
-            signing_key_path(&host, id),
+            signing_only_key_path(&host, id),
             host.config_dir.join(KEY_WRAP_FILE),
         ]);
         let enroll = || async {
@@ -1036,15 +1028,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn established_name_enrollment_withdraws_when_a_concurrent_sig_identity_appears() {
+    async fn signing_only_enrollment_withdraws_when_a_concurrent_legacy_identity_appears() {
         let host = TestHost::new();
         let sig_path = signing_only_key_path(&host, "raced");
         let enc_path = signing_key_path(&host, "raced");
         let concurrent = b"concurrent-identity".to_vec();
         let injected = concurrent.clone();
-        let target = sig_path.clone();
+        let target = enc_path.clone();
         *host.after_publish.lock().unwrap() = Some((
-            enc_path.clone(),
+            sig_path.clone(),
             Box::new(move |files| {
                 files.insert(target, injected);
             }),
@@ -1057,10 +1049,10 @@ mod tests {
         assert!(matches!(err, VaultError::SigningKeyAlreadyExists { .. }));
         let files = host.files.lock().unwrap();
         assert!(
-            !files.contains_key(&enc_path),
-            "the shadowed .enc identity must be withdrawn"
+            !files.contains_key(&sig_path),
+            "the new .sig identity must be withdrawn"
         );
-        assert_eq!(files.get(&sig_path), Some(&concurrent));
+        assert_eq!(files.get(&enc_path), Some(&concurrent));
     }
 
     #[tokio::test]
@@ -1115,7 +1107,7 @@ mod tests {
             .files
             .lock()
             .unwrap()
-            .get(&signing_key_path(&host, "real"))
+            .get(&signing_only_key_path(&host, "real"))
             .cloned()
             .unwrap();
         // `.sig` and `.enc` "links" to the real identity's record.
@@ -1220,7 +1212,7 @@ mod tests {
 
         // The raw on-disk bytes are the GCM envelope, not the PEM/DER key
         // material — encrypted, not merely encoded.
-        let path = signing_key_path(&host, "leak-check");
+        let path = signing_only_key_path(&host, "leak-check");
         let raw = host.read_file(&path).await.unwrap();
         let raw = String::from_utf8(raw).unwrap();
         assert!(!raw.contains("PRIVATE KEY"));
@@ -1306,8 +1298,8 @@ mod tests {
     #[tokio::test]
     async fn enrollment_refuses_to_recreate_a_missing_wrap_key_under_sealed_records() {
         let wrap_path = PathBuf::from("/test/config").join(KEY_WRAP_FILE);
-        // `.sig` identities, selected when a same-id secret owns `.enc`, are
-        // sealed under the same key as `.enc` identities.
+        // Current `.sig` identities are sealed under the same key as legacy
+        // `.enc` identities.
         for record in ["keys.enc", "signing/existing.enc", "signing/existing.sig"] {
             let host = TestHost::new();
             let record = host.config_dir().join(record);
@@ -1427,7 +1419,7 @@ mod tests {
     #[tokio::test]
     async fn interrupted_write_leaves_no_partial_signing_file_readable_as_a_key() {
         let host = TestHost::new();
-        let final_path = signing_key_path(&host, "interrupted");
+        let final_path = signing_only_key_path(&host, "interrupted");
 
         *host.deny_write_under.lock().unwrap() = final_path.parent().map(Path::to_path_buf);
         let err = generate_signing_key(&host, "interrupted", SigningAlgorithm::MlDsa87)
@@ -1467,7 +1459,7 @@ mod tests {
             .await
             .unwrap();
 
-        let path = signing_key_path(&host, "tamper-me");
+        let path = signing_only_key_path(&host, "tamper-me");
         let envelope = String::from_utf8(host.read_file(&path).await.unwrap()).unwrap();
         let parts: Vec<&str> = envelope.split(':').collect();
         let mut ct = Base64::decode_vec(parts[2]).unwrap();

@@ -611,16 +611,17 @@ describe.skipIf(process.platform === 'win32')('first run over a non-regular .key
   })
 })
 
-// `.keys.wrap` seals keys.enc and the Rust core's `signing/*.enc` identities in
-// the same config directory. Initialization must never replace or recreate it
-// underneath them (parity with the Rust core's open_key_for_write_unless_sealed).
+// `.keys.wrap` seals keys.enc, the Rust core's legacy `signing/*.enc`
+// identities, and its current `signing/*.sig` identities in the same config
+// directory. Initialization must never replace or recreate it underneath them
+// (parity with the Rust core's open_key_for_write_unless_sealed).
 describe('initializeKeyState never replaces a wrapping key under sealed records', () => {
   it.each([
     { wrap: 'malformed', record: 'keys.enc' },
     { wrap: 'malformed', record: path.join('signing', 'enrolled.enc') },
     { wrap: 'missing', record: 'keys.enc' },
     { wrap: 'missing', record: path.join('signing', 'enrolled.enc') },
-    // Native identities enrolled beside a same-id secret take `.sig`.
+    // Every current native enrollment uses `.sig`.
     { wrap: 'missing', record: path.join('signing', 'enrolled.sig') },
   ])('refuses a $wrap wrapping key while $record exists', async ({ wrap, record }) => {
     const wrapPath = path.join(dir, '.keys.wrap')
