@@ -144,7 +144,8 @@ What seals do not do:
 - **They do not stop resealing where signing needs no person.** In the Default tier, and in the Dedicated
   keychain tier while the keychain is unlocked, a process running as the user that can reach the keeper or
   the backend can obtain a valid seal for contents it chose. There, seals detect edits made without the
-  keeper and nothing more. Forbidding `op` does not forbid running vaultkeeper.
+  keeper and nothing more. Forbidding `op` does not forbid running vaultkeeper. A copied Default-tier anchor
+  (§2.5) keeps that ability until the anchor is rotated, which is not settled here.
 - **They do not survive deletion.** Deleting the anchor and every sealed file returns the keeper to first use
   (AD1). Only the new fingerprint shows it, and only where a person, not the agent, reads the output.
 - **They do not show that a file is the newest one.** An older file with a valid seal still verifies.
@@ -157,6 +158,8 @@ Not settled here:
 - How the pin set, which the keeper itself writes on a first use (§3.1), is sealed. The answer must not make
   an ordinary use wait for a person (AD4) and must not hand an agent a way to seal its own entries.
 - Whether the policy signing key may be the anchor itself, and how an anchor is rotated or revoked.
+- How an existing, unsealed configuration is adopted. A keeper that seals whatever it finds would seal an
+  agent's edits too.
 
 ### 2.5 Anchor tiers (PROPOSED, including the order)
 
@@ -165,7 +168,7 @@ capability (AD3).
 
 | Tier | Where the anchor lives | What an agent running as the user can still do | What the user does |
 |---|---|---|---|
-| **Default** | The backend the user already has. | Sign with the anchor, or replace it, if it can reach that backend, for instance through an unlocked password manager. | Nothing. |
+| **Default** | The backend the user already has. | Sign with the anchor, or replace it, if it can reach that backend, for instance through an unlocked password manager. Where the backend can return the private half, as a password manager item or the file backend can, it can also copy the key and keep signing with it after that access ends. | Nothing. |
 | **Dedicated keychain** (macOS) | A keychain of its own, unlocked once when the keeper starts and locked again. | Delete or substitute the keychain. It cannot read the key from the locked keychain without its password. | Enters a password at start. |
 | **Touch ID** (macOS) | A Secure Enclave key, used by a signed native binary. | Ask for a signature, which raises a prompt that a person can refuse. It cannot extract the key. | Installs the signed app and touches the sensor. |
 | **YubiKey** | A key generated on the device, touch policy always. | Ask for a signature, which waits for a touch. It cannot extract the key. | Owns and touches the key. |
