@@ -21,6 +21,7 @@ export const allVaultErrorCodes: () => [number, number];
 export const createVaultKeeper: (a: any, b: any) => any;
 export const init: () => void;
 export const migrateStoreVault: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+export const runHostCustody: (a: any, b: any, c: number, d: number, e: number, f: number, g: number, h: number) => any;
 export const verifyStoreVault: (a: number, b: number, c: number, d: number) => [number, number];
 export const wasmauthorization_claims: (a: number) => [number, number, number];
 export const wasmauthorization_handleId: (a: number) => [number, number];

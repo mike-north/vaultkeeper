@@ -123,6 +123,27 @@ export class FilesystemError extends VaultError {
 export type HostBackendCapabilities = Record<string, unknown>;
 
 // @public
+export class HostCustody {
+    constructor(backend: HostCustodyBackend, configDir: string);
+    delete(id: string, requirePresence?: boolean): Promise<void>;
+    exists(id: string): Promise<boolean>;
+    getCapabilities(): Promise<HostCustodyCapabilities>;
+    store(id: string, value: Uint8Array, requirePresence?: boolean): Promise<void>;
+}
+
+// @public
+export interface HostCustodyBackend extends Pick<HostSecretBackend, 'type' | 'displayName' | 'delete' | 'exists'> {
+    getCapabilities?(): Promise<HostCustodyCapabilities>;
+    store(id: string, value: Uint8Array): Promise<void>;
+}
+
+// @public
+export interface HostCustodyCapabilities {
+    readonly presenceEnforcedOperations?: readonly ('read' | 'store' | 'delete' | 'sign')[];
+    readonly presencePerUse: boolean;
+}
+
+// @public
 export interface HostSecretBackend {
     // (undocumented)
     delete(id: string): Promise<void>;

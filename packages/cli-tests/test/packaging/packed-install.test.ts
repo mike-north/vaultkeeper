@@ -113,9 +113,10 @@ afterAll(async () => {
 describe('packed-install smoke test', () => {
   it('installs the packed tarballs and resolves the vaultkeeper bin and library entry point', async () => {
     const packDestination = await makeTempDir('vaultkeeper-pack-')
-    const [vaultkeeperTarball, cliTarball] = await Promise.all([
+    const [vaultkeeperTarball, cliTarball, wasmTarball] = await Promise.all([
       pnpmPack('vaultkeeper', packDestination),
       pnpmPack('cli', packDestination),
+      pnpmPack('vaultkeeper-wasm', packDestination),
     ])
 
     const cliPackageJsonRaw = await readFile(
@@ -138,7 +139,7 @@ describe('packed-install smoke test', () => {
       ),
     )
 
-    await installTarballs(projectDir, vaultkeeperTarball, cliTarball)
+    await installTarballs(projectDir, vaultkeeperTarball, cliTarball, wasmTarball)
 
     // --no-install keeps this hermetic: if the local bin link is missing —
     // the exact regression this test guards against — npx must fail rather
@@ -162,5 +163,11 @@ describe('packed-install smoke test', () => {
       { cwd: projectDir },
     )
     expect(importResult.stdout.trim()).toBe('import-ok')
+
+    // Drive the CJS SDK and the installed CLI against independent custody
+    // observers so success and refusal both exercise the published artifacts.
+    const fixture = path.join(__dirname, 'keeper-custody.cjs.fixture')
+    await writeFile(path.join(projectDir, 'keeper-custody.cjs'), await readFile(fixture))
+    await execFileAsync(process.execPath, ['keeper-custody.cjs'], { cwd: projectDir })
   }, 120_000)
 })

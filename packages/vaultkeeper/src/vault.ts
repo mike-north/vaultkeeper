@@ -4,6 +4,7 @@
 
 import * as crypto from 'node:crypto'
 import * as path from 'node:path'
+import { Buffer } from 'node:buffer'
 import type {
   VaultConfig,
   VaultClaims,
@@ -32,7 +33,8 @@ import {
 } from './keys/storage.js'
 import type { KeyStateFingerprint } from './keys/storage.js'
 import { BackendRegistry } from './backend/registry.js'
-import { isSigningBackend, getBackendCapabilities } from './backend/types.js'
+import { useKeeperCustody } from './backend/keeper-custody.js'
+import { isSigningBackend } from './backend/types.js'
 import type {
   SecretBackend,
   SigningBackend,
@@ -140,7 +142,7 @@ function createDefaultInjectedBackendConfig(): VaultConfig {
  * @public
  */
 export interface VaultKeeperOptions {
-  /** Override the config directory. */
+  /** Override the directory for configuration, key state, and keeper audit records. */
   configDir?: string | undefined
   /** Supply config directly, skipping file load. */
   config?: VaultConfig | undefined
@@ -162,8 +164,9 @@ export interface VaultKeeperOptions {
    *   when either is provided.
    * - If `backend` is set and `config` is omitted, a minimal built-in
    *   default config is used instead of loading one from `configDir` — so a
-   *   caller that only needs an injected backend never has to construct a
-   *   {@link VaultConfig} or touch `configDir` at all.
+   *   caller with an injected backend can initialize without constructing a
+   *   {@link VaultConfig} or accessing disk. Keeper-governed custody operations
+   *   still record their decisions under `configDir`.
    */
   backend?: SecretBackend | undefined
   /** Skip the doctor preflight check. */
@@ -563,25 +566,26 @@ export class VaultKeeper {
    * configured instance, not of the type. The answer reflects configured/live
    * state — e.g. a YubiKey slot's touch policy or 1Password's access mode — and
    * a backend that does not implement {@link PresenceCapableBackend} reports the
-   * safe default (`{ presencePerUse: false }`) via {@link getBackendCapabilities}.
+   * safe default (`{ presencePerUse: false }`).
    * Reading this never triggers a human-presence prompt.
    *
    * @returns The active backend instance's capabilities.
    * @throws A {@link BackendUnavailableError} if no backend is enabled or the
    *   configured backend cannot be built.
+   * @throws {@link AuthorizationDeniedError} If the keeper cannot record the probe.
    * @public
    */
   async getActiveBackendCapabilities(): Promise<BackendCapabilities> {
-    const backend = this.#requireBackend()
-    return getBackendCapabilities(backend)
+    return useKeeperCustody(this.#requireBackend(), this.#configDir, (custody) =>
+      custody.getCapabilities(),
+    )
   }
 
   /**
    * Store a secret in the configured backend.
    *
-   * This is a convenience method that delegates to the active backend's
-   * `store()` method. If a secret with the same name already exists, it is
-   * overwritten.
+   * The keeper records its decision before the active backend receives the
+   * write. If a secret with the same name already exists, it is overwritten.
    *
    * @param name - Identifier for the secret. Must not contain `':'` — that
    *   character is reserved for the internal `signing-key:` namespace, so a
@@ -594,20 +598,27 @@ export class VaultKeeper {
    * @throws {VaultError} If `name` is empty or contains `':'`.
    * @throws {@link NotCapableError} If `options.requirePresencePerUse` is set
    *   and the active backend is not presence-per-use capable.
+   * @throws {@link AuthorizationDeniedError} If the keeper cannot record the decision.
    * @public
    */
   async store(name: string, value: string, options?: PresenceRequirementOptions): Promise<void> {
     VaultKeeper.#validateName(name, 'secret')
     const backend = this.#requireBackend()
-    await this.#enforcePresenceRequirement(backend, 'store', options?.requirePresencePerUse)
-    await backend.store(name, value)
+    const bytes = Buffer.from(value, 'utf16le')
+    try {
+      await useKeeperCustody(backend, this.#configDir, (custody) =>
+        custody.store(name, bytes, options?.requirePresencePerUse === true),
+      )
+    } finally {
+      bytes.fill(0)
+    }
   }
 
   /**
    * Delete a secret from the configured backend.
    *
-   * This is a convenience method that delegates to the active backend's
-   * `delete()` method.
+   * The keeper records its decision before the active backend receives the
+   * deletion.
    *
    * @param name - Identifier for the secret to delete.
    * @param options - Optional {@link PresenceRequirementOptions}. When
@@ -616,14 +627,15 @@ export class VaultKeeper {
    *   backend forces a fresh per-use human action.
    * @throws {@link NotCapableError} If `options.requirePresencePerUse` is set
    *   and the active backend is not presence-per-use capable.
+   * @throws {@link AuthorizationDeniedError} If the keeper cannot record the decision.
    * @public
    */
   async delete(name: string, options?: PresenceRequirementOptions): Promise<void> {
     // Permissive: a legacy secret whose name contains ':' must remain deletable.
     VaultKeeper.#validateName(name, 'secret', false)
-    const backend = this.#requireBackend()
-    await this.#enforcePresenceRequirement(backend, 'delete', options?.requirePresencePerUse)
-    await backend.delete(name)
+    await useKeeperCustody(this.#requireBackend(), this.#configDir, (custody) =>
+      custody.delete(name, options?.requirePresencePerUse === true),
+    )
   }
 
   /**
@@ -638,13 +650,15 @@ export class VaultKeeper {
    *
    * @param name - Identifier for the secret.
    * @returns `true` if the secret exists, `false` otherwise.
+   * @throws {@link AuthorizationDeniedError} If the keeper cannot record the probe.
    * @public
    */
   async secretExists(name: string): Promise<boolean> {
     // Permissive: a legacy secret whose name contains ':' must remain checkable.
     VaultKeeper.#validateName(name, 'secret', false)
-    const backend = this.#requireBackend()
-    return backend.exists(name)
+    return useKeeperCustody(this.#requireBackend(), this.#configDir, (custody) =>
+      custody.exists(name),
+    )
   }
 
   /**
@@ -1182,14 +1196,12 @@ export class VaultKeeper {
   }
 
   /**
-   * Shared enforcement for a presence-per-use requirement, called at the top of
-   * every backend-touching access path ({@link VaultKeeper.store},
-   * {@link VaultKeeper.delete}, {@link VaultKeeper.setup}, {@link VaultKeeper.sign}).
+   * Enforce a presence-per-use requirement on token setup and signing.
+   * The keeper checks presence obligations for secret writes and deletes.
    *
    * @remarks
-   * This is the single, non-bypassable point of enforcement — deliberately not
-   * duplicated per CLI command. When `require` is not `true` it is a no-op.
-   * Otherwise it queries the backend's capabilities **fresh on every call**
+   * When `require` is not `true` this is a no-op.
+   * Otherwise it asks the keeper to probe the backend **fresh on every call**
    * (never cached across operations, so a prior satisfied call can never
    * satisfy a later one) and throws {@link NotCapableError} — before the caller
    * performs any credential/session/device operation — when the configured
@@ -1213,13 +1225,15 @@ export class VaultKeeper {
    */
   async #enforcePresenceRequirement(
     backend: SecretBackend,
-    operation: PresenceOperation,
+    operation: Extract<PresenceOperation, 'read' | 'sign'>,
     require: boolean | undefined,
   ): Promise<void> {
     if (require !== true) {
       return
     }
-    const capabilities = await getBackendCapabilities(backend)
+    const capabilities = await useKeeperCustody(backend, this.#configDir, (custody) =>
+      custody.getCapabilities(),
+    )
     if (!capabilities.presencePerUse) {
       throw new NotCapableError(
         `This operation required presence-per-use, but the active backend ` +

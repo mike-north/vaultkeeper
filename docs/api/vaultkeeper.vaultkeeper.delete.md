@@ -6,7 +6,7 @@
 
 Delete a secret from the configured backend.
 
-This is a convenience method that delegates to the active backend's `delete()` method.
+The keeper records its decision before the active backend receives the deletion.
 
 **Signature:**
 
@@ -73,4 +73,6 @@ Promise&lt;void&gt;
 ## Exceptions
 
 [NotCapableError](./vaultkeeper.notcapableerror.md) If `options.requirePresencePerUse` is set and the active backend is not presence-per-use capable.
+
+[AuthorizationDeniedError](./vaultkeeper.authorizationdeniederror.md) If the keeper cannot record the decision.
 

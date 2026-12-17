@@ -95,6 +95,7 @@ export type { ExecutableTrustRequiredReason } from './errors.js'
 // Lazy-load the WASM module
 import type {
   AuthorizeResult,
+  HostSecretBackend,
   PreflightResult,
   SecretAccessor,
   SetupOptions,
@@ -105,7 +106,11 @@ import type {
 } from './types.js'
 
 import { createNodeHost } from './node-host.js'
-import { InvalidTokenError, mapWasmError } from './errors.js'
+import { InvalidTokenError, VaultError, mapWasmError } from './errors.js'
+import { appendKeeperAudit, auditDirectory } from './node-audit.js'
+import { Buffer } from 'node:buffer'
+import { types } from 'node:util'
+import type { HostCustodyOperation } from '../wasm/vaultkeeper_wasm.js'
 
 // The WASM module types
 type WasmBindings = typeof import('../wasm/vaultkeeper_wasm.js')
@@ -117,6 +122,177 @@ let wasmBindings: WasmBindings | undefined
 async function loadWasm(): Promise<WasmBindings> {
   wasmBindings ??= await import('../wasm/vaultkeeper_wasm.js')
   return wasmBindings
+}
+
+/**
+ * Live fresh-action capabilities of a host custody instance. An omitted scope
+ * covers all keyed operations when presence is available. This is a capability
+ * report and does not attest that a person acted.
+ *
+ * @public
+ */
+export interface HostCustodyCapabilities {
+  /** Whether this configured instance can force a distinct action per use. */
+  readonly presencePerUse: boolean
+  /** Operations for which the instance forces that action. Omit only for full coverage. */
+  readonly presenceEnforcedOperations?: readonly ('read' | 'store' | 'delete' | 'sign')[]
+}
+
+/**
+ * Host callbacks for keeper-governed administration. The adapter owns the
+ * encoding of values and may use store's byte view only until its promise
+ * settles. Callbacks must not reenter the vault. Backend identity is static.
+ *
+ * @public
+ */
+export interface HostCustodyBackend extends Pick<
+  HostSecretBackend,
+  'type' | 'displayName' | 'delete' | 'exists'
+> {
+  /** Publish a value using the backend's encoding of the supplied bytes. */
+  store(id: string, value: Uint8Array): Promise<void>
+  /** Probe live capabilities. An omitted callback advertises no presence support. */
+  getCapabilities?(): Promise<HostCustodyCapabilities>
+}
+
+/**
+ * A configured host custody adapter driven by the Rust keeper. Each backend
+ * call requires an acknowledged decision in the Node keeper audit log.
+ * Opening the adapter does not initialize a vault or its token keys.
+ *
+ * @public
+ */
+export class HostCustody {
+  /** Bind custody and its audit directory without contacting the backend. */
+  constructor(
+    private readonly backend: HostCustodyBackend,
+    private readonly configDir: string,
+  ) {}
+
+  /** Publish bytes after the keeper acknowledges the write and checks presence requirements. */
+  async store(id: string, value: Uint8Array, requirePresence = false): Promise<void> {
+    if (!types.isUint8Array(value)) {
+      throw new VaultError(
+        'The custody write needs a Uint8Array. Encode the value as bytes and retry.',
+      )
+    }
+    await this.#run((operations) => operations.Store, id, value, requirePresence)
+  }
+
+  /** Remove a named secret after the keeper acknowledges the deletion. */
+  async delete(id: string, requirePresence = false): Promise<void> {
+    await this.#run((operations) => operations.Delete, id, new Uint8Array(), requirePresence)
+  }
+
+  /** Inspect the named secret after the keeper acknowledges the existence probe. */
+  async exists(id: string): Promise<boolean> {
+    const { result } = await this.#run((operations) => operations.Exists, id)
+    if (typeof result !== 'boolean') {
+      throw new VaultError(
+        'The host existence probe returned invalid metadata. Check the backend and retry.',
+      )
+    }
+    return result
+  }
+
+  /** Inspect the live instance after the keeper acknowledges the capability probe. */
+  async getCapabilities(): Promise<HostCustodyCapabilities> {
+    const { capabilities } = await this.#run((operations) => operations.Capabilities, '')
+    if (capabilities === undefined) {
+      throw new VaultError(
+        'The host capability probe did not return metadata. Check the backend and retry.',
+      )
+    }
+    return capabilities
+  }
+
+  /** Keep backend failure details scoped to this request and outside the WASM audit boundary. */
+  async #run(
+    select: (operations: WasmBindings['HostCustodyOperation']) => HostCustodyOperation,
+    id: string,
+    value: Uint8Array = new Uint8Array(),
+    requirePresence = false,
+  ): Promise<{ result: unknown; capabilities: HostCustodyCapabilities | undefined }> {
+    if (typeof id !== 'string' || typeof requirePresence !== 'boolean') {
+      throw new VaultError(
+        'The custody request has invalid inputs. Supply a string name and a boolean presence requirement, then retry.',
+      )
+    }
+    let failure: { cause: unknown } | undefined
+    let capabilities: HostCustodyCapabilities | undefined
+    const invoke = async <T>(callback: () => Promise<T>): Promise<T> => {
+      try {
+        return await callback()
+      } catch (cause) {
+        failure = { cause }
+        throw new VaultError('The custody callback failed. Check the backend and retry.')
+      }
+    }
+
+    // wasm-bindgen converts JS strings to UTF-8. Reserve a disjoint prefix
+    // for names that would otherwise be changed by that conversion.
+    const boundId =
+      id.startsWith('\0') || Buffer.from(id).toString('utf8') !== id
+        ? `\0${JSON.stringify(id)}`
+        : id
+    const originalId = (authorizedId: string): string => {
+      if (authorizedId !== boundId) {
+        throw new VaultError(
+          'Custody received a different name from its request. Reopen the vault and retry.',
+        )
+      }
+      return id
+    }
+    const host = {
+      type: this.backend.type,
+      displayName: this.backend.displayName,
+      store: async (authorizedId: string, bytes: Uint8Array) => {
+        try {
+          await invoke(() => this.backend.store(originalId(authorizedId), bytes))
+        } finally {
+          bytes.fill(0)
+        }
+      },
+      delete: (authorizedId: string) => invoke(() => this.backend.delete(originalId(authorizedId))),
+      exists: (authorizedId: string) => invoke(() => this.backend.exists(originalId(authorizedId))),
+      getCapabilities: async () => {
+        const reported = await invoke<HostCustodyCapabilities>(
+          () => this.backend.getCapabilities?.() ?? Promise.resolve({ presencePerUse: false }),
+        )
+        const { presencePerUse, presenceEnforcedOperations } = reported
+        capabilities =
+          presenceEnforcedOperations === undefined
+            ? { presencePerUse }
+            : { presencePerUse, presenceEnforcedOperations }
+        return capabilities
+      },
+    }
+
+    try {
+      const wasm = await loadWasm()
+      const directory = auditDirectory(
+        this.configDir,
+        process.platform === 'win32' ? 'win32' : 'posix',
+        process.cwd(),
+      )
+      const result: unknown = await wasm.runHostCustody(
+        host,
+        { recordAudit: (line: string) => appendKeeperAudit(directory, line) },
+        select(wasm.HostCustodyOperation),
+        boundId,
+        value,
+        requirePresence,
+      )
+      return { result, capabilities }
+    } catch (error) {
+      if (failure !== undefined) {
+        const wrapped = new VaultError('The host custody call failed. Check the backend and retry.')
+        wrapped.cause = failure.cause
+        throw wrapped
+      }
+      throw mapWasmError(error)
+    }
+  }
 }
 
 /** Run a synchronous WASM call, re-throwing failures as typed {@link VaultError}s. */

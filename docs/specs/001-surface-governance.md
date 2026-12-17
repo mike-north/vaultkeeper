@@ -310,12 +310,22 @@ presence is absent from the signing outcome, the signature stays inside the
 keeper and the audit uses `voided`. An admitted use remains spent. Signing
 records use an `attemptId` and the same last-outcome rule as sealed releases.
 
-The native CLI and WASM SDK use the keeper for secret storage and deletion,
-and the native CLI also uses it to inspect the configured backend's capabilities.
+The native CLI and both SDKs use the keeper for secret storage and deletion.
+The native CLI and TypeScript SDK and CLI also use it for live capability
+inspection. The TypeScript SDK's `secretExists()` requires an acknowledged
+decision and returns only the configured backend's existence result.
 Each operation needs its own acknowledged decision before calling custody.
 An operation that requires presence first has a separate decision for the live
 capability probe. A probe establishes no presence evidence, and a failed or
 insufficient probe prevents the requested operation.
+
+The root `@vaultkeeper/wasm` export `HostCustody` takes a configured
+`HostCustodyBackend` and a Node audit directory. It drives only store, delete,
+existence and capability inspection. It opens no sealed-token state. Store
+accepts bytes in the host backend's encoding, and the callback may use those
+bytes until it settles. The TypeScript SDK preserves its string-based backend
+API and translates engine refusals to its own error classes. Failure to
+acknowledge a custody decision surfaces as `AuthorizationDeniedError`.
 
 The native CLI and WASM bridge open sealed-token state with
 `VaultKeeper::init_governed` and an audit sink. Initial creation and rotation
@@ -361,7 +371,8 @@ Node's permission model disables fsync, so in that mode the host relies on synch
 writes and cannot guarantee directory-entry durability. On Windows directory sync is unavailable.
 On macOS the sink removes ACLs with `/bin/chmod`. Node's permission model requires
 `--allow-child-process` for this audit sink, including when the custody staging
-option `dangerouslySkipAclCheck` is set. On Windows the sink relies on the vault
+option `dangerouslySkipAclCheck` is set. This applies to the TypeScript SDK and CLI's
+keeper-governed operations as well. On Windows the sink relies on the vault
 directory's protection, as do the host's other private files. Unsafe files are refused.
 A write cut short leaves an unterminated fragment; the next record starts on a new line, and
 readers MUST skip a line that is not a complete JSON record.
@@ -429,8 +440,9 @@ failures. `AuditRecord::to_json_line` defines the shared native and WASM record 
   if any supplied capability has expired.
 - **L3 — Typed failures only.** Every thrown error is a subclass of `VaultError`. Plain `Error` is never
   thrown across the public boundary; new failure modes add a `VaultError` subclass, exported from `index.ts`.
-- **L4 — Minimal runtime dependency.** The `vaultkeeper` TS library's only runtime dependency is `jose`;
-  `@vaultkeeper/wasm` has none. New runtime deps require explicit owner approval (recorded in CLAUDE.md).
+- **L4 — Minimal runtime dependencies.** The `vaultkeeper` TS library depends on `jose` for sealed tokens and
+  `@vaultkeeper/wasm` for the keeper. `@vaultkeeper/wasm` has no runtime npm dependencies. Other runtime
+  dependencies require explicit owner approval (recorded in CLAUDE.md).
 - **L5 — Wire and type discipline.** Config/claim JSON is camelCase; public option shapes are
   `exactOptionalPropertyTypes`-safe (no `undefined`-assignable optionals); no `as` casts in the surface.
 - **L6 — No subpath exports.** Each TS package has exactly one public entry point — the package root. There

@@ -1,0 +1,63 @@
+/** Adapt the SDK's text backends to the byte port owned by the Rust keeper. */
+import { Buffer } from 'node:buffer'
+import type { HostCustody } from '@vaultkeeper/wasm'
+import { AuthorizationDeniedError, NotCapableError, VaultError } from '../errors.js'
+import { getBackendCapabilities, type SecretBackend } from './types.js'
+
+/**
+ * Dispatch one SDK request through the engine while retaining the SDK's error
+ * classes. Custody callbacks receive the input returned by the keeper.
+ *
+ * @internal
+ */
+export async function useKeeperCustody<T>(
+  backend: SecretBackend,
+  configDir: string,
+  operation: (custody: HostCustody) => Promise<T>,
+): Promise<T> {
+  // Preserve CommonJS consumers and avoid initializing WASM on key-only paths.
+  const engine = await import('@vaultkeeper/wasm').catch(() => {
+    throw new VaultError(
+      'Could not load the keeper engine. Reinstall vaultkeeper and its WASM dependency, then retry.',
+    )
+  })
+  const custody = new engine.HostCustody(
+    {
+      type: backend.type,
+      displayName: backend.displayName,
+      store: async (id, value) => {
+        // Use the same JS code units as the public string API, including isolated
+        // surrogates. The backend remains responsible for its storage encoding.
+        const bytes = Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+        await backend.store(id, bytes.toString('utf16le'))
+      },
+      delete: (id) => backend.delete(id),
+      exists: (id) => backend.exists(id),
+      getCapabilities: () => getBackendCapabilities(backend),
+    },
+    configDir,
+  )
+  try {
+    return await operation(custody)
+  } catch (error) {
+    if (error instanceof engine.AuthorizationDeniedError) {
+      throw new AuthorizationDeniedError(error.message)
+    }
+    if (error instanceof engine.NotCapableError) {
+      throw new NotCapableError(
+        error.message,
+        error.backendType ?? backend.type,
+        error.capability ?? 'presencePerUse',
+      )
+    }
+    if (error instanceof engine.VaultError) {
+      if (error.cause instanceof VaultError) {
+        throw error.cause
+      }
+      throw new VaultError(error.message)
+    }
+    throw new VaultError(
+      'The keeper could not complete the custody request. Check the backend and audit log, then retry.',
+    )
+  }
+}

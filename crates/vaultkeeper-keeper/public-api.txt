@@ -66,6 +66,7 @@ pub async fn vaultkeeper_keeper::Keeper<A>::read_profile_secret(&self, &str, boo
 impl<A: vaultkeeper_keeper::AuditSink> vaultkeeper_keeper::Keeper<A>
 pub async fn vaultkeeper_keeper::Keeper<A>::delete_secret(&self, &str, bool) -> core::result::Result<(), vaultkeeper_custody::errors::VaultError>
 pub async fn vaultkeeper_keeper::Keeper<A>::inspect_capabilities(&self) -> core::result::Result<(&str, &str, vaultkeeper_custody::backend::types::BackendCapabilities), vaultkeeper_custody::errors::VaultError>
+pub async fn vaultkeeper_keeper::Keeper<A>::secret_exists(&self, &str) -> core::result::Result<bool, vaultkeeper_custody::errors::VaultError>
 pub async fn vaultkeeper_keeper::Keeper<A>::store_secret(&self, &str, &vaultkeeper_custody::types::SecretValue, bool) -> core::result::Result<(), vaultkeeper_custody::errors::VaultError>
 #[non_exhaustive] pub struct vaultkeeper_keeper::ReadRequest
 pub vaultkeeper_keeper::ReadRequest::asset: alloc::string::String

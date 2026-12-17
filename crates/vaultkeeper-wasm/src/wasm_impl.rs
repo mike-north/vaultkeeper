@@ -23,6 +23,9 @@ use vaultkeeper_core::{
 };
 use vaultkeeper_keeper::{AuditRecord, AuditSink, Keeper};
 
+#[path = "host_custody.rs"]
+mod host_custody;
+
 // The intrinsic typed-array brand getter works across realms and cannot be
 // fooled by an object's own Symbol.toStringTag or a different view type.
 fn is_uint8_array(value: &JsValue) -> bool {
@@ -259,7 +262,7 @@ fn get_method(obj: &JsValue, name: &str) -> Result<Function, JsError> {
 /// for direct and sealed reads. Only the literal boolean true acknowledges.
 #[derive(Clone)]
 struct JsAuditSink {
-    host: Arc<JsHostPlatform>,
+    host: JsValue,
     record: Function,
 }
 
@@ -271,7 +274,7 @@ impl JsAuditSink {
     fn record_sync(&self, record: &AuditRecord) -> Result<(), VaultError> {
         let result = self
             .record
-            .call1(&self.host.host, &JsValue::from_str(&record.to_json_line()));
+            .call1(&self.host, &JsValue::from_str(&record.to_json_line()));
         if let Ok(value) = result {
             if value.as_bool() == Some(true) {
                 return Ok(());
@@ -1359,15 +1362,9 @@ fn js_value_to_http_request(request: &JsValue) -> Result<HttpRequest, JsError> {
 /// - `list?()` → `Promise<string[]>` (optional; probed once at construction —
 ///   `list()` rejects with `NotCapable` if the JS object didn't provide one)
 ///
-/// This scaffold implements only the core `SecretBackend`/`ListableBackend`
-/// traits. It deliberately does **not** dispatch `getCapabilities`,
-/// `generateSigningKey`, `getPublicKey`, or `signWithKey` — those forward-looking
-/// `HostSecretBackend` fields exist in the TS contract ahead of the Rust-side
-/// capability trait (issue #242) and signing trait (issue #237), which are
-/// out of scope here. Registry dispatch (making a `JsSecretBackend` reachable
-/// via `BackendRegistry`) is also a later phase; this type exists to be
-/// constructed directly (see the `__testJsSecretBackend*` diagnostic exports
-/// below) until that wiring lands.
+/// The administrative bridge also uses `getCapabilities` for probes and write
+/// obligations. Signing needs a separate key-bound contract that can attest
+/// the outcome of the exact signing call.
 ///
 /// # No-reentrancy contract
 ///
@@ -1417,6 +1414,12 @@ impl SecretBackend for JsSecretBackend {
 
     fn display_name(&self) -> &str {
         &self.display_name
+    }
+
+    fn as_presence_capable(
+        &self,
+    ) -> Option<&dyn vaultkeeper_core::backend::PresenceCapableBackend> {
+        Some(self)
     }
 
     async fn is_available(&self) -> bool {
@@ -1911,12 +1914,9 @@ pub async fn create_vault_keeper(
              recordAudit callback and retry.",
         )
     })?;
-    let js_host = JsHostPlatform::new(host)?;
+    let js_host = JsHostPlatform::new(host.clone())?;
+    let audit = JsAuditSink { host, record };
     let host = Arc::new(js_host);
-    let audit = JsAuditSink {
-        host: host.clone(),
-        record,
-    };
 
     let skip_doctor = if options.is_object() {
         Reflect::get(&options, &JsValue::from_str("skipDoctor"))

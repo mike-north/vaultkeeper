@@ -1,6 +1,18 @@
 /* @ts-self-types="./vaultkeeper_wasm.d.ts" */
 
 /**
+ * An operation can only select its corresponding keeper entry point.
+ * @enum {0 | 1 | 2 | 3}
+ */
+const HostCustodyOperation = Object.freeze({
+    Store: 0, "0": "Store",
+    Delete: 1, "1": "Delete",
+    Exists: 2, "2": "Exists",
+    Capabilities: 3, "3": "Capabilities",
+});
+exports.HostCustodyOperation = HostCustodyOperation;
+
+/**
  * Result of a successful [`WasmVaultKeeper::authorize`] call.
  *
  * Carries redacted metadata and a one-use request bound to a vault-local
@@ -597,6 +609,26 @@ function migrateStoreVault(key, vault_json) {
 exports.migrateStoreVault = migrateStoreVault;
 
 /**
+ * Bridge byte payloads and a synchronous audit callback into the keeper.
+ * @param {any} host
+ * @param {any} audit_host
+ * @param {HostCustodyOperation} operation
+ * @param {string} id
+ * @param {Uint8Array} secret
+ * @param {boolean} require_presence
+ * @returns {Promise<any>}
+ */
+function runHostCustody(host, audit_host, operation, id, secret, require_presence) {
+    const ptr0 = passStringToWasm0(id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passArray8ToWasm0(secret, wasm.__wbindgen_malloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.runHostCustody(host, audit_host, operation, ptr0, len0, ptr1, len1, require_presence);
+    return ret;
+}
+exports.runHostCustody = runHostCustody;
+
+/**
  * Check that every entry of a vault decrypts under its id, returning nothing.
  *
  * # Errors
@@ -917,7 +949,7 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_cast_0000000000000002: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { dtor_idx: 412, function: Function { arguments: [Externref], shim_idx: 413, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { dtor_idx: 435, function: Function { arguments: [Externref], shim_idx: 436, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm.wasm_bindgen__closure__destroy__h1722208547e491cb, wasm_bindgen__convert__closures_____invoke__h8760ba3086f56474);
             return ret;
         },

@@ -1,12 +1,11 @@
 /**
  * Dependency-closure tests for the base `vaultkeeper` library.
  *
- * Guards the project invariant (CLAUDE.md: "The only runtime dependency for
- * `vaultkeeper` (TS) is `jose`") against regressions where a plugin-backend
- * SDK leaks back into `dependencies`. Two layers:
+ * Guards the spec 001 L4 dependency boundary against regressions where a
+ * plugin-backend SDK leaks back into `dependencies`. Two layers:
  *
  *  1. A static assertion on `packages/vaultkeeper/package.json` — production
- *     `dependencies` is exactly `{ jose }`, and `@1password/sdk` lives in
+ *     `dependencies` contains the keeper engine and `jose`, and `@1password/sdk` lives in
  *     `peerDependencies` marked optional (never in `dependencies`).
  *  2. A real `npm install <tarball>` into an isolated temp project, asserting
  *     the installed dependency closure contains `jose` and does NOT pull
@@ -125,10 +124,9 @@ afterAll(async () => {
 })
 
 describe('vaultkeeper dependency closure', () => {
-  it('declares exactly one production dependency (jose)', async () => {
+  it('declares only the engine and jose as production dependencies', async () => {
     const pkg = await readVaultkeeperManifest()
-    // CLAUDE.md invariant: jose is the ONLY runtime dependency.
-    expect(Object.keys(pkg.dependencies ?? {})).toEqual(['jose'])
+    expect(Object.keys(pkg.dependencies ?? {}).sort()).toEqual(['@vaultkeeper/wasm', 'jose'])
   })
 
   it('keeps @1password/sdk out of dependencies and as an optional peer', async () => {
@@ -141,6 +139,7 @@ describe('vaultkeeper dependency closure', () => {
   it('does not pull @1password/sdk into node_modules on a default install', async () => {
     const packDestination = await makeTempDir('vaultkeeper-closure-pack-')
     const tarball = await pnpmPack('vaultkeeper', packDestination)
+    const wasmTarball = await pnpmPack('vaultkeeper-wasm', packDestination)
 
     const projectDir = await makeTempDir('vaultkeeper-closure-install-')
     await writeFile(
@@ -156,7 +155,7 @@ describe('vaultkeeper dependency closure', () => {
     // npm rejects that setting for a project install even for this tarball.
     vi.stubEnv('NPM_CONFIG_ALLOW_SCRIPTS', 'fixture-package')
     try {
-      await installTarballs(projectDir, tarball)
+      await installTarballs(projectDir, tarball, wasmTarball)
     } finally {
       vi.unstubAllEnvs()
     }
@@ -164,8 +163,8 @@ describe('vaultkeeper dependency closure', () => {
     const nodeModules = path.join(projectDir, 'node_modules')
     const topLevel = await readdir(nodeModules)
 
-    // jose is the sole runtime dependency and must be present.
     expect(topLevel).toContain('jose')
+    expect(await readdir(path.join(nodeModules, '@vaultkeeper'))).toContain('wasm')
 
     // The 1Password SDKs are optional peers — npm must not auto-install them.
     expect(topLevel).not.toContain('@1password')

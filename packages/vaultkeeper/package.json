@@ -51,6 +51,7 @@
     "access": "public"
   },
   "dependencies": {
+    "@vaultkeeper/wasm": "workspace:*",
     "jose": "^6.1.0"
   },
   "peerDependencies": {

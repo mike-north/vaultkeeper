@@ -13,7 +13,8 @@
 import { parseArgs } from 'node:util'
 import {
   BackendRegistry,
-  getBackendCapabilities,
+  AuthorizationDeniedError,
+  VaultKeeper,
   loadConfig,
   type BackendConfig,
   type SecretBackend,
@@ -87,13 +88,17 @@ async function collectCapabilities(configDir: string): Promise<BackendCapability
         return { type, displayName: type, presencePerUse: false }
       }
       try {
-        const capabilities = await getBackendCapabilities(backend)
+        const vault = await VaultKeeper.init({ backend, configDir, skipDoctor: true })
+        const capabilities = await vault.getActiveBackendCapabilities()
         return {
           type,
           displayName: backend.displayName,
           presencePerUse: capabilities.presencePerUse,
         }
-      } catch {
+      } catch (error) {
+        // Audit refusal applies to the command itself. A failed backend probe
+        // can still be rendered as an instance that claims no capabilities.
+        if (error instanceof AuthorizationDeniedError) throw error
         return { type, displayName: backend.displayName, presencePerUse: false }
       }
     }),

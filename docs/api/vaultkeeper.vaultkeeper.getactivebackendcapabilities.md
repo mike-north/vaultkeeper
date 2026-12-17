@@ -21,7 +21,9 @@ The active backend instance's capabilities.
 
 A [BackendUnavailableError](./vaultkeeper.backendunavailableerror.md) if no backend is enabled or the configured backend cannot be built.
 
+[AuthorizationDeniedError](./vaultkeeper.authorizationdeniederror.md) If the keeper cannot record the probe.
+
 ## Remarks
 
-Unlike the pure [VaultKeeper.activeBackendType](./vaultkeeper.vaultkeeper.activebackendtype.md) getter, this resolves (instantiates) the backend, because capabilities are a property of the configured instance, not of the type. The answer reflects configured/live state — e.g. a YubiKey slot's touch policy or 1Password's access mode — and a backend that does not implement [PresenceCapableBackend](./vaultkeeper.presencecapablebackend.md) reports the safe default (`{ presencePerUse: false }`<!-- -->) via [getBackendCapabilities()](./vaultkeeper.getbackendcapabilities.md)<!-- -->. Reading this never triggers a human-presence prompt.
+Unlike the pure [VaultKeeper.activeBackendType](./vaultkeeper.vaultkeeper.activebackendtype.md) getter, this resolves (instantiates) the backend, because capabilities are a property of the configured instance, not of the type. The answer reflects configured/live state — e.g. a YubiKey slot's touch policy or 1Password's access mode — and a backend that does not implement [PresenceCapableBackend](./vaultkeeper.presencecapablebackend.md) reports the safe default (`{ presencePerUse: false }`<!-- -->). Reading this never triggers a human-presence prompt.
 

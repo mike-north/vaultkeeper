@@ -2,6 +2,16 @@
 /* eslint-disable */
 
 /**
+ * An operation can only select its corresponding keeper entry point.
+ */
+export enum HostCustodyOperation {
+    Store = 0,
+    Delete = 1,
+    Exists = 2,
+    Capabilities = 3,
+}
+
+/**
  * Result of a successful [`WasmVaultKeeper::authorize`] call.
  *
  * Carries redacted metadata and a one-use request bound to a vault-local
@@ -280,6 +290,11 @@ export function init(): void;
  * version this build does not know.
  */
 export function migrateStoreVault(key: Uint8Array, vault_json: string): string;
+
+/**
+ * Bridge byte payloads and a synchronous audit callback into the keeper.
+ */
+export function runHostCustody(host: any, audit_host: any, operation: HostCustodyOperation, id: string, secret: Uint8Array, require_presence: boolean): Promise<any>;
 
 /**
  * Check that every entry of a vault decrypts under its id, returning nothing.
