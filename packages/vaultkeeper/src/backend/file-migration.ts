@@ -401,7 +401,14 @@ async function migrateSnapshot(io: MigrationIO): Promise<FileStoreMigrationRepor
   const marked = markerData !== undefined
   const primaryNames = await names(io.directory)
   const backups = new Set(await backupNames(io.directory, !io.dryRun))
+  // A store with no secrets is migrated too, so mark it: an older entry
+  // restored later must not be adopted under its filename.
+  const markEmpty = async (): Promise<void> => {
+    if (!marked && !io.dryRun)
+      await replaceFile(marker, FORMAT_CONTENT, 'file store format marker', () => Promise.resolve())
+  }
   if (backups.size === 0 && !primaryNames.some(isRecordName)) {
+    await markEmpty()
     return { migrated: 0, alreadyCurrent: 0 }
   }
 
@@ -415,7 +422,10 @@ async function migrateSnapshot(io: MigrationIO): Promise<FileStoreMigrationRepor
       key ??= await loadKey()
       return wasm._authenticatesStoreRecovery(key, id, envelope, marked)
     })
-    if (originals.length === 0) return { migrated: 0, alreadyCurrent: 0 }
+    if (originals.length === 0) {
+      await markEmpty()
+      return { migrated: 0, alreadyCurrent: 0 }
+    }
     const storeKey = (key ??= await loadKey())
     const source = JSON.stringify({ version: 1, entries: originals.map(({ entry }) => entry) })
     const upgraded = decodeVault(await wasm._migrateStoreVault(storeKey, source, marked), originals)

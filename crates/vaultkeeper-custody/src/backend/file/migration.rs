@@ -428,6 +428,11 @@ impl FileBackend {
             )
             .await?;
         if originals.is_empty() {
+            // A store with no secrets is migrated too, so mark it: an older
+            // entry restored later must not be adopted under its filename.
+            if !marked && !dry_run {
+                self.publish_file(&marker, FORMAT_MARKER_CONTENT).await?;
+            }
             return Ok(MigrationReport {
                 migrated: 0,
                 already_current: 0,

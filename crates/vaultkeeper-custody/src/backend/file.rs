@@ -2530,6 +2530,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn migrate_marks_a_store_that_has_no_secrets() {
+        let host = make_test_host();
+        let backend = FileBackend::new(host.clone());
+        backend.store("alpha", &"one".into()).await.unwrap();
+        backend.delete("alpha").await.unwrap();
+        let marker = backend.storage_dir().join(".format");
+        backend.migrate(true, true).await.unwrap();
+        assert!(!host.files.lock().unwrap().contains_key(&marker));
+        backend.migrate(false, true).await.unwrap();
+        assert!(host.files.lock().unwrap().contains_key(&marker));
+    }
+
+    #[tokio::test]
     async fn migrate_leaves_originals_when_an_entry_does_not_authenticate() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());

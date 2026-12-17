@@ -399,6 +399,17 @@ it('preserves an unknown future format even when an older backup exists', async 
   await expect(readFile(backup, 'utf8')).resolves.toBe(older)
 })
 
+it('marks a store with no secrets so a restored older entry is refused', async () => {
+  await rm(entry)
+  const empty = { migrated: 0, alreadyCurrent: 0 }
+  await expect(migrateFileStore({ configDir, offline: true, dryRun: true })).resolves.toEqual(empty)
+  await expect(readFile(join(store, '.format'))).rejects.toMatchObject({ code: 'ENOENT' })
+  await expect(migrateFileStore({ configDir, offline: true })).resolves.toEqual(empty)
+  await writeFile(entry, older)
+  await expect(migrateFileStore({ configDir, offline: true })).rejects.toThrow('already migrated')
+  await expect(readFile(entry, 'utf8')).resolves.toBe(older)
+})
+
 it('previews, upgrades, and refuses an older record in the marked store', async () => {
   const backend = new FileBackend(undefined, configDir)
   await expect(backend.retrieve('a')).rejects.toThrow('vaultkeeper migrate')
