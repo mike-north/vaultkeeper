@@ -1,0 +1,32 @@
+// Store format is the only workspace layer below custody.
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import test from 'node:test'
+
+test('custody depends only on the workspace store format leaf and core depends on custody', () => {
+  const metadata = JSON.parse(
+    execFileSync('cargo', ['metadata', '--format-version', '1', '--no-deps'], { encoding: 'utf8' }),
+  )
+  const workspace = new Set(metadata.workspace_members)
+  const packages = metadata.packages.filter((pkg) => workspace.has(pkg.id))
+  const custody = packages.find((pkg) => pkg.name === 'vaultkeeper-custody')
+  const core = packages.find((pkg) => pkg.name === 'vaultkeeper-core')
+  const format = packages.find((pkg) => pkg.name === 'vaultkeeper-store-format')
+  assert.ok(custody, 'custody must be a workspace crate')
+  assert.ok(core, 'core must remain a workspace crate')
+  assert.ok(format, 'store format must be a workspace crate')
+  const names = new Set(packages.map((pkg) => pkg.name))
+  assert.deepEqual(
+    custody.dependencies
+      .filter((dep) => dep.kind !== 'dev' && names.has(dep.name))
+      .map((dep) => dep.name),
+    ['vaultkeeper-store-format'],
+  )
+  assert.deepEqual(
+    format.dependencies.filter((dep) => names.has(dep.name)),
+    [],
+  )
+  assert.ok(
+    core.dependencies.some((dep) => dep.name === 'vaultkeeper-custody' && dep.kind === null),
+  )
+})

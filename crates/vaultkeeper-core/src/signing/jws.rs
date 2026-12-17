@@ -193,6 +193,8 @@ pub fn verify_detached_jws(request: &VerifyRequest) -> Result<bool, VaultError> 
     // parse — the documented contract is an SPKI *public* key only.
     let verifying_key = match algorithm {
         SigningAlgorithm::MlDsa87 => ml_dsa::parse_public_key_pem(&request.public_key)?,
+        // A newly added custody algorithm requires explicit JWS support.
+        _ => return Ok(false),
     };
 
     let Ok(signature_bytes) = Base64UrlUnpadded::decode_vec(signature_b64) else {
@@ -207,8 +209,9 @@ pub fn verify_detached_jws(request: &VerifyRequest) -> Result<bool, VaultError> 
 mod tests {
     use super::*;
 
-    const TEST_PUBLIC_KEY_PEM: &str =
-        include_str!("../../tests/fixtures/signing/ml-dsa-87-test-key.spki.pem");
+    const TEST_PUBLIC_KEY_PEM: &str = include_str!(
+        "../../../vaultkeeper-custody/tests/fixtures/signing/ml-dsa-87-test-key.spki.pem"
+    );
 
     #[test]
     fn protected_header_serializes_in_field_order_matching_jose() {

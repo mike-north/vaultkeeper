@@ -1,0 +1,31 @@
+[package]
+name = "vaultkeeper-custody"
+description = "Vaultkeeper secret and signing-key backends with caller-provided host I/O"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+vaultkeeper-store-format = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+async-trait = { workspace = true }
+aes-gcm = { workspace = true }
+sha2 = { workspace = true }
+base64ct = { workspace = true }
+getrandom = { workspace = true }
+zeroize = { workspace = true }
+ml-dsa = { workspace = true }
+pkcs8 = { workspace = true }
+hkdf = { workspace = true }
+argon2 = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+serial_test = { workspace = true }
+# Test data shared with the CLI and TypeScript conformance suites.
+vaultkeeper-conformance = { path = "../vaultkeeper-conformance" }
+# The YubiKey host double exercises the same argv contract as the stub binary.
+vaultkeeper-stub-tools = { path = "../vaultkeeper-stub-tools" }

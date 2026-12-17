@@ -1,4 +1,4 @@
-//! Linux conformance test for [`vaultkeeper_core::backend::SecretToolBackend`]
+//! Linux conformance test for [`vaultkeeper_custody::backend::SecretToolBackend`]
 //! against the *real* `secret-tool(1)` binary and a live D-Bus Secret Service
 //! session (issue #291, AC5; hostile-id/empty-value hardening added by
 //! issue #297).
@@ -24,7 +24,7 @@
 //!
 //! This test talks to a *real* Secret Service daemon over D-Bus and is only
 //! meaningful on Linux with `secret-tool` installed and a session bus
-//! reachable (in CI: `dbus-run-session -- cargo test -p vaultkeeper-core
+//! reachable (in CI: `dbus-run-session -- cargo test -p vaultkeeper-custody
 //! --test secret_tool_conformance`, which exports `DBUS_SESSION_BUS_ADDRESS`
 //! for the duration of the session). Everywhere else — this sandboxed
 //! development environment included, which is macOS — the test detects the
@@ -36,11 +36,11 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use vaultkeeper_core::backend::{
+use vaultkeeper_custody::backend::{
     ExecOptions, ExecOutput, HostPlatform, ListableBackend, Platform, SecretBackend,
     SecretToolBackend,
 };
-use vaultkeeper_core::errors::VaultError;
+use vaultkeeper_custody::errors::VaultError;
 
 /// Minimal real `HostPlatform` sufficient for `SecretToolBackend`, which
 /// never touches the filesystem. File methods are unreachable in practice —
@@ -52,8 +52,8 @@ struct RealLinuxHost {
 
 #[async_trait::async_trait]
 impl HostPlatform for RealLinuxHost {
-    fn key_unlock(&self) -> vaultkeeper_core::backend::KeyUnlock {
-        vaultkeeper_core::backend::KeyUnlock::development_plain_key()
+    fn key_unlock(&self) -> vaultkeeper_custody::backend::KeyUnlock {
+        vaultkeeper_custody::backend::KeyUnlock::development_plain_key()
     }
     async fn exec(
         &self,

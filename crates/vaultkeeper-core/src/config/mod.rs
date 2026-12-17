@@ -1,6 +1,8 @@
 //! Configuration loading, validation, and defaults.
 
-use crate::backend::Platform;
+use vaultkeeper_custody::config::{ValidatedBackendConfigs, validate_backend_configs};
+
+use crate::backend::{HostPlatform, Platform, file::FileBackendConfig};
 use crate::errors::VaultError;
 use crate::types::{BackendConfig, KeyRotationPolicy, TrustTier, VaultConfig, VaultDefaults};
 
@@ -68,34 +70,23 @@ pub fn default_config() -> VaultConfig {
 /// # Errors
 /// Returns `VaultError` if the config structure is invalid.
 pub fn validate_config(config: &VaultConfig) -> Result<(), VaultError> {
+    config.file_backend_entries().map(|_| ())
+}
+
+impl FileBackendConfig for VaultConfig {
+    /// Validate the full vault schema in load order, including for direct backend calls.
+    fn file_backend_entries(&self) -> Result<ValidatedBackendConfigs<'_>, VaultError> {
+        validate_vault_config(self)
+    }
+}
+
+/// Check the full schema and return the checked backend entries after all fields pass.
+fn validate_vault_config(config: &VaultConfig) -> Result<ValidatedBackendConfigs<'_>, VaultError> {
     if config.version != 1 {
         return Err(VaultError::Other("Config version must be 1".to_string()));
     }
 
-    if config.backends.is_empty() {
-        return Err(VaultError::Other(
-            "Config must have at least one backend".to_string(),
-        ));
-    }
-
-    for (i, backend) in config.backends.iter().enumerate() {
-        if backend.backend_type.trim().is_empty() {
-            return Err(VaultError::Other(format!(
-                "backends[{i}].type must be a non-empty string"
-            )));
-        }
-        // A blank directory must not silently select the working directory.
-        if backend.backend_type == "file"
-            && backend
-                .path
-                .as_ref()
-                .is_some_and(|path| path.trim().is_empty())
-        {
-            return Err(VaultError::Other(format!(
-                "backends[{i}].path must be a non-empty string"
-            )));
-        }
-    }
+    let backends = validate_backend_configs(&config.backends)?;
 
     if config.key_rotation.grace_period_days == 0
         || config.key_rotation.grace_period_days > MAX_GRACE_PERIOD_DAYS
@@ -121,7 +112,7 @@ pub fn validate_config(config: &VaultConfig) -> Result<(), VaultError> {
         }
     }
 
-    Ok(())
+    Ok(backends)
 }
 
 /// Load config from a JSON string, falling back to defaults if empty.
@@ -143,9 +134,7 @@ pub fn load_config_from_str(json: &str) -> Result<VaultConfig, VaultError> {
 /// Load config using a [`HostPlatform`] to read from disk.
 ///
 /// Falls back to [`default_config()`] if the file does not exist.
-pub async fn load_config(
-    host: &dyn crate::backend::HostPlatform,
-) -> Result<VaultConfig, VaultError> {
+pub async fn load_config(host: &dyn HostPlatform) -> Result<VaultConfig, VaultError> {
     let config_path = host.config_dir().join("config.json");
 
     match host.file_exists(&config_path).await? {

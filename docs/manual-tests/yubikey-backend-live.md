@@ -4,7 +4,7 @@ This check confirms the **real-hardware** behavior of the `vaultkeeper-core`
 `YubikeyBackend` port (issue #293) that cannot run in CI: `ykman` challenge-response
 against a physical YubiKey is not available on any CI runner, so the automated
 suite exercises it with a stub `ykman` on `PATH`/a mocked `HostPlatform::exec`
-(`crates/vaultkeeper-core/src/backend/yubikey.rs` unit tests — argv-sentinel,
+(`crates/vaultkeeper-custody/src/backend/yubikey.rs` unit tests — argv-sentinel,
 versioned-GCM round trip, legacy-CBC detection, TS-fixture compat, and negative
 decrypt/corruption cases all run against that stub, never real hardware). What
 follows verifies the parts only real hardware can prove: that a genuine
@@ -39,7 +39,7 @@ verification).
    confirm the exact same plaintext comes back. Repeat in the opposite direction
    (Rust writes, TS reads). This is the live-hardware counterpart to the
    fixture-based compat test in
-   `crates/vaultkeeper-core/src/backend/yubikey.rs`
+   `crates/vaultkeeper-custody/src/backend/yubikey.rs`
    (`lists_and_retrieves_a_legacy_record_written_by_typescript`), which proves the
    same thing against a captured fixture rather than a live challenge-response.
 

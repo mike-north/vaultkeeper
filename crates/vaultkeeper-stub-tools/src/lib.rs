@@ -13,7 +13,7 @@
 //!
 //! - **In-process** (fast, hermetic Rust tests): construct a [`World`] and
 //!   call [`StubTool::run`] directly — no subprocess, no filesystem. See
-//!   `crates/vaultkeeper-core/src/backend/yubikey.rs`'s ported `TestHost`.
+//!   `crates/vaultkeeper-custody/src/backend/yubikey.rs`'s ported `TestHost`.
 //! - **As a real subprocess** (`src/bin/vk-stub-*.rs`): each binary is a
 //!   thin wrapper around [`cli::run_stub_process`], which enforces the
 //!   guardrails (test-only env sentinel required; world persisted to a JSON

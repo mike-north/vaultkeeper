@@ -9,6 +9,9 @@ use crate::{VaultError, backend::HostPlatform};
 
 const KEY_BYTES: usize = 32;
 
+/// Shared wrapping-key filename for both signing identities and vault key state.
+pub const KEY_WRAP_FILE: &str = ".keys.wrap";
+
 /// The most bytes read from a key file (`.key`, `.k.r`) without following
 /// links, matching the TypeScript library's `MAX_KEY_FILE_BYTES`. A larger
 /// file is malformed key material and is never buffered whole.
@@ -31,7 +34,7 @@ pub(crate) const RECORD_MAX_BYTES: u64 = 16 * 1024 * 1024;
 /// configured store directory could otherwise swap a checked entry for a link
 /// to another file, or for a FIFO that blocks the read (issues #467, #471).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Links {
+pub enum Links {
     Follow,
     Refuse,
 }
@@ -60,7 +63,7 @@ pub(crate) fn is_unsupported_read(err: &VaultError) -> bool {
 }
 
 /// Resolve a missing read without treating an occupied directory entry as absent.
-pub(crate) async fn read_if_present(
+pub async fn read_if_present(
     host: &dyn HostPlatform,
     path: &Path,
 ) -> Result<Option<Vec<u8>>, VaultError> {
@@ -104,7 +107,7 @@ pub(crate) async fn read_if_present_with(
 }
 
 /// Open an established key without mutating the storage behind a sealed record.
-pub(crate) async fn read_key(
+pub async fn read_key(
     host: &dyn HostPlatform,
     path: &Path,
 ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
@@ -155,7 +158,7 @@ async fn read_key_if_present(
 /// Signing requires the dedicated atomic host operation, even on a host that
 /// supports only ordinary publication for token state.
 #[derive(Clone, Copy)]
-pub(crate) enum Publication {
+pub enum Publication {
     Ordinary,
     Signing,
 }
@@ -205,27 +208,27 @@ async fn open_key_for_write_with(
 
 /// Where the sealed records that depend on a key live: individual files, and
 /// directories whose entries with given suffixes are sealed under it.
-pub(crate) struct SealedRecords<'a> {
-    pub(crate) files: &'a [&'a Path],
-    pub(crate) dirs: &'a [SealedDir<'a>],
+pub struct SealedRecords<'a> {
+    pub files: &'a [&'a Path],
+    pub dirs: &'a [SealedDir<'a>],
 }
 
 /// A directory holding records sealed under a key.
-pub(crate) struct SealedDir<'a> {
-    pub(crate) path: &'a Path,
+pub struct SealedDir<'a> {
+    pub path: &'a Path,
     /// Filename suffixes of the records sealed under the key.
-    pub(crate) suffixes: &'a [&'a str],
+    pub suffixes: &'a [&'a str],
     /// Another key's records that can share this directory and a suffix.
     /// Only an entry proven to belong to that other key is not counted;
     /// anything that cannot be classified still counts as a dependent record.
-    pub(crate) foreign: Option<&'a dyn ForeignRecords>,
+    pub foreign: Option<&'a dyn ForeignRecords>,
 }
 
 /// Classifies entries that share a directory and suffix with another key's
 /// records.
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
-pub(crate) trait ForeignRecords: Sync {
+pub trait ForeignRecords: Sync {
     /// Whether `path` is proven not to be sealed under the key being opened.
     /// Return `false` whenever that cannot be established.
     async fn owns(&self, host: &dyn HostPlatform, path: &Path) -> bool;
@@ -236,7 +239,7 @@ pub(crate) trait ForeignRecords: Sync {
 /// the established `.enc` name is shared; any other suffix is never a file
 /// store secret. The entry and its `.key` must both be the directory's own
 /// regular entries, not links to somewhere else.
-pub(crate) struct FileStoreSecrets;
+pub struct FileStoreSecrets;
 
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -353,7 +356,7 @@ impl SealedRecords<'_> {
     }
 }
 
-/// [`open_key_for_write`] that creates or repairs a key only while no sealed
+/// Open a wrapping key for a write, creating or repairing it only while no sealed
 /// record depends on it. Replacing a malformed key, or creating a fresh key in
 /// place of a missing one, under an existing record would make that record
 /// permanently undecryptable, so both cases fail closed with a typed
@@ -362,8 +365,8 @@ impl SealedRecords<'_> {
 /// `links` governs how the key and its repair candidate are read: the file
 /// store refuses links ([`Links::Refuse`]); the config directory's
 /// `.keys.wrap` follows them. Sealed records in directories are never read
-/// through a link (see [`SealedRecords::first`]).
-pub(crate) async fn open_key_for_write_unless_sealed(
+/// through a link, even when the caller permits links to the wrapping key.
+pub async fn open_key_for_write_unless_sealed(
     host: &dyn HostPlatform,
     path: &Path,
     repair_path: &Path,

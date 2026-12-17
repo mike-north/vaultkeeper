@@ -11,6 +11,6 @@
 //!   [`crate::backend::SigningBackend`].
 
 mod jws;
-pub mod ml_dsa;
 
 pub use jws::{create_detached_jws, verify_detached_jws};
+pub use vaultkeeper_custody::signing::ml_dsa;
