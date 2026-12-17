@@ -20,13 +20,20 @@ three states.
 | The layers are named custody, keeper and delivery. | 2026-12-15 | §1, spec 001 §3.3.3 r.1 |
 | There is one kind of lease: a record held by the running keeper. Sealed JWE leases and the vault key are retired. | 2026-12-14 | §6 |
 | A signing key declares its signing suite. The default is post-quantum, and a verifier pins the key and its suite. | 2026-12-14 | §7 |
+| Policy is a CEL expression that sees whatever is known about an attempt and answers allow or deny. | 2026-12-16 | §5.5.1, §5.5.2 |
+| For the crawl stage the policy is embedded in the signed token (a JWS). There is no policy database and no lookup by reference; those are revisited for later stages. | 2026-12-16 | §5.5.3, §5.5.4 |
+| An embedded policy is at most 4 KB. A larger one is a hard error at configuration time and is not accepted. | 2026-12-16 | §5.5.3 |
 
 **Proposed by this spec.** The building blocks and invariants (§2 to §4), the use flow and obligations (§5), the
-reason codes (§5.3), the target layout and order of work (§8), and every term in §9 that is marked proposed.
+reason codes (§5.3), the field names of the attempt context (§5.5.2), the target layout and order of work (§8),
+and every term in §9 that is marked proposed.
 Merging this spec accepts them as the design to build against. It does not ratify the proposed terms as
 glossary entries; that stays an owner edit of spec 001 §3.3.
 
 **Open.** Listed in §10. Nothing in §1 to §8 depends on how they are answered, except where a section says so.
+One open item is a conflict between two owner decisions and is called out where it arises: the token that
+carries a policy (§5.5.3, 2026-12-16) against the lease as a record with an opaque token (§6, 2026-12-14). It
+is stated in §5.5.5 and is not resolved by this spec.
 
 ## §1 The three layers (NORMATIVE)
 
@@ -88,7 +95,7 @@ tool such as `security` or `ykman`. Custody makes no network request and shows n
 |---|---|---|
 | Request | Value | Who asks, which asset and operation, which sink, the evidence offered, and the time. |
 | Decision | Value | Allow with obligations, deny, or step-up with the evidence it would accept. Always a reason code (§5.3). |
-| Policy | Value | Three tiers joined by severity: the native floor, the baseline, and narrowing supplied by the requester. |
+| Policy | Value | Tiers joined by severity: the native floor, the baseline, and narrowing supplied with the request. A tier other than the floor is a CEL expression over the attempt context (§5.5). |
 | Lease | Aggregate | Scope, holder binding, expiry, budget (limit, reserved, spent), evidence at issue, status (§6). |
 | Pin set | Aggregate | Approved hashes for each executable. A first use is recorded only after the operation succeeds. |
 | Approval request | Aggregate | Nonce, request digest, expiry, status. |
@@ -192,7 +199,125 @@ A reason code names what was refused and never includes material.
   is bound to the digest of the request it answers.
 - **A2. No replay.** One approval authorises one operation.
 
+### 5.5 Policy: CEL over the attempt context (owner direction 2026-12-16, crawl stage)
+
+An **attempt** is one request for a use, whether or not it ends up allowed. Step 1 of the flow builds it.
+
+#### 5.5.1 What a policy is
+
+- A policy is one CEL expression that evaluates to a boolean. `true` means this tier allows the attempt.
+  `false` is a deny with reason `policy-denied`.
+- A policy answers allow or deny only. Step-up (step 4) comes from the floor and from requirements the lease
+  itself carries, such as presence on each use. It does not come from the expression.
+- The result is joined with the floor by severity (KP2). A policy cannot allow what the floor denies.
+- Evaluation is pure. It reads the attempt context and nothing else: no file, no network, no environment, and
+  no clock other than the `now` it is given.
+- Evaluation is bounded by a cost budget that does not depend on a wall clock, so the native engine and the
+  wasm engine reach the same answer for the same input.
+- An evaluation error, a result that is not a boolean, a reference to a field that is absent, or an exceeded
+  cost budget is a deny with reason `policy-error` (KP3). A policy never fails open.
+- A policy is checked when it is written down, not first when it is used. An expression that does not parse or
+  does not type-check against the context is a hard error at configuration time.
+
+#### 5.5.2 The attempt context
+
+The rule is that **whatever the keeper knows about the attempt is visible to the policy, and nothing the
+keeper must protect is.** Every fact used to build the request (§5 step 1) and collected as evidence (step 2)
+is in the context. Material never is.
+
+| Field | Present for | Holds |
+|---|---|---|
+| `contextVersion` | All | The version of this shape. A policy written for a version the engine does not know is refused. |
+| `kind` | All | `fetch`, `exec`, `reveal` or `sign`. |
+| `now` | All | The keeper's clock at step 3. |
+| `caller` | All | `exeHash`, `exePath`, `trustTier`, `user`. What the keeper established about who is asking. |
+| `asset` | All | `backend`, `kind` (secret or signing key), `name`. |
+| `sink` | All | The class of sink the material is headed for. |
+| `lease` | When a token was presented | `issuedAt`, `expiresAt`, `ageSeconds`, and `uses` where the keeper counts them. |
+| `presence` | When there is presence evidence | `method`, `at`, `vouchedBy`, `perApprovalAction` (spec 002). |
+| `fetch` | A delegated fetch | `method`, `scheme`, `host`, `port`, `path`, and the names of the query parameters and headers. |
+| `exec` | A delegated command, or a command launched by `run` | `program`, `args`, `cwd`. |
+| `sign` | A signature | `payloadDigest`, and `payloadFormat` when the keeper recognises the payload. |
+
+Rules for the context:
+
+- **No material.** The context holds the request as it stands before any placeholder is substituted. A
+  `{{secret}}` placeholder appears as the placeholder. Header values, query values and request bodies are not
+  in the context.
+- **Absent means absent.** A field that does not apply to this attempt is not present, and a policy tests for
+  it with `has()`. Reading an absent field is an error and therefore a deny.
+- **Additive.** A new field is added without a new `contextVersion`. Removing or changing the meaning of a
+  field needs one.
+- **Recorded.** The audit record (§3.1) carries a digest of the context that was evaluated and the digest of
+  the policy, so a decision can be re-checked later without storing either in full.
+
+Durations are given as numbers of seconds (`lease.ageSeconds`) as well as timestamps, so a policy does not
+depend on timestamp arithmetic behaving the same in every CEL implementation.
+
+#### 5.5.3 Where the policy lives in the crawl stage
+
+- The policy travels **inside the signed token** the caller presents: a compact JWS whose payload carries the
+  expression as text beside the token's other terms. The signature covers the policy, so the holder cannot
+  change it.
+- There is **no policy database and no lookup**. Everything needed to evaluate the policy is in the token and
+  the attempt context.
+- **Size limit: 4,096 bytes** of UTF-8 expression text. The limit is enforced at configuration time, which
+  means every place a policy is written down or bound: loading a profile, `profile lint`, and issuing. Over
+  the limit is a hard error that names the size and the limit. An oversized policy is not truncated, not
+  compressed to fit, and not replaced by a reference. It is not accepted.
+- The verifying side enforces the same limit. A token whose policy is over the limit is refused with
+  `policy-error`, so a fault in an issuer cannot widen what a verifier accepts.
+- A JWS is signed and not encrypted, so **the holder can read the policy**. A policy must not contain a
+  secret, and a rule should not rely on the caller being unable to see it.
+- With an ML-DSA-87 signature (4,627 bytes) a token that carries a full-size policy is about 12 KB as text. It
+  is carried in an environment variable, a file descriptor or a request body. It does not fit in an HTTP
+  header on common servers and is not sent in one.
+
+#### 5.5.4 Later stages
+
+Naming a policy by reference and looking it up, which allows policies larger than the limit and allows a
+policy to be changed without re-issuing tokens, is revisited for the stages after crawl. It is not specified
+here, and nothing in the crawl stage may assume it.
+
+#### 5.5.5 OPEN: how the policy-carrying token sits with §6
+
+Two owner decisions meet here and do not fully agree. This spec states the disagreement and does not settle
+it.
+
+| | §6, decided 2026-12-14 | §5.5.3, directed 2026-12-16 |
+|---|---|---|
+| What the token is | A random reference with nothing inside it. | A signed document that carries the policy. |
+| What a redeem needs | The record in the ledger of the keeper that issued it. | The token and a key to verify it. No stored state. |
+| What a restart does | Drops every lease. | Nothing, if the verifying key outlives the keeper. |
+| A limit on uses, and revoking one lease | A field and a state change on the record. | Not expressible in a signature. They need state somewhere. |
+
+What the two share is the reason §6 was decided: **no secret travels in a token**, there is no vault key that
+opens tokens, and material is fetched from the backend only after a decision. A signed token that carries a
+policy keeps all of that. The disagreement is only about where a lease's terms live and what survives a
+restart.
+
+Three ways to reconcile them:
+
+- **A. The signed token is the lease, and its key is a signing key in custody.** Any keeper that can see the
+  public key can redeem it, so a lease works across separate commands and survives a restart. §6.1 and §6.2
+  change: the token is no longer opaque, and a restart no longer drops leases. A limit on uses and the
+  revocation of a single lease are honoured only by a keeper that holds a ledger while it runs, and a lease
+  that asks for either is refused by a keeper that does not. Revoking the signing key ends every lease under
+  it.
+- **B. The signed token is the lease, and its key is made by the keeper at start and held in memory.** The
+  token carries the policy, and §6.2 holds exactly as decided: a restart drops every lease. A lease does not
+  work across separate commands. The ledger shrinks to use counts and revoked ids.
+- **C. The JWS is a signed policy document and not the lease.** The keeper loads it, and leases stay opaque
+  references to records, exactly as §6 says. Nothing in §6 changes. The policy is then stateless and the
+  lease is not.
+
+Until the owner chooses, §6 stands as written, §5.5.1 and §5.5.2 hold under any of the three, and §5.5.3 is
+read as far as all three agree: the policy is signed, embedded, limited to 4,096 bytes and never looked up.
+
 ## §6 Leases (DECIDED 2026-12-14)
+
+> An owner direction of 2026-12-16 on where a policy is carried touches §6.1 and §6.2. The conflict is stated in
+> §5.5.5 and is open. This section is unchanged and stands until it is resolved.
 
 ### 6.1 What a lease is
 
@@ -304,10 +429,11 @@ ports that layer uses.
 ### 8.2 Order that keeps main releasable
 
 1. Carve custody out with no behaviour change. Then add suites (§7), byte values and evidence.
-2. Introduce the keeper and route every existing path through the use flow (§5). Add audit records and
-   obligations. Sealed leases still exist at this point.
-3. Give `run` a supervisor channel and issue record leases through it (§6). Then delete the JWE and vault-key
-   code (§6.5).
+2. Introduce the keeper and route every existing path through the use flow (§5). Add audit records,
+   obligations, and the policy tier with its attempt context (§5.5.1, §5.5.2). Sealed leases still exist at
+   this point.
+3. Give `run` a supervisor channel and issue leases through it (§6), in the form that open decision 4
+   settles (§5.5.5). Then delete the JWE and vault-key code (§6.5), which goes under every option.
 4. Replace the TypeScript library's internals with the engine. This is issue #247, without that issue's
    requirement to keep the public API unchanged, because §6 and §7 change it.
 5. Move profiles and sinks into delivery.
@@ -343,6 +469,8 @@ Ratified terms are in spec 001 §3.3. This spec uses these additional terms.
 | **evidence** | A fact offered to a decision, with the party that vouches for it. | Proposed |
 | **sink** | Where delivered material goes. | Proposed |
 | **use** | One release of secret material or one signature. | Proposed |
+| **attempt** | One request for a use, whether or not it is allowed. | Proposed |
+| **attempt context** | What the keeper knows about an attempt, as the fields a policy can read. Never material. | Proposed |
 
 **Backend** keeps its ratified meaning and is the only noun for a storage adapter. This spec does not use
 "store" as a noun or "gate" for the decision point; the second would collide with the term of the same name in
@@ -359,9 +487,10 @@ reference.
 | 1 | Which keeper shape comes first after embedded: `run` as supervisor, or a per-user background process? | Supervisor. It needs no install step. | §8.2 step 3 |
 | 2 | Is there a caller that needs a lease redeemed where no keeper is running? | None was found. If one exists, add an encrypted export to custody and do not call it a lease. | §6.5 |
 | 3 | Are sets of environment variables modelled as profiles of bindings, with backend-side collections as an optional capability? | Yes. | §8.2 step 5. Not specified here. |
+| 4 | How does the policy-carrying token of §5.5.3 sit with the lease of §6? Options A, B and C in §5.5.5. | A, if a lease must work across separate commands with no running keeper. Otherwise B. | §6.1, §6.2, §8.2 step 3 |
 
-Not covered by this spec, and left to their own: approval of a change set with one signature, policy written
-as code, and remote approval.
+Not covered by this spec, and left to their own: approval of a change set with one signature, policy named
+by reference and looked up (§5.5.4), and remote approval.
 
 ## §11 Verification
 
