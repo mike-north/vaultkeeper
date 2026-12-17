@@ -58,7 +58,11 @@ import {
 import { decodeKeyFileForProof } from '../util/key-unlock.js'
 import { afterPublicationSettles, makeOwnerOnlyDir, publishKeyFile } from '../util/publish-file.js'
 import { getDefaultConfigDir, getPlatformDefaultConfigDir } from '../config.js'
-import { migrateFileEntries, withFileWriter } from './file-migration.js'
+import {
+  migrateFileEntries,
+  refusePendingMigrationBackups,
+  withFileWriter,
+} from './file-migration.js'
 import type { FileStoreMigrationReport } from '../file-store-migration.js'
 import type { ListableBackend, SigningBackend } from './types.js'
 import type { SigningAlgorithm, SigningPublicKey } from '../types.js'
@@ -619,7 +623,10 @@ export class FileBackend implements ListableBackend, SigningBackend {
 
   async delete(id: string): Promise<void> {
     await ensureStorageDir(this.#storageDir)
-    return withFileWriter(this.#storageDir, () => this.#deleteSecret(id))
+    return withFileWriter(this.#storageDir, async () => {
+      await refusePendingMigrationBackups(this.#storageDir)
+      return this.#deleteSecret(id)
+    })
   }
 
   /** Retire current and fallback lookup names while registered as a writer. */

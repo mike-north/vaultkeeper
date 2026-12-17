@@ -15,6 +15,23 @@ async function load(): Promise<WasmBindings> {
   return bindings
 }
 
+/** Check the ownership of a ciphertext candidate without converting it.
+ * @internal
+ */
+export async function _authenticatesStoreRecovery(
+  key: Uint8Array,
+  id: string,
+  envelope: string,
+  marked: boolean,
+): Promise<boolean> {
+  const wasm = await load()
+  try {
+    return wasm.authenticatesStoreRecovery(key, id, envelope, marked)
+  } catch (thrown) {
+    throw mapWasmError(thrown)
+  }
+}
+
 function ensureString(value: unknown, label: string): asserts value is string {
   if (typeof value !== 'string') {
     throw new TypeError(`${label} must be a string`)

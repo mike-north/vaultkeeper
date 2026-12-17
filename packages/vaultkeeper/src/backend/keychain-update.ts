@@ -1,6 +1,6 @@
 /**
  * Native Keychain replacement script for the system JXA runner.
- * Keep in sync with crates/vaultkeeper-core/src/backend/keychain-update.js.
+ * Keep in sync with crates/vaultkeeper-custody/src/backend/keychain-update.js.
  * @internal
  */
 export const KEYCHAIN_UPDATE_SCRIPT = `// The macOS JXA bridge provides an update-only Keychain operation without a compiler or bundled binary.

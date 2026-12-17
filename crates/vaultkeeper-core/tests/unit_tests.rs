@@ -1006,13 +1006,22 @@ mod vault_keeper {
         }
         async fn exec(
             &self,
-            _cmd: &str,
-            _args: &[&str],
+            cmd: &str,
+            args: &[&str],
             _options: ExecOptions<'_>,
         ) -> Result<ExecOutput, VaultError> {
-            // Return "openssl OK" so doctor checks pass
+            let stdout = if cmd == "ykman" {
+                match args {
+                    ["--version"] => b"YubiKey Manager 5.4.0".to_vec(),
+                    ["list"] => b"YubiKey 5 NFC".to_vec(),
+                    _ => panic!("unexpected ykman invocation: {args:?}"),
+                }
+            } else {
+                // Supply the version output expected by the doctor's openssl probe.
+                b"OpenSSL 3.0.0 1 Jan 2024".to_vec()
+            };
             Ok(ExecOutput {
-                stdout: b"OpenSSL 3.0.0 1 Jan 2024".to_vec(),
+                stdout,
                 stderr: Vec::new(),
                 exit_code: 0,
             })
@@ -1058,6 +1067,15 @@ mod vault_keeper {
             } else {
                 Ok(false)
             }
+        }
+        /// Publish complete signing records in one in-memory map operation.
+        async fn write_file_if_absent(
+            &self,
+            path: &Path,
+            content: &[u8],
+            _mode: u32,
+        ) -> Result<bool, VaultError> {
+            self.publish_file_if_absent(path, content).await
         }
         async fn lock_trust_manifest(
             &self,
@@ -1131,6 +1149,122 @@ mod vault_keeper {
         fn config_dir(&self) -> &Path {
             &self.config_dir
         }
+    }
+
+    /// Direct callers passing a full vault config receive schema errors before
+    /// a file backend can use even an otherwise valid directory.
+    #[test]
+    fn file_backend_constructor_preserves_full_config_validation() {
+        use vaultkeeper_core::backend::file::FileBackend;
+        use vaultkeeper_core::types::DevelopmentMode;
+
+        type ConfiguredFileBackend =
+            fn(Arc<dyn HostPlatform>, &VaultConfig) -> Result<FileBackend, VaultError>;
+        let construct: ConfiguredFileBackend = FileBackend::from_config;
+        let host = Arc::new(TestHost::with_config());
+        let mut config = default_config();
+        config.backends[0].path = Some("/test/secrets".into());
+        assert!(construct(host.clone(), &config).is_ok());
+        assert!(FileBackend::from_config(host.clone(), &Arc::new(config.clone())).is_ok());
+
+        config.defaults.ttl_minutes = 0;
+        config.key_rotation.grace_period_days = 0;
+        config.development_mode = Some(DevelopmentMode {
+            executables: vec![" ".into()],
+        });
+        config.backends[0].path = Some(" ".into());
+        config.version = 2;
+
+        let error =
+            |config: &VaultConfig| construct(host.clone(), config).err().unwrap().to_string();
+        assert_eq!(error(&config), "Config version must be 1");
+        config.version = 1;
+        assert_eq!(
+            error(&config),
+            "backends[0].path must be a non-empty string"
+        );
+        config.backends[0].path = Some("/test/secrets".into());
+        assert_eq!(
+            error(&config),
+            "Config keyRotation.gracePeriodDays must be a positive, finite number no greater than 100000000"
+        );
+        config.key_rotation.grace_period_days = 7;
+        assert_eq!(
+            error(&config),
+            "Config defaults.ttlMinutes must be a positive number"
+        );
+        config.defaults.ttl_minutes = 60;
+        assert_eq!(
+            error(&config),
+            "Config developmentMode.executables[0] must be a non-empty string"
+        );
+    }
+
+    /// Regression test for issue #326: a `--require-presence-per-use` delete
+    /// must fail closed via `enforce_presence_requirement` rather than
+    /// silently succeeding with no touch, now that `delete` is correctly
+    /// excluded from `presence_enforced_operations`.
+    #[tokio::test]
+    async fn require_presence_per_use_delete_fails_closed_issue_326() {
+        use vaultkeeper_core::backend::{PresenceOperation, YubikeyBackend};
+
+        let host = Arc::new(TestHost::with_config());
+        let backend = YubikeyBackend::new(host, true);
+
+        let err = vaultkeeper_core::enforce_presence_requirement(
+            &backend,
+            PresenceOperation::Delete,
+            Some(true),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, VaultError::NotCapable { .. }));
+    }
+
+    /// A real file-backed key must verify through core's detached JWS with
+    /// the public key alone, and verification must reject a different payload.
+    #[tokio::test]
+    async fn file_backend_signing_key_round_trips_through_create_and_verify_detached_jws() {
+        use vaultkeeper_core::SigningAlgorithm;
+        use vaultkeeper_core::backend::{FileBackend, SigningBackend};
+        use vaultkeeper_core::signing::{create_detached_jws, verify_detached_jws};
+        use vaultkeeper_core::types::VerifyRequest;
+
+        let host = Arc::new(TestHost::with_config());
+        let backend = FileBackend::new(host);
+        backend
+            .generate_signing_key("real-backend-key", SigningAlgorithm::MlDsa87)
+            .await
+            .unwrap();
+
+        let public_key = backend.get_public_key("real-backend-key").await.unwrap();
+        let payload = b"vaultkeeper issue #289 real-backend round-trip coverage";
+
+        let jws = create_detached_jws(&backend, &public_key, "real-backend-key", payload)
+            .await
+            .unwrap();
+
+        let verified = verify_detached_jws(&VerifyRequest {
+            payload: payload.to_vec(),
+            jws: jws.clone(),
+            public_key: public_key.public_key_pem.clone(),
+        })
+        .unwrap();
+        assert!(
+            verified,
+            "a JWS signed by the real FileBackend must verify against its own public key"
+        );
+
+        // A tampered payload must fail verification — proves this is a real
+        // signature check, not a JWS that verifies unconditionally.
+        let tampered = verify_detached_jws(&VerifyRequest {
+            payload: b"a different payload entirely".to_vec(),
+            jws,
+            public_key: public_key.public_key_pem,
+        })
+        .unwrap();
+        assert!(!tampered);
     }
 
     #[tokio::test]
@@ -2259,9 +2393,12 @@ mod signing {
     use vaultkeeper_core::signing::{create_detached_jws, verify_detached_jws};
     use vaultkeeper_core::types::{SigningAlgorithm, SigningPublicKey, VerifyRequest};
 
-    const TEST_PRIVATE_KEY_PEM: &str =
-        include_str!("fixtures/signing/ml-dsa-87-test-key.pkcs8.pem");
-    const TEST_PUBLIC_KEY_PEM: &str = include_str!("fixtures/signing/ml-dsa-87-test-key.spki.pem");
+    const TEST_PRIVATE_KEY_PEM: &str = include_str!(
+        "../../vaultkeeper-custody/tests/fixtures/signing/ml-dsa-87-test-key.pkcs8.pem"
+    );
+    const TEST_PUBLIC_KEY_PEM: &str = include_str!(
+        "../../vaultkeeper-custody/tests/fixtures/signing/ml-dsa-87-test-key.spki.pem"
+    );
     const VECTORS_JSON: &str = include_str!("fixtures/signing/vectors.json");
 
     #[derive(serde::Deserialize)]

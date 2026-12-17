@@ -6,11 +6,16 @@
 import { execFileSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
 
-// The WASM npm package carries the version shared by the two published Rust crates.
+// The WASM npm package carries the version shared by the published Rust crates.
 const wasmName = '@vaultkeeper/wasm'
 const wasmManifest = 'packages/vaultkeeper-wasm/package.json'
 const cargoManifest = 'Cargo.toml'
-const crateNames = ['vaultkeeper-core', 'vaultkeeper-cli']
+const crateNames = [
+  'vaultkeeper-store-format',
+  'vaultkeeper-custody',
+  'vaultkeeper-core',
+  'vaultkeeper-cli',
+]
 const npmRegistry = 'https://registry.npmjs.org'
 const releaseRepository = 'https://github.com/mike-north/vaultkeeper'
 const releaseRef = 'refs/heads/main'
@@ -32,7 +37,7 @@ function workspaceVersion(manifest) {
   return version
 }
 
-// Read the two versions that must agree before either crate can be published.
+// Read the two versions that must agree before any crate can be published.
 function versionsAt(commit, cwd) {
   return {
     cargo: workspaceVersion(readManifest(commit, cargoManifest, cwd)),
@@ -257,8 +262,18 @@ export async function missingCrates({
     }
   }
 
+  // Historical releases can predate either leaf crate; inspect the verified source.
+  const sourceCrates = crateNames.filter(
+    (name) =>
+      execFileSync('git', ['ls-tree', '--name-only', source, '--', `crates/${name}/Cargo.toml`], {
+        cwd,
+        encoding: 'utf8',
+      }).trim() ||
+      name === 'vaultkeeper-core' ||
+      name === 'vaultkeeper-cli',
+  )
   const results = await Promise.all(
-    crateNames.map(async (name) => {
+    sourceCrates.map(async (name) => {
       const response = await registryResponse(`https://index.crates.io/va/ul/${name}`, request)
       if (response.status === 404) {
         return name
@@ -350,6 +365,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     rerun,
   })
   process.stdout.write(
-    `source=${source ?? ''}\ncore-missing=${missing.includes('vaultkeeper-core')}\ncli-missing=${missing.includes('vaultkeeper-cli')}\n`,
+    `source=${source ?? ''}\nstore-format-missing=${missing.includes('vaultkeeper-store-format')}\ncustody-missing=${missing.includes('vaultkeeper-custody')}\ncore-missing=${missing.includes('vaultkeeper-core')}\ncli-missing=${missing.includes('vaultkeeper-cli')}\n`,
   )
 }

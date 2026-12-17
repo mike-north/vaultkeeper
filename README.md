@@ -126,22 +126,29 @@ pnpm add @vaultkeeper/wasm
 
 ## File store migration
 
-Run `vaultkeeper migrate --dry-run` to authenticate the file store and count
-entries that would be upgraded and entries already current. Run
-`vaultkeeper migrate` to apply the upgrade. Both commands use the first enabled
+Stop every process that can write to the store using an older release. Older
+releases ignore the current store lock. Pass `--offline` to confirm that those
+writers are stopped, then run `vaultkeeper migrate --offline` to apply the
+upgrade. Add `--dry-run` to authenticate and count entries without changing
+records or backups. Both modes use the first enabled
 file backend's configured path, or the `file` directory under the selected
 configuration directory. Use the store's existing passphrase. The former
 default at `~/.vaultkeeper/file` is outside the migration.
 
-In TypeScript, call `migrateFileStore({ configDir, dryRun })` from `vaultkeeper`.
-In Rust, call `FileBackend::migrate(dry_run)`. Both return counts and keep the
+In TypeScript, call `migrateFileStore({ configDir, dryRun, offline: true })` from
+`vaultkeeper`. In Rust, call `FileBackend::migrate(dry_run, true)` after taking
+the same offline precaution. Both return counts and keep the
 unlocked store key and decrypted values in process for the operation only.
 
-The upgrade retains encrypted originals in `.backup-v1` until the
-replacements are authenticated from disk. It restores the originals if the
-upgrade fails before committing the `.format` marker. A marked store refuses
-older entries. If filesystem trouble also prevents restoration, the error
-identifies the directory containing the originals.
+Store, delete, and both migration modes take the same exclusive `.vkm` lock.
+A dry run creates and releases only this temporary lock. The upgrade retains
+encrypted originals in `.backup-v1` until replacements are authenticated from
+disk. A retry uses authenticated backups for missing or damaged records and
+cleans up all recovery copies before reporting success. A marked store refuses
+unbound older ciphertext, including for recovery. If backup cleanup fails,
+migration reports an error and can be retried. Delete refuses while recovery
+copies remain. If an interrupted process leaves `.vkm`, remove the stale lock
+only after confirming the store is idle, then rerun migration.
 
 ## CLI usage
 
@@ -177,8 +184,8 @@ echo "my-secret-value" | vaultkeeper store --name MY_API_KEY
 vaultkeeper delete --name MY_API_KEY
 
 # Check and upgrade older entries in the file store
-vaultkeeper migrate --dry-run
-vaultkeeper migrate
+vaultkeeper migrate --offline --dry-run
+vaultkeeper migrate --offline
 
 # Enroll a signing key, then export its public half to pin/register elsewhere
 vaultkeeper key create --name approval-signing-key --type ml-dsa-87
@@ -463,8 +470,8 @@ it is set. A plain key left by an earlier version needs that flag until the stor
 under a passphrase.
 
 Each stored entry is bound to its own id, so an entry copied under another name does not open.
-Stores written by an earlier version are upgraded by a migrate command that follows in a later
-release; until then reading an older entry fails and says so.
+Reading an older entry fails with instructions to stop older writers and run
+`vaultkeeper migrate --offline`.
 
 ## Platforms
 

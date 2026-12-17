@@ -177,15 +177,21 @@ describe('packed-install smoke test', () => {
       'dist',
       'bin.js',
     )
-    const preview = await execFileAsync(process.execPath, [packagedCli, 'migrate', '--dry-run'], {
-      cwd: projectDir,
-      env: {
-        ...process.env,
-        VAULTKEEPER_CONFIG_DIR: projectDir,
-        VAULTKEEPER_DEV_PLAIN_KEY: '1',
-        VAULTKEEPER_PASSPHRASE: '',
+    const env = { ...process.env }
+    if (env.NO_COLOR !== undefined) delete env.FORCE_COLOR
+    const preview = await execFileAsync(
+      process.execPath,
+      [packagedCli, 'migrate', '--offline', '--dry-run'],
+      {
+        cwd: projectDir,
+        env: {
+          ...env,
+          VAULTKEEPER_CONFIG_DIR: projectDir,
+          VAULTKEEPER_DEV_PLAIN_KEY: '1',
+          VAULTKEEPER_PASSPHRASE: '',
+        },
       },
-    })
+    )
     expect(preview.stdout).toBe('Would migrate: 1, already current: 0\n')
     expect(preview.stderr).toBe('')
   }, 120_000)

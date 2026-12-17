@@ -21,14 +21,14 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::util::persistent_key::{
-    FileStoreSecrets, Links, Publication, SealedDir, SealedRecords,
-    open_key_for_write_unless_sealed, read_if_present, read_key,
-};
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use base64ct::{Base64, Encoding};
 use serde::{Deserialize, Serialize};
+use vaultkeeper_custody::persistent_key::{
+    FileStoreSecrets, KEY_WRAP_FILE, Links, Publication, SealedDir, SealedRecords,
+    open_key_for_write_unless_sealed, read_if_present, read_key,
+};
 use zeroize::Zeroizing;
 
 use crate::backend::{FileFingerprint, FileFingerprintStatus, HostPlatform};
@@ -38,11 +38,6 @@ use crate::keys::types::{JtiEntry, KeyMaterial, KeyStateSnapshot, RevocationStat
 use crate::util::time;
 
 const KEY_STATE_FILE: &str = "keys.enc";
-/// Filename of the shared wrap key. `pub(crate)` so the `backend::signing_store`
-/// module (backing [`crate::backend::FileBackend`]'s `SigningBackend` impl) can
-/// HKDF-derive its own seal key from the same material (see that module's
-/// docs) without duplicating the filename literal.
-pub(crate) const KEY_WRAP_FILE: &str = ".keys.wrap";
 const GCM_IV_BYTES: usize = 12;
 const GCM_KEY_BYTES: usize = 32;
 const GCM_TAG_BYTES: usize = 16;
@@ -2467,7 +2462,6 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> Option<i64> {
 mod tests {
     use super::*;
     use crate::backend::{ExecOptions, ExecOutput, Platform};
-    use crate::util::persistent_key::open_key_for_write;
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
@@ -3232,14 +3226,10 @@ mod tests {
     #[tokio::test]
     async fn initializing_over_an_unusable_state_names_the_recovery() {
         let host = TestHost::new();
-        open_key_for_write(
-            &host,
-            &host.config_dir().join(KEY_WRAP_FILE),
-            None,
-            Publication::Ordinary,
-        )
-        .await
-        .unwrap();
+        // Seed the established development-mode wrap key before corrupting its record.
+        host.write_file(&host.config_dir().join(KEY_WRAP_FILE), &[0x11; 32], 0o600)
+            .await
+            .unwrap();
         let state_path = host.config_dir().join(KEY_STATE_FILE);
         host.write_file(&state_path, b"not-an-envelope", 0o600)
             .await
@@ -3273,14 +3263,10 @@ mod tests {
     #[tokio::test]
     async fn truncated_store_degrades_to_no_state() {
         let host = TestHost::new();
-        open_key_for_write(
-            &host,
-            &host.config_dir().join(KEY_WRAP_FILE),
-            None,
-            Publication::Ordinary,
-        )
-        .await
-        .unwrap();
+        // Seed the established development-mode wrap key before corrupting its record.
+        host.write_file(&host.config_dir().join(KEY_WRAP_FILE), &[0x11; 32], 0o600)
+            .await
+            .unwrap();
         let state_path = host.config_dir().join(KEY_STATE_FILE);
         host.write_file(&state_path, b"not-an-envelope", 0o600)
             .await

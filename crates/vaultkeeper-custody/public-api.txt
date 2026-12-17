@@ -1,0 +1,755 @@
+pub mod vaultkeeper_custody
+pub mod vaultkeeper_custody::backend
+pub mod vaultkeeper_custody::backend::dpapi
+pub struct vaultkeeper_custody::backend::dpapi::DpapiBackend
+impl vaultkeeper_custody::backend::dpapi::DpapiBackend
+pub fn vaultkeeper_custody::backend::dpapi::DpapiBackend::new(alloc::sync::Arc<dyn vaultkeeper_custody::backend::HostPlatform>, core::option::Option<std::path::PathBuf>) -> Self
+impl vaultkeeper_custody::backend::ListableBackend for vaultkeeper_custody::backend::dpapi::DpapiBackend
+pub fn vaultkeeper_custody::backend::dpapi::DpapiBackend::list<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<alloc::string::String>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+impl vaultkeeper_custody::backend::SecretBackend for vaultkeeper_custody::backend::dpapi::DpapiBackend
+pub fn vaultkeeper_custody::backend::dpapi::DpapiBackend::as_presence_capable(&self) -> core::option::Option<&dyn vaultkeeper_custody::PresenceCapableBackend>
+pub fn vaultkeeper_custody::backend::dpapi::DpapiBackend::backend_type(&self) -> &str
+pub fn vaultkeeper_custody::backend::dpapi::DpapiBackend::delete<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::dpapi::DpapiBackend::display_name(&self) -> &str
+pub fn vaultkeeper_custody::backend::dpapi::DpapiBackend::exists<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<bool, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::dpapi::DpapiBackend::is_available<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = bool> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+pub fn vaultkeeper_custody::backend::dpapi::DpapiBackend::retrieve<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::dpapi::DpapiBackend::store<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub mod vaultkeeper_custody::backend::file
+pub struct vaultkeeper_custody::backend::file::FileBackend
+impl vaultkeeper_custody::backend::file::FileBackend
+pub fn vaultkeeper_custody::backend::file::FileBackend::from_backend_configs(alloc::sync::Arc<dyn vaultkeeper_custody::backend::HostPlatform>, &[vaultkeeper_custody::types::BackendConfig]) -> core::result::Result<Self, vaultkeeper_custody::errors::VaultError>
+pub fn vaultkeeper_custody::backend::file::FileBackend::from_config(alloc::sync::Arc<dyn vaultkeeper_custody::backend::HostPlatform>, &impl vaultkeeper_custody::backend::file::FileBackendConfig + ?core::marker::Sized) -> core::result::Result<Self, vaultkeeper_custody::errors::VaultError>
+pub fn vaultkeeper_custody::backend::file::FileBackend::new(alloc::sync::Arc<dyn vaultkeeper_custody::backend::HostPlatform>) -> Self
+impl vaultkeeper_custody::backend::file::FileBackend
+pub async fn vaultkeeper_custody::backend::file::FileBackend::migrate(&self, bool, bool) -> core::result::Result<vaultkeeper_custody::backend::file::MigrationReport, vaultkeeper_custody::errors::VaultError>
+impl vaultkeeper_custody::backend::ListableBackend for vaultkeeper_custody::backend::file::FileBackend
+pub fn vaultkeeper_custody::backend::file::FileBackend::list<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<alloc::string::String>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+impl vaultkeeper_custody::backend::SecretBackend for vaultkeeper_custody::backend::file::FileBackend
+pub fn vaultkeeper_custody::backend::file::FileBackend::as_presence_capable(&self) -> core::option::Option<&dyn vaultkeeper_custody::PresenceCapableBackend>
+pub fn vaultkeeper_custody::backend::file::FileBackend::backend_type(&self) -> &str
+pub fn vaultkeeper_custody::backend::file::FileBackend::delete<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::file::FileBackend::display_name(&self) -> &str
+pub fn vaultkeeper_custody::backend::file::FileBackend::exists<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<bool, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::file::FileBackend::is_available<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = bool> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+pub fn vaultkeeper_custody::backend::file::FileBackend::retrieve<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::file::FileBackend::store<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+impl vaultkeeper_custody::backend::SigningBackend for vaultkeeper_custody::backend::file::FileBackend
+pub fn vaultkeeper_custody::backend::file::FileBackend::generate_signing_key<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str, vaultkeeper_custody::types::SigningAlgorithm) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::file::FileBackend::get_public_key<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<vaultkeeper_custody::types::SigningPublicKey, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::file::FileBackend::sign_with_key<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 [u8]) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<u8>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub struct vaultkeeper_custody::backend::file::MigrationReport
+pub vaultkeeper_custody::backend::file::MigrationReport::already_current: usize
+pub vaultkeeper_custody::backend::file::MigrationReport::migrated: usize
+pub trait vaultkeeper_custody::backend::file::FileBackendConfig
+pub fn vaultkeeper_custody::backend::file::FileBackendConfig::file_backend_entries(&self) -> core::result::Result<vaultkeeper_custody::config::ValidatedBackendConfigs<'_>, vaultkeeper_custody::errors::VaultError>
+impl vaultkeeper_custody::backend::file::FileBackendConfig for vaultkeeper_custody::config::ValidatedBackendConfigs<'_>
+pub fn vaultkeeper_custody::config::ValidatedBackendConfigs<'_>::file_backend_entries(&self) -> core::result::Result<vaultkeeper_custody::config::ValidatedBackendConfigs<'_>, vaultkeeper_custody::errors::VaultError>
+impl<T: core::ops::deref::Deref + ?core::marker::Sized> vaultkeeper_custody::backend::file::FileBackendConfig for T where <T as core::ops::deref::Deref>::Target: vaultkeeper_custody::backend::file::FileBackendConfig
+pub fn T::file_backend_entries(&self) -> core::result::Result<vaultkeeper_custody::config::ValidatedBackendConfigs<'_>, vaultkeeper_custody::errors::VaultError>
+pub mod vaultkeeper_custody::backend::in_memory
+pub struct vaultkeeper_custody::backend::in_memory::InMemoryBackend
+impl vaultkeeper_custody::backend::in_memory::InMemoryBackend
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::clear(&self)
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::new() -> Self
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::size(&self) -> usize
+impl core::default::Default for vaultkeeper_custody::backend::in_memory::InMemoryBackend
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::default() -> Self
+impl vaultkeeper_custody::PresenceCapableBackend for vaultkeeper_custody::backend::in_memory::InMemoryBackend
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::get_capabilities<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<vaultkeeper_custody::BackendCapabilities, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+impl vaultkeeper_custody::backend::ListableBackend for vaultkeeper_custody::backend::in_memory::InMemoryBackend
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::list<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<alloc::string::String>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+impl vaultkeeper_custody::backend::SecretBackend for vaultkeeper_custody::backend::in_memory::InMemoryBackend
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::as_presence_capable(&self) -> core::option::Option<&dyn vaultkeeper_custody::PresenceCapableBackend>
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::backend_type(&self) -> &str
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::delete<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::display_name(&self) -> &str
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::exists<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<bool, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::is_available<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = bool> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::retrieve<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::store<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+impl vaultkeeper_custody::backend::SigningBackend for vaultkeeper_custody::backend::in_memory::InMemoryBackend
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::generate_signing_key<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str, vaultkeeper_custody::types::SigningAlgorithm) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::get_public_key<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<vaultkeeper_custody::types::SigningPublicKey, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::sign_with_key<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 [u8]) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<u8>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub mod vaultkeeper_custody::backend::keychain
+pub struct vaultkeeper_custody::backend::keychain::KeychainBackend
+impl vaultkeeper_custody::backend::keychain::KeychainBackend
+pub fn vaultkeeper_custody::backend::keychain::KeychainBackend::new(alloc::sync::Arc<dyn vaultkeeper_custody::backend::HostPlatform>) -> Self
+impl vaultkeeper_custody::backend::ListableBackend for vaultkeeper_custody::backend::keychain::KeychainBackend
+pub fn vaultkeeper_custody::backend::keychain::KeychainBackend::list<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<alloc::string::String>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+impl vaultkeeper_custody::backend::SecretBackend for vaultkeeper_custody::backend::keychain::KeychainBackend
+pub fn vaultkeeper_custody::backend::keychain::KeychainBackend::as_presence_capable(&self) -> core::option::Option<&dyn vaultkeeper_custody::PresenceCapableBackend>
+pub fn vaultkeeper_custody::backend::keychain::KeychainBackend::backend_type(&self) -> &str
+pub fn vaultkeeper_custody::backend::keychain::KeychainBackend::delete<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::keychain::KeychainBackend::display_name(&self) -> &str
+pub fn vaultkeeper_custody::backend::keychain::KeychainBackend::exists<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<bool, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::keychain::KeychainBackend::is_available<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = bool> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+pub fn vaultkeeper_custody::backend::keychain::KeychainBackend::retrieve<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::keychain::KeychainBackend::store<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub mod vaultkeeper_custody::backend::secret_tool
+pub struct vaultkeeper_custody::backend::secret_tool::SecretToolBackend
+impl vaultkeeper_custody::backend::secret_tool::SecretToolBackend
+pub fn vaultkeeper_custody::backend::secret_tool::SecretToolBackend::new(alloc::sync::Arc<dyn vaultkeeper_custody::backend::HostPlatform>) -> Self
+impl vaultkeeper_custody::backend::ListableBackend for vaultkeeper_custody::backend::secret_tool::SecretToolBackend
+pub fn vaultkeeper_custody::backend::secret_tool::SecretToolBackend::list<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<alloc::string::String>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+impl vaultkeeper_custody::backend::SecretBackend for vaultkeeper_custody::backend::secret_tool::SecretToolBackend
+pub fn vaultkeeper_custody::backend::secret_tool::SecretToolBackend::as_presence_capable(&self) -> core::option::Option<&dyn vaultkeeper_custody::PresenceCapableBackend>
+pub fn vaultkeeper_custody::backend::secret_tool::SecretToolBackend::backend_type(&self) -> &str
+pub fn vaultkeeper_custody::backend::secret_tool::SecretToolBackend::delete<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::secret_tool::SecretToolBackend::display_name(&self) -> &str
+pub fn vaultkeeper_custody::backend::secret_tool::SecretToolBackend::exists<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<bool, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::secret_tool::SecretToolBackend::is_available<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = bool> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+pub fn vaultkeeper_custody::backend::secret_tool::SecretToolBackend::retrieve<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::secret_tool::SecretToolBackend::store<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub mod vaultkeeper_custody::backend::yubikey
+pub struct vaultkeeper_custody::backend::yubikey::YubikeyBackend
+impl vaultkeeper_custody::backend::yubikey::YubikeyBackend
+pub fn vaultkeeper_custody::backend::yubikey::YubikeyBackend::new(alloc::sync::Arc<dyn vaultkeeper_custody::backend::HostPlatform>, bool) -> Self
+impl vaultkeeper_custody::PresenceCapableBackend for vaultkeeper_custody::backend::yubikey::YubikeyBackend
+pub fn vaultkeeper_custody::backend::yubikey::YubikeyBackend::get_capabilities<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<vaultkeeper_custody::BackendCapabilities, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+impl vaultkeeper_custody::backend::ListableBackend for vaultkeeper_custody::backend::yubikey::YubikeyBackend
+pub fn vaultkeeper_custody::backend::yubikey::YubikeyBackend::list<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<alloc::string::String>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+impl vaultkeeper_custody::backend::SecretBackend for vaultkeeper_custody::backend::yubikey::YubikeyBackend
+pub fn vaultkeeper_custody::backend::yubikey::YubikeyBackend::as_presence_capable(&self) -> core::option::Option<&dyn vaultkeeper_custody::PresenceCapableBackend>
+pub fn vaultkeeper_custody::backend::yubikey::YubikeyBackend::backend_type(&self) -> &str
+pub fn vaultkeeper_custody::backend::yubikey::YubikeyBackend::delete<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::yubikey::YubikeyBackend::display_name(&self) -> &str
+pub fn vaultkeeper_custody::backend::yubikey::YubikeyBackend::exists<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<bool, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::yubikey::YubikeyBackend::is_available<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = bool> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+pub fn vaultkeeper_custody::backend::yubikey::YubikeyBackend::retrieve<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::yubikey::YubikeyBackend::store<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub enum vaultkeeper_custody::backend::FileFingerprintStatus
+pub vaultkeeper_custody::backend::FileFingerprintStatus::Absent
+pub vaultkeeper_custody::backend::FileFingerprintStatus::NotImplemented
+pub vaultkeeper_custody::backend::FileFingerprintStatus::Present(vaultkeeper_custody::backend::FileFingerprint)
+pub enum vaultkeeper_custody::backend::Platform
+pub vaultkeeper_custody::backend::Platform::Darwin
+pub vaultkeeper_custody::backend::Platform::Linux
+pub vaultkeeper_custody::backend::Platform::Windows
+pub enum vaultkeeper_custody::backend::PresenceOperation
+pub vaultkeeper_custody::backend::PresenceOperation::Delete
+pub vaultkeeper_custody::backend::PresenceOperation::Read
+pub vaultkeeper_custody::backend::PresenceOperation::Sign
+pub vaultkeeper_custody::backend::PresenceOperation::Store
+impl vaultkeeper_custody::PresenceOperation
+pub fn vaultkeeper_custody::PresenceOperation::as_str(self) -> &'static str
+impl core::fmt::Display for vaultkeeper_custody::PresenceOperation
+pub fn vaultkeeper_custody::PresenceOperation::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct vaultkeeper_custody::backend::ApprovalContext<'a>
+pub vaultkeeper_custody::backend::ApprovalContext::action: &'a str
+pub vaultkeeper_custody::backend::ApprovalContext::detail: &'a str
+pub struct vaultkeeper_custody::backend::BackendCapabilities
+pub vaultkeeper_custody::backend::BackendCapabilities::presence_enforced_operations: core::option::Option<alloc::vec::Vec<vaultkeeper_custody::PresenceOperation>>
+pub vaultkeeper_custody::backend::BackendCapabilities::presence_per_use: bool
+impl vaultkeeper_custody::BackendCapabilities
+pub fn vaultkeeper_custody::BackendCapabilities::enforces(&self, vaultkeeper_custody::PresenceOperation) -> bool
+pub fn vaultkeeper_custody::BackendCapabilities::none() -> Self
+pub struct vaultkeeper_custody::backend::BackendRegistry
+impl vaultkeeper_custody::backend::BackendRegistry
+pub fn vaultkeeper_custody::backend::BackendRegistry::create(&self, &str, core::option::Option<&vaultkeeper_custody::types::BackendConfig>) -> core::result::Result<alloc::boxed::Box<dyn vaultkeeper_custody::backend::SecretBackend>, vaultkeeper_custody::errors::VaultError>
+pub fn vaultkeeper_custody::backend::BackendRegistry::has(&self, &str) -> bool
+pub fn vaultkeeper_custody::backend::BackendRegistry::new() -> Self
+pub fn vaultkeeper_custody::backend::BackendRegistry::register<F>(&self, &str, F) where F: core::ops::function::Fn(core::option::Option<&vaultkeeper_custody::types::BackendConfig>) -> alloc::boxed::Box<dyn vaultkeeper_custody::backend::SecretBackend> + core::marker::Send + core::marker::Sync + 'static
+impl core::default::Default for vaultkeeper_custody::backend::BackendRegistry
+pub fn vaultkeeper_custody::backend::BackendRegistry::default() -> Self
+pub struct vaultkeeper_custody::backend::DpapiBackend
+impl vaultkeeper_custody::backend::dpapi::DpapiBackend
+pub fn vaultkeeper_custody::backend::dpapi::DpapiBackend::new(alloc::sync::Arc<dyn vaultkeeper_custody::backend::HostPlatform>, core::option::Option<std::path::PathBuf>) -> Self
+impl vaultkeeper_custody::backend::ListableBackend for vaultkeeper_custody::backend::dpapi::DpapiBackend
+pub fn vaultkeeper_custody::backend::dpapi::DpapiBackend::list<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<alloc::string::String>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+impl vaultkeeper_custody::backend::SecretBackend for vaultkeeper_custody::backend::dpapi::DpapiBackend
+pub fn vaultkeeper_custody::backend::dpapi::DpapiBackend::as_presence_capable(&self) -> core::option::Option<&dyn vaultkeeper_custody::PresenceCapableBackend>
+pub fn vaultkeeper_custody::backend::dpapi::DpapiBackend::backend_type(&self) -> &str
+pub fn vaultkeeper_custody::backend::dpapi::DpapiBackend::delete<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::dpapi::DpapiBackend::display_name(&self) -> &str
+pub fn vaultkeeper_custody::backend::dpapi::DpapiBackend::exists<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<bool, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::dpapi::DpapiBackend::is_available<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = bool> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+pub fn vaultkeeper_custody::backend::dpapi::DpapiBackend::retrieve<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::dpapi::DpapiBackend::store<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub struct vaultkeeper_custody::backend::ExecOptions<'a>
+pub vaultkeeper_custody::backend::ExecOptions::cwd: core::option::Option<&'a std::path::Path>
+pub vaultkeeper_custody::backend::ExecOptions::env: core::option::Option<&'a [(&'a str, &'a str)]>
+pub vaultkeeper_custody::backend::ExecOptions::stdin: core::option::Option<&'a [u8]>
+pub struct vaultkeeper_custody::backend::ExecOutput
+pub vaultkeeper_custody::backend::ExecOutput::exit_code: i32
+pub vaultkeeper_custody::backend::ExecOutput::stderr: alloc::vec::Vec<u8>
+pub vaultkeeper_custody::backend::ExecOutput::stdout: alloc::vec::Vec<u8>
+pub struct vaultkeeper_custody::backend::FileBackend
+impl vaultkeeper_custody::backend::file::FileBackend
+pub fn vaultkeeper_custody::backend::file::FileBackend::from_backend_configs(alloc::sync::Arc<dyn vaultkeeper_custody::backend::HostPlatform>, &[vaultkeeper_custody::types::BackendConfig]) -> core::result::Result<Self, vaultkeeper_custody::errors::VaultError>
+pub fn vaultkeeper_custody::backend::file::FileBackend::from_config(alloc::sync::Arc<dyn vaultkeeper_custody::backend::HostPlatform>, &impl vaultkeeper_custody::backend::file::FileBackendConfig + ?core::marker::Sized) -> core::result::Result<Self, vaultkeeper_custody::errors::VaultError>
+pub fn vaultkeeper_custody::backend::file::FileBackend::new(alloc::sync::Arc<dyn vaultkeeper_custody::backend::HostPlatform>) -> Self
+impl vaultkeeper_custody::backend::file::FileBackend
+pub async fn vaultkeeper_custody::backend::file::FileBackend::migrate(&self, bool, bool) -> core::result::Result<vaultkeeper_custody::backend::file::MigrationReport, vaultkeeper_custody::errors::VaultError>
+impl vaultkeeper_custody::backend::ListableBackend for vaultkeeper_custody::backend::file::FileBackend
+pub fn vaultkeeper_custody::backend::file::FileBackend::list<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<alloc::string::String>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+impl vaultkeeper_custody::backend::SecretBackend for vaultkeeper_custody::backend::file::FileBackend
+pub fn vaultkeeper_custody::backend::file::FileBackend::as_presence_capable(&self) -> core::option::Option<&dyn vaultkeeper_custody::PresenceCapableBackend>
+pub fn vaultkeeper_custody::backend::file::FileBackend::backend_type(&self) -> &str
+pub fn vaultkeeper_custody::backend::file::FileBackend::delete<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::file::FileBackend::display_name(&self) -> &str
+pub fn vaultkeeper_custody::backend::file::FileBackend::exists<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<bool, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::file::FileBackend::is_available<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = bool> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+pub fn vaultkeeper_custody::backend::file::FileBackend::retrieve<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::file::FileBackend::store<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+impl vaultkeeper_custody::backend::SigningBackend for vaultkeeper_custody::backend::file::FileBackend
+pub fn vaultkeeper_custody::backend::file::FileBackend::generate_signing_key<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str, vaultkeeper_custody::types::SigningAlgorithm) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::file::FileBackend::get_public_key<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<vaultkeeper_custody::types::SigningPublicKey, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::file::FileBackend::sign_with_key<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 [u8]) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<u8>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub struct vaultkeeper_custody::backend::FileFingerprint
+pub vaultkeeper_custody::backend::FileFingerprint::device: u64
+pub vaultkeeper_custody::backend::FileFingerprint::inode: u128
+pub vaultkeeper_custody::backend::FileFingerprint::modified_ns: i128
+pub vaultkeeper_custody::backend::FileFingerprint::size: u64
+pub struct vaultkeeper_custody::backend::HttpRequest
+pub vaultkeeper_custody::backend::HttpRequest::body: core::option::Option<alloc::vec::Vec<u8>>
+pub vaultkeeper_custody::backend::HttpRequest::headers: alloc::vec::Vec<(alloc::string::String, alloc::string::String)>
+pub vaultkeeper_custody::backend::HttpRequest::method: alloc::string::String
+pub vaultkeeper_custody::backend::HttpRequest::url: alloc::string::String
+pub struct vaultkeeper_custody::backend::HttpResponse
+pub vaultkeeper_custody::backend::HttpResponse::body: alloc::vec::Vec<u8>
+pub vaultkeeper_custody::backend::HttpResponse::headers: alloc::vec::Vec<(alloc::string::String, alloc::string::String)>
+pub vaultkeeper_custody::backend::HttpResponse::status: u16
+pub struct vaultkeeper_custody::backend::InMemoryBackend
+impl vaultkeeper_custody::backend::in_memory::InMemoryBackend
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::clear(&self)
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::new() -> Self
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::size(&self) -> usize
+impl core::default::Default for vaultkeeper_custody::backend::in_memory::InMemoryBackend
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::default() -> Self
+impl vaultkeeper_custody::PresenceCapableBackend for vaultkeeper_custody::backend::in_memory::InMemoryBackend
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::get_capabilities<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<vaultkeeper_custody::BackendCapabilities, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+impl vaultkeeper_custody::backend::ListableBackend for vaultkeeper_custody::backend::in_memory::InMemoryBackend
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::list<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<alloc::string::String>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+impl vaultkeeper_custody::backend::SecretBackend for vaultkeeper_custody::backend::in_memory::InMemoryBackend
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::as_presence_capable(&self) -> core::option::Option<&dyn vaultkeeper_custody::PresenceCapableBackend>
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::backend_type(&self) -> &str
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::delete<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::display_name(&self) -> &str
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::exists<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<bool, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::is_available<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = bool> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::retrieve<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::store<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+impl vaultkeeper_custody::backend::SigningBackend for vaultkeeper_custody::backend::in_memory::InMemoryBackend
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::generate_signing_key<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str, vaultkeeper_custody::types::SigningAlgorithm) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::get_public_key<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<vaultkeeper_custody::types::SigningPublicKey, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::sign_with_key<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 [u8]) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<u8>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub struct vaultkeeper_custody::backend::KeyUnlock
+impl vaultkeeper_custody::backend::KeyUnlock
+pub fn vaultkeeper_custody::backend::KeyUnlock::allowing_plain_key(self, bool) -> Self
+pub fn vaultkeeper_custody::backend::KeyUnlock::allows_plain_key(&self) -> bool
+pub fn vaultkeeper_custody::backend::KeyUnlock::development_plain_key() -> Self
+pub fn vaultkeeper_custody::backend::KeyUnlock::has_passphrase(&self) -> bool
+pub fn vaultkeeper_custody::backend::KeyUnlock::locked() -> Self
+pub fn vaultkeeper_custody::backend::KeyUnlock::with_cost(self, u32, u32) -> Self
+pub fn vaultkeeper_custody::backend::KeyUnlock::with_passphrase(impl core::convert::Into<alloc::string::String>) -> Self
+impl core::default::Default for vaultkeeper_custody::backend::KeyUnlock
+pub fn vaultkeeper_custody::backend::KeyUnlock::default() -> Self
+impl core::fmt::Debug for vaultkeeper_custody::backend::KeyUnlock
+pub fn vaultkeeper_custody::backend::KeyUnlock::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct vaultkeeper_custody::backend::KeychainBackend
+impl vaultkeeper_custody::backend::keychain::KeychainBackend
+pub fn vaultkeeper_custody::backend::keychain::KeychainBackend::new(alloc::sync::Arc<dyn vaultkeeper_custody::backend::HostPlatform>) -> Self
+impl vaultkeeper_custody::backend::ListableBackend for vaultkeeper_custody::backend::keychain::KeychainBackend
+pub fn vaultkeeper_custody::backend::keychain::KeychainBackend::list<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<alloc::string::String>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+impl vaultkeeper_custody::backend::SecretBackend for vaultkeeper_custody::backend::keychain::KeychainBackend
+pub fn vaultkeeper_custody::backend::keychain::KeychainBackend::as_presence_capable(&self) -> core::option::Option<&dyn vaultkeeper_custody::PresenceCapableBackend>
+pub fn vaultkeeper_custody::backend::keychain::KeychainBackend::backend_type(&self) -> &str
+pub fn vaultkeeper_custody::backend::keychain::KeychainBackend::delete<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::keychain::KeychainBackend::display_name(&self) -> &str
+pub fn vaultkeeper_custody::backend::keychain::KeychainBackend::exists<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<bool, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::keychain::KeychainBackend::is_available<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = bool> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+pub fn vaultkeeper_custody::backend::keychain::KeychainBackend::retrieve<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::keychain::KeychainBackend::store<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub struct vaultkeeper_custody::backend::SecretToolBackend
+impl vaultkeeper_custody::backend::secret_tool::SecretToolBackend
+pub fn vaultkeeper_custody::backend::secret_tool::SecretToolBackend::new(alloc::sync::Arc<dyn vaultkeeper_custody::backend::HostPlatform>) -> Self
+impl vaultkeeper_custody::backend::ListableBackend for vaultkeeper_custody::backend::secret_tool::SecretToolBackend
+pub fn vaultkeeper_custody::backend::secret_tool::SecretToolBackend::list<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<alloc::string::String>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+impl vaultkeeper_custody::backend::SecretBackend for vaultkeeper_custody::backend::secret_tool::SecretToolBackend
+pub fn vaultkeeper_custody::backend::secret_tool::SecretToolBackend::as_presence_capable(&self) -> core::option::Option<&dyn vaultkeeper_custody::PresenceCapableBackend>
+pub fn vaultkeeper_custody::backend::secret_tool::SecretToolBackend::backend_type(&self) -> &str
+pub fn vaultkeeper_custody::backend::secret_tool::SecretToolBackend::delete<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::secret_tool::SecretToolBackend::display_name(&self) -> &str
+pub fn vaultkeeper_custody::backend::secret_tool::SecretToolBackend::exists<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<bool, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::secret_tool::SecretToolBackend::is_available<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = bool> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+pub fn vaultkeeper_custody::backend::secret_tool::SecretToolBackend::retrieve<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::secret_tool::SecretToolBackend::store<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub struct vaultkeeper_custody::backend::YubikeyBackend
+impl vaultkeeper_custody::backend::yubikey::YubikeyBackend
+pub fn vaultkeeper_custody::backend::yubikey::YubikeyBackend::new(alloc::sync::Arc<dyn vaultkeeper_custody::backend::HostPlatform>, bool) -> Self
+impl vaultkeeper_custody::PresenceCapableBackend for vaultkeeper_custody::backend::yubikey::YubikeyBackend
+pub fn vaultkeeper_custody::backend::yubikey::YubikeyBackend::get_capabilities<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<vaultkeeper_custody::BackendCapabilities, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+impl vaultkeeper_custody::backend::ListableBackend for vaultkeeper_custody::backend::yubikey::YubikeyBackend
+pub fn vaultkeeper_custody::backend::yubikey::YubikeyBackend::list<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<alloc::string::String>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+impl vaultkeeper_custody::backend::SecretBackend for vaultkeeper_custody::backend::yubikey::YubikeyBackend
+pub fn vaultkeeper_custody::backend::yubikey::YubikeyBackend::as_presence_capable(&self) -> core::option::Option<&dyn vaultkeeper_custody::PresenceCapableBackend>
+pub fn vaultkeeper_custody::backend::yubikey::YubikeyBackend::backend_type(&self) -> &str
+pub fn vaultkeeper_custody::backend::yubikey::YubikeyBackend::delete<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::yubikey::YubikeyBackend::display_name(&self) -> &str
+pub fn vaultkeeper_custody::backend::yubikey::YubikeyBackend::exists<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<bool, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::yubikey::YubikeyBackend::is_available<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = bool> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+pub fn vaultkeeper_custody::backend::yubikey::YubikeyBackend::retrieve<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::yubikey::YubikeyBackend::store<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub trait vaultkeeper_custody::backend::HostPlatform: core::marker::Send + core::marker::Sync
+pub fn vaultkeeper_custody::backend::HostPlatform::canonicalize_path<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 std::path::Path) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<core::option::Option<std::path::PathBuf>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::HostPlatform::config_dir(&self) -> &std::path::Path
+pub fn vaultkeeper_custody::backend::HostPlatform::delete_file<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 std::path::Path) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::HostPlatform::exec<'life0, 'life1, 'life2, 'life3, 'life4, 'async_trait>(&'life0 self, &'life1 str, &'life2 [&'life3 str], vaultkeeper_custody::backend::ExecOptions<'life4>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<vaultkeeper_custody::backend::ExecOutput, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait, 'life3: 'async_trait, 'life4: 'async_trait
+pub fn vaultkeeper_custody::backend::HostPlatform::file_exists<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 std::path::Path) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<bool, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::HostPlatform::file_fingerprint<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 std::path::Path) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<vaultkeeper_custody::backend::FileFingerprintStatus, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::HostPlatform::file_modified_ms<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 std::path::Path) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<core::option::Option<u64>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::HostPlatform::http_fetch<'life0, 'async_trait>(&'life0 self, vaultkeeper_custody::backend::HttpRequest) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<vaultkeeper_custody::backend::HttpResponse, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+pub fn vaultkeeper_custody::backend::HostPlatform::key_unlock(&self) -> vaultkeeper_custody::backend::KeyUnlock
+pub fn vaultkeeper_custody::backend::HostPlatform::legacy_file_store_dir(&self) -> core::option::Option<&std::path::Path>
+pub fn vaultkeeper_custody::backend::HostPlatform::list_dir<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 std::path::Path) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<alloc::string::String>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::HostPlatform::list_dir_for_lowercase_lookup<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 std::path::Path, alloc::boxed::Box<(dyn for<'name> core::ops::function::Fn(&'name str) -> bool + core::marker::Send + core::marker::Sync)>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<alloc::string::String>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::HostPlatform::lock_trust_manifest<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 std::path::Path, &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(std::path::PathBuf, alloc::boxed::Box<dyn core::marker::Send>), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub fn vaultkeeper_custody::backend::HostPlatform::platform(&self) -> vaultkeeper_custody::backend::Platform
+pub fn vaultkeeper_custody::backend::HostPlatform::prompt_approval<'life0, 'life1, 'async_trait>(&'life0 self, vaultkeeper_custody::backend::ApprovalContext<'life1>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<bool, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::HostPlatform::publish_file_if_absent<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 std::path::Path, &'life2 [u8]) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<bool, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub fn vaultkeeper_custody::backend::HostPlatform::read_file<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 std::path::Path) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<u8>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::HostPlatform::read_regular_file<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 std::path::Path, u64) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<u8>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::HostPlatform::read_regular_file_snapshot<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 std::path::Path, u64, bool) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<u8>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::HostPlatform::rename_file<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 std::path::Path, &'life2 std::path::Path) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub fn vaultkeeper_custody::backend::HostPlatform::supports_atomic_rename(&self) -> bool
+pub fn vaultkeeper_custody::backend::HostPlatform::try_create_lock_file<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 std::path::Path, &'life2 [u8]) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub fn vaultkeeper_custody::backend::HostPlatform::try_lock_exclusive<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 std::path::Path) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<core::option::Option<alloc::boxed::Box<dyn core::marker::Send>>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::HostPlatform::write_file<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 std::path::Path, &'life2 [u8], u32) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub fn vaultkeeper_custody::backend::HostPlatform::write_file_if_absent<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 std::path::Path, &'life2 [u8], u32) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<bool, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub trait vaultkeeper_custody::backend::ListableBackend: vaultkeeper_custody::backend::SecretBackend
+pub fn vaultkeeper_custody::backend::ListableBackend::list<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<alloc::string::String>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+impl vaultkeeper_custody::backend::ListableBackend for vaultkeeper_custody::backend::dpapi::DpapiBackend
+pub fn vaultkeeper_custody::backend::dpapi::DpapiBackend::list<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<alloc::string::String>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+impl vaultkeeper_custody::backend::ListableBackend for vaultkeeper_custody::backend::file::FileBackend
+pub fn vaultkeeper_custody::backend::file::FileBackend::list<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<alloc::string::String>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+impl vaultkeeper_custody::backend::ListableBackend for vaultkeeper_custody::backend::in_memory::InMemoryBackend
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::list<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<alloc::string::String>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+impl vaultkeeper_custody::backend::ListableBackend for vaultkeeper_custody::backend::keychain::KeychainBackend
+pub fn vaultkeeper_custody::backend::keychain::KeychainBackend::list<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<alloc::string::String>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+impl vaultkeeper_custody::backend::ListableBackend for vaultkeeper_custody::backend::secret_tool::SecretToolBackend
+pub fn vaultkeeper_custody::backend::secret_tool::SecretToolBackend::list<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<alloc::string::String>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+impl vaultkeeper_custody::backend::ListableBackend for vaultkeeper_custody::backend::yubikey::YubikeyBackend
+pub fn vaultkeeper_custody::backend::yubikey::YubikeyBackend::list<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<alloc::string::String>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+pub trait vaultkeeper_custody::backend::PresenceCapableBackend: vaultkeeper_custody::backend::SecretBackend
+pub fn vaultkeeper_custody::backend::PresenceCapableBackend::get_capabilities<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<vaultkeeper_custody::BackendCapabilities, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+impl vaultkeeper_custody::PresenceCapableBackend for vaultkeeper_custody::backend::in_memory::InMemoryBackend
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::get_capabilities<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<vaultkeeper_custody::BackendCapabilities, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+impl vaultkeeper_custody::PresenceCapableBackend for vaultkeeper_custody::backend::yubikey::YubikeyBackend
+pub fn vaultkeeper_custody::backend::yubikey::YubikeyBackend::get_capabilities<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<vaultkeeper_custody::BackendCapabilities, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+pub trait vaultkeeper_custody::backend::SecretBackend: core::marker::Send + core::marker::Sync
+pub fn vaultkeeper_custody::backend::SecretBackend::as_presence_capable(&self) -> core::option::Option<&dyn vaultkeeper_custody::PresenceCapableBackend>
+pub fn vaultkeeper_custody::backend::SecretBackend::backend_type(&self) -> &str
+pub fn vaultkeeper_custody::backend::SecretBackend::delete<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::SecretBackend::display_name(&self) -> &str
+pub fn vaultkeeper_custody::backend::SecretBackend::exists<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<bool, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::SecretBackend::is_available<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = bool> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+pub fn vaultkeeper_custody::backend::SecretBackend::retrieve<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::SecretBackend::store<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+impl vaultkeeper_custody::backend::SecretBackend for vaultkeeper_custody::backend::dpapi::DpapiBackend
+pub fn vaultkeeper_custody::backend::dpapi::DpapiBackend::as_presence_capable(&self) -> core::option::Option<&dyn vaultkeeper_custody::PresenceCapableBackend>
+pub fn vaultkeeper_custody::backend::dpapi::DpapiBackend::backend_type(&self) -> &str
+pub fn vaultkeeper_custody::backend::dpapi::DpapiBackend::delete<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::dpapi::DpapiBackend::display_name(&self) -> &str
+pub fn vaultkeeper_custody::backend::dpapi::DpapiBackend::exists<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<bool, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::dpapi::DpapiBackend::is_available<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = bool> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+pub fn vaultkeeper_custody::backend::dpapi::DpapiBackend::retrieve<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::dpapi::DpapiBackend::store<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+impl vaultkeeper_custody::backend::SecretBackend for vaultkeeper_custody::backend::file::FileBackend
+pub fn vaultkeeper_custody::backend::file::FileBackend::as_presence_capable(&self) -> core::option::Option<&dyn vaultkeeper_custody::PresenceCapableBackend>
+pub fn vaultkeeper_custody::backend::file::FileBackend::backend_type(&self) -> &str
+pub fn vaultkeeper_custody::backend::file::FileBackend::delete<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::file::FileBackend::display_name(&self) -> &str
+pub fn vaultkeeper_custody::backend::file::FileBackend::exists<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<bool, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::file::FileBackend::is_available<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = bool> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+pub fn vaultkeeper_custody::backend::file::FileBackend::retrieve<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::file::FileBackend::store<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+impl vaultkeeper_custody::backend::SecretBackend for vaultkeeper_custody::backend::in_memory::InMemoryBackend
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::as_presence_capable(&self) -> core::option::Option<&dyn vaultkeeper_custody::PresenceCapableBackend>
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::backend_type(&self) -> &str
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::delete<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::display_name(&self) -> &str
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::exists<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<bool, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::is_available<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = bool> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::retrieve<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::store<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+impl vaultkeeper_custody::backend::SecretBackend for vaultkeeper_custody::backend::keychain::KeychainBackend
+pub fn vaultkeeper_custody::backend::keychain::KeychainBackend::as_presence_capable(&self) -> core::option::Option<&dyn vaultkeeper_custody::PresenceCapableBackend>
+pub fn vaultkeeper_custody::backend::keychain::KeychainBackend::backend_type(&self) -> &str
+pub fn vaultkeeper_custody::backend::keychain::KeychainBackend::delete<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::keychain::KeychainBackend::display_name(&self) -> &str
+pub fn vaultkeeper_custody::backend::keychain::KeychainBackend::exists<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<bool, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::keychain::KeychainBackend::is_available<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = bool> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+pub fn vaultkeeper_custody::backend::keychain::KeychainBackend::retrieve<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::keychain::KeychainBackend::store<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+impl vaultkeeper_custody::backend::SecretBackend for vaultkeeper_custody::backend::secret_tool::SecretToolBackend
+pub fn vaultkeeper_custody::backend::secret_tool::SecretToolBackend::as_presence_capable(&self) -> core::option::Option<&dyn vaultkeeper_custody::PresenceCapableBackend>
+pub fn vaultkeeper_custody::backend::secret_tool::SecretToolBackend::backend_type(&self) -> &str
+pub fn vaultkeeper_custody::backend::secret_tool::SecretToolBackend::delete<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::secret_tool::SecretToolBackend::display_name(&self) -> &str
+pub fn vaultkeeper_custody::backend::secret_tool::SecretToolBackend::exists<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<bool, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::secret_tool::SecretToolBackend::is_available<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = bool> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+pub fn vaultkeeper_custody::backend::secret_tool::SecretToolBackend::retrieve<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::secret_tool::SecretToolBackend::store<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+impl vaultkeeper_custody::backend::SecretBackend for vaultkeeper_custody::backend::yubikey::YubikeyBackend
+pub fn vaultkeeper_custody::backend::yubikey::YubikeyBackend::as_presence_capable(&self) -> core::option::Option<&dyn vaultkeeper_custody::PresenceCapableBackend>
+pub fn vaultkeeper_custody::backend::yubikey::YubikeyBackend::backend_type(&self) -> &str
+pub fn vaultkeeper_custody::backend::yubikey::YubikeyBackend::delete<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::yubikey::YubikeyBackend::display_name(&self) -> &str
+pub fn vaultkeeper_custody::backend::yubikey::YubikeyBackend::exists<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<bool, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::yubikey::YubikeyBackend::is_available<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = bool> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+pub fn vaultkeeper_custody::backend::yubikey::YubikeyBackend::retrieve<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::yubikey::YubikeyBackend::store<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub trait vaultkeeper_custody::backend::SigningBackend: vaultkeeper_custody::backend::SecretBackend
+pub fn vaultkeeper_custody::backend::SigningBackend::generate_signing_key<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str, vaultkeeper_custody::types::SigningAlgorithm) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::SigningBackend::get_public_key<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<vaultkeeper_custody::types::SigningPublicKey, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::SigningBackend::sign_with_key<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 [u8]) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<u8>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+impl vaultkeeper_custody::backend::SigningBackend for vaultkeeper_custody::backend::file::FileBackend
+pub fn vaultkeeper_custody::backend::file::FileBackend::generate_signing_key<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str, vaultkeeper_custody::types::SigningAlgorithm) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::file::FileBackend::get_public_key<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<vaultkeeper_custody::types::SigningPublicKey, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::file::FileBackend::sign_with_key<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 [u8]) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<u8>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+impl vaultkeeper_custody::backend::SigningBackend for vaultkeeper_custody::backend::in_memory::InMemoryBackend
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::generate_signing_key<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str, vaultkeeper_custody::types::SigningAlgorithm) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::get_public_key<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<vaultkeeper_custody::types::SigningPublicKey, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::sign_with_key<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 [u8]) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<u8>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub async fn vaultkeeper_custody::backend::get_backend_capabilities(&dyn vaultkeeper_custody::backend::SecretBackend) -> core::result::Result<vaultkeeper_custody::BackendCapabilities, vaultkeeper_custody::errors::VaultError>
+pub fn vaultkeeper_custody::backend::is_presence_capable_backend(&dyn vaultkeeper_custody::backend::SecretBackend) -> bool
+pub mod vaultkeeper_custody::config
+pub struct vaultkeeper_custody::config::ValidatedBackendConfigs<'a>
+impl vaultkeeper_custody::backend::file::FileBackendConfig for vaultkeeper_custody::config::ValidatedBackendConfigs<'_>
+pub fn vaultkeeper_custody::config::ValidatedBackendConfigs<'_>::file_backend_entries(&self) -> core::result::Result<vaultkeeper_custody::config::ValidatedBackendConfigs<'_>, vaultkeeper_custody::errors::VaultError>
+pub fn vaultkeeper_custody::config::validate_backend_configs(&[vaultkeeper_custody::types::BackendConfig]) -> core::result::Result<vaultkeeper_custody::config::ValidatedBackendConfigs<'_>, vaultkeeper_custody::errors::VaultError>
+pub mod vaultkeeper_custody::errors
+pub enum vaultkeeper_custody::errors::ExecutableTrustRequiredReason
+pub vaultkeeper_custody::errors::ExecutableTrustRequiredReason::ConflictingChoice
+pub vaultkeeper_custody::errors::ExecutableTrustRequiredReason::LegacyDevSentinel
+pub vaultkeeper_custody::errors::ExecutableTrustRequiredReason::MissingChoice
+impl vaultkeeper_custody::errors::ExecutableTrustRequiredReason
+pub fn vaultkeeper_custody::errors::ExecutableTrustRequiredReason::as_str(self) -> &'static str
+pub enum vaultkeeper_custody::errors::VaultError
+pub vaultkeeper_custody::errors::VaultError::AccessorConsumed
+pub vaultkeeper_custody::errors::VaultError::AccessorConsumed::message: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::AuthorizationDenied
+pub vaultkeeper_custody::errors::VaultError::AuthorizationDenied::message: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::BackendLocked
+pub vaultkeeper_custody::errors::VaultError::BackendLocked::interactive: bool
+pub vaultkeeper_custody::errors::VaultError::BackendLocked::message: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::BackendUnavailable
+pub vaultkeeper_custody::errors::VaultError::BackendUnavailable::attempted: alloc::vec::Vec<alloc::string::String>
+pub vaultkeeper_custody::errors::VaultError::BackendUnavailable::message: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::BackendUnavailable::reason: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::ConfigParse
+pub vaultkeeper_custody::errors::VaultError::ConfigParse::column: core::option::Option<u32>
+pub vaultkeeper_custody::errors::VaultError::ConfigParse::line: core::option::Option<u32>
+pub vaultkeeper_custody::errors::VaultError::ConfigParse::message: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::ConfigParse::path: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::ConfigValidation
+pub vaultkeeper_custody::errors::VaultError::ConfigValidation::config_file_path: core::option::Option<alloc::string::String>
+pub vaultkeeper_custody::errors::VaultError::ConfigValidation::field: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::ConfigValidation::message: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::Decryption
+pub vaultkeeper_custody::errors::VaultError::Decryption::message: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::Decryption::path: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::DeviceNotPresent
+pub vaultkeeper_custody::errors::VaultError::DeviceNotPresent::message: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::DeviceNotPresent::timeout_ms: u64
+pub vaultkeeper_custody::errors::VaultError::Exec
+pub vaultkeeper_custody::errors::VaultError::Exec::command: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::Exec::message: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::ExecutableTrustRequired
+pub vaultkeeper_custody::errors::VaultError::ExecutableTrustRequired::message: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::ExecutableTrustRequired::reason: vaultkeeper_custody::errors::ExecutableTrustRequiredReason
+pub vaultkeeper_custody::errors::VaultError::Fetch
+pub vaultkeeper_custody::errors::VaultError::Fetch::message: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::Fetch::url: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::Filesystem
+pub vaultkeeper_custody::errors::VaultError::Filesystem::code: core::option::Option<alloc::string::String>
+pub vaultkeeper_custody::errors::VaultError::Filesystem::message: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::Filesystem::path: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::Filesystem::permission: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::IdentityMismatch
+pub vaultkeeper_custody::errors::VaultError::IdentityMismatch::current_hash: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::IdentityMismatch::message: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::IdentityMismatch::previous_hash: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::InvalidAlgorithm
+pub vaultkeeper_custody::errors::VaultError::InvalidAlgorithm::algorithm: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::InvalidAlgorithm::allowed: alloc::vec::Vec<alloc::string::String>
+pub vaultkeeper_custody::errors::VaultError::InvalidAlgorithm::message: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::InvalidKeyMaterial
+pub vaultkeeper_custody::errors::VaultError::InvalidKeyMaterial::message: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::InvalidToken
+pub vaultkeeper_custody::errors::VaultError::InvalidToken::message: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::InventoryIncomplete
+pub vaultkeeper_custody::errors::VaultError::InventoryIncomplete::ids: alloc::vec::Vec<alloc::string::String>
+pub vaultkeeper_custody::errors::VaultError::InventoryIncomplete::message: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::InventoryIncomplete::paths: alloc::vec::Vec<alloc::string::String>
+pub vaultkeeper_custody::errors::VaultError::KeyRevoked
+pub vaultkeeper_custody::errors::VaultError::KeyRevoked::message: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::KeyRotated
+pub vaultkeeper_custody::errors::VaultError::KeyRotated::message: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::LockingNotSupported
+pub vaultkeeper_custody::errors::VaultError::LockingNotSupported::message: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::MaterializeModeUnsupported
+pub vaultkeeper_custody::errors::VaultError::MaterializeModeUnsupported::message: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::MaterializeModeUnsupported::mode: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::NotCapable
+pub vaultkeeper_custody::errors::VaultError::NotCapable::backend_type: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::NotCapable::capability: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::NotCapable::message: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::Other(alloc::string::String)
+pub vaultkeeper_custody::errors::VaultError::PluginNotFound
+pub vaultkeeper_custody::errors::VaultError::PluginNotFound::install_url: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::PluginNotFound::message: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::PluginNotFound::plugin: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::PresenceDeclined
+pub vaultkeeper_custody::errors::VaultError::PresenceDeclined::backend_type: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::PresenceDeclined::message: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::PresenceTimeout
+pub vaultkeeper_custody::errors::VaultError::PresenceTimeout::backend_type: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::PresenceTimeout::message: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::PresenceTimeout::timeout_ms: u64
+pub vaultkeeper_custody::errors::VaultError::RotationInProgress
+pub vaultkeeper_custody::errors::VaultError::RotationInProgress::message: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::SecretNotFound
+pub vaultkeeper_custody::errors::VaultError::SecretNotFound::message: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::Setup
+pub vaultkeeper_custody::errors::VaultError::Setup::dependency: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::Setup::message: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::SigningKeyAlreadyExists
+pub vaultkeeper_custody::errors::VaultError::SigningKeyAlreadyExists::id: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::SigningKeyAlreadyExists::message: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::SigningKeyNotFound
+pub vaultkeeper_custody::errors::VaultError::SigningKeyNotFound::id: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::SigningKeyNotFound::message: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::SigningNotSupported
+pub vaultkeeper_custody::errors::VaultError::SigningNotSupported::backend_type: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::SigningNotSupported::built_in_signing_backends: alloc::vec::Vec<alloc::string::String>
+pub vaultkeeper_custody::errors::VaultError::SigningNotSupported::message: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::TokenExpired
+pub vaultkeeper_custody::errors::VaultError::TokenExpired::can_refresh: bool
+pub vaultkeeper_custody::errors::VaultError::TokenExpired::message: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::TokenRevoked
+pub vaultkeeper_custody::errors::VaultError::TokenRevoked::message: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::UnknownBackendType
+pub vaultkeeper_custody::errors::VaultError::UnknownBackendType::backend_type: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::UnknownBackendType::config_file_path: core::option::Option<alloc::string::String>
+pub vaultkeeper_custody::errors::VaultError::UnknownBackendType::field: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::UnknownBackendType::known_backend_types: alloc::vec::Vec<alloc::string::String>
+pub vaultkeeper_custody::errors::VaultError::UnknownBackendType::message: alloc::string::String
+pub vaultkeeper_custody::errors::VaultError::UsageLimitExceeded
+pub vaultkeeper_custody::errors::VaultError::UsageLimitExceeded::message: alloc::string::String
+impl vaultkeeper_custody::errors::VaultError
+pub fn vaultkeeper_custody::errors::VaultError::with_config_file_path(self, impl core::convert::Into<alloc::string::String>) -> Self
+pub mod vaultkeeper_custody::signing
+pub mod vaultkeeper_custody::signing::ml_dsa
+pub const vaultkeeper_custody::signing::ml_dsa::SIGNATURE_LEN: usize
+pub fn vaultkeeper_custody::signing::ml_dsa::generate_signing_key() -> core::result::Result<vaultkeeper_custody::signing::ml_dsa::SigningKey, vaultkeeper_custody::errors::VaultError>
+pub fn vaultkeeper_custody::signing::ml_dsa::kid_for_verifying_key(&vaultkeeper_custody::signing::ml_dsa::VerifyingKey) -> alloc::string::String
+pub fn vaultkeeper_custody::signing::ml_dsa::parse_private_key_pem(&str) -> core::result::Result<vaultkeeper_custody::signing::ml_dsa::SigningKey, vaultkeeper_custody::errors::VaultError>
+pub fn vaultkeeper_custody::signing::ml_dsa::parse_public_key_pem(&str) -> core::result::Result<vaultkeeper_custody::signing::ml_dsa::VerifyingKey, vaultkeeper_custody::errors::VaultError>
+pub fn vaultkeeper_custody::signing::ml_dsa::private_key_to_pem(&vaultkeeper_custody::signing::ml_dsa::SigningKey) -> core::result::Result<zeroize::Zeroizing<alloc::string::String>, vaultkeeper_custody::errors::VaultError>
+pub fn vaultkeeper_custody::signing::ml_dsa::public_key_to_pem(&vaultkeeper_custody::signing::ml_dsa::VerifyingKey) -> core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>
+pub fn vaultkeeper_custody::signing::ml_dsa::sign(&vaultkeeper_custody::signing::ml_dsa::SigningKey, &[u8]) -> alloc::vec::Vec<u8>
+pub fn vaultkeeper_custody::signing::ml_dsa::verify(&vaultkeeper_custody::signing::ml_dsa::VerifyingKey, &[u8], &[u8]) -> bool
+pub fn vaultkeeper_custody::signing::ml_dsa::verifying_key(&vaultkeeper_custody::signing::ml_dsa::SigningKey) -> vaultkeeper_custody::signing::ml_dsa::VerifyingKey
+pub type vaultkeeper_custody::signing::ml_dsa::SigningKey = ml_dsa::signing::SigningKey<ml_dsa::MlDsa87>
+pub type vaultkeeper_custody::signing::ml_dsa::VerifyingKey = ml_dsa::verifying::VerifyingKey<ml_dsa::MlDsa87>
+pub mod vaultkeeper_custody::types
+#[non_exhaustive] pub enum vaultkeeper_custody::types::SigningAlgorithm
+pub vaultkeeper_custody::types::SigningAlgorithm::MlDsa87
+impl vaultkeeper_custody::types::SigningAlgorithm
+pub const vaultkeeper_custody::types::SigningAlgorithm::ALL: &'static [Self]
+pub fn vaultkeeper_custody::types::SigningAlgorithm::from_jose_alg(&str) -> core::option::Option<Self>
+pub const fn vaultkeeper_custody::types::SigningAlgorithm::jose_alg(self) -> &'static str
+impl core::fmt::Display for vaultkeeper_custody::types::SigningAlgorithm
+pub fn vaultkeeper_custody::types::SigningAlgorithm::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct vaultkeeper_custody::types::BackendConfig
+pub vaultkeeper_custody::types::BackendConfig::backend_type: alloc::string::String
+pub vaultkeeper_custody::types::BackendConfig::enabled: bool
+pub vaultkeeper_custody::types::BackendConfig::options: core::option::Option<std::collections::hash::map::HashMap<alloc::string::String, alloc::string::String>>
+pub vaultkeeper_custody::types::BackendConfig::path: core::option::Option<alloc::string::String>
+pub vaultkeeper_custody::types::BackendConfig::plugin: core::option::Option<bool>
+pub struct vaultkeeper_custody::types::SigningPublicKey
+pub vaultkeeper_custody::types::SigningPublicKey::algorithm: vaultkeeper_custody::types::SigningAlgorithm
+pub vaultkeeper_custody::types::SigningPublicKey::kid: alloc::string::String
+pub vaultkeeper_custody::types::SigningPublicKey::public_key_pem: alloc::string::String
+pub enum vaultkeeper_custody::PresenceOperation
+pub vaultkeeper_custody::PresenceOperation::Delete
+pub vaultkeeper_custody::PresenceOperation::Read
+pub vaultkeeper_custody::PresenceOperation::Sign
+pub vaultkeeper_custody::PresenceOperation::Store
+impl vaultkeeper_custody::PresenceOperation
+pub fn vaultkeeper_custody::PresenceOperation::as_str(self) -> &'static str
+impl core::fmt::Display for vaultkeeper_custody::PresenceOperation
+pub fn vaultkeeper_custody::PresenceOperation::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+#[non_exhaustive] pub enum vaultkeeper_custody::SigningAlgorithm
+pub vaultkeeper_custody::SigningAlgorithm::MlDsa87
+impl vaultkeeper_custody::types::SigningAlgorithm
+pub const vaultkeeper_custody::types::SigningAlgorithm::ALL: &'static [Self]
+pub fn vaultkeeper_custody::types::SigningAlgorithm::from_jose_alg(&str) -> core::option::Option<Self>
+pub const fn vaultkeeper_custody::types::SigningAlgorithm::jose_alg(self) -> &'static str
+impl core::fmt::Display for vaultkeeper_custody::types::SigningAlgorithm
+pub fn vaultkeeper_custody::types::SigningAlgorithm::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub enum vaultkeeper_custody::VaultError
+pub vaultkeeper_custody::VaultError::AccessorConsumed
+pub vaultkeeper_custody::VaultError::AccessorConsumed::message: alloc::string::String
+pub vaultkeeper_custody::VaultError::AuthorizationDenied
+pub vaultkeeper_custody::VaultError::AuthorizationDenied::message: alloc::string::String
+pub vaultkeeper_custody::VaultError::BackendLocked
+pub vaultkeeper_custody::VaultError::BackendLocked::interactive: bool
+pub vaultkeeper_custody::VaultError::BackendLocked::message: alloc::string::String
+pub vaultkeeper_custody::VaultError::BackendUnavailable
+pub vaultkeeper_custody::VaultError::BackendUnavailable::attempted: alloc::vec::Vec<alloc::string::String>
+pub vaultkeeper_custody::VaultError::BackendUnavailable::message: alloc::string::String
+pub vaultkeeper_custody::VaultError::BackendUnavailable::reason: alloc::string::String
+pub vaultkeeper_custody::VaultError::ConfigParse
+pub vaultkeeper_custody::VaultError::ConfigParse::column: core::option::Option<u32>
+pub vaultkeeper_custody::VaultError::ConfigParse::line: core::option::Option<u32>
+pub vaultkeeper_custody::VaultError::ConfigParse::message: alloc::string::String
+pub vaultkeeper_custody::VaultError::ConfigParse::path: alloc::string::String
+pub vaultkeeper_custody::VaultError::ConfigValidation
+pub vaultkeeper_custody::VaultError::ConfigValidation::config_file_path: core::option::Option<alloc::string::String>
+pub vaultkeeper_custody::VaultError::ConfigValidation::field: alloc::string::String
+pub vaultkeeper_custody::VaultError::ConfigValidation::message: alloc::string::String
+pub vaultkeeper_custody::VaultError::Decryption
+pub vaultkeeper_custody::VaultError::Decryption::message: alloc::string::String
+pub vaultkeeper_custody::VaultError::Decryption::path: alloc::string::String
+pub vaultkeeper_custody::VaultError::DeviceNotPresent
+pub vaultkeeper_custody::VaultError::DeviceNotPresent::message: alloc::string::String
+pub vaultkeeper_custody::VaultError::DeviceNotPresent::timeout_ms: u64
+pub vaultkeeper_custody::VaultError::Exec
+pub vaultkeeper_custody::VaultError::Exec::command: alloc::string::String
+pub vaultkeeper_custody::VaultError::Exec::message: alloc::string::String
+pub vaultkeeper_custody::VaultError::ExecutableTrustRequired
+pub vaultkeeper_custody::VaultError::ExecutableTrustRequired::message: alloc::string::String
+pub vaultkeeper_custody::VaultError::ExecutableTrustRequired::reason: vaultkeeper_custody::errors::ExecutableTrustRequiredReason
+pub vaultkeeper_custody::VaultError::Fetch
+pub vaultkeeper_custody::VaultError::Fetch::message: alloc::string::String
+pub vaultkeeper_custody::VaultError::Fetch::url: alloc::string::String
+pub vaultkeeper_custody::VaultError::Filesystem
+pub vaultkeeper_custody::VaultError::Filesystem::code: core::option::Option<alloc::string::String>
+pub vaultkeeper_custody::VaultError::Filesystem::message: alloc::string::String
+pub vaultkeeper_custody::VaultError::Filesystem::path: alloc::string::String
+pub vaultkeeper_custody::VaultError::Filesystem::permission: alloc::string::String
+pub vaultkeeper_custody::VaultError::IdentityMismatch
+pub vaultkeeper_custody::VaultError::IdentityMismatch::current_hash: alloc::string::String
+pub vaultkeeper_custody::VaultError::IdentityMismatch::message: alloc::string::String
+pub vaultkeeper_custody::VaultError::IdentityMismatch::previous_hash: alloc::string::String
+pub vaultkeeper_custody::VaultError::InvalidAlgorithm
+pub vaultkeeper_custody::VaultError::InvalidAlgorithm::algorithm: alloc::string::String
+pub vaultkeeper_custody::VaultError::InvalidAlgorithm::allowed: alloc::vec::Vec<alloc::string::String>
+pub vaultkeeper_custody::VaultError::InvalidAlgorithm::message: alloc::string::String
+pub vaultkeeper_custody::VaultError::InvalidKeyMaterial
+pub vaultkeeper_custody::VaultError::InvalidKeyMaterial::message: alloc::string::String
+pub vaultkeeper_custody::VaultError::InvalidToken
+pub vaultkeeper_custody::VaultError::InvalidToken::message: alloc::string::String
+pub vaultkeeper_custody::VaultError::InventoryIncomplete
+pub vaultkeeper_custody::VaultError::InventoryIncomplete::ids: alloc::vec::Vec<alloc::string::String>
+pub vaultkeeper_custody::VaultError::InventoryIncomplete::message: alloc::string::String
+pub vaultkeeper_custody::VaultError::InventoryIncomplete::paths: alloc::vec::Vec<alloc::string::String>
+pub vaultkeeper_custody::VaultError::KeyRevoked
+pub vaultkeeper_custody::VaultError::KeyRevoked::message: alloc::string::String
+pub vaultkeeper_custody::VaultError::KeyRotated
+pub vaultkeeper_custody::VaultError::KeyRotated::message: alloc::string::String
+pub vaultkeeper_custody::VaultError::LockingNotSupported
+pub vaultkeeper_custody::VaultError::LockingNotSupported::message: alloc::string::String
+pub vaultkeeper_custody::VaultError::MaterializeModeUnsupported
+pub vaultkeeper_custody::VaultError::MaterializeModeUnsupported::message: alloc::string::String
+pub vaultkeeper_custody::VaultError::MaterializeModeUnsupported::mode: alloc::string::String
+pub vaultkeeper_custody::VaultError::NotCapable
+pub vaultkeeper_custody::VaultError::NotCapable::backend_type: alloc::string::String
+pub vaultkeeper_custody::VaultError::NotCapable::capability: alloc::string::String
+pub vaultkeeper_custody::VaultError::NotCapable::message: alloc::string::String
+pub vaultkeeper_custody::VaultError::Other(alloc::string::String)
+pub vaultkeeper_custody::VaultError::PluginNotFound
+pub vaultkeeper_custody::VaultError::PluginNotFound::install_url: alloc::string::String
+pub vaultkeeper_custody::VaultError::PluginNotFound::message: alloc::string::String
+pub vaultkeeper_custody::VaultError::PluginNotFound::plugin: alloc::string::String
+pub vaultkeeper_custody::VaultError::PresenceDeclined
+pub vaultkeeper_custody::VaultError::PresenceDeclined::backend_type: alloc::string::String
+pub vaultkeeper_custody::VaultError::PresenceDeclined::message: alloc::string::String
+pub vaultkeeper_custody::VaultError::PresenceTimeout
+pub vaultkeeper_custody::VaultError::PresenceTimeout::backend_type: alloc::string::String
+pub vaultkeeper_custody::VaultError::PresenceTimeout::message: alloc::string::String
+pub vaultkeeper_custody::VaultError::PresenceTimeout::timeout_ms: u64
+pub vaultkeeper_custody::VaultError::RotationInProgress
+pub vaultkeeper_custody::VaultError::RotationInProgress::message: alloc::string::String
+pub vaultkeeper_custody::VaultError::SecretNotFound
+pub vaultkeeper_custody::VaultError::SecretNotFound::message: alloc::string::String
+pub vaultkeeper_custody::VaultError::Setup
+pub vaultkeeper_custody::VaultError::Setup::dependency: alloc::string::String
+pub vaultkeeper_custody::VaultError::Setup::message: alloc::string::String
+pub vaultkeeper_custody::VaultError::SigningKeyAlreadyExists
+pub vaultkeeper_custody::VaultError::SigningKeyAlreadyExists::id: alloc::string::String
+pub vaultkeeper_custody::VaultError::SigningKeyAlreadyExists::message: alloc::string::String
+pub vaultkeeper_custody::VaultError::SigningKeyNotFound
+pub vaultkeeper_custody::VaultError::SigningKeyNotFound::id: alloc::string::String
+pub vaultkeeper_custody::VaultError::SigningKeyNotFound::message: alloc::string::String
+pub vaultkeeper_custody::VaultError::SigningNotSupported
+pub vaultkeeper_custody::VaultError::SigningNotSupported::backend_type: alloc::string::String
+pub vaultkeeper_custody::VaultError::SigningNotSupported::built_in_signing_backends: alloc::vec::Vec<alloc::string::String>
+pub vaultkeeper_custody::VaultError::SigningNotSupported::message: alloc::string::String
+pub vaultkeeper_custody::VaultError::TokenExpired
+pub vaultkeeper_custody::VaultError::TokenExpired::can_refresh: bool
+pub vaultkeeper_custody::VaultError::TokenExpired::message: alloc::string::String
+pub vaultkeeper_custody::VaultError::TokenRevoked
+pub vaultkeeper_custody::VaultError::TokenRevoked::message: alloc::string::String
+pub vaultkeeper_custody::VaultError::UnknownBackendType
+pub vaultkeeper_custody::VaultError::UnknownBackendType::backend_type: alloc::string::String
+pub vaultkeeper_custody::VaultError::UnknownBackendType::config_file_path: core::option::Option<alloc::string::String>
+pub vaultkeeper_custody::VaultError::UnknownBackendType::field: alloc::string::String
+pub vaultkeeper_custody::VaultError::UnknownBackendType::known_backend_types: alloc::vec::Vec<alloc::string::String>
+pub vaultkeeper_custody::VaultError::UnknownBackendType::message: alloc::string::String
+pub vaultkeeper_custody::VaultError::UsageLimitExceeded
+pub vaultkeeper_custody::VaultError::UsageLimitExceeded::message: alloc::string::String
+impl vaultkeeper_custody::errors::VaultError
+pub fn vaultkeeper_custody::errors::VaultError::with_config_file_path(self, impl core::convert::Into<alloc::string::String>) -> Self
+pub struct vaultkeeper_custody::BackendCapabilities
+pub vaultkeeper_custody::BackendCapabilities::presence_enforced_operations: core::option::Option<alloc::vec::Vec<vaultkeeper_custody::PresenceOperation>>
+pub vaultkeeper_custody::BackendCapabilities::presence_per_use: bool
+impl vaultkeeper_custody::BackendCapabilities
+pub fn vaultkeeper_custody::BackendCapabilities::enforces(&self, vaultkeeper_custody::PresenceOperation) -> bool
+pub fn vaultkeeper_custody::BackendCapabilities::none() -> Self
+pub struct vaultkeeper_custody::BackendConfig
+pub vaultkeeper_custody::BackendConfig::backend_type: alloc::string::String
+pub vaultkeeper_custody::BackendConfig::enabled: bool
+pub vaultkeeper_custody::BackendConfig::options: core::option::Option<std::collections::hash::map::HashMap<alloc::string::String, alloc::string::String>>
+pub vaultkeeper_custody::BackendConfig::path: core::option::Option<alloc::string::String>
+pub vaultkeeper_custody::BackendConfig::plugin: core::option::Option<bool>
+pub struct vaultkeeper_custody::InMemoryBackend
+impl vaultkeeper_custody::backend::in_memory::InMemoryBackend
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::clear(&self)
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::new() -> Self
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::size(&self) -> usize
+impl core::default::Default for vaultkeeper_custody::backend::in_memory::InMemoryBackend
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::default() -> Self
+impl vaultkeeper_custody::PresenceCapableBackend for vaultkeeper_custody::backend::in_memory::InMemoryBackend
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::get_capabilities<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<vaultkeeper_custody::BackendCapabilities, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+impl vaultkeeper_custody::backend::ListableBackend for vaultkeeper_custody::backend::in_memory::InMemoryBackend
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::list<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<alloc::string::String>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+impl vaultkeeper_custody::backend::SecretBackend for vaultkeeper_custody::backend::in_memory::InMemoryBackend
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::as_presence_capable(&self) -> core::option::Option<&dyn vaultkeeper_custody::PresenceCapableBackend>
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::backend_type(&self) -> &str
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::delete<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::display_name(&self) -> &str
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::exists<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<bool, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::is_available<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = bool> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::retrieve<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::store<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+impl vaultkeeper_custody::backend::SigningBackend for vaultkeeper_custody::backend::in_memory::InMemoryBackend
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::generate_signing_key<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str, vaultkeeper_custody::types::SigningAlgorithm) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::get_public_key<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<vaultkeeper_custody::types::SigningPublicKey, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::sign_with_key<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 [u8]) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<u8>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub struct vaultkeeper_custody::SigningPublicKey
+pub vaultkeeper_custody::SigningPublicKey::algorithm: vaultkeeper_custody::types::SigningAlgorithm
+pub vaultkeeper_custody::SigningPublicKey::kid: alloc::string::String
+pub vaultkeeper_custody::SigningPublicKey::public_key_pem: alloc::string::String
+pub trait vaultkeeper_custody::PresenceCapableBackend: vaultkeeper_custody::backend::SecretBackend
+pub fn vaultkeeper_custody::PresenceCapableBackend::get_capabilities<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<vaultkeeper_custody::BackendCapabilities, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+impl vaultkeeper_custody::PresenceCapableBackend for vaultkeeper_custody::backend::in_memory::InMemoryBackend
+pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::get_capabilities<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<vaultkeeper_custody::BackendCapabilities, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+impl vaultkeeper_custody::PresenceCapableBackend for vaultkeeper_custody::backend::yubikey::YubikeyBackend
+pub fn vaultkeeper_custody::backend::yubikey::YubikeyBackend::get_capabilities<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<vaultkeeper_custody::BackendCapabilities, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+pub async fn vaultkeeper_custody::get_backend_capabilities(&dyn vaultkeeper_custody::backend::SecretBackend) -> core::result::Result<vaultkeeper_custody::BackendCapabilities, vaultkeeper_custody::errors::VaultError>
+pub fn vaultkeeper_custody::is_presence_capable_backend(&dyn vaultkeeper_custody::backend::SecretBackend) -> bool

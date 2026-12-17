@@ -94,7 +94,28 @@ boolean
 
 </td><td>
 
-_(Optional)_ Authenticate and count eligible entries without writing files.
+_(Optional)_ Authenticate and count eligible entries without changing records or backups.
+
+
+</td></tr>
+<tr><td>
+
+[offline?](./vaultkeeper.filestoremigrationoptions.offline.md)
+
+
+</td><td>
+
+`readonly`
+
+
+</td><td>
+
+boolean
+
+
+</td><td>
+
+_(Optional)_ Confirm all older writers that ignore the store lock have been stopped.
 
 
 </td></tr>

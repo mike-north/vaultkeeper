@@ -31,6 +31,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
         collision.pending &&
         flags === 'wx' &&
         typeof file === 'string' &&
+        path.basename(file) !== '.vkm' &&
         Buffer.byteLength(file) < 1024
       ) {
         await actual.writeFile(file, 'other writer', { flag: 'wx', mode: 0o600 })

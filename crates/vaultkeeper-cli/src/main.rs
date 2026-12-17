@@ -116,9 +116,12 @@ enum Commands {
     Doctor,
     /// Upgrade the file store to the current format
     Migrate {
-        /// Authenticate and count entries without writing files
+        /// Authenticate and count entries without changing records or backups
         #[arg(long)]
         dry_run: bool,
+        /// Confirm all older writers have been stopped
+        #[arg(long)]
+        offline: bool,
     },
     /// Pre-record a script hash in the TOFU manifest
     Approve {
@@ -322,7 +325,7 @@ async fn main() {
                 .await
             }
             Commands::Doctor => cmd_doctor(&host).await,
-            Commands::Migrate { dry_run } => cmd_migrate(&host, dry_run).await,
+            Commands::Migrate { dry_run, offline } => cmd_migrate(&host, dry_run, offline).await,
             Commands::Approve { path } => cmd_approve(&host, &path).await,
             Commands::DevMode { path, enable } => cmd_dev_mode(&host, &path, enable).await,
             Commands::Config { action } => cmd_config(action).await,
@@ -358,12 +361,12 @@ async fn configured_file_backend(host: &Arc<NativeHostPlatform>) -> Result<FileB
 }
 
 /// Migrate the file store without initializing vault keys or other backends.
-async fn cmd_migrate(host: &Arc<NativeHostPlatform>, dry_run: bool) -> i32 {
+async fn cmd_migrate(host: &Arc<NativeHostPlatform>, dry_run: bool, offline: bool) -> i32 {
     let backend = match configured_file_backend(host).await {
         Ok(backend) => backend,
         Err(code) => return code,
     };
-    match backend.migrate(dry_run).await {
+    match backend.migrate(dry_run, offline).await {
         Ok(report) => {
             let action = if dry_run { "Would migrate" } else { "Migrated" };
             println!(

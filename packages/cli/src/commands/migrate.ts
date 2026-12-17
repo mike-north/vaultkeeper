@@ -7,7 +7,8 @@ const help =
   usage +
   '\nOptions:\n' +
   '      --dangerously-skip-acl-check  Continue with a warning if a macOS staging ACL cannot be removed\n' +
-  '      --dry-run                     Authenticate and count entries without writing files\n' +
+  '      --dry-run                     Authenticate and count entries without changing records or backups\n' +
+  '      --offline                     Confirm all older writers have been stopped\n' +
   '  -h, --help                        Print help\n' +
   '  -V, --version                     Print version\n'
 
@@ -27,9 +28,14 @@ export async function migrateCommand(
   version: string,
 ): Promise<number> {
   let dryRun = false
+  let offline = false
   let positional = false
+  const seenUsage = (): string => {
+    const seen = [dryRun ? '--dry-run' : '', offline ? '--offline' : ''].filter(Boolean).join(' ')
+    return seen === '' ? usage : `Usage: vaultkeeper migrate ${seen}\n`
+  }
   for (const arg of args) {
-    if (positional) return usageError(`unexpected argument '${arg}' found`)
+    if (positional) return usageError(`unexpected argument '${arg}' found`, seenUsage())
     if (arg === '--') {
       positional = true
       continue
@@ -47,17 +53,23 @@ export async function migrateCommand(
       dryRun = true
       continue
     }
-    if (arg.startsWith('--dry-run=')) {
+    if (arg === '--offline') {
+      if (offline) return usageError("the argument '--offline' cannot be used multiple times")
+      offline = true
+      continue
+    }
+    const assignedFlag = ['--dry-run', '--offline'].find((flag) => arg.startsWith(`${flag}=`))
+    if (assignedFlag !== undefined) {
       return usageError(
-        `unexpected value '${arg.slice('--dry-run='.length)}' for '--dry-run' found; no more were expected`,
-        'Usage: vaultkeeper migrate --dry-run\n',
+        `unexpected value '${arg.slice(assignedFlag.length + 1)}' for '${assignedFlag}' found; no more were expected`,
+        `Usage: vaultkeeper migrate ${assignedFlag}\n`,
       )
     }
-    return usageError(`unexpected argument '${arg}' found`)
+    return usageError(`unexpected argument '${arg}' found`, seenUsage())
   }
 
   try {
-    const report = await migrateFileStore({ dryRun, configDir, dangerouslySkipAclCheck })
+    const report = await migrateFileStore({ dryRun, offline, configDir, dangerouslySkipAclCheck })
     const action = dryRun ? 'Would migrate' : 'Migrated'
     process.stdout.write(
       `${action}: ${String(report.migrated)}, already current: ${String(report.alreadyCurrent)}\n`,

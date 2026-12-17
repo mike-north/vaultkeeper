@@ -15,6 +15,9 @@ export interface ApprovalContext {
     detail: string;
 }
 
+// @internal
+export function _authenticatesStoreRecovery(key: Uint8Array, id: string, envelope: string, marked: boolean): Promise<boolean>;
+
 // @public
 export class AuthorizationDeniedError extends VaultError {
     constructor(message: string);

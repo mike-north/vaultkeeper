@@ -124,7 +124,7 @@ export function encryptEntry(key: Buffer, id: string, plaintext: string): string
 export function decryptEntry(key: Buffer, id: string, encoded: string, path = ''): string {
   if (!encoded.startsWith(`${ENTRY_V2_PREFIX}:`)) {
     throw new DecryptionError(
-      'The secret is stored in an older file store format. Run `vaultkeeper migrate` before reading it',
+      'The secret is stored in an older file store format. Run `vaultkeeper migrate --offline` before reading it',
       path,
     )
   }

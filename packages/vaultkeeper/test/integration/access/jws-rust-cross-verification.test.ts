@@ -73,8 +73,9 @@ function readGoldenVectors(path: string): GoldenVector[] {
 const here = dirname(fileURLToPath(import.meta.url))
 const fixturesDir = join(here, '../../../../../crates/vaultkeeper-core/tests/fixtures/signing')
 
-const publicKeyPem = readFileSync(join(fixturesDir, 'ml-dsa-87-test-key.spki.pem'), 'utf8')
-const privateKeyPem = readFileSync(join(fixturesDir, 'ml-dsa-87-test-key.pkcs8.pem'), 'utf8')
+const keyFixturesDir = join(fixturesDir, '../../../../vaultkeeper-custody/tests/fixtures/signing')
+const publicKeyPem = readFileSync(join(keyFixturesDir, 'ml-dsa-87-test-key.spki.pem'), 'utf8')
+const privateKeyPem = readFileSync(join(keyFixturesDir, 'ml-dsa-87-test-key.pkcs8.pem'), 'utf8')
 const vectors = readGoldenVectors(join(fixturesDir, 'vectors.json'))
 const rustVectors = readGoldenVectors(join(fixturesDir, 'rust-vectors.json'))
 

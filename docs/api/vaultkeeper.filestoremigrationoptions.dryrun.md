@@ -4,7 +4,7 @@
 
 ## FileStoreMigrationOptions.dryRun property
 
-Authenticate and count eligible entries without writing files.
+Authenticate and count eligible entries without changing records or backups.
 
 **Signature:**
 

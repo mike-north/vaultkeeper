@@ -1002,9 +1002,11 @@ impl HostPlatform for JsHostPlatform {
         let arr = js_sys::Array::from(&result);
         let mut names = Vec::new();
         for i in 0..arr.length() {
-            if let Some(s) = arr.get(i).as_string() {
-                names.push(s);
-            }
+            let name = arr
+                .get(i)
+                .as_string()
+                .ok_or_else(|| js_err("listDir returned a non-string entry"))?;
+            names.push(name);
         }
         Ok(names)
     }
@@ -1085,7 +1087,7 @@ impl HostPlatform for JsHostPlatform {
     /// Bridges to the JS host's required `httpFetch(request)` method over
     /// the global `fetch` (issue #239). No core consumer calls this yet —
     /// see the trait default's doc comment
-    /// (`crates/vaultkeeper-core/src/backend/types.rs`) — this override just
+    /// (`crates/vaultkeeper-custody/src/backend/types.rs`) — this override just
     /// makes the primitive real end-to-end for direct testing
     /// (`__testHttpFetch` below) ahead of a later consumer.
     async fn http_fetch(&self, request: HttpRequest) -> Result<HttpResponse, VaultError> {
@@ -1118,7 +1120,7 @@ impl HostPlatform for JsHostPlatform {
     /// Bridges to the JS host's *optional* `promptApproval(context)` method
     /// (issue #239). A JS host that omits the method — the common case, since
     /// no consumer wires this up yet — fails closed (`Ok(false)`), matching
-    /// the trait default in `crates/vaultkeeper-core/src/backend/types.rs`
+    /// the trait default in `crates/vaultkeeper-custody/src/backend/types.rs`
     /// exactly rather than surfacing a "missing method" error.
     async fn prompt_approval(&self, context: ApprovalContext<'_>) -> Result<bool, VaultError> {
         let Ok(prompt_fn) = get_method(&self.host, "promptApproval") else {
@@ -1687,6 +1689,24 @@ pub fn verify_store_vault(key: &js_sys::Uint8Array, vault_json: &str) -> Result<
         .map_err(|e| vault_error_to_js(&VaultError::Other(format!("Verification failed: {e}"))))
 }
 
+/// Authenticate a candidate under its original entry id before choosing a
+/// primary or backup. Keep key and plaintext scoped to this call.
+///
+/// # Errors
+/// The transferred key is an invalid length.
+#[wasm_bindgen(js_name = "authenticatesStoreRecovery")]
+pub fn authenticates_store_recovery(
+    key: &js_sys::Uint8Array,
+    id: &str,
+    envelope: &str,
+    marked: bool,
+) -> Result<bool, JsValue> {
+    let key = store_key_copy(key)?;
+    vaultkeeper_store_format::authenticates_for_recovery(&key, id, envelope, marked).map_err(
+        |error| vault_error_to_js(&VaultError::Other(format!("Migration failed: {error}"))),
+    )
+}
+
 /// Own the only copy in WebAssembly memory. A slice argument would have
 /// bindgen allocate and free an extra copy without clearing its contents.
 fn store_key_copy(key: &js_sys::Uint8Array) -> Result<Zeroizing<Vec<u8>>, JsValue> {
@@ -1764,7 +1784,7 @@ pub fn __test_validate_claims(claims_json: &str, used_count: u64) -> Result<(), 
 /// Diagnostic-only export exercising `HostPlatform::http_fetch` directly
 /// through the real `JsHostPlatform` bridge (issue #239 AC2 — "land the
 /// primitive with direct tests"). No core consumer calls `http_fetch` yet
-/// (see the trait default in `crates/vaultkeeper-core/src/backend/types.rs`),
+/// (see the trait default in `crates/vaultkeeper-custody/src/backend/types.rs`),
 /// so this is the only way to exercise the bridge end-to-end today. Not part
 /// of the SDK's public TypeScript API (`packages/vaultkeeper-wasm/src/index.ts`
 /// does not re-export it).

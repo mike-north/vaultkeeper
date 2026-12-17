@@ -1309,9 +1309,8 @@ fn exact_record_id(entry: &[u8], filename: &str) -> ExactRecord {
 /// relying on `presencePerUse` to mean "deleting this secret requires a
 /// physical touch" would be misled. This reports
 /// `Some([PresenceOperation::Read, PresenceOperation::Store])`, excluding
-/// `Delete`, so a `--require-presence-per-use` delete fails closed via
-/// [`crate::vault::enforce_presence_requirement`] instead of silently
-/// succeeding with no touch. `Sign` does not apply — this backend does not
+/// `Delete`, so the caller can reject deletes that require proven presence.
+/// `Sign` does not apply — this backend does not
 /// implement `SigningBackend`.
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -1908,7 +1907,7 @@ mod tests {
     ///
     ///   printf 'deadbeefcafe01234567deadbeefcafe01234567\nlegacy-secret-value' \
     ///     | openssl enc -aes-256-cbc -pbkdf2 -pass stdin \
-    ///       -out crates/vaultkeeper-core/tests/fixtures/ts-written-yubikey/legacy-cbc.enc
+    ///       -out crates/vaultkeeper-custody/tests/fixtures/ts-written-yubikey/legacy-cbc.enc
     const LEGACY_CBC_FIXTURE: &[u8] =
         include_bytes!("../../tests/fixtures/ts-written-yubikey/legacy-cbc.enc");
 
@@ -2778,26 +2777,6 @@ mod tests {
         assert!(caps.enforces(PresenceOperation::Read));
         assert!(caps.enforces(PresenceOperation::Store));
         assert!(!caps.enforces(PresenceOperation::Delete));
-    }
-
-    /// Regression test for issue #326: a `--require-presence-per-use` delete
-    /// must fail closed via `enforce_presence_requirement` rather than
-    /// silently succeeding with no touch, now that `delete` is correctly
-    /// excluded from `presence_enforced_operations`.
-    #[tokio::test]
-    async fn require_presence_per_use_delete_fails_closed_issue_326() {
-        let host = TestHost::new();
-        let backend = YubikeyBackend::new(host, true);
-
-        let err = crate::vault::enforce_presence_requirement(
-            &backend,
-            PresenceOperation::Delete,
-            Some(true),
-        )
-        .await
-        .unwrap_err();
-
-        assert!(matches!(err, VaultError::NotCapable { .. }));
     }
 
     #[tokio::test]

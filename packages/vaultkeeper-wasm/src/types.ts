@@ -347,8 +347,8 @@ export type HostBackendCapabilities = Record<string, unknown>
  * Contract a JS/TS-implemented secret backend must satisfy to be driven by
  * the Rust core via `JsSecretBackend` (`crates/vaultkeeper-wasm`).
  *
- * Mirrors the core `SecretBackend` trait
- * (`crates/vaultkeeper-core/src/backend/types.rs`): `type`/`displayName` are
+ * Mirrors the Rust custody `SecretBackend` trait
+ * (`crates/vaultkeeper-custody/src/backend/types.rs`): `type`/`displayName` are
  * synchronous identity, everything else is async. Every byte payload at this
  * boundary is a `Uint8Array` — never a Node `Buffer` — so the contract is
  * identical whether the backend runs under Node or another JS host.

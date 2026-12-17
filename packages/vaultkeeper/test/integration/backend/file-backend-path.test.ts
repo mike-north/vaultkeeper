@@ -320,11 +320,12 @@ describe('BackendConfig.path plumbing (file backend)', () => {
         await expect(
           new FileBackend(undefined, defaultConfigDir).retrieve('key'),
         ).rejects.toBeInstanceOf(SecretNotFoundError)
-        await new FileBackend(undefined, defaultConfigDir).store('key', 'replacement')
+        await expect(backend.store('key', 'replacement')).rejects.toMatchObject({ code: 'EEXIST' })
       }
     })
 
     await backend.delete('key')
+    await backend.store('key', 'replacement')
     await expect(new FileBackend(undefined, defaultConfigDir).retrieve('key')).resolves.toBe(
       'replacement',
     )
@@ -353,9 +354,10 @@ describe('BackendConfig.path plumbing (file backend)', () => {
 
     const store = backend.store('key', 'replacement')
     await publicationObserved
-    await backend.delete('key')
+    await expect(backend.delete('key')).rejects.toMatchObject({ code: 'EEXIST' })
     resumeStore?.()
     await store
+    await backend.delete('key')
 
     await expect(
       new FileBackend(undefined, defaultConfigDir).retrieve('key'),
@@ -376,35 +378,21 @@ describe('BackendConfig.path plumbing (file backend)', () => {
     const deleteCanContinue = new Promise<void>((resolve) => {
       resumeDelete = resolve
     })
-    vi.mocked(fs.lstat)
-      .mockImplementationOnce(actualFs.lstat)
-      .mockImplementationOnce(async (entryPath) => {
+    const currentSecretOnly = path.join(defaultConfigDir, 'file', '6b6579.sec')
+    vi.mocked(fs.lstat).mockImplementation(async (entryPath) => {
+      if (entryPath === currentSecretOnly) {
         snapshotCurrent?.()
         await deleteCanContinue
-        return actualFs.lstat(entryPath)
-      })
-    let storePublished: (() => void) | undefined
-    let resumeStore: (() => void) | undefined
-    const publicationObserved = new Promise<void>((resolve) => {
-      storePublished = resolve
-    })
-    const storeCanFinish = new Promise<void>((resolve) => {
-      resumeStore = resolve
-    })
-    vi.mocked(fs.rename).mockImplementationOnce(async (oldPath, newPath) => {
-      await actualFs.rename(oldPath, newPath)
-      storePublished?.()
-      await storeCanFinish
+      }
+      return actualFs.lstat(entryPath)
     })
 
     const deletion = backend.delete('key')
     await currentSnapshotTaken
-    const store = backend.store('key', 'replacement')
-    await publicationObserved
+    await expect(backend.store('key', 'replacement')).rejects.toMatchObject({ code: 'EEXIST' })
     resumeDelete?.()
     await deletion
-    resumeStore?.()
-    await store
+    await backend.store('key', 'replacement')
 
     await expect(backend.retrieve('key')).resolves.toBe('replacement')
     await expect(
@@ -470,11 +458,11 @@ describe('BackendConfig.path plumbing (file backend)', () => {
     await legacyReadObserved
     const deletion = backend.delete('key')
     await legacyDeleteObserved
+    resumeLegacyDelete?.()
+    await deletion
     await backend.store('key', 'replacement')
     resumeLegacyRead?.()
     await expect(read).resolves.toBe('replacement')
-    resumeLegacyDelete?.()
-    await deletion
   })
 
   it('prefers a store published while a reader is checking deletion state', async () => {
@@ -525,11 +513,11 @@ describe('BackendConfig.path plumbing (file backend)', () => {
     await markerProbeObserved
     const deletion = backend.delete('key')
     await legacyDeleteObserved
+    resumeLegacyDelete?.()
+    await deletion
     await backend.store('key', 'replacement')
     resumeMarkerProbe?.()
     await expect(read).resolves.toBe('replacement')
-    resumeLegacyDelete?.()
-    await deletion
   })
 
   it('prefers a store when the fallback disappears after the marker check', async () => {
@@ -581,9 +569,10 @@ describe('BackendConfig.path plumbing (file backend)', () => {
     await legacyReadObserved
     const deletion = backend.delete('key')
     await markerPublicationObserved
-    await backend.store('key', 'replacement')
+    await expect(backend.store('key', 'replacement')).rejects.toMatchObject({ code: 'EEXIST' })
     resumeMarkerPublication?.()
     await deletion
+    await backend.store('key', 'replacement')
     resumeLegacyRead?.()
 
     await expect(read).resolves.toBe('replacement')
@@ -687,10 +676,8 @@ describe('BackendConfig.path plumbing (file backend)', () => {
     await expect(backend.list()).resolves.not.toContain('key')
   })
 
-  // Issue #470: two deletes classify the same linked current entry; one
-  // finishes, the link is removed and a replacement is stored before the other
-  // resumes. The stale delete must neither move nor unlink the replacement.
-  it('preserves a replacement stored while a concurrent delete of a linked current entry is in flight', async () => {
+  // A linked current entry can still be retired by one writer at a time.
+  it('refuses competing writers while deleting a linked current entry', async () => {
     const legacyDir = path.join(fakeHome, '.vaultkeeper', 'file')
     const legacyEntry = path.join(legacyDir, entryFile('key'))
     const currentDir = path.join(defaultConfigDir, 'file')
@@ -701,17 +688,17 @@ describe('BackendConfig.path plumbing (file backend)', () => {
     await fs.symlink(path.join(currentDir, 'missing'), currentEntry)
     const actualFs = await vi.importActual<typeof fs>('node:fs/promises')
 
-    // The stale delete has already classified the link when it probes the
-    // marker; run the other delete, the link removal and the store there.
+    // Compete after the first delete has classified the link.
     let interleave = true
     vi.mocked(fs.lstat).mockImplementation(async (entryPath) => {
       if (entryPath === deletionEntry && interleave) {
         interleave = false
         await expect(
           new FileBackend(undefined, defaultConfigDir).delete('key'),
-        ).rejects.toMatchObject({ code: 'ELOOP' })
-        await actualFs.unlink(currentEntry)
-        await new FileBackend(undefined, defaultConfigDir).store('key', 'replacement')
+        ).rejects.toMatchObject({ code: 'EEXIST' })
+        await expect(
+          new FileBackend(undefined, defaultConfigDir).store('key', 'replacement'),
+        ).rejects.toMatchObject({ code: 'EEXIST' })
       }
       return actualFs.lstat(entryPath)
     })
@@ -726,9 +713,11 @@ describe('BackendConfig.path plumbing (file backend)', () => {
     expect(vi.mocked(fs.unlink).mock.calls.map(([entryPath]) => entryPath)).not.toContain(
       currentEntry,
     )
-    expect((await fs.lstat(currentEntry)).isFile()).toBe(true)
+    expect((await fs.lstat(currentEntry)).isSymbolicLink()).toBe(true)
     await expect(fs.readFile(deletionEntry, 'utf8')).resolves.toBe('vaultkeeper:file-deleted:v1\n')
     await expect(fs.lstat(legacyEntry)).rejects.toMatchObject({ code: 'ENOENT' })
+    await actualFs.unlink(currentEntry)
+    await new FileBackend(undefined, defaultConfigDir).store('key', 'replacement')
     await expect(new FileBackend(undefined, defaultConfigDir).retrieve('key')).resolves.toBe(
       'replacement',
     )
@@ -938,13 +927,16 @@ describe('BackendConfig.path plumbing (file backend)', () => {
     unlink.mockClear()
     unlink.mockImplementationOnce(async (entryPath) => {
       await actualFs.unlink(entryPath)
-      await writer.store('rotated-key', 'replacement-value')
+      await expect(writer.store('rotated-key', 'replacement-value')).rejects.toMatchObject({
+        code: 'EEXIST',
+      })
     })
 
     await backend.delete('rotated-key')
 
     const recordDeletes = unlink.mock.calls.filter(([file]) => /\.(?:enc|sec)$/u.test(String(file)))
     expect(recordDeletes).toEqual([[path.join(defaultConfigDir, 'file', entryFile('rotated-key'))]])
+    await writer.store('rotated-key', 'replacement-value')
     await expect(writer.retrieve('rotated-key')).resolves.toBe('replacement-value')
   })
 

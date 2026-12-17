@@ -1,7 +1,6 @@
 /** Filesystem transaction and writer admission for the configured file store. */
 
 import * as fs from 'node:fs/promises'
-import { randomBytes } from 'node:crypto'
 import { basename, join } from 'node:path'
 import { FilesystemError, VaultError, toFilesystemError } from '../errors.js'
 import { readFileThroughHandle, readWrapKey, replaceFile } from '../util/at-rest.js'
@@ -13,8 +12,6 @@ const FORMAT_MARKER = '.format'
 const FORMAT_CONTENT = 'vaultkeeper-file-store:2\n'
 const BACKUP_DIR = '.backup-v1'
 const MIGRATION_LOCK = '.vkm'
-// The registration must fit even when the path budget only admits .key.
-const WRITER_SLOT = /^\.w[0-9a-f]{2}$/iu
 const RECORD_MAX_BYTES = 16 * 1024 * 1024
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 
@@ -29,6 +26,9 @@ interface Original {
   readonly path: string
   readonly data: Buffer
   readonly entry: VaultEntry
+  /** A backup supplied the logical original. Keep the destination state for
+   * the comparison immediately before publication. */
+  readonly recovery?: { readonly previous: Buffer | undefined }
 }
 
 function hasCode(error: unknown, code: string): boolean {
@@ -102,9 +102,8 @@ async function whileRegistered<T>(marker: string, operation: () => Promise<T>): 
   return outcome.value
 }
 
-/** Register before probing migration. Writers keep their previous concurrency
- * with other writers. An exclusive migrator either sees this registration,
- * or its marker stops us before we touch a record or its key.
+/** Hold the same exclusive lock for store, delete, preview and upgrade.
+ * An interrupted process leaves the lock for offline operator recovery.
  * @internal
  */
 export async function withFileWriter<T>(
@@ -112,25 +111,50 @@ export async function withFileWriter<T>(
   operation: () => Promise<T>,
 ): Promise<T> {
   const lock = join(directory, MIGRATION_LOCK)
-  for (let attempt = 0; attempt < 8; attempt++) {
-    const writer = join(directory, `.w${randomBytes(1).toString('hex')}`)
-    if (await register(writer)) {
-      return whileRegistered(writer, async () => {
-        if (await exists(lock)) throw busy(lock)
-        return operation()
-      })
-    }
-  }
-  throw busy(lock)
+  if (!(await register(lock))) throw busy(lock)
+  return whileRegistered(lock, operation)
 }
 
 /** Enumerate the primary directory strictly. Public listing may omit entries
  * it cannot inspect, which would let migration mark an incomplete snapshot. */
 async function names(directory: string): Promise<string[]> {
   try {
-    return (await fs.readdir(directory)).sort()
+    const entries = await fs.readdir(directory, { encoding: 'buffer' })
+    return entries.map((entry) => utf8.decode(entry)).sort()
   } catch (error) {
     throw toFilesystemError(error, 'file store directory', directory, 'read')
+  }
+}
+
+/** Refuse a linked backup directory before inspecting its contents. */
+async function backupNames(directory: string): Promise<string[]> {
+  const backup = join(directory, BACKUP_DIR)
+  try {
+    if (!(await fs.lstat(backup)).isDirectory()) {
+      throw new FilesystemError(`Invalid file store backup directory at ${backup}`, backup, 'read')
+    }
+  } catch (error) {
+    if (hasCode(error, 'ENOENT')) return []
+    // At the path limit, the parent inventory can still prove absence.
+    if (
+      hasCode(error, 'ENAMETOOLONG') &&
+      !(await names(directory)).some((name) => name.toLowerCase() === BACKUP_DIR)
+    )
+      return []
+    if (error instanceof VaultError) throw error
+    throw toFilesystemError(error, 'migration backup directory', backup, 'read')
+  }
+  return names(backup)
+}
+
+/** Migration must reconcile its recovery copies before deletion can succeed.
+ * @internal
+ */
+export async function refusePendingMigrationBackups(directory: string): Promise<void> {
+  if ((await backupNames(directory)).length > 0) {
+    throw new VaultError(
+      'Migration failed: Pending migration backups. Run `vaultkeeper migrate --offline` before deleting',
+    )
   }
 }
 
@@ -225,14 +249,86 @@ export async function migrateFileEntries(io: MigrationIO): Promise<FileStoreMigr
     throw toFilesystemError(error, 'file store directory', io.directory, 'read')
   }
   const scoped = { ...io, directory }
-  if (io.dryRun) return migrateSnapshot(scoped)
+  return withFileWriter(directory, () => migrateSnapshot(scoped))
+}
 
-  const lock = join(directory, MIGRATION_LOCK)
-  if (!(await register(lock))) throw busy(lock)
-  return whileRegistered(lock, async () => {
-    if ((await names(directory)).some((name) => WRITER_SLOT.test(name))) throw busy(lock)
-    return migrateSnapshot(scoped)
-  })
+/** A damaged primary can be recovered only from an authenticated backup
+ * under the same ID. TypeScript delegates all authentication to WASM. */
+async function readOriginals(
+  io: MigrationIO,
+  primaryNames: readonly string[],
+  backups: ReadonlySet<string>,
+  authenticates: (id: string, envelope: string) => Promise<boolean>,
+): Promise<Original[]> {
+  const backup = join(io.directory, BACKUP_DIR)
+  for (const name of backups) {
+    if (entryId(name) === undefined) {
+      throw new VaultError(
+        `Migration failed: Unrecognized migration backup at ${join(backup, name)}`,
+      )
+    }
+  }
+  const originals: Original[] = []
+  const files = Array.from(new Set([...primaryNames, ...backups])).sort()
+  for (const name of files) {
+    const id = entryId(name)
+    if (id === undefined) {
+      if (name.endsWith('.enc') || name.endsWith('.sec')) {
+        throw new VaultError(`Migration failed: Unrecognized file store entry: ${name}`)
+      }
+      continue
+    }
+    const path = join(io.directory, name)
+    const primary = await read(path)
+    if (primary === undefined && primaryNames.includes(name)) {
+      throw new FilesystemError(`Entry disappeared at ${path}`, path, 'read')
+    }
+    const envelope = decodeEnvelope(primary)
+    const hasBackup = backups.has(name)
+    if (envelope !== undefined && name.endsWith('.enc') && (await io.isProvenSigning(envelope))) {
+      if (hasBackup)
+        throw new VaultError(
+          `Migration failed: Migration backup conflicts with a signing identity at ${path}`,
+        )
+      continue
+    }
+    if (hasBackup) {
+      const backupPath = join(backup, name)
+      const data = await read(backupPath)
+      if (data === undefined)
+        throw new FilesystemError(`Backup disappeared at ${backupPath}`, backupPath, 'read')
+      if (envelope === undefined || !(await authenticates(id, envelope))) {
+        const original = decodeEnvelope(data)
+        if (original === undefined || !(await authenticates(id, original))) {
+          throw new VaultError(
+            `Migration failed: Cannot authenticate recovery backup at ${backupPath}`,
+          )
+        }
+        originals.push({
+          path,
+          data,
+          entry: { id, envelope: original },
+          recovery: { previous: primary },
+        })
+        continue
+      }
+    }
+    if (primary === undefined)
+      throw new FilesystemError(`Entry disappeared at ${path}`, path, 'read')
+    if (envelope === undefined) throw new VaultError('Migration failed: Entry is not valid UTF-8')
+    originals.push({ path, data: primary, entry: { id, envelope } })
+  }
+  return originals
+}
+
+/** Retain input bytes separately from the decoded format bridge payload. */
+function decodeEnvelope(data: Buffer | undefined): string | undefined {
+  if (data === undefined) return undefined
+  try {
+    return utf8.decode(data)
+  } catch {
+    return undefined
+  }
 }
 
 /** Authenticate the whole snapshot before any backup or replacement. */
@@ -242,44 +338,39 @@ async function migrateSnapshot(io: MigrationIO): Promise<FileStoreMigrationRepor
   if (markerData !== undefined && !markerData.equals(Buffer.from(FORMAT_CONTENT))) {
     throw new VaultError('Migration failed: Invalid file store format marker')
   }
-
-  const originals: Original[] = []
-  for (const name of await names(io.directory)) {
-    const id = entryId(name)
-    if (id === undefined) continue
-    const path = join(io.directory, name)
-    const data = await read(path)
-    if (data === undefined) throw new FilesystemError(`Entry disappeared at ${path}`, path, 'read')
-    let envelope: string
-    try {
-      envelope = utf8.decode(data)
-    } catch {
-      throw new VaultError('Migration failed: Entry is not valid UTF-8')
-    }
-    if (name.endsWith('.enc') && (await io.isProvenSigning(envelope))) continue
-    originals.push({ path, data, entry: { id, envelope } })
+  const marked = markerData !== undefined
+  const primaryNames = await names(io.directory)
+  const backups = new Set(await backupNames(io.directory))
+  if (backups.size === 0 && !primaryNames.some((name) => entryId(name) !== undefined)) {
+    return { migrated: 0, alreadyCurrent: 0 }
   }
-  if (originals.length === 0) return { migrated: 0, alreadyCurrent: 0 }
 
   const wasm = await import('@vaultkeeper/wasm').catch((error: unknown) => {
     throw new VaultError(`Could not load the file store migrator: ${message(error)}`)
   })
-  const key = await readWrapKey(join(io.directory, '.key'), { noFollow: true, readOnly: true })
+  const loadKey = () => readWrapKey(join(io.directory, '.key'), { noFollow: true, readOnly: true })
+  let key: Buffer | undefined
   try {
+    const originals = await readOriginals(io, primaryNames, backups, async (id, envelope) => {
+      key ??= await loadKey()
+      return wasm._authenticatesStoreRecovery(key, id, envelope, marked)
+    })
+    if (originals.length === 0) return { migrated: 0, alreadyCurrent: 0 }
+    const storeKey = (key ??= await loadKey())
     const source = JSON.stringify({ version: 1, entries: originals.map(({ entry }) => entry) })
-    const upgraded = decodeVault(
-      await wasm._migrateStoreVault(key, source, markerData !== undefined),
-      originals,
-    )
+    const upgraded = decodeVault(await wasm._migrateStoreVault(storeKey, source, marked), originals)
     const records = originals.map((original, index) => {
       const envelope = upgraded.envelopes.at(index)
       if (envelope === undefined) throw new VaultError('The file store migrator omitted an entry')
       return { original, envelope }
     })
     const stale = records.filter(({ original, envelope }) => original.entry.envelope !== envelope)
-    if (!io.dryRun && markerData === undefined) {
-      await publishMigration(io, marker, records, stale, async (entries) => {
-        await wasm._verifyStoreVault(key, JSON.stringify({ version: upgraded.version, entries }))
+    if (!io.dryRun) {
+      await publishMigration(io, marked ? undefined : marker, records, stale, async (entries) => {
+        await wasm._verifyStoreVault(
+          storeKey,
+          JSON.stringify({ version: upgraded.version, entries }),
+        )
       })
     }
     return { migrated: stale.length, alreadyCurrent: originals.length - stale.length }
@@ -287,7 +378,7 @@ async function migrateSnapshot(io: MigrationIO): Promise<FileStoreMigrationRepor
     if (error instanceof VaultError) throw error
     throw new VaultError(message(error))
   } finally {
-    key.fill(0)
+    key?.fill(0)
   }
 }
 
@@ -295,7 +386,7 @@ async function migrateSnapshot(io: MigrationIO): Promise<FileStoreMigrationRepor
  * upgraded ciphertext has been read back and authenticated from disk. */
 async function publishMigration(
   io: MigrationIO,
-  marker: string,
+  marker: string | undefined,
   records: readonly { original: Original; envelope: string }[],
   stale: readonly { original: Original; envelope: string }[],
   verify: (entries: readonly VaultEntry[]) => Promise<void>,
@@ -321,13 +412,26 @@ async function publishMigration(
     }
   }
 
-  const written: Original[] = []
+  const written: { original: Original; envelope: string }[] = []
   try {
-    for (const { original, envelope } of stale) {
-      await replaceFile(original.path, envelope, 'file store record', async () => {
-        await requireCiphertext(original.path, original.data)
-      })
-      written.push(original)
+    for (const { original, envelope } of records) {
+      if (original.recovery === undefined && envelope === original.entry.envelope) continue
+      const previous = original.recovery === undefined ? original.data : original.recovery.previous
+      if (previous === undefined) {
+        const created = await publishKeyFile(
+          original.path,
+          envelope,
+          'recovered file store record',
+          'ordinary',
+          io.dangerouslySkipAclCheck,
+        )
+        if (!created) throw changed(original.path)
+      } else {
+        await replaceFile(original.path, envelope, 'file store record', async () => {
+          await requireCiphertext(original.path, previous)
+        })
+      }
+      written.push({ original, envelope })
     }
     const reopened: VaultEntry[] = []
     for (const { original, envelope } of records) {
@@ -335,16 +439,19 @@ async function publishMigration(
       reopened.push({ id: original.entry.id, envelope: utf8.decode(onDisk) })
     }
     await verify(reopened)
-    await replaceFile(marker, FORMAT_CONTENT, 'file store format marker', async () => {
-      if (await exists(marker))
-        throw new VaultError('Migration failed: File store format marker appeared during migration')
-    })
+    if (marker !== undefined)
+      await replaceFile(marker, FORMAT_CONTENT, 'file store format marker', async () => {
+        if (await exists(marker))
+          throw new VaultError(
+            'Migration failed: File store format marker appeared during migration',
+          )
+      })
   } catch (error) {
     let unrestored = 0
-    for (const original of written) {
+    for (const { original, envelope } of written) {
       try {
         await replaceFile(original.path, original.data, 'file store record', async () => {
-          await read(original.path)
+          await requireCiphertext(original.path, Buffer.from(envelope))
         })
       } catch {
         unrestored++
@@ -358,8 +465,13 @@ async function publishMigration(
     throw error
   }
 
-  for (const { original } of stale) {
-    await fs.unlink(join(backup, basename(original.path))).catch(() => undefined)
+  // Cleanup is after commit. Failure leaves the marked store usable and
+  // the backup is retried by the next migration.
+  for (const name of await backupNames(io.directory)) {
+    const path = join(backup, name)
+    await fs.unlink(path).catch((error: unknown) => {
+      throw toFilesystemError(error, 'migration backup', path, 'delete')
+    })
   }
 }
 
@@ -368,7 +480,11 @@ async function publishMigration(
 async function requireCiphertext(path: string, expected: Buffer): Promise<Buffer> {
   const data = await read(path)
   if (!data?.equals(expected)) {
-    throw new VaultError(`Migration failed: Entry changed during migration: ${path}`)
+    throw changed(path)
   }
   return data
+}
+
+function changed(path: string): VaultError {
+  return new VaultError(`Migration failed: Entry changed during migration: ${path}`)
 }

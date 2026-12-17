@@ -169,6 +169,7 @@ export interface FileStoreMigrationOptions {
     readonly configDir?: string;
     readonly dangerouslySkipAclCheck?: boolean;
     readonly dryRun?: boolean;
+    readonly offline?: boolean;
 }
 
 // @public

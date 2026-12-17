@@ -3,15 +3,15 @@
 //!
 //! Signing private keys are a distinct resource from stored secrets — they
 //! must never flow through [`super::SecretBackend::store`]/`retrieve`, never
-//! land in `keys.enc` (the vault key-state envelope; see
-//! `crate::keys::storage`), and never appear in a token's claims. Each
+//! land in `keys.enc` (the vault key-state envelope), and never appear in a
+//! token's claims. Each
 //! ML-DSA-87 private key (its PKCS#8 seed-only PEM) is instead sealed as its own AES-256-GCM envelope
 //! under a `signing/` subdirectory of the host's config directory — a
 //! separate namespace from both the `file/` secret-storage directory and
 //! `keys.enc`.
 //!
 //! The seal key is HKDF-SHA384 derived from the same `.keys.wrap` material
-//! [`crate::keys::storage`] uses to wrap vault key state, but under a
+//! used by core to wrap vault key state, but under a
 //! distinct HKDF `info` label ([`HKDF_INFO`]) — a separate cryptographic
 //! namespace, not merely a separate directory. This is what lets a signing
 //! key and a stored secret share the same caller-facing `id` without any
@@ -23,8 +23,7 @@
 //! Mirrors [`super::file::FileBackend`]'s `aes-gcm` + `base64ct` envelope
 //! discipline exactly: `iv:authTag:ciphertext` (each part base64). Enrollment
 //! uses atomic no-replace publication via [`HostPlatform::write_file_if_absent`]. Kept
-//! self-contained (its own `encrypt_gcm`/`decrypt_gcm`, mirroring
-//! `crate::keys::storage`'s documented rationale) rather than reaching into
+//! self-contained (its own `encrypt_gcm`/`decrypt_gcm`) rather than reaching into
 //! `file.rs`'s private helpers, which keeps this module's on-disk contract
 //! independently reviewable.
 
@@ -40,13 +39,13 @@ use zeroize::{Zeroize, Zeroizing};
 use super::file::{authenticates_secret_envelope, hex_encode};
 use crate::backend::HostPlatform;
 use crate::errors::VaultError;
-use crate::keys::storage::KEY_WRAP_FILE;
 use crate::signing::ml_dsa::{self, SigningKey};
 use crate::types::{SigningAlgorithm, SigningPublicKey};
 use crate::util::key_unlock::decode_key;
 use crate::util::persistent_key::{
-    FileStoreSecrets, Links, Publication, RECORD_MAX_BYTES, SealedDir, SealedRecords,
-    open_key_for_write_unless_sealed, read_if_present, read_if_present_with, read_key,
+    FileStoreSecrets, KEY_WRAP_FILE, Links, Publication, RECORD_MAX_BYTES, SealedDir,
+    SealedRecords, open_key_for_write_unless_sealed, read_if_present, read_if_present_with,
+    read_key,
 };
 
 /// Subdirectory (of the host config dir) holding sealed signing-key private
@@ -1620,61 +1619,5 @@ mod tests {
 
         let err = get_public_key(&host, "garbage").await.unwrap_err();
         assert!(matches!(err, VaultError::Decryption { .. }));
-    }
-
-    // -----------------------------------------------------------------
-    // FileBackend is the first production SigningBackend. The golden-vector
-    // tests in `tests/unit_tests.rs::signing` only ever exercise
-    // `create_detached_jws`/`verify_detached_jws` against an in-memory test
-    // double (`FixtureSigningBackend`), which never touches this module. The
-    // fixture private key has no seam to import into `FileBackend`'s sealed
-    // `signing/` storage without adding public API solely for this test, so
-    // this instead proves the real backend end-to-end: a freshly generated
-    // key, signed and verified through the same `crate::signing` module the
-    // golden vectors exercise, using only the backend's own
-    // `get_public_key` output — never a key reached into directly.
-    // -----------------------------------------------------------------
-
-    #[tokio::test]
-    async fn file_backend_signing_key_round_trips_through_create_and_verify_detached_jws() {
-        use crate::backend::{FileBackend, SigningBackend};
-        use crate::signing::{create_detached_jws, verify_detached_jws};
-        use crate::types::VerifyRequest;
-        use std::sync::Arc;
-
-        let host = Arc::new(TestHost::new());
-        let backend = FileBackend::new(host);
-        backend
-            .generate_signing_key("real-backend-key", SigningAlgorithm::MlDsa87)
-            .await
-            .unwrap();
-
-        let public_key = backend.get_public_key("real-backend-key").await.unwrap();
-        let payload = b"vaultkeeper issue #289 real-backend round-trip coverage";
-
-        let jws = create_detached_jws(&backend, &public_key, "real-backend-key", payload)
-            .await
-            .unwrap();
-
-        let verified = verify_detached_jws(&VerifyRequest {
-            payload: payload.to_vec(),
-            jws: jws.clone(),
-            public_key: public_key.public_key_pem.clone(),
-        })
-        .unwrap();
-        assert!(
-            verified,
-            "a JWS signed by the real FileBackend must verify against its own public key"
-        );
-
-        // A tampered payload must fail verification — proves this is a real
-        // signature check, not a JWS that verifies unconditionally.
-        let tampered = verify_detached_jws(&VerifyRequest {
-            payload: b"a different payload entirely".to_vec(),
-            jws,
-            public_key: public_key.public_key_pem,
-        })
-        .unwrap();
-        assert!(!tampered);
     }
 }

@@ -2,6 +2,7 @@
 
 import { FileBackend } from './backend/file-backend.js'
 import { getDefaultConfigDir, loadConfig } from './config.js'
+import { VaultError } from './errors.js'
 
 /** Selects the file store and whether to apply its format upgrade.
  * @public
@@ -9,8 +10,10 @@ import { getDefaultConfigDir, loadConfig } from './config.js'
 export interface FileStoreMigrationOptions {
   /** Directory containing config.json. Defaults to the platform configuration directory or its environment override. */
   readonly configDir?: string
-  /** Authenticate and count eligible entries without writing files. */
+  /** Authenticate and count eligible entries without changing records or backups. */
   readonly dryRun?: boolean
+  /** Confirm all older writers that ignore the store lock have been stopped. */
+  readonly offline?: boolean
   /** Continue with a warning if the host cannot remove a macOS staging ACL. */
   readonly dangerouslySkipAclCheck?: boolean
 }
@@ -39,6 +42,11 @@ export interface FileStoreMigrationReport {
 export async function migrateFileStore(
   options: FileStoreMigrationOptions = {},
 ): Promise<FileStoreMigrationReport> {
+  if (options.offline !== true) {
+    throw new VaultError(
+      'Migration failed: Stop all older writers and confirm offline access before migrating',
+    )
+  }
   const configDir = options.configDir ?? getDefaultConfigDir()
   const config = await loadConfig(configDir)
   const entry = config.backends.find(({ type, enabled }) => type === 'file' && enabled)

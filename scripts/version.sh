@@ -62,10 +62,10 @@ fi
 
 echo "Syncing Cargo workspace version to ${VERSION} (from @vaultkeeper/wasm)"
 
-# 4. Update Cargo.toml: workspace version + vaultkeeper-core dep version
+# 4. Update Cargo.toml: workspace version and published path dependency versions.
 #    The workspace version is the single source of truth for all crate versions.
-#    vaultkeeper-core is declared in [workspace.dependencies] with both path and
-#    version, so crates that use { workspace = true } inherit both automatically.
+#    Custody and core declare both path and version in [workspace.dependencies]
+#    so their callers inherit a local path before publishing and a registry version after.
 #
 #    We use sed -i.bak + rm for cross-platform compatibility (GNU vs BSD sed).
 
@@ -78,16 +78,19 @@ if ! grep -Fq "version = \"${VERSION}\"" Cargo.toml; then
   exit 1
 fi
 
-# 4b. Update vaultkeeper-core dep version in [workspace.dependencies]
-sed -i.bak "s/\(vaultkeeper-core = {.*version = \"\)[^\"]*/\1${VERSION}/" Cargo.toml && rm -f Cargo.toml.bak
+# 4b. Update each registry dependency version in [workspace.dependencies].
+for crate in vaultkeeper-custody vaultkeeper-core; do
+  sed -i.bak "s/\(${crate} = {.*version = \"\)[^\"]*/\1${VERSION}/" Cargo.toml
+  rm -f Cargo.toml.bak
+  expected="${crate} = { path = \"crates/${crate}\", version = \"${VERSION}\" }"
+  if ! grep -Fq "$expected" Cargo.toml; then
+    echo "Error: failed to update ${crate} dependency version in Cargo.toml"
+    echo "Expected: $expected"
+    exit 1
+  fi
+done
 
-if ! grep -Fq "vaultkeeper-core = { path = \"crates/vaultkeeper-core\", version = \"${VERSION}\" }" Cargo.toml; then
-  echo "Error: failed to update vaultkeeper-core dep version in Cargo.toml"
-  echo "Expected: vaultkeeper-core = { path = \"crates/vaultkeeper-core\", version = \"${VERSION}\" }"
-  exit 1
-fi
-
-# 4c. Same for vaultkeeper-store-format, which vaultkeeper-core depends on.
+# 4c. Same for vaultkeeper-store-format, which custody depends on.
 sed -i.bak "s/\(vaultkeeper-store-format = {.*version = \"\)[^\"]*/\1${VERSION}/" Cargo.toml && rm -f Cargo.toml.bak
 
 if ! grep -Fq "vaultkeeper-store-format = { path = \"crates/vaultkeeper-store-format\", version = \"${VERSION}\" }" Cargo.toml; then

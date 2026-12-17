@@ -62,7 +62,7 @@ fn migrate_file_store_preview_and_marker() {
     fs::write(&entry, older).unwrap();
     preview
         .env("VAULTKEEPER_DEV_PLAIN_KEY", "1")
-        .args(["migrate", "--dry-run"])
+        .args(["migrate", "--offline", "--dry-run"])
         .assert()
         .success()
         .stdout("Would migrate: 1, already current: 0\n")
@@ -74,7 +74,7 @@ fn migrate_file_store_preview_and_marker() {
         let mut cmd = Command::cargo_bin("vaultkeeper").unwrap();
         cmd.env("VAULTKEEPER_CONFIG_DIR", dir.path())
             .env("VAULTKEEPER_DEV_PLAIN_KEY", "1")
-            .arg("migrate");
+            .args(["migrate", "--offline"]);
         cmd
     };
     migrate()
@@ -112,7 +112,13 @@ fn migrate_file_store_restores_original_when_commit_is_denied() {
         marker.to_str().unwrap()
     );
     Command::new("/usr/bin/sandbox-exec")
-        .args(["-p", &profile, env!("CARGO_BIN_EXE_vaultkeeper"), "migrate"])
+        .args([
+            "-p",
+            &profile,
+            env!("CARGO_BIN_EXE_vaultkeeper"),
+            "migrate",
+            "--offline",
+        ])
         .env("VAULTKEEPER_CONFIG_DIR", dir.path())
         .env("VAULTKEEPER_DEV_PLAIN_KEY", "1")
         .assert()

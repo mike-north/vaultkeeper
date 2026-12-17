@@ -26,7 +26,7 @@ it('previews without writes and upgrades the configured store only once', async 
     await writeFile(join(store, '.key'), Buffer.alloc(32), { mode: 0o600 })
     await writeFile(entry, older)
 
-    expect(await env.run(['migrate', '--dry-run'])).toMatchObject({
+    expect(await env.run(['migrate', '--offline', '--dry-run'])).toMatchObject({
       exitCode: 0,
       stdout: 'Would migrate: 1, already current: 0\n',
       stderr: '',
@@ -34,14 +34,14 @@ it('previews without writes and upgrades the configured store only once', async 
     expect((await readdir(store)).sort()).toEqual(['.key', '61.enc'])
     await expect(readFile(entry, 'utf8')).resolves.toBe(older)
 
-    expect(await env.run(['migrate'])).toMatchObject({
+    expect(await env.run(['migrate', '--offline'])).toMatchObject({
       exitCode: 0,
       stdout: 'Migrated: 1, already current: 0\n',
       stderr: '',
     })
     expect(await readFile(entry, 'utf8')).toMatch(/^v2:/u)
     await writeFile(entry, older)
-    const refused = await env.run(['migrate'])
+    const refused = await env.run(['migrate', '--offline'])
     expect(refused).toMatchObject({ exitCode: 1, stdout: '' })
     expect(refused.stderr).toContain('already migrated')
     await expect(readFile(entry, 'utf8')).resolves.toBe(older)
@@ -61,7 +61,7 @@ it.skipIf(!existsSync(native))('matches native command output and store registra
     await writeFile(entry, older)
 
     const check = async (...flags: string[]): Promise<void> => {
-      const args = ['migrate', ...flags]
+      const args = ['migrate', '--offline', ...flags]
       const run = spawnSync(native, args, {
         encoding: 'utf8',
         env: {
@@ -82,13 +82,13 @@ it.skipIf(!existsSync(native))('matches native command output and store registra
     await check('--unknown')
     await check('--dry-run')
     // This is the persistent state seen by a migrator while a writer is admitted.
-    const writer = join(store, '.w00')
+    const writer = join(store, '.vkm')
     await writeFile(writer, '')
     await check()
     await expect(readFile(entry, 'utf8')).resolves.toBe(older)
     await rm(writer)
 
-    expect((await env.run(['migrate'])).exitCode).toBe(0)
+    expect((await env.run(['migrate', '--offline'])).exitCode).toBe(0)
     await check('--dry-run')
     await writeFile(entry, older)
     await check()
@@ -127,7 +127,7 @@ require('node:module').syncBuiltinESMExports()
     await writeFile(join(store, '.key'), Buffer.alloc(32), { mode: 0o600 })
     await writeFile(entry, older)
 
-    const failure = await env.run(['migrate'])
+    const failure = await env.run(['migrate', '--offline'])
     expect(failure).toMatchObject({ exitCode: 1, stdout: '' })
     expect(failure.stderr).toContain('Commit failed after entry replacement')
     await expect(readFile(entry, 'utf8')).resolves.toBe(older)

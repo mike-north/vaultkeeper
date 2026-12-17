@@ -176,7 +176,7 @@ export function __testExec(host: any, cmd: string, args: string[]): Promise<any>
  * Diagnostic-only export exercising `HostPlatform::http_fetch` directly
  * through the real `JsHostPlatform` bridge (issue #239 AC2 — "land the
  * primitive with direct tests"). No core consumer calls `http_fetch` yet
- * (see the trait default in `crates/vaultkeeper-core/src/backend/types.rs`),
+ * (see the trait default in `crates/vaultkeeper-custody/src/backend/types.rs`),
  * so this is the only way to exercise the bridge end-to-end today. Not part
  * of the SDK's public TypeScript API (`packages/vaultkeeper-wasm/src/index.ts`
  * does not re-export it).
@@ -296,6 +296,15 @@ export function __testYubikeyList(host: any): Promise<string[]>;
  * languages in either direction.
  */
 export function allVaultErrorCodes(): string[];
+
+/**
+ * Authenticate a candidate under its original entry id before choosing a
+ * primary or backup. Keep key and plaintext scoped to this call.
+ *
+ * # Errors
+ * The transferred key is an invalid length.
+ */
+export function authenticatesStoreRecovery(key: Uint8Array, id: string, envelope: string, marked: boolean): boolean;
 
 /**
  * Factory function to create a WasmVaultKeeper.

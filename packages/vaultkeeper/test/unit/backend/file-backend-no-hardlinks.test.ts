@@ -178,39 +178,29 @@ describe('file backend without hard links', () => {
     },
   )
 
-  it('keeps both successful first writes readable when hard links are unavailable', async () => {
+  it('keeps both first writes readable after contention is retried without hard links', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-no-hardlinks-'))
     try {
-      const actual = await vi.importActual<typeof fs>('node:fs/promises')
       const keyPath = path.join(dir, '.key')
-      let missingReads = 0
-      let resume = (): void => undefined
-      const bothMissing = new Promise<void>((resolve) => {
-        resume = resolve
-      })
-      const read = vi.spyOn(fs, 'readFile').mockImplementation(async (...args) => {
-        try {
-          return await actual.readFile(...args)
-        } catch (error) {
-          if (args[0] === keyPath && missingReads < 2) {
-            if (++missingReads === 2) resume()
-            await bothMissing
-          }
-          throw error
-        }
-      })
       const rename = vi.spyOn(fs, 'rename')
       try {
-        await Promise.all([
-          new FileBackend(dir).store('first', 'first value'),
-          new FileBackend(dir).store('second', 'second value'),
-        ])
+        const backend = new FileBackend(dir)
+        const attempts = ['first', 'second'].map((id) => ({ id, value: `${id} value` }))
+        const results = await Promise.allSettled(
+          attempts.map(({ id, value }) => backend.store(id, value)),
+        )
+        for (const [index, result] of results.entries()) {
+          if (result.status === 'rejected') {
+            expect(result.reason).toMatchObject({ code: 'EEXIST', permission: 'lock' })
+            const attempt = attempts.at(index)
+            if (attempt !== undefined) await backend.store(attempt.id, attempt.value)
+          }
+        }
         expect(rename.mock.calls.filter(([, dest]) => dest === keyPath)).toHaveLength(1)
         const reopened = new FileBackend(dir)
         expect(await reopened.retrieve('first')).toBe('first value')
         expect(await reopened.retrieve('second')).toBe('second value')
       } finally {
-        read.mockRestore()
         rename.mockRestore()
       }
     } finally {

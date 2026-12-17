@@ -3,11 +3,13 @@ import {
   link,
   mkdtemp,
   mkdir,
+  open,
   readdir,
   readFile,
   realpath,
   rename,
   rm,
+  unlink,
   writeFile,
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -18,7 +20,7 @@ import { FileBackend } from '../../../src/backend/file-backend.js'
 
 vi.mock('node:fs/promises', async (load) => {
   const fs = await load<typeof import('node:fs/promises')>()
-  return { ...fs, rename: vi.fn(fs.rename) }
+  return { ...fs, rename: vi.fn(fs.rename), unlink: vi.fn(fs.unlink), open: vi.fn(fs.open) }
 })
 
 // AES-256-GCM with a zero key and IV and an empty plaintext.
@@ -38,6 +40,8 @@ beforeEach(async () => {
 
 afterEach(async () => {
   vi.mocked(rename).mockReset()
+  vi.mocked(unlink).mockReset()
+  vi.mocked(open).mockReset()
   await rm(configDir, { recursive: true, force: true })
 })
 
@@ -45,13 +49,15 @@ it('refuses a linked record without hiding it behind a format marker', async () 
   const alias = join(configDir, 'alias')
   await link(entry, alias)
   for (const dryRun of [true, false]) {
-    await expect(migrateFileStore({ configDir, dryRun })).rejects.toMatchObject({ code: 'EMLINK' })
+    await expect(migrateFileStore({ configDir, offline: true, dryRun })).rejects.toMatchObject({
+      code: 'EMLINK',
+    })
     expect((await readdir(store)).sort()).toEqual(['.key', '61.enc'])
     await expect(readFile(alias, 'utf8')).resolves.toBe(older)
   }
 })
 
-it('detects a damaged replacement by reopening it from disk and rolls back', async () => {
+it('retains a damaged replacement and its original backup when verification fails', async () => {
   const fs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises')
   let corruptFirstReplacement = true
   vi.mocked(rename).mockImplementation(async (from, to) => {
@@ -61,9 +67,67 @@ it('detects a damaged replacement by reopening it from disk and rolls back', asy
       await writeFile(entry, 'damaged ciphertext')
     }
   })
-  await expect(migrateFileStore({ configDir })).rejects.toThrow('Entry changed during migration')
-  await expect(readFile(entry, 'utf8')).resolves.toBe(older)
+  await expect(migrateFileStore({ configDir, offline: true })).rejects.toThrow('Could not restore')
+  await expect(readFile(entry, 'utf8')).resolves.toBe('damaged ciphertext')
+  await expect(readFile(join(store, '.backup-v1', '61.enc'), 'utf8')).resolves.toBe(older)
   await expect(readFile(join(store, '.format'))).rejects.toMatchObject({ code: 'ENOENT' })
+})
+
+it('refuses to mark the store when a listed record disappears before it is read', async () => {
+  const fs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises')
+  const spy = vi.mocked(open).mockImplementation(async (...args) => {
+    if (args[0] === entry) await fs.unlink(entry)
+    return fs.open(...args)
+  })
+  try {
+    await expect(migrateFileStore({ configDir, offline: true })).rejects.toThrow()
+    await expect(readFile(join(store, '.format'))).rejects.toMatchObject({ code: 'ENOENT' })
+  } finally {
+    spy.mockReset()
+  }
+})
+
+it('refuses a record that cannot be read or whose filename cannot name an entry', async () => {
+  const actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises')
+  vi.mocked(open).mockImplementation(async (...args) => {
+    if (args[0] === entry) throw Object.assign(new Error('read denied'), { code: 'EACCES' })
+    return actual.open(...args)
+  })
+  await expect(migrateFileStore({ configDir, offline: true })).rejects.toThrow('read denied')
+  vi.mocked(open).mockReset()
+  await writeFile(join(store, 'invalid.enc'), 'damaged')
+  await expect(migrateFileStore({ configDir, offline: true })).rejects.toThrow(
+    'Unrecognized file store entry',
+  )
+  await expect(readFile(join(store, '.format'))).rejects.toMatchObject({ code: 'ENOENT' })
+})
+
+it.skipIf(process.platform !== 'linux')(
+  'refuses a directory containing a non-UTF-8 filename',
+  async () => {
+    const filename = Buffer.concat([
+      Buffer.from(`${store}/`),
+      Buffer.from([0xff]),
+      Buffer.from('.enc'),
+    ])
+    await writeFile(filename, 'damaged')
+    await expect(migrateFileStore({ configDir, offline: true })).rejects.toThrow()
+    await expect(readFile(join(store, '.format'))).rejects.toMatchObject({ code: 'ENOENT' })
+  },
+)
+
+it('keeps an external replacement and the backup when a later commit fails', async () => {
+  const fs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises')
+  vi.mocked(rename).mockImplementation(async (from, to) => {
+    if (to === join(store, '.format')) {
+      await fs.writeFile(entry, 'external writer')
+      throw Object.assign(new Error('commit failed'), { code: 'EACCES' })
+    }
+    await fs.rename(from, to)
+  })
+  await expect(migrateFileStore({ configDir, offline: true })).rejects.toThrow('Could not restore')
+  await expect(readFile(entry, 'utf8')).resolves.toBe('external writer')
+  await expect(readFile(join(store, '.backup-v1', '61.enc'), 'utf8')).resolves.toBe(older)
 })
 
 it('restores the original when the marker fails after ciphertext publication', async () => {
@@ -75,30 +139,96 @@ it('restores the original when the marker fails after ciphertext publication', a
     expect(await readFile(entry, 'utf8')).toMatch(/^v2:/u)
     await expect(backend.store('new', 'value')).rejects.toThrow('File store is busy')
     await expect(backend.delete('a')).rejects.toThrow('File store is busy')
+    await expect(migrateFileStore({ configDir, offline: true })).rejects.toThrow(
+      'File store is busy',
+    )
+    await expect(migrateFileStore({ configDir, offline: true, dryRun: true })).rejects.toThrow(
+      'File store is busy',
+    )
     throw Object.assign(new Error('Injected marker failure'), { code: 'EACCES' })
   })
-  await expect(migrateFileStore({ configDir })).rejects.toThrow('Injected marker failure')
+  await expect(migrateFileStore({ configDir, offline: true })).rejects.toThrow(
+    'Injected marker failure',
+  )
   await expect(readFile(entry, 'utf8')).resolves.toBe(older)
   await expect(readFile(join(store, '.backup-v1', '61.enc'), 'utf8')).resolves.toBe(older)
   await expect(readFile(marker)).rejects.toMatchObject({ code: 'ENOENT' })
   vi.mocked(rename).mockReset()
-  await expect(migrateFileStore({ configDir })).resolves.toEqual({ migrated: 1, alreadyCurrent: 0 })
+  await expect(migrateFileStore({ configDir, offline: true })).resolves.toEqual({
+    migrated: 1,
+    alreadyCurrent: 0,
+  })
+})
+
+it('refuses delete while a backup exists and restores a missing record on rerun', async () => {
+  const backup = join(store, '.backup-v1', '61.enc')
+  await mkdir(join(store, '.backup-v1'))
+  await rename(entry, backup)
+  const backend = new FileBackend(undefined, configDir)
+  await expect(migrateFileStore({ configDir })).rejects.toThrow('older writers')
+  await expect(backend.delete('a')).rejects.toThrow('migration backup')
+  await expect(readFile(backup, 'utf8')).resolves.toBe(older)
+  await expect(migrateFileStore({ configDir, offline: true })).resolves.toEqual({
+    migrated: 1,
+    alreadyCurrent: 0,
+  })
+  await expect(backend.retrieve('a')).resolves.toBe('')
+  await expect(readFile(backup)).rejects.toMatchObject({ code: 'ENOENT' })
+  await backend.delete('a')
+  await expect(readFile(entry)).rejects.toMatchObject({ code: 'ENOENT' })
+})
+
+it('reports backup cleanup failure and cleans the marked store on rerun', async () => {
+  const backup = join(store, '.backup-v1', '61.enc')
+  const fs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises')
+  vi.mocked(unlink).mockImplementation(async (path) => {
+    if (path === backup)
+      throw Object.assign(new Error('Injected cleanup failure'), { code: 'EACCES' })
+    await fs.unlink(path)
+  })
+  await expect(migrateFileStore({ configDir, offline: true })).rejects.toThrow('backup')
+  await expect(readFile(backup, 'utf8')).resolves.toBe(older)
+  const backend = new FileBackend(undefined, configDir)
+  await expect(backend.retrieve('a')).resolves.toBe('')
+  await expect(backend.delete('a')).rejects.toThrow('migration backup')
+  vi.mocked(unlink).mockReset()
+  await expect(migrateFileStore({ configDir, offline: true })).resolves.toEqual({
+    migrated: 0,
+    alreadyCurrent: 1,
+  })
+  await expect(readFile(backup)).rejects.toMatchObject({ code: 'ENOENT' })
+})
+
+it('preserves an unknown future format even when an older backup exists', async () => {
+  const backup = join(store, '.backup-v1', '61.enc')
+  await mkdir(join(store, '.backup-v1'))
+  await writeFile(backup, older)
+  const future = `v9:${older}`
+  await writeFile(entry, future)
+  await expect(migrateFileStore({ configDir, offline: true })).rejects.toThrow(
+    'unsupported store format version 9',
+  )
+  await expect(readFile(entry, 'utf8')).resolves.toBe(future)
+  await expect(readFile(backup, 'utf8')).resolves.toBe(older)
 })
 
 it('previews, upgrades, and refuses an older record in the marked store', async () => {
   const backend = new FileBackend(undefined, configDir)
   await expect(backend.retrieve('a')).rejects.toThrow('vaultkeeper migrate')
-  await expect(migrateFileStore({ configDir, dryRun: true })).resolves.toEqual({
+  await expect(migrateFileStore({ configDir, offline: true, dryRun: true })).resolves.toEqual({
     migrated: 1,
     alreadyCurrent: 0,
   })
   expect((await readdir(store)).sort()).toEqual(['.key', '61.enc'])
   await expect(readFile(entry, 'utf8')).resolves.toBe(older)
-  await expect(migrateFileStore({ configDir })).resolves.toEqual({ migrated: 1, alreadyCurrent: 0 })
+  await expect(migrateFileStore({ configDir, offline: true })).resolves.toEqual({
+    migrated: 1,
+    alreadyCurrent: 0,
+  })
   await expect(backend.retrieve('a')).resolves.toBe('')
   await expect(readFile(join(store, '.format'), 'utf8')).resolves.toBe('vaultkeeper-file-store:2\n')
 
   await writeFile(entry, older)
-  await expect(migrateFileStore({ configDir })).rejects.toThrow('already migrated')
+  await expect(migrateFileStore({ configDir, offline: true })).rejects.toThrow('already migrated')
   await expect(readFile(entry, 'utf8')).resolves.toBe(older)
 })

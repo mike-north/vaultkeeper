@@ -23,6 +23,25 @@ import {
 } from '../../../src/errors.js'
 import { encryptGcm, readWrapKey } from '../../../src/util/at-rest.js'
 
+/** A contender may need to retry after the first enrollment releases the lock. */
+async function enrollWithRetry(
+  [firstId, secondId]: readonly [string, string],
+  [first, second]: readonly [FileBackend, FileBackend],
+): Promise<void> {
+  const [left, right] = await Promise.allSettled([
+    first.generateSigningKey(firstId, 'ML-DSA-87'),
+    second.generateSigningKey(secondId, 'ML-DSA-87'),
+  ])
+  if (left.status === 'rejected') {
+    expect(left.reason).toMatchObject({ code: 'EEXIST', permission: 'lock' })
+    await first.generateSigningKey(firstId, 'ML-DSA-87')
+  }
+  if (right.status === 'rejected') {
+    expect(right.reason).toMatchObject({ code: 'EEXIST', permission: 'lock' })
+    await second.generateSigningKey(secondId, 'ML-DSA-87')
+  }
+}
+
 // Simulate a partial write on the signing identity's file, including an implementation
 // that writes the final path directly. Writes outside the signing directory remain real.
 const diskFull = vi.hoisted(() => ({
@@ -163,7 +182,13 @@ describe('FileBackend signing contract', () => {
     expect(winner.status).toBe('fulfilled')
     expect(loser.status).toBe('rejected')
     if (winner.status === 'fulfilled' && loser.status === 'rejected') {
-      expect(loser.reason).toBeInstanceOf(SigningKeyAlreadyExistsError)
+      const error: unknown = loser.reason
+      if (!(error instanceof SigningKeyAlreadyExistsError)) {
+        expect(error).toMatchObject({ code: 'EEXIST', permission: 'lock' })
+      }
+      await expect(enroll(new FileBackend(storageDir))).rejects.toBeInstanceOf(
+        SigningKeyAlreadyExistsError,
+      )
       expect(await new FileBackend(storageDir).getPublicKey(ID)).toEqual(winner.value)
     }
   })
@@ -186,10 +211,7 @@ describe('FileBackend signing contract', () => {
   it('uses a single wrapping key when different labels are created in a fresh store', async () => {
     const other = new FileBackend(storageDir)
     const otherId = 'signing-key:other'
-    await Promise.all([
-      backend.generateSigningKey(ID, 'ML-DSA-87'),
-      other.generateSigningKey(otherId, 'ML-DSA-87'),
-    ])
+    await enrollWithRetry([ID, otherId], [backend, other])
 
     const reopened = new FileBackend(storageDir)
     const [first, second] = await Promise.all([
@@ -222,10 +244,7 @@ describe('FileBackend signing contract', () => {
     // Both enrollments must finish using the candidate selected before the interruption.
     const other = new FileBackend(storageDir)
     const otherId = 'signing-key:other'
-    await Promise.all([
-      backend.generateSigningKey(ID, 'ML-DSA-87'),
-      other.generateSigningKey(otherId, 'ML-DSA-87'),
-    ])
+    await enrollWithRetry([ID, otherId], [backend, other])
 
     expect(await fs.readFile(keyPath)).toEqual(candidate)
     await expect(fs.stat(candidatePath)).rejects.toMatchObject({ code: 'ENOENT' })
