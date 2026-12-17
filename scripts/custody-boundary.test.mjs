@@ -11,11 +11,17 @@ test('custody depends only on the workspace store format leaf and core depends o
   const packages = metadata.packages.filter((pkg) => workspace.has(pkg.id))
   const custody = packages.find((pkg) => pkg.name === 'vaultkeeper-custody')
   const core = packages.find((pkg) => pkg.name === 'vaultkeeper-core')
+  const keeper = packages.find((pkg) => pkg.name === 'vaultkeeper-keeper')
   const format = packages.find((pkg) => pkg.name === 'vaultkeeper-store-format')
   assert.ok(custody, 'custody must be a workspace crate')
   assert.ok(core, 'core must remain a workspace crate')
+  assert.ok(keeper, 'keeper must be a workspace crate')
   assert.ok(format, 'store format must be a workspace crate')
   const names = new Set(packages.map((pkg) => pkg.name))
+  assert.deepEqual(
+    keeper.dependencies.filter((dep) => names.has(dep.name)).map((dep) => dep.name),
+    ['vaultkeeper-custody'],
+  )
   assert.deepEqual(
     custody.dependencies
       .filter((dep) => dep.kind !== 'dev' && names.has(dep.name))
