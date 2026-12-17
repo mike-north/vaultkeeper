@@ -14,6 +14,12 @@ export class AccessorConsumedError extends VaultError {
 }
 
 // @public
+export class AclStagingError extends FilesystemError {
+    constructor(filePath: string, vaultFolder: string);
+    readonly vaultFolder: string;
+}
+
+// @public
 export class AuthorizationDeniedError extends VaultError {
     constructor(message: string);
 }
@@ -34,7 +40,7 @@ export interface BackendConfig {
 }
 
 // @public
-export type BackendFactory = (config?: BackendConfig, configDir?: string) => SecretBackend;
+export type BackendFactory = (config?: BackendConfig, configDir?: string, dangerouslySkipAclCheck?: boolean) => SecretBackend;
 
 // @public
 export class BackendLockedError extends VaultError {
@@ -48,7 +54,7 @@ export class BackendRegistry {
     static clearBackends(): void;
     // @internal
     static clearSetups(): void;
-    static create(type: string, config?: BackendConfig, configDir?: string): SecretBackend;
+    static create(type: string, config?: BackendConfig, configDir?: string, dangerouslySkipAclCheck?: boolean): SecretBackend;
     static getAvailableTypes(): Promise<string[]>;
     static getSetup(type: string): BackendSetupFactory | undefined;
     static getTypes(): string[];
@@ -551,6 +557,7 @@ export interface VaultKeeperOptions {
     backend?: SecretBackend | undefined;
     config?: VaultConfig | undefined;
     configDir?: string | undefined;
+    dangerouslySkipAclCheck?: boolean | undefined;
     skipDoctor?: boolean | undefined;
 }
 

@@ -3,6 +3,7 @@ import * as path from 'node:path'
 import { VaultKeeper } from 'vaultkeeper'
 import { formatError } from '../output.js'
 import { CONFIG_DIR_HELP_OPTION, CONFIG_DIR_HELP_ENV } from '../config-dir.js'
+import type { GlobalVaultOptions } from '../config-dir.js'
 
 function printApproveHelp(): void {
   process.stdout.write(
@@ -26,7 +27,19 @@ function printApproveHelp(): void {
   )
 }
 
-export async function approveCommand(args: string[], configDir: string): Promise<number> {
+/**
+ * Runs `vaultkeeper approve`: records a script's hash in the TOFU trust manifest so it is a
+ * trusted caller for `vaultkeeper exec`.
+ *
+ * @returns The process exit code.
+ *
+ * @internal
+ */
+export async function approveCommand(
+  args: string[],
+  configDir: string,
+  vaultOptions: GlobalVaultOptions = {},
+): Promise<number> {
   // Handle --help / -h before strict parseArgs.
   if (args.includes('--help') || args.includes('-h')) {
     printApproveHelp()
@@ -67,7 +80,7 @@ export async function approveCommand(args: string[], configDir: string): Promise
     // trust manifest, never the secret backend. Skip the doctor preflight, and
     // VaultKeeper.init() itself resolves the backend lazily, so approve works
     // even when the configured backend or plugin is unavailable.
-    const vault = await VaultKeeper.init({ configDir, skipDoctor: true })
+    const vault = await VaultKeeper.init({ configDir, skipDoctor: true, ...vaultOptions })
     const status = await vault.approveExecutable(scriptPath)
     process.stdout.write(`Approved ${scriptPath} (hash: ${status.hash})\n`)
     return 0

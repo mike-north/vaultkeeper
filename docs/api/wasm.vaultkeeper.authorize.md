@@ -4,14 +4,14 @@
 
 ## VaultKeeper.authorize() method
 
-Decrypt and validate a JWE token.
+Decrypt and validate a JWE token after checking for published token key changes.
 
 The returned `claims` never contain the raw secret value. Read the secret through the one-time [SecretAccessor](./wasm.secretaccessor.md) on `result.secret`<!-- -->.
 
 **Signature:**
 
 ```typescript
-authorize(jwe: string): AuthorizeResult;
+authorize(jwe: string): Promise<AuthorizeResult>;
 ```
 
 ## Parameters
@@ -50,7 +50,7 @@ string
 
 **Returns:**
 
-[AuthorizeResult](./wasm.authorizeresult.md)
+Promise&lt;[AuthorizeResult](./wasm.authorizeresult.md)<!-- -->&gt;
 
 ## Exceptions
 

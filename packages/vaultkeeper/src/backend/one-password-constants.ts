@@ -12,18 +12,32 @@ import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { SetupError } from '../errors.js'
 
-/** Name reported to the 1Password SDK for integration tracking. */
+/**
+ * Name reported to the 1Password SDK for integration tracking.
+ *
+ * @internal
+ */
 export const INTEGRATION_NAME = 'vaultkeeper'
 
-/** npm package name of the optional 1Password SDK peer dependency. */
+/**
+ * npm package name of the optional 1Password SDK peer dependency.
+ *
+ * @internal
+ */
 export const SDK_PACKAGE = '@1password/sdk'
 
-/** Installation instructions surfaced when the SDK is missing. */
+/**
+ * Installation instructions surfaced when the SDK is missing.
+ *
+ * @internal
+ */
 export const SDK_INSTALL_URL = 'https://developer.1password.com/docs/sdks/'
 
 /**
  * Single source of truth for the "SDK not installed" error message, so the
  * backend, worker, and discovery modules report it identically.
+ *
+ * @internal
  */
 export const SDK_NOT_INSTALLED_MESSAGE = `1Password SDK (${SDK_PACKAGE}) is not installed. Install it to use the 1Password backend.`
 
@@ -37,6 +51,8 @@ export const SDK_NOT_INSTALLED_MESSAGE = `1Password SDK (${SDK_PACKAGE}) is not 
  * reports this value on the resulting {@link PresenceTimeoutError}), so the
  * two never drift. Reads are unaffected — issue #211 only extends presence
  * coverage to writes; see {@link https://github.com/mike-north/vaultkeeper/issues/211}.
+ *
+ * @internal
  */
 export const PRESENCE_WRITE_TIMEOUT_MS = 30_000
 
@@ -51,6 +67,8 @@ export const PRESENCE_WRITE_TIMEOUT_MS = 30_000
  * Node's loader rejects a missing import with `code` set directly on the error;
  * some loaders/wrappers instead attach the original via `error.cause`, so one
  * level of cause is inspected too.
+ *
+ * @internal
  */
 export function isModuleNotFoundError(error: unknown): boolean {
   const hasNotFoundCode = (value: unknown): boolean => {

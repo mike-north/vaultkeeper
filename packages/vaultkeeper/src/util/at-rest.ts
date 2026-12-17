@@ -21,7 +21,8 @@ import * as crypto from 'node:crypto'
 import * as path from 'node:path'
 import { toFilesystemError, DecryptionError, FilesystemError } from '../errors.js'
 
-import { hasErrorCode, publishFile, settleExistingFile } from './publish-file.js'
+import { decodeKeyFile, encodeKeyFile } from './key-unlock.js'
+import { hasErrorCode, publishFile, publishKeyFile, settleExistingFile } from './publish-file.js'
 
 const GCM_IV_BYTES = 12
 const GCM_KEY_BYTES = 32
@@ -184,7 +185,16 @@ export interface KeyReadOptions {
   readonly noFollow?: boolean
 }
 
-/** Read an existing key without creating a replacement. */
+/** Keep the caller's write policy with key enrollment and repair. */
+interface KeyWriteOptions extends KeyReadOptions {
+  readonly dangerouslySkipAclCheck?: boolean
+}
+
+/**
+ * Read an existing key without creating a replacement.
+ *
+ * @internal
+ */
 export async function readWrapKey(keyPath: string, options: KeyReadOptions = {}): Promise<Buffer> {
   const key = await readKeyIfPresent(keyPath, options)
   if (key === undefined) throw new DecryptionError('Missing key material', keyPath)
@@ -214,10 +224,12 @@ async function readKeyIfPresent(
     case 'file':
       break
   }
-  const key = result.data
-  if (key.byteLength === GCM_KEY_BYTES) return key
-  key.fill(0)
-  throw new DecryptionError('Invalid key material: expected 32 bytes', keyPath)
+  const stored = result.data
+  try {
+    return decodeKeyFile(stored, keyPath)
+  } finally {
+    stored.fill(0)
+  }
 }
 
 /**
@@ -246,11 +258,19 @@ export type WrapKeyPublication = 'ordinary' | 'atomic'
 async function createWrapKey(
   keyPath: string,
   mode: WrapKeyPublication,
-  options: KeyReadOptions,
+  options: KeyWriteOptions,
 ): Promise<Buffer> {
   const candidate = crypto.randomBytes(GCM_KEY_BYTES)
   try {
-    if (await publishFile(keyPath, candidate, 'wrapping key file', mode))
+    if (
+      await publishKeyFile(
+        keyPath,
+        encodeKeyFile(candidate, keyPath),
+        'wrapping key file',
+        mode,
+        options.dangerouslySkipAclCheck,
+      )
+    )
       return Buffer.from(candidate)
   } finally {
     candidate.fill(0)
@@ -359,7 +379,16 @@ export async function authenticatesUnderKeyFile(
   }
   if (key === undefined) return false
   try {
-    return key.byteLength === GCM_KEY_BYTES && authenticateGcm(key, encoded)
+    const opened = decodeKeyFile(key, keyPath)
+    try {
+      return opened.byteLength === GCM_KEY_BYTES && authenticateGcm(opened, encoded)
+    } finally {
+      opened.fill(0)
+    }
+  } catch (error) {
+    // Malformed key material proves nothing; a locked store is not proof.
+    if (error instanceof DecryptionError) return false
+    throw error
   } finally {
     key.fill(0)
   }
@@ -577,7 +606,7 @@ export async function openWrapKeyUnlessSealed(
   mode: WrapKeyPublication,
   repairPath: string,
   sealed: SealedRecords,
-  options: KeyReadOptions = {},
+  options: KeyWriteOptions = {},
 ): Promise<Buffer> {
   let reason: string
   let malformed: boolean
@@ -620,11 +649,19 @@ async function repairWrapKey(
   keyPath: string,
   repairPath: string,
   mode: WrapKeyPublication,
-  options: KeyReadOptions,
+  options: KeyWriteOptions,
 ): Promise<Buffer> {
   let candidate: Buffer = crypto.randomBytes(GCM_KEY_BYTES)
   try {
-    if (!(await publishFile(repairPath, candidate, 'wrapping key repair', mode))) {
+    if (
+      !(await publishKeyFile(
+        repairPath,
+        encodeKeyFile(candidate, repairPath),
+        'wrapping key repair',
+        mode,
+        options.dangerouslySkipAclCheck,
+      ))
+    ) {
       candidate.fill(0)
       try {
         const selected = await readKeyIfPresent(repairPath, options)
@@ -641,7 +678,13 @@ async function repairWrapKey(
       active = await readWrapKey(keyPath, options)
     } catch (error) {
       if (!(error instanceof DecryptionError)) throw error
-      await publishFile(keyPath, candidate, 'wrapping key repair', 'replace')
+      await publishKeyFile(
+        keyPath,
+        encodeKeyFile(candidate, keyPath),
+        'wrapping key repair',
+        'replace',
+        options.dangerouslySkipAclCheck,
+      )
       active = Buffer.from(candidate)
     }
     // Publish the active key before releasing the candidate selected by peers.

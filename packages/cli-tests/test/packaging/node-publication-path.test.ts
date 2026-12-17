@@ -24,7 +24,7 @@ const roundTrip = `
   import { join } from 'node:path'
   const [entry, dir, sdk, policy] = process.argv.slice(2)
   if (policy === 'permission') {
-    assert.equal(process.permission.has('child'), false)
+    assert.equal(process.permission.has('child'), process.platform === 'darwin')
   } else {
     assert.equal(globalThis.vaultkeeperTestPreloaded, true)
   }
@@ -84,7 +84,12 @@ describe.skipIf(process.platform === 'win32')('Node SDK publication in long dire
         await writeFile(script, roundTrip)
         const flags =
           policy === 'permission'
-            ? [permissionFlag, '--allow-fs-read=*', `--allow-fs-write=${canonical}`]
+            ? [
+                permissionFlag,
+                '--allow-fs-read=*',
+                `--allow-fs-write=${canonical}`,
+                ...(process.platform === 'darwin' ? ['--allow-child-process'] : []),
+              ]
             : []
         await promisify(execFile)(
           process.execPath,

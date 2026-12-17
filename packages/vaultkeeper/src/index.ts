@@ -38,6 +38,7 @@ export {
   FetchError,
   SetupError,
   FilesystemError,
+  AclStagingError,
   RotationInProgressError,
   ConfigValidationError,
   UnknownBackendTypeError,

@@ -11,6 +11,8 @@
  * The canonical list of top-level subcommands, in the order they appear in
  * `--help`. Kept alongside the `bin.ts` dispatch switch it is derived from —
  * update both together when a command is added or removed.
+ *
+ * @internal
  */
 export const KNOWN_COMMANDS: readonly string[] = [
   'exec',
@@ -31,6 +33,8 @@ export const KNOWN_COMMANDS: readonly string[] = [
  * Levenshtein edit distance between two strings (insertions, deletions, and
  * substitutions each cost 1). Used to rank candidate commands by closeness to
  * the user's typo.
+ *
+ * @internal
  */
 export function levenshtein(a: string, b: string): number {
   if (a === b) return 0
@@ -63,6 +67,8 @@ export function levenshtein(a: string, b: string): number {
  * The threshold scales with the input length (a longer word tolerates more
  * typos) but is capped so wildly different words never produce a misleading
  * suggestion — `doctro` → `doctor`, but `xyz` → nothing.
+ *
+ * @internal
  */
 export function suggestCommand(
   input: string,

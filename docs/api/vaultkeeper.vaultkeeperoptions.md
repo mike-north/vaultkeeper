@@ -102,6 +102,25 @@ _(Optional)_ Override the config directory.
 </td></tr>
 <tr><td>
 
+[dangerouslySkipAclCheck?](./vaultkeeper.vaultkeeperoptions.dangerouslyskipaclcheck.md)
+
+
+</td><td>
+
+
+</td><td>
+
+boolean \| undefined
+
+
+</td><td>
+
+_(Optional)_ Permit key publication when a macOS staging ACL cannot be cleared. Defaults to false. Each affected write warns that other users may be able to read the key.
+
+
+</td></tr>
+<tr><td>
+
 [skipDoctor?](./vaultkeeper.vaultkeeperoptions.skipdoctor.md)
 
 

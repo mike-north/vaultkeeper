@@ -30,7 +30,8 @@ import { YubikeyBackend } from './yubikey-backend.js'
 export function registerBuiltinBackends(): void {
   BackendRegistry.register(
     'file',
-    (config?: BackendConfig, configDir?: string) => new FileBackend(config?.path, configDir),
+    (config, configDir, dangerouslySkipAclCheck) =>
+      new FileBackend(config?.path, configDir, dangerouslySkipAclCheck),
   )
   BackendRegistry.register('keychain', () => new KeychainBackend())
   BackendRegistry.register('dpapi', (config?: BackendConfig) => new DpapiBackend(config?.path))

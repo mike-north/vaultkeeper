@@ -196,8 +196,15 @@ describe('saveKeyState / loadKeyState round-trip', () => {
         cause,
         path: stageFault.path,
       })
-      expect(path.dirname(stageFault.path)).toBe(dir)
-      expect(path.basename(stageFault.path)).toMatch(/^\.[A-Za-z0-9_-]{12}$/)
+      if (process.platform === 'darwin') {
+        const stageDir = path.dirname(stageFault.path)
+        expect(path.dirname(stageDir)).toBe(dir)
+        expect(path.basename(stageFault.path)).toBe('c')
+        await expect(fs.stat(stageDir)).rejects.toMatchObject({ code: 'ENOENT' })
+      } else {
+        expect(path.dirname(stageFault.path)).toBe(dir)
+        expect(path.basename(stageFault.path)).toMatch(/^\.[A-Za-z0-9_-]{12}$/)
+      }
       await expect(fs.stat(stageFault.path)).rejects.toMatchObject({ code: 'ENOENT' })
       expect(await loadKeyState(dir)).toEqual(initial)
     },

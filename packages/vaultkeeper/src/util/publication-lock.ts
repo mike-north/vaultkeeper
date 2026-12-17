@@ -24,6 +24,8 @@ class PublicationLockFilesystemError extends VaultError {
  * The `.vkl` lock stayed occupied for the whole wait budget. Callers map this
  * onto their own typed filesystem error, keeping the lock path and the owner
  * the marker names.
+ *
+ * @internal
  */
 export class PublicationLockTimeoutError extends VaultError {
   /** Absolute path of the occupied `.vkl` entry. */
@@ -62,6 +64,8 @@ interface LockOwnerDescription {
 /**
  * Wall-clock budget for acquiring the `.vkl` lock. Matches the revocation-state
  * lock (`LOCK_WAIT_BUDGET_MS` in crates/vaultkeeper-core/src/keys/storage.rs).
+ *
+ * @internal
  */
 export const LOCK_WAIT_BUDGET_MS = 10_000
 /** Ceiling of the pause after the first contended attempt. */
@@ -73,6 +77,8 @@ const RETRY_PAUSE_MAX_MS = 16
  * Equal jitter under an exponential ceiling: the ceiling doubles from
  * `RETRY_PAUSE_MS` up to `RETRY_PAUSE_MAX_MS`, and the pause is drawn from
  * `[ceiling / 2, ceiling]` so waiters that start together drift apart.
+ *
+ * @internal
  */
 export function retryPauseMs(attempt: number, random: number = Math.random()): number {
   const ceiling = Math.min(RETRY_PAUSE_MS * 2 ** Math.min(attempt, 16), RETRY_PAUSE_MAX_MS)
@@ -188,7 +194,11 @@ function parseLinuxOwnerScope(scope: string): LinuxOwnerScope | undefined {
   return undefined
 }
 
-/** Pin locale-sensitive process identity output to one cross-client representation. */
+/**
+ * Pin locale-sensitive process identity output to one cross-client representation.
+ *
+ * @internal
+ */
 export function canonicalProcessIdentityEnvironment(
   environment: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
@@ -333,7 +343,7 @@ function relativeLockOperation(
         cwd: dir,
         // The worker has its own cwd and a fixed stdout protocol. Application
         // startup hooks are evaluated in the embedding process's context.
-        env: { ...process.env, NODE_OPTIONS: '' },
+        env: { ...process.env, NODE_OPTIONS: '', VAULTKEEPER_PASSPHRASE: undefined },
       },
       (error, stdout) => {
         if (error !== null) {
@@ -560,6 +570,8 @@ async function reclaimLock(files: LockFilesystem, lock: string, scope: string): 
  *
  * Only the rename fallback for filesystems without hard links needs this lock;
  * a hard link is already an atomic create-if-absent and is never serialized.
+ *
+ * @internal
  */
 export async function withPublicationLock<T>(
   dir: string,

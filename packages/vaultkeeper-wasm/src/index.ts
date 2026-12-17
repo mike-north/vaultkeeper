@@ -11,12 +11,12 @@
  * const vault = await createVaultKeeper({ skipDoctor: true });
  * // setup() requires an explicit executable-trust choice. Bind the token to
  * // the calling executable (the safe, production choice):
- * const token = vault.setup('my-secret', 'secret-value', {
+ * const token = await vault.setup('my-secret', 'secret-value', {
  *   executablePath: process.argv[1],
  * });
  * // In tests/development you may instead deliberately skip the binding with
  * // `{ skipTrust: true }`.
- * const { claims, secret } = vault.authorize(token);
+ * const { claims, secret } = await vault.authorize(token);
  * // `claims` never contains the raw secret; read it once via the accessor:
  * const first4 = secret.read((value) => value.slice(0, 4));
  * ```
@@ -27,6 +27,7 @@
 // Re-export types
 export type {
   WasmHostPlatform,
+  FileFingerprint,
   ExecOptions,
   HttpFetchRequest,
   HttpFetchResponse,
@@ -109,7 +110,7 @@ import { InvalidTokenError, mapWasmError } from './errors.js'
 // The WASM module types
 type WasmBindings = typeof import('../wasm/vaultkeeper_wasm.js')
 type WasmVaultKeeperInstance = Awaited<ReturnType<WasmBindings['createVaultKeeper']>>
-type WasmAuthorizationInstance = ReturnType<WasmVaultKeeperInstance['authorize']>
+type WasmAuthorizationInstance = Awaited<ReturnType<WasmVaultKeeperInstance['authorize']>>
 
 let wasmBindings: WasmBindings | undefined
 
@@ -217,6 +218,8 @@ class WasmSecretAccessor implements SecretAccessor {
  *
  * Provides the same API as the pure TypeScript VaultKeeper but with
  * the Rust core handling all crypto, token lifecycle, and business logic.
+ *
+ * @public
  */
 export class VaultKeeper {
   #inner: WasmVaultKeeperInstance
@@ -233,8 +236,9 @@ export class VaultKeeper {
    */
   static async create(options?: VaultKeeperOptions, configDir?: string): Promise<VaultKeeper> {
     const bindings = await loadWasm()
-    const host = createNodeHost(configDir)
-    const inner = await callAsync(() => bindings.createVaultKeeper(host, options ?? {}))
+    const { dangerouslySkipAclCheck = false, ...coreOptions } = options ?? {}
+    const host = createNodeHost(configDir, { dangerouslySkipAclCheck })
+    const inner = await callAsync(() => bindings.createVaultKeeper(host, coreOptions))
     return new VaultKeeper(inner)
   }
 
@@ -325,7 +329,7 @@ export class VaultKeeper {
   }
 
   /**
-   * Decrypt and validate a JWE token.
+   * Decrypt and validate a JWE token after checking for published token key changes.
    *
    * The returned `claims` never contain the raw secret value. Read the secret
    * through the one-time {@link SecretAccessor} on `result.secret`.
@@ -336,9 +340,9 @@ export class VaultKeeper {
    *   turning what would otherwise be an opaque native memory fault into this
    *   typed error.
    */
-  authorize(jwe: string): AuthorizeResult {
+  async authorize(jwe: string): Promise<AuthorizeResult> {
     ensureJweString(jwe)
-    const auth = callSync(() => this.#inner.authorize(jwe))
+    const auth = await callAsync(() => this.#inner.authorize(jwe))
     // The claims/response getters deserialize on the WASM side and can throw,
     // so route them through callSync too — every throw from authorize() must
     // surface as a typed VaultError.
@@ -427,6 +431,8 @@ export class VaultKeeper {
  * Convenience function to create a VaultKeeper instance.
  *
  * Equivalent to `VaultKeeper.create(options, configDir)`.
+ *
+ * @public
  */
 export async function createVaultKeeper(
   options?: VaultKeeperOptions,

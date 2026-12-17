@@ -37,6 +37,25 @@ Description
 </th></tr></thead>
 <tbody><tr><td>
 
+[dangerouslySkipAclCheck?](./wasm.vaultkeeperoptions.dangerouslyskipaclcheck.md)
+
+
+</td><td>
+
+
+</td><td>
+
+boolean
+
+
+</td><td>
+
+_(Optional)_ Permit the built-in Node host to write when it cannot clear a macOS staging ACL. Defaults to false. Each affected write warns that other users may be able to read the key.
+
+
+</td></tr>
+<tr><td>
+
 [skipDoctor?](./wasm.vaultkeeperoptions.skipdoctor.md)
 
 

@@ -36,7 +36,11 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     ...actual,
     open: async (...args: Parameters<typeof actual.open>): Promise<fs.FileHandle> => {
       const handle = await actual.open(...args)
-      if (typeof args[0] === 'string' && path.dirname(args[0]) === diskFull.dir) {
+      const parent = typeof args[0] === 'string' ? path.dirname(args[0]) : ''
+      if (
+        diskFull.dir !== '' &&
+        (parent === diskFull.dir || path.dirname(parent) === diskFull.dir)
+      ) {
         vi.spyOn(handle, 'writeFile').mockImplementation(async () => {
           await handle.write('partial')
           throw diskFull.error

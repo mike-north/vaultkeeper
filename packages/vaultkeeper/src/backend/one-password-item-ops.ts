@@ -19,15 +19,25 @@
 
 import type { Client, Item, ItemOverview, ItemCategory, ItemFieldType } from '@1password/sdk'
 
-/** Tag applied to every item vaultkeeper manages, used to scope list/find calls. */
+/**
+ * Tag applied to every item vaultkeeper manages, used to scope list/find calls.
+ *
+ * @internal
+ */
 export const TAG = 'vaultkeeper'
 
-/** Title of the field that carries the secret value. */
+/**
+ * Title of the field that carries the secret value.
+ *
+ * @internal
+ */
 export const PASSWORD_FIELD_TITLE = 'password'
 
 /**
  * List all items in the vault tagged "vaultkeeper" and find one with the
  * matching title (= secret ID). Returns `undefined` if not found.
+ *
+ * @internal
  */
 export async function findItemOverviewByTitle(
   client: Client,
@@ -47,6 +57,8 @@ export async function findItemOverviewByTitle(
  * Fetch the full item for a given secret id. Returns `undefined` when no
  * tagged item with that title exists; rejects if the item fetch itself fails
  * (the overview was found but `items.get` errored).
+ *
+ * @internal
  */
 export async function findItemByTitle(
   client: Client,
@@ -61,6 +73,8 @@ export async function findItemByTitle(
 /**
  * Extract the concealed password field value from an item, or `undefined` if
  * the item has no `password`-titled field.
+ *
+ * @internal
  */
 export function extractPasswordField(item: Item): string | undefined {
   for (const field of item.fields) {
@@ -81,6 +95,8 @@ export function extractPasswordField(item: Item): string | undefined {
  * caller's own `ItemCategory.Password` / `ItemFieldType.Concealed` enum
  * members — passed in rather than imported here so this module never needs a
  * value import of the optional `@1password/sdk` peer.
+ *
+ * @internal
  */
 export async function storeSecretItem(
   client: Client,
@@ -127,6 +143,8 @@ export async function storeSecretItem(
 /**
  * Delete the tagged item matching `title`.
  * @returns `true` if a matching item was found and deleted, `false` if none matched.
+ *
+ * @internal
  */
 export async function deleteSecretItem(
   client: Client,

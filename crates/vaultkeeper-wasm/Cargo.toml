@@ -28,6 +28,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 async-trait = { workspace = true }
 console_error_panic_hook = { workspace = true }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 zeroize = { workspace = true }
 
 # Enable JS-backed randomness for wasm32 targets

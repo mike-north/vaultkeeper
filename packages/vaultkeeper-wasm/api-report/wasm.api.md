@@ -58,7 +58,7 @@ export class ConfigValidationError extends VaultError {
 }
 
 // @public
-export function createNodeHost(configDirOverride?: string): WasmHostPlatform;
+export function createNodeHost(configDirOverride?: string, options?: Pick<VaultKeeperOptions, 'dangerouslySkipAclCheck'>): WasmHostPlatform;
 
 // @public
 export function createVaultKeeper(options?: VaultKeeperOptions, configDir?: string): Promise<VaultKeeper>;
@@ -101,6 +101,14 @@ export type ExecutableTrustRequiredReason = 'missing-choice' | 'conflicting-choi
 export class FetchError extends VaultError {
     constructor(message: string, url?: string);
     readonly url?: string;
+}
+
+// @public
+export interface FileFingerprint {
+    readonly dev: bigint;
+    readonly ino: bigint;
+    readonly mtimeNs: bigint;
+    readonly size: bigint;
 }
 
 // @public
@@ -412,7 +420,7 @@ export class VaultError extends Error {
 
 // @public
 export class VaultKeeper {
-    authorize(jwe: string): AuthorizeResult;
+    authorize(jwe: string): Promise<AuthorizeResult>;
     config(): VaultConfig;
     static create(options?: VaultKeeperOptions, configDir?: string): Promise<VaultKeeper>;
     delete(id: string): Promise<void>;
@@ -427,6 +435,7 @@ export class VaultKeeper {
 
 // @public
 export interface VaultKeeperOptions {
+    dangerouslySkipAclCheck?: boolean;
     // (undocumented)
     skipDoctor?: boolean;
 }
@@ -453,8 +462,13 @@ export interface WasmHostPlatform {
         exitCode: number;
     }>;
     fileExists(path: string): Promise<boolean>;
+    fileFingerprint(path: string): Promise<FileFingerprint | undefined>;
     fileModifiedMs?(path: string): Promise<number | undefined>;
     httpFetch(request: HttpFetchRequest): Promise<HttpFetchResponse>;
+    keyUnlock?(): {
+        passphrase?: string;
+        allowPlainKey?: boolean;
+    };
     legacyFileStoreDir?(): string;
     // (undocumented)
     listDir(path: string): Promise<string[]>;

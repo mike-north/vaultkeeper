@@ -4,36 +4,59 @@
     "default": ["{projectRoot}/**/*", "sharedGlobals"],
     "production": [
       "default",
-      "!{projectRoot}/**/*.test.ts",
+      // The WASM build emits the tests under src/test, so they are build inputs.
       "!{projectRoot}/test/**/*",
       "!{projectRoot}/vitest.config.ts"
     ],
     "sharedGlobals": [
+      "{workspaceRoot}/package.json",
+      // Dependency resolution comes from the workspace install. pnpm bin shims add caller-specific NODE_PATH entries.
+      "{workspaceRoot}/pnpm-lock.yaml",
+      "{workspaceRoot}/pnpm-workspace.yaml",
       "{workspaceRoot}/tsconfig.base.json",
       "{workspaceRoot}/eslint.config.ts",
-      "{workspaceRoot}/packages/vaultkeeper-wasm/host/trust-lock.js"
+      "{workspaceRoot}/packages/vaultkeeper-wasm/host/trust-lock.js",
+      { "runtime": "node -p \"[process.version, process.platform, process.arch].join('/')\"" },
+      { "env": "NODE_OPTIONS" },
+      { "env": "NODE_ENV" },
+      { "env": "CI" }
+    ],
+    "dependencyDeclarations": [
+      { "dependentTasksOutputFiles": "**/dist/**/*.{d.ts,d.cts,d.mts}", "transitive": true }
     ]
   },
   "targetDefaults": {
     "build": {
       "dependsOn": ["^build"],
       "cache": true,
-      "inputs": ["production", "^production"],
+      "inputs": ["production", "^production", "dependencyDeclarations"],
       "outputs": ["{projectRoot}/dist"]
     },
     "test": {
       "dependsOn": ["build", "^build"],
       "cache": true,
-      "inputs": ["default", "^production"]
+      "inputs": [
+        "default",
+        "^production",
+        { "dependentTasksOutputFiles": "**/dist/**/*", "transitive": true }
+      ]
     },
     "check:typecheck": {
       "dependsOn": ["^build"],
       "cache": true,
-      "inputs": ["default", "^production"]
+      "inputs": ["default", "^production", "dependencyDeclarations"]
     },
     "check:lint-ts": {
+      // Type-aware rules resolve workspace imports through built declarations.
+      "dependsOn": ["^build"],
       "cache": true,
-      "inputs": ["default"]
+      "inputs": [
+        "default",
+        "^production",
+        "dependencyDeclarations",
+        "{workspaceRoot}/packages/*/tsconfig*.json",
+        "{workspaceRoot}/crates/tsconfig.json"
+      ]
     },
     "check:format": {
       "cache": true,
@@ -42,14 +65,19 @@
     "check:api-report": {
       "dependsOn": ["build"],
       "cache": true,
-      "inputs": ["production", "^production"],
-      "outputs": ["{projectRoot}/api-report", "{projectRoot}/tmp/api-extractor"]
+      "inputs": ["production", "^production", "dependencyDeclarations"],
+      // The committed report is the expected API. Validation emits a candidate report, model, and rollups.
+      "outputs": ["{projectRoot}/tmp/api-reports", "{projectRoot}/tmp/api-extractor"]
     },
     "generate:api-report": {
       "dependsOn": ["build"],
       "cache": true,
-      "inputs": ["production", "^production"],
-      "outputs": ["{projectRoot}/api-report", "{projectRoot}/tmp/api-extractor"]
+      "inputs": ["production", "^production", "dependencyDeclarations"],
+      "outputs": [
+        "{projectRoot}/api-report",
+        "{projectRoot}/tmp/api-reports",
+        "{projectRoot}/tmp/api-extractor"
+      ]
     },
     "clean": {
       "cache": false

@@ -1,0 +1,11 @@
+{
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "name": "@vaultkeeper/cli-test-helpers",
+  "targets": {
+    "test": {
+      // The harness launches the workspace CLI using the host's executable search path.
+      "cache": false,
+      "dependsOn": ["build", "^build", { "projects": ["@vaultkeeper/cli"], "target": "build" }]
+    }
+  }
+}

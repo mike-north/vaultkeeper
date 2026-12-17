@@ -4,6 +4,8 @@
  * `exec(cmd, args)` behavior exactly: no stdin, the child inherits the host
  * process's environment unchanged, and the child inherits the host
  * process's current working directory unchanged.
+ *
+ * @public
  */
 export interface ExecOptions {
   /** Bytes piped to the child process's stdin. Omit to pipe nothing in. */
@@ -22,7 +24,11 @@ export interface ExecOptions {
   cwd?: string
 }
 
-/** A minimal HTTP request description for {@link WasmHostPlatform.httpFetch}. */
+/**
+ * A minimal HTTP request description for {@link WasmHostPlatform.httpFetch}.
+ *
+ * @public
+ */
 export interface HttpFetchRequest {
   method: string
   url: string
@@ -30,19 +36,43 @@ export interface HttpFetchRequest {
   body?: Uint8Array
 }
 
-/** The response produced by {@link WasmHostPlatform.httpFetch}. */
+/**
+ * The response produced by {@link WasmHostPlatform.httpFetch}.
+ *
+ * @public
+ */
 export interface HttpFetchResponse {
   status: number
   headers: Record<string, string>
   body: Uint8Array
 }
 
-/** Context for a {@link WasmHostPlatform.promptApproval} request. */
+/**
+ * Context for a {@link WasmHostPlatform.promptApproval} request.
+ *
+ * @public
+ */
 export interface ApprovalContext {
   /** Short machine-readable identifier for the action being approved (e.g. `'delegated-fetch'`). */
   action: string
   /** Human-readable detail shown to the approver (e.g. the resolved URL). */
   detail: string
+}
+
+/**
+ * Metadata identifying one published version of a file. Bigints preserve file
+ * identity and timestamp precision at the WASM boundary.
+ * @public
+ */
+export interface FileFingerprint {
+  /** Device or volume on which the file identity is unique, as an unsigned 64-bit value. */
+  readonly dev: bigint
+  /** File identity on that device or volume, as an unsigned 128-bit value. */
+  readonly ino: bigint
+  /** File length in bytes, as an unsigned 64-bit value. */
+  readonly size: bigint
+  /** Modification time in nanoseconds since the Unix epoch, as a signed 128-bit value. */
+  readonly mtimeNs: bigint
 }
 
 /**
@@ -56,6 +86,8 @@ export interface ApprovalContext {
  * vault (no `VaultKeeper` method calls, no `createVaultKeeper()`) during
  * their own execution. The Rust core does not guard against reentrant
  * calls; violating this can deadlock or corrupt in-flight state.
+ *
+ * @public
  */
 export interface WasmHostPlatform {
   /**
@@ -179,6 +211,15 @@ export interface WasmHostPlatform {
    * {@link createNodeHost} implements it.
    */
   fileModifiedMs?(path: string): Promise<number | undefined>
+
+  /**
+   * Sample the target's device, inode, byte length and nanosecond mtime in one
+   * metadata query, following links like {@link WasmHostPlatform.readFile}.
+   * Resolve to undefined only when the target is absent. The result uses the
+   * same fields as a Node stat with bigint enabled. {@link createNodeHost}
+   * supplies this method for persisted token authorization and issuance.
+   */
+  fileFingerprint(path: string): Promise<FileFingerprint | undefined>
   /**
    * Acquire exclusive access to the trust manifest at the supplied lock path.
    * Return the resolved directory containing the acquired lock and a
@@ -250,6 +291,14 @@ export interface WasmHostPlatform {
    */
   legacyFileStoreDir?(): string
   /**
+   * How store keys are opened: the passphrase that wraps them, and whether a
+   * plain key file may be used (development only). A host without this method
+   * is locked: no file store or signing key can be created or opened.
+   * {@link createNodeHost} reads `VAULTKEEPER_PASSPHRASE` and
+   * `VAULTKEEPER_DEV_PLAIN_KEY=1` from the environment.
+   */
+  keyUnlock?(): { passphrase?: string; allowPlainKey?: boolean }
+  /**
    * Perform an HTTP request through the host's networking stack (issue
    * #239). {@link createNodeHost} implements this over the global `fetch`.
    *
@@ -278,6 +327,8 @@ export interface WasmHostPlatform {
  * not landed when this contract was published. This type is the seam that
  * lets a host probe/report capabilities today without inventing a parallel
  * convention; expect its shape to narrow once #242 lands.
+ *
+ * @public
  */
 export type HostBackendCapabilities = Record<string, unknown>
 
@@ -306,6 +357,8 @@ export type HostBackendCapabilities = Record<string, unknown>
  * (issue #237) they depend on had not landed when this contract was
  * published. Registry dispatch (making a `JsSecretBackend` reachable via
  * `BackendRegistry`) is also a later phase.
+ *
+ * @public
  */
 export interface HostSecretBackend {
   readonly type: string
@@ -336,15 +389,26 @@ export interface HostSecretBackend {
   signWithKey?(name: string, data: Uint8Array): Promise<Uint8Array>
 }
 
-/** Options for creating a WasmVaultKeeper instance. */
+/**
+ * Options for creating a WasmVaultKeeper instance.
+ *
+ * @public
+ */
 export interface VaultKeeperOptions {
   skipDoctor?: boolean
+  /**
+   * Permit the built-in Node host to write when it cannot clear a macOS staging ACL.
+   * Defaults to false. Each affected write warns that other users may be able to read the key.
+   */
+  dangerouslySkipAclCheck?: boolean
 }
 
 /**
  * Options for {@link VaultKeeper.setup} that are independent of the mandatory
  * executable-trust choice. Intersected with that choice to form
  * {@link SetupOptions}.
+ *
+ * @public
  */
 export interface SetupOptionsBase {
   ttlMinutes?: number
@@ -377,6 +441,8 @@ export interface SetupOptionsBase {
  * runtime backstop for callers without static typing (e.g. plain JavaScript),
  * and is still thrown if `executablePath` is the retired legacy `'dev'`
  * sentinel. This mirrors the TypeScript `vaultkeeper` library's `SetupOptions`.
+ *
+ * @public
  */
 export type SetupOptions = SetupOptionsBase &
   (
@@ -404,10 +470,18 @@ export type SetupOptions = SetupOptionsBase &
       }
   )
 
-/** Trust tier classification. */
+/**
+ * Trust tier classification.
+ *
+ * @public
+ */
 export type TrustTier = '1' | '2' | '3'
 
-/** Key status in the vault response. */
+/**
+ * Key status in the vault response.
+ *
+ * @public
+ */
 export type KeyStatus = 'current' | 'previous' | 'deprecated'
 
 /**
@@ -416,6 +490,8 @@ export type KeyStatus = 'current' | 'previous' | 'deprecated'
  * The raw secret value (`val`) is deliberately **absent** — it is never part
  * of `authorize()`'s return shape. Read the secret through
  * {@link SecretAccessor} instead.
+ *
+ * @public
  */
 export interface VaultClaims {
   jti: string
@@ -429,7 +505,11 @@ export interface VaultClaims {
   ref: string
 }
 
-/** Response from token authorization. */
+/**
+ * Response from token authorization.
+ *
+ * @public
+ */
 export interface VaultResponse {
   keyStatus: KeyStatus
   rotatedJwt?: string | null
@@ -442,6 +522,8 @@ export interface VaultResponse {
  * plaintext secret is exposed only through a single `read()` callback and
  * cannot be read a second time. This keeps the secret out of the default
  * return shape and confines its lifetime to the callback.
+ *
+ * @public
  */
 export interface SecretAccessor {
   /**
@@ -460,6 +542,8 @@ export interface SecretAccessor {
  * Authorization result. Combines the validated claims (secret redacted), the
  * response metadata, and a one-time {@link SecretAccessor} for the plaintext
  * secret.
+ *
+ * @public
  */
 export interface AuthorizeResult {
   claims: VaultClaims
@@ -467,7 +551,11 @@ export interface AuthorizeResult {
   secret: SecretAccessor
 }
 
-/** Preflight check status (Rust kebab-case serialization). */
+/**
+ * Preflight check status (Rust kebab-case serialization).
+ *
+ * @public
+ */
 export type PreflightCheckStatus = 'ok' | 'missing' | 'version-unsupported'
 
 /**
@@ -479,6 +567,8 @@ export type PreflightCheckStatus = 'ok' | 'missing' | 'version-unsupported'
  * `required` reflects whether this dependency is required for the
  * active/configured backend(s); plugin-backend checks (`op`, `ykman`) are
  * `required: false` when their backend isn't enabled (issue #116).
+ *
+ * @public
  */
 export interface PreflightCheck {
   name: string
@@ -488,7 +578,11 @@ export interface PreflightCheck {
   required: boolean
 }
 
-/** Overall preflight result. */
+/**
+ * Overall preflight result.
+ *
+ * @public
+ */
 export interface PreflightResult {
   ready: boolean
   checks: PreflightCheck[]
@@ -496,7 +590,11 @@ export interface PreflightResult {
   nextSteps: string[]
 }
 
-/** Vault configuration. */
+/**
+ * Vault configuration.
+ *
+ * @public
+ */
 export interface VaultConfig {
   version: number
   backends: {

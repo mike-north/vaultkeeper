@@ -48,6 +48,7 @@ vi.mock('../../../src/util/at-rest.js', async (importOriginal) => {
 
 import { FileBackend } from '../../../src/backend/file-backend.js'
 import { encryptGcm } from '../../../src/util/at-rest.js'
+import { encodeKeyFile } from '../../../src/util/key-unlock.js'
 import { DecryptionError, FilesystemError, SecretNotFoundError } from '../../../src/errors.js'
 
 describe('FileBackend ownership probes', () => {
@@ -193,7 +194,7 @@ describe('FileBackend ownership mirrors the Rust layout rules', () => {
     }
   })
 
-  it('deletes both entries in the shared layout when .keys.wrap is unreadable', async () => {
+  it('preserves both entries in the shared layout when .keys.wrap is unreadable', async () => {
     const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-shared-delete-'))
     const signingDir = path.join(configDir, 'signing')
     await fs.mkdir(signingDir, { recursive: true })
@@ -208,11 +209,76 @@ describe('FileBackend ownership mirrors the Rust layout rules', () => {
       // A directory cannot be read as a key, even by a privileged process.
       await fs.mkdir(path.join(configDir, '.keys.wrap'))
 
-      await expect(backend.delete('ident')).resolves.toBeUndefined()
-      await expect(fs.access(path.join(signingDir, `${hexId('ident')}.sec`))).rejects.toMatchObject(
-        { code: 'ENOENT' },
+      await expect(backend.delete('ident')).rejects.toThrow(/Cannot classify.*signing.*key.*retry/i)
+      await expect(backend.retrieve('ident')).resolves.toBe('secret')
+      await expect(fs.readFile(reserved, 'utf8')).resolves.toBe(reservedEnvelope)
+    } finally {
+      await fs.rm(configDir, { recursive: true, force: true })
+    }
+  })
+
+  it('requires the correct passphrase to preserve a wrapped signing identity during delete', async () => {
+    const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-wrapped-delete-'))
+    const signingDir = path.join(configDir, 'signing')
+    const prefix = path.join(signingDir, hexId('shared'))
+    const wrapKey = Buffer.alloc(32, 9)
+    const sealKey = Buffer.from(
+      crypto.hkdfSync(
+        'sha384',
+        wrapKey,
+        Buffer.alloc(0),
+        'vaultkeeper-core/backend/file/signing-key/v2',
+        32,
+      ),
+    )
+    const envelope = encryptGcm(sealKey, 'private-key-sentinel')
+    const backend = new FileBackend(signingDir, configDir)
+    try {
+      await fs.mkdir(signingDir)
+      await fs.writeFile(
+        path.join(configDir, '.keys.wrap'),
+        encodeKeyFile(wrapKey, 'wrap', {
+          passphrase: 'correct',
+          allowPlainKey: false,
+          memoryKib: 8,
+          iterations: 1,
+        }),
       )
-      await expect(fs.access(reserved)).rejects.toMatchObject({ code: 'ENOENT' })
+      await fs.writeFile(`${prefix}.enc`, envelope)
+      vi.stubEnv('VAULTKEEPER_PASSPHRASE', 'correct')
+      vi.stubEnv('VAULTKEEPER_KDF_COST', '8,1')
+      await backend.store('shared', 'replacement')
+      for (const passphrase of ['', 'wrong']) {
+        vi.stubEnv('VAULTKEEPER_PASSPHRASE', passphrase)
+        await expect(backend.delete('shared')).rejects.toThrow(
+          /Cannot classify.*signing.*key.*retry/i,
+        )
+        await expect(fs.readFile(`${prefix}.enc`, 'utf8')).resolves.toBe(envelope)
+        await expect(fs.access(`${prefix}.sec`)).resolves.toBeUndefined()
+      }
+      vi.stubEnv('VAULTKEEPER_PASSPHRASE', 'correct')
+      await backend.delete('shared')
+      await expect(fs.readFile(`${prefix}.enc`, 'utf8')).resolves.toBe(envelope)
+      await expect(fs.access(`${prefix}.sec`)).rejects.toMatchObject({ code: 'ENOENT' })
+    } finally {
+      vi.unstubAllEnvs()
+      wrapKey.fill(0)
+      sealKey.fill(0)
+      await fs.rm(configDir, { recursive: true, force: true })
+    }
+  })
+
+  it('deletes a replacement without reading the signing key when no older entry exists', async () => {
+    const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-no-older-entry-'))
+    const signingDir = path.join(configDir, 'signing')
+    const backend = new FileBackend(signingDir, configDir)
+    try {
+      await backend.store('shared', 'replacement')
+      await fs.mkdir(path.join(configDir, '.keys.wrap'))
+      await backend.delete('shared')
+      await expect(
+        fs.access(path.join(signingDir, `${hexId('shared')}.sec`)),
+      ).rejects.toMatchObject({ code: 'ENOENT' })
     } finally {
       await fs.rm(configDir, { recursive: true, force: true })
     }

@@ -20,7 +20,11 @@
  * boundary.
  */
 
-/** Base error for all `@vaultkeeper/wasm` errors. */
+/**
+ * Base error for all `@vaultkeeper/wasm` errors.
+ *
+ * @public
+ */
 export class VaultError extends Error {
   constructor(message: string) {
     super(message)
@@ -28,7 +32,11 @@ export class VaultError extends Error {
   }
 }
 
-/** Thrown when a requested secret does not exist in the backend store. */
+/**
+ * Thrown when a requested secret does not exist in the backend store.
+ *
+ * @public
+ */
 export class SecretNotFoundError extends VaultError {
   constructor(message: string) {
     super(message)
@@ -40,6 +48,8 @@ export class SecretNotFoundError extends VaultError {
  * Thrown when a stored secret entry cannot be decrypted — the ciphertext is
  * corrupted/truncated or the AES-GCM authentication tag failed to verify.
  * Mirrors the pure-TypeScript `vaultkeeper` library's `DecryptionError`.
+ *
+ * @public
  */
 export class DecryptionError extends VaultError {
   /**
@@ -65,6 +75,8 @@ export class DecryptionError extends VaultError {
  * inspect {@link FilesystemError.code} for the specific errno when one is
  * available. Mirrors the pure-TypeScript `vaultkeeper` library's
  * `FilesystemError` field names (`path`, `permission`, `code`).
+ *
+ * @public
  */
 export class FilesystemError extends VaultError {
   /**
@@ -116,6 +128,8 @@ export class FilesystemError extends VaultError {
  * Thrown when a JWE string is invalid or cannot be processed — structurally
  * malformed, decryption failure (wrong key, tampered ciphertext), or a
  * decrypted payload that does not match the expected claims schema.
+ *
+ * @public
  */
 export class InvalidTokenError extends VaultError {
   constructor(message: string) {
@@ -124,7 +138,11 @@ export class InvalidTokenError extends VaultError {
   }
 }
 
-/** Thrown when a JWE token has passed its expiration time (`exp` claim). */
+/**
+ * Thrown when a JWE token has passed its expiration time (`exp` claim).
+ *
+ * @public
+ */
 export class TokenExpiredError extends VaultError {
   /**
    * Whether the token can be refreshed by calling `setup()` again. When
@@ -143,6 +161,8 @@ export class TokenExpiredError extends VaultError {
 /**
  * Thrown when the encryption key used to create a JWE has been rotated out of
  * the grace period and can no longer be used for decryption.
+ *
+ * @public
  */
 export class KeyRotatedError extends VaultError {
   constructor(message: string) {
@@ -156,6 +176,8 @@ export class KeyRotatedError extends VaultError {
  * user interaction (e.g. biometric prompt or password entry) before access can
  * be granted. Mirrors the pure-TypeScript `vaultkeeper` library's
  * `BackendLockedError`.
+ *
+ * @public
  */
 export class BackendLockedError extends VaultError {
   /**
@@ -178,6 +200,8 @@ export class BackendLockedError extends VaultError {
  * Thrown when a hardware device (e.g. YubiKey or smart card) required for
  * authentication is not currently connected. Mirrors the pure-TypeScript
  * `vaultkeeper` library's `DeviceNotPresentError`.
+ *
+ * @public
  */
 export class DeviceNotPresentError extends VaultError {
   /**
@@ -200,6 +224,8 @@ export class DeviceNotPresentError extends VaultError {
  * Thrown when the user explicitly denies an authorization request for a
  * secret access operation. Mirrors the pure-TypeScript `vaultkeeper`
  * library's `AuthorizationDeniedError`.
+ *
+ * @public
  */
 export class AuthorizationDeniedError extends VaultError {
   constructor(message: string) {
@@ -212,6 +238,8 @@ export class AuthorizationDeniedError extends VaultError {
  * Thrown when an operation requires a backend capability (e.g.
  * presence-per-use) that the active backend cannot provide. Mirrors the
  * pure-TypeScript `vaultkeeper` library's `NotCapableError`.
+ *
+ * @public
  */
 export class NotCapableError extends VaultError {
   /**
@@ -244,6 +272,8 @@ export class NotCapableError extends VaultError {
  * Thrown when a required fresh, per-use human presence action was explicitly
  * declined by the human. Mirrors the pure-TypeScript `vaultkeeper` library's
  * `PresenceDeclinedError`.
+ *
+ * @public
  */
 export class PresenceDeclinedError extends VaultError {
   /**
@@ -266,6 +296,8 @@ export class PresenceDeclinedError extends VaultError {
  * Thrown when a required fresh, per-use human presence action did not happen
  * within the allotted time. Mirrors the pure-TypeScript `vaultkeeper`
  * library's `PresenceTimeoutError`.
+ *
+ * @public
  */
 export class PresenceTimeoutError extends VaultError {
   /**
@@ -296,6 +328,8 @@ export class PresenceTimeoutError extends VaultError {
 /**
  * Thrown when no configured backend is available or reachable. Mirrors the
  * pure-TypeScript `vaultkeeper` library's `BackendUnavailableError`.
+ *
+ * @public
  */
 export class BackendUnavailableError extends VaultError {
   /**
@@ -328,6 +362,8 @@ export class BackendUnavailableError extends VaultError {
  * Thrown when a required backend plugin is not installed on the current
  * system. Mirrors the pure-TypeScript `vaultkeeper` library's
  * `PluginNotFoundError`.
+ *
+ * @public
  */
 export class PluginNotFoundError extends VaultError {
   /**
@@ -358,6 +394,8 @@ export class PluginNotFoundError extends VaultError {
 /**
  * Thrown when the encryption key referenced by a JWE's `kid` header has been
  * explicitly revoked and is no longer available for decryption.
+ *
+ * @public
  */
 export class KeyRevokedError extends VaultError {
   constructor(message: string) {
@@ -369,6 +407,8 @@ export class KeyRevokedError extends VaultError {
 /**
  * Thrown when a JWE token has been explicitly blocked (e.g. after a single-use
  * token has already been consumed).
+ *
+ * @public
  */
 export class TokenRevokedError extends VaultError {
   constructor(message: string) {
@@ -380,6 +420,8 @@ export class TokenRevokedError extends VaultError {
 /**
  * Thrown when a token with a finite `use` limit has been presented more times
  * than the limit allows.
+ *
+ * @public
  */
 export class UsageLimitExceededError extends VaultError {
   constructor(message: string) {
@@ -391,6 +433,8 @@ export class UsageLimitExceededError extends VaultError {
 /**
  * Thrown when a key rotation is requested while a previous rotation is still
  * within its grace period (i.e. the previous key has not yet been retired).
+ *
+ * @public
  */
 export class RotationInProgressError extends VaultError {
   constructor(message: string) {
@@ -402,6 +446,8 @@ export class RotationInProgressError extends VaultError {
 /**
  * Thrown when a one-time secret accessor's `read()` is called after the
  * secret has already been consumed.
+ *
+ * @public
  */
 export class AccessorConsumedError extends VaultError {
   constructor(message: string) {
@@ -418,6 +464,8 @@ export class AccessorConsumedError extends VaultError {
  * mutually exclusive intents. `'legacy-dev-sentinel'` means `executablePath`
  * was the retired literal `'dev'` opt-out sentinel, which is no longer
  * supported and must be replaced with `skipTrust: true`.
+ *
+ * @public
  */
 export type ExecutableTrustRequiredReason =
   | 'missing-choice'
@@ -435,6 +483,8 @@ export type ExecutableTrustRequiredReason =
  * the retired `'dev'` sentinel as `executablePath` throws this error rather
  * than silently minting an unbound token. Inspect
  * {@link ExecutableTrustRequiredError.reason} to distinguish the cases.
+ *
+ * @public
  */
 export class ExecutableTrustRequiredError extends VaultError {
   /** Machine-readable discriminator; see {@link ExecutableTrustRequiredReason}. */
@@ -457,6 +507,8 @@ export class ExecutableTrustRequiredError extends VaultError {
  * re-approving. Re-approval is required before the executable can be bound
  * again. Inspect {@link IdentityMismatchError.previousHash} and
  * {@link IdentityMismatchError.currentHash} to see what changed.
+ *
+ * @public
  */
 export class IdentityMismatchError extends VaultError {
   /**
@@ -487,6 +539,8 @@ export class IdentityMismatchError extends VaultError {
 /**
  * Thrown when spawning or running a subprocess fails. Mirrors the
  * pure-TypeScript `vaultkeeper` library's `ExecError`.
+ *
+ * @public
  */
 export class ExecError extends VaultError {
   /**
@@ -508,6 +562,8 @@ export class ExecError extends VaultError {
  * Thrown when a caller requests a signing key algorithm that is not a
  * supported JOSE algorithm identifier. Mirrors the pure-TypeScript
  * `vaultkeeper` library's `InvalidAlgorithmError`.
+ *
+ * @public
  */
 export class InvalidAlgorithmError extends VaultError {
   /**
@@ -538,6 +594,8 @@ export class InvalidAlgorithmError extends VaultError {
  * Thrown when signing-key material cannot be parsed — corrupt or tampered key
  * material, or a structurally invalid public key supplied for verification.
  * Mirrors the pure-TypeScript `vaultkeeper` library's `InvalidKeyMaterialError`.
+ *
+ * @public
  */
 export class InvalidKeyMaterialError extends VaultError {
   constructor(message: string) {
@@ -549,6 +607,8 @@ export class InvalidKeyMaterialError extends VaultError {
 /**
  * Thrown when a named signing key does not exist in the active backend.
  * Mirrors the pure-TypeScript `vaultkeeper` library's `SigningKeyNotFoundError`.
+ *
+ * @public
  */
 export class SigningKeyNotFoundError extends VaultError {
   /**
@@ -570,6 +630,8 @@ export class SigningKeyNotFoundError extends VaultError {
  * Thrown when a signing key enrollment is attempted under a name that already
  * exists. Mirrors the pure-TypeScript `vaultkeeper` library's
  * `SigningKeyAlreadyExistsError`.
+ *
+ * @public
  */
 export class SigningKeyAlreadyExistsError extends VaultError {
   /**
@@ -591,6 +653,8 @@ export class SigningKeyAlreadyExistsError extends VaultError {
  * Thrown when a signing operation is requested against a backend that does
  * not implement the signing contract. Mirrors the pure-TypeScript
  * `vaultkeeper` library's `SigningNotSupportedError`.
+ *
+ * @public
  */
 export class SigningNotSupportedError extends VaultError {
   /**
@@ -621,6 +685,8 @@ export class SigningNotSupportedError extends VaultError {
 /**
  * Thrown when a delegated `fetch()` call fails before a `Response` can be
  * produced. Mirrors the pure-TypeScript `vaultkeeper` library's `FetchError`.
+ *
+ * @public
  */
 export class FetchError extends VaultError {
   /**
@@ -642,6 +708,8 @@ export class FetchError extends VaultError {
 /**
  * Thrown when a config value fails structural or semantic validation.
  * Mirrors the pure-TypeScript `vaultkeeper` library's `ConfigValidationError`.
+ *
+ * @public
  */
 export class ConfigValidationError extends VaultError {
   /**
@@ -673,6 +741,8 @@ export class ConfigValidationError extends VaultError {
  * Thrown when a config's `backends[].type` names a backend that is not
  * registered. A specialization of {@link ConfigValidationError}. Mirrors the
  * pure-TypeScript `vaultkeeper` library's `UnknownBackendTypeError`.
+ *
+ * @public
  */
 export class UnknownBackendTypeError extends ConfigValidationError {
   /**
@@ -709,6 +779,8 @@ export class UnknownBackendTypeError extends ConfigValidationError {
 /**
  * Thrown when a config file's contents cannot be parsed as JSON. Mirrors the
  * pure-TypeScript `vaultkeeper` library's `ConfigParseError`.
+ *
+ * @public
  */
 export class ConfigParseError extends VaultError {
   /**
@@ -739,6 +811,8 @@ export class ConfigParseError extends VaultError {
  * Thrown during initialization when a required system dependency is missing
  * or incompatible. Mirrors the pure-TypeScript `vaultkeeper` library's
  * `SetupError`.
+ *
+ * @public
  */
 export class SetupError extends VaultError {
   /**
@@ -762,6 +836,8 @@ export class SetupError extends VaultError {
  * v1 only implements the plain string values (`"secret"` | `"lease"`) —
  * every object-form `mode` is refused with this typed error, naming the
  * reserved mode, rather than a generic parse failure.
+ *
+ * @public
  */
 export class MaterializeModeUnsupportedError extends VaultError {
   /**
@@ -789,6 +865,8 @@ export class MaterializeModeUnsupportedError extends VaultError {
  * when `WasmHostPlatform.writeFileIfAbsent` is unavailable. Rotating or
  * revoking the token key requires `WasmHostPlatform.tryCreateLockFile`, the
  * exclusive lock shared with the native CLI and the TypeScript library.
+ *
+ * @public
  */
 export class LockingNotSupportedError extends VaultError {
   constructor(message: string) {
@@ -802,6 +880,8 @@ export class LockingNotSupportedError extends VaultError {
  * them. `ids` holds every record the scan identified; `paths` holds each
  * candidate that could not be read or whose ID could not be recovered.
  * Cleanup driven by `ids` alone would miss the records at `paths`.
+ *
+ * @public
  */
 export class InventoryIncompleteError extends VaultError {
   /** IDs of the records the scan identified, sorted. */
@@ -830,6 +910,8 @@ export class InventoryIncompleteError extends VaultError {
  * the exported `allVaultErrorCodes()`) and asserts it equals this list
  * exactly, sorted — catching drift between the two languages in either
  * direction.
+ *
+ * @internal
  */
 export const ALL_VAULT_ERROR_CODES = [
   'secret-not-found',
@@ -1003,6 +1085,8 @@ function toTrustRequiredReason(reason: unknown): ExecutableTrustRequiredReason {
  * Reconstruct a typed {@link VaultError} instance from a value thrown by the
  * WASM core. Unrecognized shapes are wrapped in a base {@link VaultError} so
  * that callers can always rely on `instanceof VaultError`.
+ *
+ * @internal
  */
 export function mapWasmError(thrown: unknown): VaultError {
   if (thrown instanceof VaultError) return thrown

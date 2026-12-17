@@ -8,7 +8,6 @@
  */
 
 /* eslint-disable @typescript-eslint/no-floating-promises -- node:test it() returns Promise but is not meant to be awaited inside describe() */
-/* eslint-disable n/no-unsupported-features/node-builtins -- test.describe is stable in our CI Node version */
 
 import { spawn } from 'node:child_process'
 import { describe, it } from 'node:test'
@@ -51,8 +50,10 @@ import {
   IdentityMismatchError,
   AuthorizationDeniedError,
   TokenExpiredError,
+  TokenRevokedError,
   UsageLimitExceededError,
 } from '../index.js'
+import type { WasmHostPlatform } from '../index.js'
 import { canonicalProcessIdentityEnvironment, withPublicationLock } from '../publication-lock.js'
 
 /**
@@ -145,6 +146,19 @@ function fileEnvelope(key: Buffer, value: string): string {
   const cipher = createCipheriv('aes-256-gcm', key, iv)
   const ciphertext = Buffer.concat([cipher.update(value), cipher.final()])
   return [iv, cipher.getAuthTag(), ciphertext].map((part) => part.toString('base64')).join(':')
+}
+
+/** Use the identity of each published array as the inode in a map-backed host. */
+function memoryFingerprints(files: Map<string, Uint8Array>): WasmHostPlatform['fileFingerprint'] {
+  const inodes = new WeakMap<Uint8Array, bigint>()
+  let nextInode = 1n
+  return (file) => {
+    const bytes = files.get(file)
+    if (bytes === undefined) return Promise.resolve(undefined)
+    const inode = inodes.get(bytes) ?? nextInode++
+    inodes.set(bytes, inode)
+    return Promise.resolve({ dev: 1n, ino: inode, size: BigInt(bytes.length), mtimeNs: 0n })
+  }
 }
 
 /** SHA-384 hex digest of `content`, matching the core's executable hashing. */
@@ -827,7 +841,7 @@ describe('@vaultkeeper/wasm SDK', () => {
               [secondToken, 'second value'],
             ]) {
               assert.ok(token)
-              const authorization = reopened.authorize(token)
+              const authorization = await reopened.authorize(token)
               try {
                 assert.equal(authorization.readSecret(), expected)
               } finally {
@@ -962,6 +976,7 @@ describe('@vaultkeeper/wasm SDK', () => {
           {
             ...host,
             fileExists: (path: string) => Promise.resolve(files.has(path)),
+            fileFingerprint: memoryFingerprints(files),
             readFile(path: string): Promise<Uint8Array> {
               const content = files.get(path)
               if (content !== undefined) return Promise.resolve(content)
@@ -993,7 +1008,7 @@ describe('@vaultkeeper/wasm SDK', () => {
         }
         const reopened = await open()
         try {
-          const auth = reopened.authorize(token)
+          const auth = await reopened.authorize(token)
           try {
             assert.equal(auth.readSecret(), 'value')
           } finally {
@@ -1016,6 +1031,7 @@ describe('@vaultkeeper/wasm SDK', () => {
       const files = new Map<string, Uint8Array>()
 
       host.fileExists = (path: string) => Promise.resolve(files.has(path))
+      host.fileFingerprint = memoryFingerprints(files)
       host.readFile = (path: string): Promise<Uint8Array> => {
         const content = files.get(path)
         if (content !== undefined) return Promise.resolve(content)
@@ -1047,7 +1063,7 @@ describe('@vaultkeeper/wasm SDK', () => {
         }
         const reopened = await createVaultKeeper(host, { skipDoctor: true })
         try {
-          const auth = reopened.authorize(token)
+          const auth = await reopened.authorize(token)
           try {
             assert.equal(auth.readSecret(), 'value')
           } finally {
@@ -1203,7 +1219,7 @@ describe('@vaultkeeper/wasm SDK', () => {
     await withTempDir(async (dir) => {
       const vault = await createTestVault(dir)
       const token = await vault.setup('my-key', 'super-secret', { skipTrust: true })
-      const result = vault.authorize(token)
+      const result = await vault.authorize(token)
 
       assert.equal(result.claims.sub, 'my-key')
       // The raw secret is not on the claims — read it via the one-time accessor.
@@ -1261,7 +1277,7 @@ describe('@vaultkeeper/wasm SDK', () => {
 
       const vault = await createTestVault(dir)
       try {
-        const result = vault.authorize(token)
+        const result = await vault.authorize(token)
         assert.equal(result.claims.tid, '3')
         assert.equal(
           result.secret.read((value) => value),
@@ -2217,7 +2233,7 @@ describe('@vaultkeeper/wasm SDK', () => {
   it('authorize rejects invalid JWE token', async () => {
     await withTempDir(async (dir) => {
       const vault = await createTestVault(dir)
-      assert.throws(() => vault.authorize('not-a-valid-jwe'))
+      await assert.rejects(() => vault.authorize('not-a-valid-jwe'))
       vault.dispose()
     })
   })
@@ -2232,7 +2248,7 @@ describe('@vaultkeeper/wasm SDK', () => {
       assert.ok(segment, 'JWE should have a 4th segment')
       parts[3] = segment.slice(0, -4) + 'XXXX'
       const tampered = parts.join('.')
-      assert.throws(() => vault.authorize(tampered))
+      await assert.rejects(() => vault.authorize(tampered))
       vault.dispose()
     })
   })
@@ -2241,7 +2257,7 @@ describe('@vaultkeeper/wasm SDK', () => {
     await withTempDir(async (dir) => {
       const vault = await createTestVault(dir)
       const token = await vault.setup('ttl-key', 'ttl-value', { ttlMinutes: 5, skipTrust: true })
-      const result = vault.authorize(token)
+      const result = await vault.authorize(token)
       // exp should be iat + 300 seconds (5 minutes)
       assert.equal(result.claims.exp - result.claims.iat, 300)
       vault.dispose()
@@ -2252,7 +2268,7 @@ describe('@vaultkeeper/wasm SDK', () => {
     await withTempDir(async (dir) => {
       const vault = await createTestVault(dir)
       const token = await vault.setup('limit-key', 'limit-value', { useLimit: 3, skipTrust: true })
-      const result = vault.authorize(token)
+      const result = await vault.authorize(token)
       assert.equal(result.claims.use, 3)
       vault.dispose()
     })
@@ -2265,15 +2281,15 @@ describe('@vaultkeeper/wasm SDK', () => {
         const mint = () =>
           vault.setup('finite', 'synthetic-value', { skipTrust: true, useLimit: 1 })
         const exhausted = await mint()
-        vault.authorize(exhausted)
+        await vault.authorize(exhausted)
 
         // One consumed token plus 9,999 distinct admissions fills the live accounting table.
         for (let index = 1; index < 10_000; index++) {
-          vault.authorize(await mint())
+          await vault.authorize(await mint())
         }
 
         const overflow = await mint()
-        assert.throws(() => vault.authorize(overflow), AuthorizationDeniedError)
+        await assert.rejects(() => vault.authorize(overflow), AuthorizationDeniedError)
         // A distinct table can admit another token and displace the original
         // JTI in the shared blocklist. The original table must still deny it.
         await withTempDir(async (otherDir) => {
@@ -2283,12 +2299,12 @@ describe('@vaultkeeper/wasm SDK', () => {
               skipTrust: true,
               useLimit: 1,
             })
-            other.authorize(extra)
+            await other.authorize(extra)
           } finally {
             other.dispose()
           }
         })
-        assert.throws(() => vault.authorize(exhausted), UsageLimitExceededError)
+        await assert.rejects(() => vault.authorize(exhausted), UsageLimitExceededError)
       } finally {
         vault.dispose()
       }
@@ -2307,21 +2323,21 @@ describe('@vaultkeeper/wasm SDK', () => {
         const mint = () =>
           vault.setup('rollback', 'synthetic-value', { skipTrust: true, ttlMinutes: 1 })
         const old = await mint()
-        vault.authorize(old)
+        await vault.authorize(old)
 
         wallMs += 120_000
-        assert.throws(() => vault.authorize(old), TokenExpiredError)
+        await assert.rejects(() => vault.authorize(old), TokenExpiredError)
         wallMs = start
-        assert.throws(() => vault.authorize(old), TokenExpiredError)
+        await assert.rejects(() => vault.authorize(old), TokenExpiredError)
         const fresh = await mint()
-        vault.authorize(fresh)
+        await vault.authorize(fresh)
 
         steadyMs += 59_000
         wallMs += 59_000
-        vault.authorize(fresh)
+        await vault.authorize(fresh)
         steadyMs += 1_000
         wallMs += 1_000
-        assert.throws(() => vault.authorize(fresh), TokenExpiredError)
+        await assert.rejects(() => vault.authorize(fresh), TokenExpiredError)
       } finally {
         vault.dispose()
       }
@@ -2333,12 +2349,12 @@ describe('@vaultkeeper/wasm SDK', () => {
       const vault = await createTestVault(dir)
       const token = await vault.setup('rotate-key', 'rotate-value', { skipTrust: true })
       await vault.rotateKey()
-      const result = vault.authorize(token)
+      const result = await vault.authorize(token)
       // Old token decrypted with previous key
       assert.equal(result.response.keyStatus, 'previous')
       assert.ok(result.response.rotatedJwt, 'should provide re-encrypted token')
       // The re-encrypted token should work with the current key
-      const result2 = vault.authorize(result.response.rotatedJwt)
+      const result2 = await vault.authorize(result.response.rotatedJwt)
       assert.equal(result2.response.keyStatus, 'current')
       assert.equal(
         result2.secret.read((value) => value),
@@ -2354,10 +2370,10 @@ describe('@vaultkeeper/wasm SDK', () => {
       const token = await vault.setup('revoke-key', 'revoke-value', { skipTrust: true })
       await vault.revokeKey()
       // Old token should be rejected — key was revoked
-      assert.throws(() => vault.authorize(token), /revoked|unknown/i)
+      await assert.rejects(() => vault.authorize(token), /revoked|unknown/i)
       // New tokens should still work
       const newToken = await vault.setup('post-revoke', 'new-value', { skipTrust: true })
-      const result = vault.authorize(newToken)
+      const result = await vault.authorize(newToken)
       assert.equal(
         result.secret.read((value) => value),
         'new-value',
@@ -2388,7 +2404,7 @@ describe('@vaultkeeper/wasm SDK', () => {
       first.dispose()
 
       const second = await createTestVault(dir)
-      const result = second.authorize(token)
+      const result = await second.authorize(token)
       assert.equal(
         result.secret.read((value) => value),
         'cross-value',
@@ -2406,6 +2422,222 @@ describe('@vaultkeeper/wasm SDK', () => {
       const second = await createTestVault(dir)
       await assert.rejects(() => second.rotateKey(), /rotation/i)
       second.dispose()
+    })
+  })
+
+  it('open vaults reject revoked tokens and mint with the replacement key', async () => {
+    await withTempDir(async (dir) => {
+      const reader = await createTestVault(dir)
+      const writer = await createTestVault(dir)
+      const minter = await createTestVault(dir)
+      try {
+        const original = await reader.setup('shared', 'value', { skipTrust: true })
+        await writer.revokeKey()
+        await assert.rejects(() => reader.authorize(original), KeyRevokedError)
+        const replacement = await minter.setup('shared', 'value', { skipTrust: true })
+        assert.equal((await writer.authorize(replacement)).response.keyStatus, 'current')
+
+        await writer.rotateKey()
+        const { response } = await reader.authorize(replacement)
+        assert.equal(response.keyStatus, 'previous')
+        assert.ok(response.rotatedJwt)
+        assert.equal((await writer.authorize(response.rotatedJwt)).response.keyStatus, 'current')
+      } finally {
+        reader.dispose()
+        writer.dispose()
+        minter.dispose()
+      }
+    })
+  })
+
+  it('fails closed if checking or loading keys.enc fails', async () => {
+    await withTempDir(async (dir) => {
+      const vault = await createTestVault(dir)
+      try {
+        const mint = () => vault.setup('shared', 'value', { skipTrust: true })
+        const token = await mint()
+        const authorize = () => vault.authorize(token)
+        const statePath = join(dir, 'keys.enc')
+        await unlink(statePath)
+        for (const operation of [authorize, mint]) {
+          await assert.rejects(operation, {
+            name: 'FilesystemError',
+            message: /keys\.enc.*restore.*retry/i,
+          })
+        }
+        await writeFile(statePath, 'damaged key state')
+        for (const operation of [authorize, mint]) {
+          await assert.rejects(operation, {
+            name: 'DecryptionError',
+            message: /keys\.enc.*restore/is,
+          })
+        }
+      } finally {
+        vault.dispose()
+      }
+    })
+  })
+
+  it('does not reread unchanged token keys through the host bridge', async (t) => {
+    await withTempDir(async (dir) => {
+      const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+      const host = createNodeHost(dir)
+      const reads = t.mock.method(host, 'readFile')
+      const fileFingerprint = host.fileFingerprint.bind(host)
+      let stats = 0
+      host.fileFingerprint = (file) => {
+        if (file === join(dir, 'keys.enc')) stats++
+        return fileFingerprint(file)
+      }
+      const vault = await createVaultKeeper(host, { skipDoctor: true })
+      try {
+        const mint = () => vault.setup('shared', 'value', { skipTrust: true })
+        const before = reads.mock.calls.filter(
+          ({ arguments: [file] }) => file === join(dir, 'keys.enc'),
+        ).length
+        const beforeStats = stats
+        const token = await mint()
+        const authorization = await vault.authorize(token)
+        authorization.free()
+        assert.equal(stats, beforeStats + 2)
+        assert.equal(
+          reads.mock.calls.filter(({ arguments: [file] }) => file === join(dir, 'keys.enc')).length,
+          before,
+        )
+      } finally {
+        vault.free()
+      }
+    })
+  })
+
+  it('tells untyped hosts to implement fileFingerprint when token operations require it', async () => {
+    await withTempDir(async (dir) => {
+      const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+      // The raw bindings also accept hosts supplied by untyped JavaScript.
+      const legacyHost: Partial<WasmHostPlatform> = createNodeHost(dir)
+      delete legacyHost.fileFingerprint
+      const vault = await createVaultKeeper(legacyHost, { skipDoctor: true })
+      try {
+        await assert.rejects(() => vault.setup('shared', 'value', { skipTrust: true }), {
+          vaultErrorCode: 'filesystem',
+          code: 'ENOTSUP',
+          message: /keys\.enc.*implement.*WasmHostPlatform\.fileFingerprint.*createNodeHost/i,
+        })
+        await assert.rejects(
+          () => vault.setup('shared', 'value', { skipTrust: true }),
+          (err: unknown) =>
+            typeof err === 'object' &&
+            err !== null &&
+            'message' in err &&
+            typeof err.message === 'string' &&
+            !/restore/i.test(err.message),
+        )
+      } finally {
+        vault.free()
+      }
+    })
+  })
+
+  it('uses structured BigInt metadata without losing high inode bits or signed mtime', async () => {
+    await withTempDir(async (dir) => {
+      const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+      let ino = 1n << 100n
+      const host = {
+        ...createNodeHost(dir),
+        fileFingerprint: () => Promise.resolve({ dev: 1n, ino, size: 128n, mtimeNs: -1n }),
+      }
+      const reader = await createVaultKeeper(host, { skipDoctor: true })
+      const writer = await createTestVault(dir)
+      try {
+        const token = await reader.setup('shared', 'value', { skipTrust: true })
+        await writer.revokeKey()
+        ino++
+        await assert.rejects(() => reader.authorize(token), { vaultErrorCode: 'key-revoked' })
+      } finally {
+        reader.free()
+        writer.dispose()
+      }
+    })
+  })
+
+  it('distinguishes filesystem ENOTSUP from a missing metadata callback', async () => {
+    await withTempDir(async (dir) => {
+      const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+      const host = createNodeHost(dir)
+      host.fileFingerprint = () =>
+        Promise.reject(
+          Object.assign(new Error('stat unsupported on this volume'), { code: 'ENOTSUP' }),
+        )
+      const vault = await createVaultKeeper(host, { skipDoctor: true })
+      try {
+        await assert.rejects(() => vault.setup('shared', 'value', { skipTrust: true }), {
+          vaultErrorCode: 'filesystem',
+          code: 'ENOTSUP',
+          message:
+            /^(?!.*(?:implement|restore)).*stat unsupported on this volume.*use a filesystem that reports file identities/i,
+        })
+      } finally {
+        vault.free()
+      }
+    })
+  })
+
+  it('diagnoses a fingerprint callback throwing a non-errno error', async () => {
+    await withTempDir(async (dir) => {
+      const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+      const host = createNodeHost(dir)
+      host.fileFingerprint = () => {
+        throw new TypeError('metadata adapter options are missing')
+      }
+      const vault = await createVaultKeeper(host, { skipDoctor: true })
+      try {
+        await assert.rejects(() => vault.setup('shared', 'value', { skipTrust: true }), {
+          vaultErrorCode: 'config-validation',
+          field: 'WasmHostPlatform.fileFingerprint',
+          message:
+            /^(?!.*restore).*fileFingerprint.*metadata adapter options are missing.*fix the callback/i,
+        })
+      } finally {
+        vault.free()
+      }
+    })
+  })
+
+  it('rejects malformed fingerprint fields as a host configuration error', async () => {
+    await withTempDir(async (dir) => {
+      const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+      const host = {
+        ...createNodeHost(dir),
+        fileFingerprint: () => Promise.resolve({ dev: 1, ino: 2n, size: 3n, mtimeNs: 4n }),
+      }
+      const vault = await createVaultKeeper(host, { skipDoctor: true })
+      try {
+        await assert.rejects(() => vault.setup('shared', 'value', { skipTrust: true }), {
+          vaultErrorCode: 'config-validation',
+          field: 'WasmHostPlatform.fileFingerprint',
+          message: /fileFingerprint.*return.*bigint/i,
+        })
+      } finally {
+        vault.free()
+      }
+    })
+  })
+
+  it('serializes concurrent authorizations against one finite-use budget', async () => {
+    await withTempDir(async (dir) => {
+      const vault = await createTestVault(dir)
+      try {
+        const token = await vault.setup('shared', 'value', { skipTrust: true, useLimit: 1 })
+        const results = await Promise.allSettled([vault.authorize(token), vault.authorize(token)])
+        assert.equal(results.filter(({ status }) => status === 'fulfilled').length, 1)
+        assert.ok(
+          results.some(
+            (result) => result.status === 'rejected' && result.reason instanceof TokenRevokedError,
+          ),
+        )
+      } finally {
+        vault.dispose()
+      }
     })
   })
 
@@ -2430,15 +2662,15 @@ describe('@vaultkeeper/wasm SDK', () => {
       t.after(() => {
         reader.dispose()
       })
-      assert.throws(() => reader.authorize(revokedToken), KeyRevokedError)
-      const authorization = reader.authorize(validToken)
+      await assert.rejects(() => reader.authorize(revokedToken), KeyRevokedError)
+      const authorization = await reader.authorize(validToken)
       assert.equal(authorization.response.keyStatus, 'previous')
       assert.equal(
         authorization.secret.read((value) => value),
         'new-value',
       )
       // The stale instance adopted the published state too.
-      assert.throws(() => stale.authorize(revokedToken), KeyRevokedError)
+      await assert.rejects(() => stale.authorize(revokedToken), KeyRevokedError)
       await assert.rejects(() => stale.rotateKey(), RotationInProgressError)
     })
   })
@@ -2478,7 +2710,7 @@ describe('@vaultkeeper/wasm SDK', () => {
     await withTempDir(async (dir) => {
       const vault = await createTestVault(dir)
       const token = await vault.setup('claim-key', 'claim-value', { skipTrust: true })
-      const result = vault.authorize(token)
+      const result = await vault.authorize(token)
       const claims = result.claims
       // Verify all expected fields exist
       assert.ok(typeof claims.jti === 'string')
@@ -2540,8 +2772,8 @@ describe('@vaultkeeper/wasm SDK', () => {
       const vault = await createTestVault(dir)
       const token1 = await vault.setup('key1', 'val1', { skipTrust: true })
       const token2 = await vault.setup('key2', 'val2', { skipTrust: true })
-      const result1 = vault.authorize(token1)
-      const result2 = vault.authorize(token2)
+      const result1 = await vault.authorize(token1)
+      const result2 = await vault.authorize(token2)
       assert.notEqual(result1.claims.jti, result2.claims.jti, 'JTIs must be unique')
       vault.dispose()
     })
@@ -2552,7 +2784,7 @@ describe('@vaultkeeper/wasm SDK', () => {
       const vault = await createTestVault(dir)
       // setup accepts empty name but authorize should reject (claims validation)
       const token = await vault.setup('', 'some-value', { skipTrust: true })
-      assert.throws(() => vault.authorize(token), /sub must not be empty/)
+      await assert.rejects(() => vault.authorize(token), /sub must not be empty/)
       vault.dispose()
     })
   })
@@ -2562,7 +2794,7 @@ describe('@vaultkeeper/wasm SDK', () => {
       const vault = await createTestVault(dir)
       // setup accepts empty value but authorize should reject (claims validation)
       const token = await vault.setup('some-name', '', { skipTrust: true })
-      assert.throws(() => vault.authorize(token), /val must not be empty/)
+      await assert.rejects(() => vault.authorize(token), /val must not be empty/)
       vault.dispose()
     })
   })
@@ -2611,7 +2843,7 @@ describe('@vaultkeeper/wasm SDK', () => {
         backendType: 'file',
         skipTrust: true,
       })
-      const result = vault.authorize(token)
+      const result = await vault.authorize(token)
       assert.equal(result.claims.bkd, 'file')
       vault.dispose()
     })
@@ -2624,7 +2856,7 @@ describe('@vaultkeeper/wasm SDK', () => {
       // We can't easily test this without controlling time, but we can test that
       // the claims contain the expected TTL calculation
       const token = await vault.setup('ttl-test', 'ttl-value', { ttlMinutes: 1, skipTrust: true })
-      const result = vault.authorize(token)
+      const result = await vault.authorize(token)
       // exp should be iat + 60 seconds (1 minute)
       assert.equal(result.claims.exp - result.claims.iat, 60)
       vault.dispose()
@@ -2640,7 +2872,7 @@ describe('@vaultkeeper/wasm security parity (issue #66)', () => {
     await withTempDir(async (dir) => {
       const vault = await createTestVault(dir)
       const token = await vault.setup('leak-key', 'test-secret-123', { skipTrust: true })
-      const result = vault.authorize(token)
+      const result = await vault.authorize(token)
 
       // The pre-fix leak was at result.claims.val — it must be gone.
       assert.equal(
@@ -2665,7 +2897,7 @@ describe('@vaultkeeper/wasm security parity (issue #66)', () => {
     await withTempDir(async (dir) => {
       const vault = await createTestVault(dir)
       const token = await vault.setup('accessor-key', 'accessor-secret', { skipTrust: true })
-      const result = vault.authorize(token)
+      const result = await vault.authorize(token)
 
       assert.equal(result.secret.available, true)
       const value = result.secret.read((s) => s.toUpperCase())
@@ -2695,7 +2927,7 @@ describe('@vaultkeeper/wasm security parity (issue #66)', () => {
   it('authorize() of a malformed token throws a typed InvalidTokenError', async () => {
     await withTempDir(async (dir) => {
       const vault = await createTestVault(dir)
-      assert.throws(
+      await assert.rejects(
         () => vault.authorize('not-a-valid-jwe'),
         (err: unknown) => err instanceof InvalidTokenError && err instanceof VaultError,
       )
@@ -2711,7 +2943,7 @@ describe('@vaultkeeper/wasm security parity (issue #66)', () => {
       const segment = parts[3]
       assert.ok(segment, 'JWE should have a 4th segment')
       parts[3] = segment.slice(0, -4) + 'XXXX'
-      assert.throws(
+      await assert.rejects(
         () => vault.authorize(parts.join('.')),
         (err: unknown) => err instanceof InvalidTokenError,
       )
@@ -2793,7 +3025,7 @@ describe('@vaultkeeper/wasm setup() contract (issue #104)', () => {
       await vault.store('contract-key', 'stored-value')
 
       const token = await vault.setup('contract-key', 'argument-value', { skipTrust: true })
-      const result = vault.authorize(token)
+      const result = await vault.authorize(token)
 
       assert.equal(
         result.secret.read((value) => value),
@@ -2892,7 +3124,7 @@ describe('@vaultkeeper/wasm setup() explicit-trust contract (issue #147)', () =>
     await withTempDir(async (dir) => {
       const vault = await createTestVault(dir)
       const token = await vault.setup('skip', 'value', { skipTrust: true })
-      const result = vault.authorize(token)
+      const result = await vault.authorize(token)
       // The 'dev' sentinel is the explicit no-binding identity.
       assert.equal(result.claims.exe, 'dev')
       vault.dispose()
@@ -2905,7 +3137,7 @@ describe('@vaultkeeper/wasm setup() explicit-trust contract (issue #147)', () =>
       const exe = await writeFakeExecutable(dir, 'app.bin', 'fake-executable-contents')
 
       const token = await vault.setup('bound-path', 'value', { executablePath: exe.path })
-      const result = vault.authorize(token)
+      const result = await vault.authorize(token)
       // The exe claim holds the verified SHA-384 hash, not the raw path.
       assert.equal(result.claims.exe, exe.hash)
       vault.dispose()
@@ -2981,7 +3213,7 @@ describe('@vaultkeeper/wasm setup() executable-trust verification (issue #166)',
 
       await vault.setup('s', 'v', { executablePath: exe.path })
       const token = await vault.setup('s', 'v', { executablePath: exe.path })
-      const result = vault.authorize(token)
+      const result = await vault.authorize(token)
       assert.equal(result.claims.exe, exe.hash)
       vault.dispose()
     })
@@ -3232,7 +3464,7 @@ describe('@vaultkeeper/wasm non-string input guards (issue #192)', () => {
   it('authorize(number) throws a typed InvalidTokenError, not a native fault', async () => {
     await withTempDir(async (dir) => {
       const vault = await createTestVault(dir)
-      assert.throws(
+      await assert.rejects(
         // @ts-expect-error deliberately passing a non-string to exercise the runtime guard (issue #192)
         () => vault.authorize(42),
         (err: unknown) => err instanceof InvalidTokenError && err instanceof VaultError,
@@ -3244,7 +3476,7 @@ describe('@vaultkeeper/wasm non-string input guards (issue #192)', () => {
   it('authorize(object) throws a typed InvalidTokenError, not a native fault', async () => {
     await withTempDir(async (dir) => {
       const vault = await createTestVault(dir)
-      assert.throws(
+      await assert.rejects(
         // @ts-expect-error deliberately passing a non-string to exercise the runtime guard (issue #192)
         () => vault.authorize({}),
         (err: unknown) => err instanceof InvalidTokenError && err instanceof VaultError,
@@ -3260,7 +3492,7 @@ describe('@vaultkeeper/wasm non-string input guards (issue #192)', () => {
       // without an intervening `await`. The pending Promise must be rejected by
       // the guard, never handed to WASM.
       const unawaitedSetup = vault.setup('oops', 'value', { skipTrust: true })
-      assert.throws(
+      await assert.rejects(
         // @ts-expect-error deliberately passing a Promise to exercise the runtime guard (issue #192)
         () => vault.authorize(unawaitedSetup),
         (err: unknown) => err instanceof InvalidTokenError && err instanceof VaultError,
@@ -3275,7 +3507,7 @@ describe('@vaultkeeper/wasm non-string input guards (issue #192)', () => {
     await withTempDir(async (dir) => {
       const vault = await createTestVault(dir)
       const token = await vault.setup('guard-key', 'guard-value', { skipTrust: true })
-      const result = vault.authorize(token)
+      const result = await vault.authorize(token)
       assert.equal(
         result.secret.read((s) => s),
         'guard-value',

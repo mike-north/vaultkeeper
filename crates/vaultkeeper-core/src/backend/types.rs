@@ -2,6 +2,7 @@
 
 use crate::errors::VaultError;
 use crate::types::{SigningAlgorithm, SigningPublicKey};
+pub use crate::util::key_unlock::KeyUnlock;
 use std::path::{Path, PathBuf};
 
 /// Output from a subprocess execution.
@@ -68,6 +69,34 @@ pub struct ApprovalContext<'a> {
     pub action: &'a str,
     /// Human-readable detail shown to the approver (e.g. the resolved URL).
     pub detail: &'a str,
+}
+
+/// Metadata that identifies one published version of a file.
+///
+/// Device and inode distinguish atomic replacements even when size and
+/// modification time coincide. Precision must come from the host filesystem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileFingerprint {
+    /// Device or volume on which the file identity is unique.
+    pub device: u64,
+    /// File identity on the device (up to 128 bits on Windows).
+    pub inode: u128,
+    /// File length in bytes.
+    pub size: u64,
+    /// Modification time in nanoseconds since the Unix epoch.
+    pub modified_ns: i128,
+}
+
+/// A host's metadata observation, including whether the host supplies the operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileFingerprintStatus {
+    /// Metadata for the file at the requested path.
+    Present(FileFingerprint),
+    /// The filesystem reported that the target does not exist.
+    Absent,
+    /// The host supplies no fingerprint operation. Filesystem failures from
+    /// an implemented operation are returned as errors instead.
+    NotImplemented,
 }
 
 /// Host platform abstraction for OS interactions.
@@ -425,6 +454,15 @@ pub trait HostPlatform: Send + Sync {
         Ok(None)
     }
 
+    /// Sample one file's metadata without reading its contents, following
+    /// links like [`HostPlatform::read_file`]. The default reports
+    /// [`FileFingerprintStatus::NotImplemented`]. An implemented metadata
+    /// read reports filesystem errors through `Err`, including `ENOTSUP`
+    /// from a filesystem that does not support the operation.
+    async fn file_fingerprint(&self, _path: &Path) -> Result<FileFingerprintStatus, VaultError> {
+        Ok(FileFingerprintStatus::NotImplemented)
+    }
+
     /// Acquire the exclusive trust-manifest lock for this config directory.
     ///
     /// `path` names the lock and `nonce` uniquely identifies this acquisition
@@ -453,6 +491,15 @@ pub trait HostPlatform: Send + Sync {
 
     /// Get config directory.
     fn config_dir(&self) -> &Path;
+
+    /// How store keys are opened on this host: the passphrase that wraps them,
+    /// and whether a plain key file may be used (development only).
+    ///
+    /// The default is locked, so a host must supply a passphrase before any
+    /// file store or signing key can be created or opened.
+    fn key_unlock(&self) -> KeyUnlock {
+        KeyUnlock::locked()
+    }
 
     /// Return the pre-#99 file-store directory when this host shares storage
     /// with clients that still consult `$HOME/.vaultkeeper/file`.

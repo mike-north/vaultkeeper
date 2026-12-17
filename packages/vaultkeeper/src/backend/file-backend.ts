@@ -49,7 +49,8 @@ import {
   readWrapKey,
   replaceFile,
 } from '../util/at-rest.js'
-import { makeOwnerOnlyDir, publishFile } from '../util/publish-file.js'
+import { decodeKeyFileForProof } from '../util/key-unlock.js'
+import { makeOwnerOnlyDir, publishKeyFile } from '../util/publish-file.js'
 import { getDefaultConfigDir, getPlatformDefaultConfigDir } from '../config.js'
 import type { ListableBackend, SigningBackend } from './types.js'
 import type { SigningAlgorithm, SigningPublicKey } from '../types.js'
@@ -378,6 +379,7 @@ async function ensureStorageDir(storageDir: string): Promise<void> {
 async function getOrCreateKey(
   storageDir: string,
   isSigningEntry: (entryPath: string) => Promise<boolean>,
+  dangerouslySkipAclCheck: boolean,
   publication: WrapKeyPublication = 'ordinary',
 ): Promise<Buffer> {
   // Creation publishes by hard link (or a `.vkl`-guarded rename) and repair by
@@ -397,7 +399,7 @@ async function getOrCreateKey(
         { path: path.join(storageDir, SIGNING_DIR_NAME), suffixes: [SECRET_SUFFIX] },
       ],
     },
-    { noFollow: true },
+    { noFollow: true, dangerouslySkipAclCheck },
   )
 }
 
@@ -425,6 +427,8 @@ export class FileBackend implements ListableBackend, SigningBackend {
   readonly #configDir: string
   /** Directory holding encrypted signing-key private material. */
   readonly #signingDir: string
+  /** Caller opt-in to continue when macOS ACL removal is unavailable. */
+  readonly #dangerouslySkipAclCheck: boolean
   /**
    * Legacy lookup and deletion directory for the machine-default backend.
    * `undefined` when an explicit `storageDir` or a custom config directory
@@ -441,8 +445,10 @@ export class FileBackend implements ListableBackend, SigningBackend {
    *   operation must never claim. Defaults to `getDefaultConfigDir()`, also
    *   when `storageDir` is given, so an explicit storage path keeps that
    *   protection.
+   * @param dangerouslySkipAclCheck - Explicit waiver of staging ACL removal.
    */
-  constructor(storageDir?: string, configDir?: string) {
+  constructor(storageDir?: string, configDir?: string, dangerouslySkipAclCheck = false) {
+    this.#dangerouslySkipAclCheck = dangerouslySkipAclCheck
     this.#configDir = configDir ?? getDefaultConfigDir()
     this.#storageDir = resolveStorageDir(storageDir, this.#configDir)
     // Legacy fallback is migration behavior for the machine-default store,
@@ -491,8 +497,10 @@ export class FileBackend implements ListableBackend, SigningBackend {
         entryPath = secretOnlyPath
       }
     }
-    const key = await getOrCreateKey(storageDir, (entryPath) =>
-      this.#isProvenSigningEntry(entryPath),
+    const key = await getOrCreateKey(
+      storageDir,
+      (entryPath) => this.#isProvenSigningEntry(entryPath),
+      this.#dangerouslySkipAclCheck,
     )
     let encrypted: string
     try {
@@ -688,7 +696,18 @@ export class FileBackend implements ListableBackend, SigningBackend {
       if (secretOnlyExists && (await this.#sharesSigningDirectory(storageDir))) {
         // An old store key could revive unknown ciphertext after the `.sec`
         // is gone. Only positive signing ownership keeps the `.enc` here.
-        if (!(await this.#isProvenNativeSigningEnvelope(encoded))) {
+        let signing: boolean
+        try {
+          signing = await this.#isNativeSigningEnvelope(encoded)
+        } catch (err) {
+          throw new FilesystemError(
+            `Cannot classify older entry: the signing wrapping key could not be read or unlocked. Check key access and the passphrase, then retry deletion.`,
+            path.join(this.#configDir, NATIVE_WRAP_FILE),
+            'read',
+            err,
+          )
+        }
+        if (!signing) {
           deleted = await unlinkIfPresent(establishedPath, 'older secret file')
         }
       } else if (
@@ -896,7 +915,13 @@ export class FileBackend implements ListableBackend, SigningBackend {
     }
 
     try {
-      return authenticateGcm(key, encoded, entryPath)
+      const opened = decodeKeyFileForProof(key, keyPath)
+      if (opened === undefined) return false
+      try {
+        return authenticateGcm(opened, encoded, entryPath)
+      } finally {
+        opened.fill(0)
+      }
     } finally {
       key.fill(0)
     }
@@ -1006,13 +1031,15 @@ export class FileBackend implements ListableBackend, SigningBackend {
       return false
     }
 
+    let rawWrapKey: Buffer | undefined
     try {
-      if (wrapKey.length !== 32) {
+      rawWrapKey = decodeKeyFileForProof(wrapKey, wrapPath)
+      if (rawWrapKey?.length !== 32) {
         return false
       }
       for (const { digest, info } of NATIVE_SIGNING_HKDF_DERIVATIONS) {
         const sealKey = Buffer.from(
-          crypto.hkdfSync(digest, wrapKey, Buffer.alloc(0), Buffer.from(info, 'utf8'), 32),
+          crypto.hkdfSync(digest, rawWrapKey, Buffer.alloc(0), Buffer.from(info, 'utf8'), 32),
         )
         try {
           if (authenticateGcm(sealKey, encoded)) {
@@ -1024,6 +1051,7 @@ export class FileBackend implements ListableBackend, SigningBackend {
       }
       return false
     } finally {
+      rawWrapKey?.fill(0)
       wrapKey.fill(0)
     }
   }
@@ -1114,6 +1142,7 @@ export class FileBackend implements ListableBackend, SigningBackend {
     const wrapKey = await getOrCreateKey(
       this.#storageDir,
       (entryPath) => this.#isProvenSigningEntry(entryPath),
+      this.#dangerouslySkipAclCheck,
       'atomic',
     )
     let encrypted: string
@@ -1122,7 +1151,15 @@ export class FileBackend implements ListableBackend, SigningBackend {
     } finally {
       wrapKey.fill(0)
     }
-    if (!(await publishFile(keyPath, encrypted, 'signing key'))) {
+    if (
+      !(await publishKeyFile(
+        keyPath,
+        encrypted,
+        'signing key',
+        'atomic',
+        this.#dangerouslySkipAclCheck,
+      ))
+    ) {
       throw new SigningKeyAlreadyExistsError(
         `Signing key already exists: ${displayKeyName(id)}`,
         displayKeyName(id),

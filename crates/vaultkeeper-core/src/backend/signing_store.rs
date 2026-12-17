@@ -41,6 +41,7 @@ use crate::errors::VaultError;
 use crate::keys::storage::KEY_WRAP_FILE;
 use crate::signing::ml_dsa::{self, SigningKey};
 use crate::types::{SigningAlgorithm, SigningPublicKey};
+use crate::util::key_unlock::decode_key;
 use crate::util::persistent_key::{
     FileStoreSecrets, Links, Publication, RECORD_MAX_BYTES, SealedDir, SealedRecords,
     open_key_for_write_unless_sealed, read_if_present, read_if_present_with, read_key,
@@ -241,10 +242,9 @@ pub(super) async fn authenticates_envelope(
     let Some(wrap_key) = read_if_present(host, &wrap_path).await? else {
         return Ok(false);
     };
-    let wrap_key = Zeroizing::new(wrap_key);
-    if wrap_key.len() != GCM_KEY_BYTES {
+    let Some(wrap_key) = decode_proof_key(host, &wrap_path, wrap_key)? else {
         return Ok(false);
-    }
+    };
     let seal_key = derive_signing_seal_key(&wrap_key)?;
     if decrypt_gcm(&seal_key, envelope).is_ok() {
         return Ok(true);
@@ -300,8 +300,21 @@ async fn read_repair_candidate(
     let Some(wrap_key) = read_if_present(host, &candidate_path).await? else {
         return Ok(None);
     };
-    let wrap_key = Zeroizing::new(wrap_key);
-    Ok((wrap_key.len() == GCM_KEY_BYTES).then_some(wrap_key))
+    decode_proof_key(host, &candidate_path, wrap_key)
+}
+
+/// Invalid material cannot prove ownership; a locked key remains an error.
+fn decode_proof_key(
+    host: &dyn HostPlatform,
+    path: &Path,
+    bytes: Vec<u8>,
+) -> Result<Option<Zeroizing<Vec<u8>>>, VaultError> {
+    let bytes = Zeroizing::new(bytes);
+    match decode_key(&host.key_unlock(), &bytes, &path.display().to_string()) {
+        Ok(key) => Ok(Some(key)),
+        Err(VaultError::Decryption { .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// Metadata evidence available before classifying an ambiguous `.enc` entry.
@@ -683,6 +696,9 @@ mod tests {
 
     #[async_trait::async_trait]
     impl HostPlatform for TestHost {
+        fn key_unlock(&self) -> crate::backend::KeyUnlock {
+            crate::backend::KeyUnlock::development_plain_key()
+        }
         async fn exec(
             &self,
             _cmd: &str,

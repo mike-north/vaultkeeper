@@ -1,4 +1,8 @@
-/** Options parsed from the `vaultkeeper exec` command line. */
+/**
+ * Options parsed from the `vaultkeeper exec` command line.
+ *
+ * @public
+ */
 export interface ExecCommandOptions {
   /** Name of the secret to retrieve. */
   secret: string
@@ -20,7 +24,11 @@ export interface ExecCommandOptions {
   command: string[]
 }
 
-/** Information displayed in the TTY approval prompt. */
+/**
+ * Information displayed in the TTY approval prompt.
+ *
+ * @public
+ */
 export interface ApprovalInfo {
   /** Path to the calling script. */
   caller: string

@@ -30,11 +30,12 @@ import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import {
-  extractConfigDirFlag,
+  extractGlobalOptions,
   resolveConfigDir,
   CONFIG_DIR_HELP_OPTION,
   CONFIG_DIR_HELP_ENV,
 } from './config-dir.js'
+import type { GlobalVaultOptions } from './config-dir.js'
 import { suggestCommand } from './suggest.js'
 
 // Read the package version at startup so --version doesn't need an async import.
@@ -60,23 +61,23 @@ function readPackageVersion(): string {
 
 const packageVersion = readPackageVersion()
 
-// The global --config-dir flag may appear anywhere before the subcommand's
-// own `--` separator (if any), so it is extracted from the full argv up
-// front — before subcommand/positional detection — and stripped from the
-// args forwarded to the subcommand.
+// Global options belong to Vaultkeeper only before the subcommand's `--`.
+// Strip them before dispatch, preserving flags meant for a wrapped process.
 let configDirFlag: string | undefined
+let vaultOptions: GlobalVaultOptions = {}
 let filteredArgv: string[]
 let configDirFlagError: string | undefined
 try {
-  const extracted = extractConfigDirFlag(process.argv.slice(2))
+  const extracted = extractGlobalOptions(process.argv.slice(2))
   configDirFlag = extracted.configDir
+  vaultOptions = extracted.vaultOptions
   filteredArgv = extracted.rest
 } catch (err) {
   configDirFlagError = err instanceof Error ? err.message : String(err)
   filteredArgv = []
 }
 
-// The first user-supplied token (after --config-dir extraction). Check it
+// The first user-supplied token after global option extraction. Check it
 // directly before parseArgs so that --version / -V (parsed as option values,
 // not positionals) and --help / -h are handled without going through the switch.
 const firstArg = filteredArgv[0]
@@ -113,6 +114,7 @@ function printHelp(stream: NodeJS.WritableStream = process.stdout): void {
       'Global options:\n' +
       '  --version, -V, -v    Print the version number and exit\n' +
       CONFIG_DIR_HELP_OPTION +
+      '  --dangerously-skip-acl-check  Continue with a warning if a macOS staging ACL cannot be removed\n' +
       '  -h, --help           Show this help message\n' +
       '\n' +
       'Environment variables:\n' +
@@ -185,11 +187,11 @@ async function main(): Promise<number> {
   switch (subcommand) {
     case 'run': {
       const { runCommand } = await import('./commands/run.js')
-      return runCommand(commandArgs, configDir)
+      return runCommand(commandArgs, configDir, vaultOptions)
     }
     case 'exec': {
       const { execCommand } = await import('./commands/exec.js')
-      return execCommand(commandArgs, configDir)
+      return execCommand(commandArgs, configDir, vaultOptions)
     }
     case 'doctor': {
       const { doctorCommand } = await import('./commands/doctor.js')
@@ -197,19 +199,19 @@ async function main(): Promise<number> {
     }
     case 'approve': {
       const { approveCommand } = await import('./commands/approve.js')
-      return approveCommand(commandArgs, configDir)
+      return approveCommand(commandArgs, configDir, vaultOptions)
     }
     case 'dev-mode': {
       const { devModeCommand } = await import('./commands/dev-mode.js')
-      return devModeCommand(commandArgs, configDir)
+      return devModeCommand(commandArgs, configDir, vaultOptions)
     }
     case 'store': {
       const { storeCommand } = await import('./commands/store.js')
-      return storeCommand(commandArgs, configDir)
+      return storeCommand(commandArgs, configDir, vaultOptions)
     }
     case 'delete': {
       const { deleteCommand } = await import('./commands/delete.js')
-      return deleteCommand(commandArgs, configDir)
+      return deleteCommand(commandArgs, configDir, vaultOptions)
     }
     case 'backend': {
       const { backendCommand } = await import('./commands/backend.js')
@@ -217,11 +219,11 @@ async function main(): Promise<number> {
     }
     case 'key': {
       const { keyCommand } = await import('./commands/key.js')
-      return keyCommand(commandArgs, configDir)
+      return keyCommand(commandArgs, configDir, vaultOptions)
     }
     case 'sign': {
       const { signCommand } = await import('./commands/sign.js')
-      return signCommand(commandArgs, configDir)
+      return signCommand(commandArgs, configDir, vaultOptions)
     }
     case 'verify': {
       // verify is fully offline: no config dir, backend, or vault init.
@@ -234,11 +236,11 @@ async function main(): Promise<number> {
     }
     case 'rotate-key': {
       const { rotateKeyCommand } = await import('./commands/rotate-key.js')
-      return rotateKeyCommand(commandArgs, configDir)
+      return rotateKeyCommand(commandArgs, configDir, vaultOptions)
     }
     case 'revoke-key': {
       const { revokeKeyCommand } = await import('./commands/revoke-key.js')
-      return revokeKeyCommand(commandArgs, configDir)
+      return revokeKeyCommand(commandArgs, configDir, vaultOptions)
     }
     default: {
       process.stderr.write(`Unknown command: ${subcommand}\n`)

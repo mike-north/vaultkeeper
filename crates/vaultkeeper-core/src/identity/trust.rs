@@ -295,6 +295,9 @@ mod tests {
 
     #[async_trait]
     impl HostPlatform for MockHost {
+        fn key_unlock(&self) -> crate::backend::KeyUnlock {
+            crate::backend::KeyUnlock::development_plain_key()
+        }
         async fn exec(
             &self,
             _cmd: &str,

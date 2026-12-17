@@ -82,6 +82,17 @@ Whether the directory entry exists, including a dangling symlink.
 </td></tr>
 <tr><td>
 
+[fileFingerprint(path)](./wasm.wasmhostplatform.filefingerprint.md)
+
+
+</td><td>
+
+Sample the target's device, inode, byte length and nanosecond mtime in one metadata query, following links like [WasmHostPlatform.readFile()](./wasm.wasmhostplatform.readfile.md)<!-- -->. Resolve to undefined only when the target is absent. The result uses the same fields as a Node stat with bigint enabled. [createNodeHost()](./wasm.createnodehost.md) supplies this method for persisted token authorization and issuance.
+
+
+</td></tr>
+<tr><td>
+
 [fileModifiedMs(path)?](./wasm.wasmhostplatform.filemodifiedms.md)
 
 
@@ -99,6 +110,17 @@ _(Optional)_ Resolve to the modification time of `path` in milliseconds since th
 </td><td>
 
 Perform an HTTP request through the host's networking stack (issue \#239). [createNodeHost()](./wasm.createnodehost.md) implements this over the global `fetch`<!-- -->.
+
+
+</td></tr>
+<tr><td>
+
+[keyUnlock()?](./wasm.wasmhostplatform.keyunlock.md)
+
+
+</td><td>
+
+_(Optional)_ How store keys are opened: the passphrase that wraps them, and whether a plain key file may be used (development only). A host without this method is locked: no file store or signing key can be created or opened. [createNodeHost()](./wasm.createnodehost.md) reads `VAULTKEEPER_PASSPHRASE` and `VAULTKEEPER_DEV_PLAIN_KEY=1` from the environment.
 
 
 </td></tr>

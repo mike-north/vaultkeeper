@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-extraneous-class -- the registry is a static-only namespace that is part of the public API */
 /**
  * Registry for secret backend implementations.
  *
@@ -20,8 +21,9 @@ import { BackendUnavailableError } from '../errors.js'
  * Note: This class is used as a namespace for static methods.
  * @public
  */
-// eslint-disable-next-line @typescript-eslint/no-extraneous-class
 export class BackendRegistry {
+  /* eslint-enable @typescript-eslint/no-extraneous-class -- the suppression covers this class declaration only */
+
   private static backends = new Map<string, BackendFactory>()
   private static setups = new Map<string, BackendSetupFactory>()
 
@@ -40,6 +42,8 @@ export class BackendRegistry {
    * @param config - Optional backend configuration forwarded to the factory
    * @param configDir - Optional resolved config directory forwarded to the
    *   factory, so file-based backends can default their storage under it
+   * @param dangerouslySkipAclCheck - Optional per-invocation macOS staging ACL bypass
+   *   forwarded to the factory
    * @returns A SecretBackend instance
    * @throws {@link BackendUnavailableError} if the backend type is not registered
    */
@@ -47,6 +51,7 @@ export class BackendRegistry {
     type: string,
     config?: import('../types.js').BackendConfig,
     configDir?: string,
+    dangerouslySkipAclCheck?: boolean,
   ): SecretBackend {
     const factory = this.backends.get(type)
     if (factory === undefined) {
@@ -57,7 +62,9 @@ export class BackendRegistry {
         Array.from(this.backends.keys()),
       )
     }
-    return factory(config, configDir)
+    return dangerouslySkipAclCheck === true
+      ? factory(config, configDir, true)
+      : factory(config, configDir)
   }
 
   /**

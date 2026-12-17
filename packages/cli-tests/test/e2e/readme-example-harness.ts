@@ -223,6 +223,8 @@ export function runShellFence(fence: Fence): ShellRunResult {
       PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ''}`,
       HOME: root,
       VAULTKEEPER_CONFIG_DIR: configDir,
+      // Examples run under a passphrase, as a real store requires.
+      VAULTKEEPER_PASSPHRASE: 'readme-example-passphrase',
     }
     for (const key of ['LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR', 'TERM']) {
       const value = process.env[key]
@@ -374,6 +376,7 @@ export function runCodeFence(fence: Fence): RunResult {
       PATH: process.env.PATH ?? '',
       HOME: scratch,
       VAULTKEEPER_CONFIG_DIR: configDir,
+      VAULTKEEPER_PASSPHRASE: 'readme-example-passphrase',
     }
     for (const key of ['LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR', 'TERM']) {
       const value = process.env[key]

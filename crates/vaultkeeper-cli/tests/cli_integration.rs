@@ -48,6 +48,86 @@ fn cli_test_env_no_config() -> (Command, TempDir) {
     (cmd, dir)
 }
 
+/// Deny just the ACL utility. The vault remains writable, making ACL removal
+/// the reason to refuse staging rather than an ordinary filesystem failure.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_acl_failure_requires_a_per_invocation_bypass() {
+    let (_, dir) = cli_test_env();
+    let config_path = dir.path().join("config.json");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    config["dangerouslySkipAclCheck"] = true.into();
+    fs::write(&config_path, config.to_string()).unwrap();
+    assert!(
+        std::process::Command::new("/bin/chmod")
+            .args(["+a", "everyone allow read,file_inherit,directory_inherit"])
+            .arg(dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let sandboxed = || {
+        let mut cmd = Command::new("/usr/bin/sandbox-exec");
+        cmd.args([
+            "-p",
+            "(version 1) (allow default) (deny process-exec (literal \"/bin/chmod\"))",
+            env!("CARGO_BIN_EXE_vaultkeeper"),
+        ])
+        .env("VAULTKEEPER_CONFIG_DIR", dir.path());
+        cmd
+    };
+    let guidance = || {
+        predicate::str::contains("inherited ACL")
+            .and(predicate::str::contains("sharing change"))
+            .and(predicate::str::contains("chmod -N"))
+            .and(predicate::str::contains("folder you own"))
+            .and(predicate::str::contains("/bin/chmod"))
+            .and(predicate::str::contains("--allow-child-process"))
+    };
+
+    // Fresh store exercises key publication. Profile init exercises write_file
+    // independently, without needing to open a vault or create a key first.
+    sandboxed()
+        .args(["store", "--name", "example"])
+        .write_stdin("value")
+        .assert()
+        .failure()
+        .stderr(guidance());
+    let profile = dir.path().join("example.json");
+    sandboxed()
+        .args(["profile", "init", "example", "--profile-file"])
+        .arg(&profile)
+        .assert()
+        .failure()
+        .stderr(guidance());
+    assert_eq!(fs::read_dir(dir.path().join("file")).unwrap().count(), 0);
+    assert!(!profile.exists());
+
+    let warning = || predicate::str::contains("may be readable by other users");
+    sandboxed()
+        .args(["--dangerously-skip-acl-check", "store", "--name", "example"])
+        .write_stdin("value")
+        .assert()
+        .success()
+        .stderr(warning());
+    assert_eq!(fs::read(dir.path().join("file/.key")).unwrap().len(), 32);
+    sandboxed()
+        .args([
+            "profile",
+            "init",
+            "example",
+            "--dangerously-skip-acl-check",
+            "--profile-file",
+        ])
+        .arg(&profile)
+        .assert()
+        .success()
+        .stderr(warning());
+    assert!(profile.is_file());
+}
+
 /// A configured file store must receive writes and support subsequent deletes.
 #[test]
 fn configured_file_path_is_used_for_store_and_delete() {
@@ -1525,6 +1605,9 @@ mod session_mint {
 
     #[async_trait::async_trait]
     impl HostPlatform for RealFsHost {
+        fn key_unlock(&self) -> vaultkeeper_core::backend::KeyUnlock {
+            vaultkeeper_core::backend::KeyUnlock::development_plain_key()
+        }
         async fn exec(
             &self,
             _cmd: &str,
@@ -1917,4 +2000,72 @@ mod dev_mode {
             .success()
             .stdout(predicate::str::contains("Dev mode disabled"));
     }
+}
+
+/// With a passphrase the store key rests wrapped, never as a plain key file,
+/// and the store opens only for that passphrase.
+#[test]
+fn file_store_key_is_wrapped_under_the_passphrase() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |passphrase: Option<&str>, dev_plain: bool, args: &[&str], stdin: &str| {
+        let mut cmd = Command::cargo_bin("vaultkeeper").unwrap();
+        cmd.env("VAULTKEEPER_CONFIG_DIR", dir.path())
+            .env_remove("VAULTKEEPER_PASSPHRASE")
+            .env_remove("VAULTKEEPER_DEV_PLAIN_KEY")
+            .args(args)
+            .write_stdin(stdin);
+        if let Some(passphrase) = passphrase {
+            cmd.env("VAULTKEEPER_PASSPHRASE", passphrase);
+        }
+        if dev_plain {
+            cmd.env("VAULTKEEPER_DEV_PLAIN_KEY", "1");
+        }
+        cmd.assert()
+    };
+    run(
+        Some("correct horse"),
+        false,
+        &["store", "--name", "a"],
+        "value",
+    )
+    .success();
+    let key = fs::read(dir.path().join("file/.key")).unwrap();
+    assert!(key.starts_with(b"vkkey1:argon2id:"), "key must be wrapped");
+    run(
+        Some("correct horse"),
+        false,
+        &["store", "--name", "b"],
+        "value",
+    )
+    .success();
+    run(Some("wrong"), false, &["store", "--name", "c"], "value")
+        .failure()
+        .stderr(predicate::str::contains("Wrong passphrase"));
+    assert_eq!(fs::read(dir.path().join("file/.key")).unwrap(), key);
+    run(None, false, &["store", "--name", "c"], "value").failure();
+    // A passphrase-protected key is not opened by the development flag alone.
+    run(None, true, &["store", "--name", "c"], "value").failure();
+    run(Some("correct horse"), false, &["delete", "--name", "a"], "").success();
+}
+
+/// A plain key file is refused unless the development flag is set.
+#[test]
+fn plain_store_key_needs_the_development_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |dev_plain: bool| {
+        let mut cmd = Command::cargo_bin("vaultkeeper").unwrap();
+        cmd.env("VAULTKEEPER_CONFIG_DIR", dir.path())
+            .env_remove("VAULTKEEPER_PASSPHRASE")
+            .env_remove("VAULTKEEPER_DEV_PLAIN_KEY")
+            .args(["store", "--name", "a"])
+            .write_stdin("value");
+        if dev_plain {
+            cmd.env("VAULTKEEPER_DEV_PLAIN_KEY", "1");
+        }
+        cmd.assert()
+    };
+    run(false).failure();
+    run(true).success();
+    assert_eq!(fs::read(dir.path().join("file/.key")).unwrap().len(), 32);
+    run(false).failure();
 }

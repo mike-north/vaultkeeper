@@ -33,7 +33,7 @@ import {
 import {
   hasErrorCode,
   makeOwnerOnlyDir,
-  publishFile,
+  publishKeyFile,
   settleExistingFile,
 } from '../util/publish-file.js'
 import { DecryptionError, FilesystemError, toFilesystemError } from '../errors.js'
@@ -43,6 +43,88 @@ import type { KeyMaterial, KeyStateSnapshot } from './types.js'
 
 const KEY_STATE_FILE = 'keys.enc'
 const KEY_WRAP_FILE = '.keys.wrap'
+
+/**
+ * Identity and attributes of the regular file published at the token-key path.
+ *
+ * @internal
+ */
+export interface KeyStateFingerprint {
+  readonly dev: bigint
+  readonly ino: bigint
+  readonly size: bigint
+  readonly mtimeNs: bigint
+}
+
+/**
+ * Sample the same target as the key-state reader in one stat. Atomic replacement
+ * changes the inode even when two envelopes have the same size and timestamp.
+ *
+ * @internal
+ */
+export async function statKeyState(configDir: string): Promise<KeyStateFingerprint | undefined> {
+  const statePath = path.join(configDir, KEY_STATE_FILE)
+  let fingerprint: KeyStateFingerprint
+  try {
+    const { dev, ino, size, mtimeNs } = await fs.stat(statePath, { bigint: true })
+    fingerprint = { dev, ino, size, mtimeNs }
+  } catch (err) {
+    if (hasErrorCode(err, 'ENOENT')) return undefined
+    throw keyStateReadFailure(statePath, 'check', err)
+  }
+  if (fingerprint.ino === 0n) {
+    throw new FilesystemError(
+      `Cannot check token keys at ${statePath}: the filesystem did not report a file identity. ` +
+        'Use a filesystem that reports file identities for the vault configuration and retry.',
+      statePath,
+      'read',
+    )
+  }
+  return fingerprint
+}
+
+/**
+ * Read only published state. A disappeared store must never initialize a new key.
+ *
+ * @internal
+ */
+export async function reloadKeyState(configDir: string): Promise<KeyStateSnapshot> {
+  const statePath = path.join(configDir, KEY_STATE_FILE)
+  const snapshot = await loadKeyState(configDir).catch((err: unknown) => {
+    if (err instanceof FilesystemError) throw keyStateReadFailure(statePath, 'reload', err)
+    throw err
+  })
+  if (snapshot === undefined) throw keyStateReadFailure(statePath, 'reload')
+  return snapshot
+}
+
+/** Explain how to recover access without creating a replacement store on the read path. */
+function keyStateReadFailure(
+  statePath: string,
+  action: 'check' | 'reload',
+  cause?: unknown,
+): FilesystemError {
+  const detail = cause instanceof Error ? cause.message : 'the key state file is missing'
+  return new FilesystemError(
+    `Cannot ${action} token keys at ${statePath}: ${detail}. ` +
+      'Restore access to keys.enc and .keys.wrap, or restore both from the same backup, then retry.',
+    statePath,
+    'read',
+    cause,
+  )
+}
+
+/**
+ * Require an existing store for calls on an already-initialized vault.
+ *
+ * @internal
+ */
+export async function checkKeyState(configDir: string): Promise<KeyStateFingerprint> {
+  const fingerprint = await statKeyState(configDir)
+  if (fingerprint === undefined)
+    throw keyStateReadFailure(path.join(configDir, KEY_STATE_FILE), 'check')
+  return fingerprint
+}
 
 /** On-disk JSON shape for a single key (raw bytes base64-encoded). */
 interface RawKeyMaterial {
@@ -334,12 +416,17 @@ export async function saveKeyState(configDir: string, snapshot: KeyStateSnapshot
   }
 }
 
-/** Publish initial token state and load the winner if another initializer got there first. */
+/**
+ * Publish initial token state and load the winner if another initializer got there first.
+ *
+ * @internal
+ */
 export async function initializeKeyState(
   configDir: string,
   snapshot: KeyStateSnapshot,
+  dangerouslySkipAclCheck = false,
 ): Promise<KeyStateSnapshot> {
-  if (await persistKeyState(configDir, snapshot, false)) return snapshot
+  if (await persistKeyState(configDir, snapshot, false, dangerouslySkipAclCheck)) return snapshot
   const winner = await loadKeyState(configDir)
   if (winner === undefined) {
     throw new DecryptionError('Initial key state disappeared', path.join(configDir, KEY_STATE_FILE))
@@ -351,6 +438,7 @@ async function persistKeyState(
   configDir: string,
   snapshot: KeyStateSnapshot,
   replace: boolean,
+  dangerouslySkipAclCheck = false,
 ): Promise<boolean> {
   // Creating the config directory can fail (e.g. its parent is read-only) on
   // the first `store`, which persists key state before any secret is written.
@@ -391,24 +479,30 @@ async function persistKeyState(
       // config directory, every enrolled `signing/*.enc` and `signing/*.sig`
       // identity. A configured file store can share that directory; a secret
       // it sealed at an `.enc` name under its own `.key` does not count.
-      await openWrapKeyUnlessSealed(wrapPath, 'ordinary', `${wrapPath}.r`, {
-        files: [statePath],
-        dirs: [
-          {
-            path: path.join(configDir, 'signing'),
-            suffixes: ['.enc', '.sig'],
-            isForeign: async (entryPath) => {
-              if (!entryPath.endsWith('.enc')) return false
-              const entry = await readRegularFile(entryPath, 'signing entry')
-              if (entry === undefined) return false
-              return authenticatesUnderKeyFile(
-                path.join(path.dirname(entryPath), '.key'),
-                entry.toString('utf8'),
-              )
+      await openWrapKeyUnlessSealed(
+        wrapPath,
+        'ordinary',
+        `${wrapPath}.r`,
+        {
+          files: [statePath],
+          dirs: [
+            {
+              path: path.join(configDir, 'signing'),
+              suffixes: ['.enc', '.sig'],
+              isForeign: async (entryPath) => {
+                if (!entryPath.endsWith('.enc')) return false
+                const entry = await readRegularFile(entryPath, 'signing entry')
+                if (entry === undefined) return false
+                return authenticatesUnderKeyFile(
+                  path.join(path.dirname(entryPath), '.key'),
+                  entry.toString('utf8'),
+                )
+              },
             },
-          },
-        ],
-      })
+          ],
+        },
+        { dangerouslySkipAclCheck },
+      )
   let envelope: string
   try {
     envelope = encryptGcm(wrapKey, JSON.stringify(raw))
@@ -416,7 +510,13 @@ async function persistKeyState(
     wrapKey.fill(0)
   }
 
-  return publishFile(statePath, envelope, 'key state file', stateExists ? 'replace' : 'ordinary')
+  return publishKeyFile(
+    statePath,
+    envelope,
+    'key state file',
+    stateExists ? 'replace' : 'ordinary',
+    dangerouslySkipAclCheck,
+  )
 }
 
 /** Members of the key-state JSON object that this module owns. */
@@ -502,6 +602,7 @@ export async function mutateKeyManager(
   configDir: string,
   liveManager: KeyManager,
   mutate: (manager: KeyManager) => void,
+  dangerouslySkipAclCheck = false,
 ): Promise<void> {
   await withKeyStateLock(configDir, async (confirmHeld) => {
     const statePath = path.join(configDir, KEY_STATE_FILE)
@@ -528,6 +629,7 @@ export async function mutateKeyManager(
           await confirmHeld()
           await confirmUnchanged(statePath, loaded.sealed)
         },
+        dangerouslySkipAclCheck,
       )
       liveManager.hydrate(updated)
       published = true
@@ -579,6 +681,7 @@ async function writeExistingKeyState(
   snapshot: KeyStateSnapshot,
   metadata: string[],
   confirm: () => Promise<void>,
+  dangerouslySkipAclCheck: boolean,
 ): Promise<void> {
   const raw: RawKeyState = {
     version: 1,
@@ -600,5 +703,5 @@ async function writeExistingKeyState(
     wrapKey.fill(0)
   }
   await confirm()
-  await publishFile(statePath, envelope, 'key state file', 'replace')
+  await publishKeyFile(statePath, envelope, 'key state file', 'replace', dangerouslySkipAclCheck)
 }

@@ -1,0 +1,19 @@
+{
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "name": "vaultkeeper",
+  "targets": {
+    "test": {
+      // The compiler matrix depends on a standalone installation and requires it in CI.
+      "cache": false,
+      // The consumer fixtures link the helpers alongside the SDK being tested.
+      "dependsOn": [
+        "build",
+        "^build",
+        {
+          "projects": ["@vaultkeeper/test-helpers", "@vaultkeeper/cli-test-helpers"],
+          "target": "build"
+        }
+      ]
+    }
+  }
+}

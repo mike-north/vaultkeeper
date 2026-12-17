@@ -10,16 +10,15 @@
 import { ok } from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import * as fsSync from 'node:fs'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { fileURLToPath } from 'node:url'
 import { VaultKeeper } from 'vaultkeeper'
 import type { VaultConfig } from 'vaultkeeper'
 import { describe, expect, it } from 'vitest'
 import { lockTrustManifest } from '../../../vaultkeeper-wasm/host/trust-lock.js'
+import { findRustBinary } from '../native-artifacts.js'
 
 /** Configuration sufficient for SDK trust operations without a live backend. */
 const TRUST_ONLY_CONFIG: VaultConfig = {
@@ -32,24 +31,6 @@ const TRUST_ONLY_CONFIG: VaultConfig = {
 /** Independent digest used to describe the expected persisted trust identity. */
 function sha384Hex(content: string): string {
   return createHash('sha384').update(content).digest('hex')
-}
-
-/**
- * Locate the native CLI built by Cargo, honoring the explicit CI override.
- * Returning null lets ordinary TypeScript-only test runs skip this interop gate.
- */
-function findRustBinary(): string | null {
-  const configured = process.env.VAULTKEEPER_BIN
-  if (configured !== undefined && configured !== '') return configured
-
-  const extension = process.platform === 'win32' ? '.exe' : ''
-  const testDirectory = path.dirname(fileURLToPath(import.meta.url))
-  const workspaceRoot = path.resolve(testDirectory, '..', '..', '..', '..')
-  for (const profile of ['debug', 'release']) {
-    const candidate = path.join(workspaceRoot, 'target', profile, `vaultkeeper${extension}`)
-    if (fsSync.existsSync(candidate)) return candidate
-  }
-  return null
 }
 
 /** Outcome needed to diagnose a failed native approval without losing stderr. */

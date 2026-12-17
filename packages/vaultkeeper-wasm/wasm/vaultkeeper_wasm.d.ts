@@ -82,7 +82,7 @@ export class WasmVaultKeeper {
      * (`resolveSecretClaims`/`releaseHandle`) — the primitives a future
      * engine swap would build directly on instead of this eager wrapper.
      */
-    authorize(jwe: string): WasmAuthorization;
+    authorize(jwe: string): Promise<WasmAuthorization>;
     /**
      * Get the current configuration as JSON.
      */

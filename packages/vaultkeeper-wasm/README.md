@@ -68,7 +68,7 @@ const jwe = await vault.setup('MY_API_KEY', 'my-secret-value', {
 
 // Authorize: decrypt and validate. The result's `claims` never contain the
 // raw secret — read it exactly once through the one-time accessor.
-const result = vault.authorize(jwe)
+const result = await vault.authorize(jwe)
 const apiKey = result.secret.read((value) => value)
 
 // Rotate or revoke keys
@@ -83,25 +83,26 @@ This package ships a committed `.wasm` binary — no `wasm-pack` install step re
 
 ## API methods
 
-The `VaultKeeper` surface mixes **async** (Promise-returning — `await` them) and **synchronous**
-methods. Anything that touches the file backend or runs the preflight pass is async; the in-memory
-token/key/config operations are synchronous. Forgetting to `await` an async method (especially
-`setup()`) is the most common mistake — a runtime guard rejects a Promise passed where a string is
-expected, but the table below is the quick reference:
+Await token operations, backend operations, and preflight checks. A runtime guard rejects an
+un-awaited `setup()` promise passed to `authorize()`.
 
-| Method                                    | Kind      | What it does                                             |
-| ----------------------------------------- | --------- | -------------------------------------------------------- |
-| `createVaultKeeper(options?, configDir?)` | **async** | Load the WASM module and construct a vault instance      |
-| `setup(secretName, secretValue, options)` | **async** | Mint a JWE token directly from `secretValue`             |
-| `store(id, secret)`                       | **async** | Persist a secret through the `file` backend              |
-| `retrieve(id)`                            | **async** | Read a stored secret from the `file` backend             |
-| `delete(id)`                              | **async** | Remove a stored secret from the `file` backend           |
-| `doctor()`                                | **async** | Run the preflight checks                                 |
-| `authorize(jwe)`                          | sync      | Decrypt and validate a token; expose the one-time secret |
-| `config()`                                | sync      | Return the resolved vault configuration                  |
-| `rotateKey()`                             | sync      | Rotate the encryption key                                |
-| `revokeKey()`                             | sync      | Emergency key revocation                                 |
-| `dispose()`                               | sync      | Release the underlying WASM resources                    |
+| Method                                    | Kind      | What it does                                              |
+| ----------------------------------------- | --------- | --------------------------------------------------------- |
+| `createVaultKeeper(options?, configDir?)` | **async** | Load the WASM module and construct a vault instance       |
+| `setup(secretName, secretValue, options)` | **async** | Mint a JWE token directly from `secretValue`              |
+| `store(id, secret)`                       | **async** | Persist a secret through the `file` backend               |
+| `retrieve(id)`                            | **async** | Read a stored secret from the `file` backend              |
+| `delete(id)`                              | **async** | Remove a stored secret from the `file` backend            |
+| `doctor()`                                | **async** | Run the preflight checks                                  |
+| `authorize(jwe)`                          | **async** | Check token keys, decrypt, and expose the one-time secret |
+| `config()`                                | sync      | Return the resolved vault configuration                   |
+| `rotateKey()`                             | **async** | Rotate the encryption key                                 |
+| `revokeKey()`                             | **async** | Emergency key revocation                                  |
+| `dispose()`                               | sync      | Release the underlying WASM resources                     |
+
+Custom `WasmHostPlatform` implementations supply `fileFingerprint(path)`. Resolve with
+`{ dev, ino, size, mtimeNs }` as bigints, as returned by Node's `stat(path, { bigint: true })`,
+or resolve with `undefined` when the target is absent. `createNodeHost()` already provides this method.
 
 `setup()`'s `options` argument is **required** — it must carry exactly one executable-trust choice,
 either `executablePath` (production) or `skipTrust: true` (development only). An options object with

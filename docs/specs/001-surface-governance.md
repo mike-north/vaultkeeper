@@ -242,6 +242,10 @@ raw secret or lease. `ResolveOptions::executable_identity` carries the identity
 and achieved tier; the caller must authenticate the evidence and ensure it
 applies to the receiving executable. Elevated identities carry a lowercase
 SHA-384 hex digest (96 characters); Dev-tier leases retain the `dev` sentinel.
+`resolve_profile` takes mutable `ResolveOptions` containing the open vault and
+its host. Each secret-backed lease goes through the vault's issuing path after
+the entry's presence checks and secret retrieval. The vault verifies its
+persisted keys before issuing the lease, using the same clock as `setup`.
 
 ### 2.1 Organizing principles (SHOULD BE, normative)
 
@@ -372,8 +376,24 @@ SHA-384 hex digest (96 characters); Dev-tier leases retain the `dev` sentinel.
   and `WasmHostPlatform.fileModifiedMs(path)`. Hosts without `tryCreateLockFile` can open and read key
   state, but rotation, revocation, and lease revocation fail with `LockingNotSupported`
   (`LockingNotSupportedError`). The native CLI host and `createNodeHost()` implement both.
-  Limits: an instance that is already open keeps honouring a key another process revoked until it
-  mutates key state itself or is reopened. The native CLI's `.token-admission.lock` is an OS
+  In an open vault, each token authorization and mint checks the metadata of `keys.enc` (issue #475).
+  The check compares device, inode, file length, and modification time. A matching file uses the
+  loaded keys. A change reloads and authenticates the replacement through the existing key-state
+  reader without acquiring `keys.enc.lock`. A failed check or load refuses the operation. Rotation
+  still allows a previous key during its configured grace period and refreshes its tokens using the
+  current key. Emergency revocation makes the retired key ineligible immediately on the next call.
+  Rust `authorize` is async and takes the vault's `HostPlatform`; Rust `setup` takes a mutable vault
+  reference to refresh its key cache. Persisted token operations require the Rust host's
+  `file_fingerprint` method or the WASM host's required `fileFingerprint` callback. Rust hosts
+  return `FileFingerprintStatus::Present` or `Absent` for successful checks. The trait default
+  returns `NotImplemented`; an implemented method reports filesystem failures as errors. The WASM callback
+  resolves to `{ dev, ino, size, mtimeNs }` as bigints, or to `undefined` for an absent target.
+  A host missing the capability gets a filesystem error with code `ENOTSUP` and guidance to
+  implement the method. An `ENOTSUP` from an implemented stat directs callers to a filesystem
+  that reports identities. A WASM callback exception without a filesystem error code points to
+  the callback. `createNodeHost()` supplies it. WASM `authorize` returns
+  a promise. Vaults initialized with in-memory token keys do not access `keys.enc` for those keys.
+  The native CLI's `.token-admission.lock` is an OS
   advisory lock (`flock`/`LockFileEx`), which Node.js and WASM hosts cannot take, so TypeScript and
   WASM key changes take only `keys.enc.lock`. Native token admission therefore re-reads `keys.enc`
   after durably committing a finite-use reservation and fails closed (`KeyRevoked`, the use stays
@@ -415,6 +435,20 @@ SHA-384 hex digest (96 characters); Dev-tier leases retain the `dev` sentinel.
   protocol; an earlier release still deletes by path.
 
 ### 2.2 The surface by concept (IS)
+
+**Store key unlock.** A store key (the file store's `.key` and the config directory's `.keys.wrap`)
+rests wrapped under a passphrase: one ASCII line,
+`vkkey1:argon2id:<m_kib>:<t>:<p>:<salt>:<iv>:<ciphertext||tag>` (base64 fields), sealed with
+AES-256-GCM under an Argon2id-derived key, with the header text as associated data. New keys use
+19 MiB, 2 passes, 1 lane; a reader rejects parameters beyond 256 MiB, 8 passes or 4 lanes. A host
+supplies the passphrase through `HostPlatform::key_unlock()` (Rust; default locked) or the optional
+`WasmHostPlatform.keyUnlock()`. `NativeHostPlatform` and the Node host read
+`VAULTKEEPER_PASSPHRASE`; the TypeScript library reads the same variable. A plain 32-byte key file
+is read or created only when `VAULTKEEPER_DEV_PLAIN_KEY=1` is set and no passphrase is (development), and `doctor` reports that
+mode as a warning. A missing or wrong passphrase fails with `BackendLocked` /
+`BackendLockedError` (never a repairable malformed-key error), so a locked store is never
+replaced. Both runtimes read each other's wrapped files. A process keeps up to eight unwrapped keys, keyed by a
+digest of the exact file bytes and the passphrase, so repeated reads of one file derive once. Entries live until evicted or the process ends.
 
 The Rust `FileBackend::from_config` constructor selects the first enabled
 file backend's configured path for encrypted secret storage, falling back to
@@ -489,10 +523,12 @@ guards creating or repairing `.keys.wrap` reads the entries of `signing/`
 without following links: a link or special file there counts as a dependent
 record, so the key is not created or repaired.
 
-On Unix, the native CLI and Node/WASM host create every new persistent key file with mode `0600`,
-re-apply that mode to the open staging file (restoring any bits the umask removed) and verify the
-mode bits before writing key bytes. This guarantee covers mode bits only; ACLs are handled per
-operation below. Two host operations publish keys:
+On Unix, Vaultkeeper gives new persistent key files mode `0600` before writing key bytes, restoring
+owner bits that the process umask removed. On macOS, the native CLI, Node/WASM host and TypeScript
+library create temporary key files inside a fresh owner-only directory. They remove inherited ACLs
+from that empty directory with `/bin/chmod -N`, so the temporary inode starts without inherited grants
+and keeps that protection after publication. The native and Node/WASM hosts publish keys through two
+operations:
 
 - `write_file` / `writeFile` (the file backend's `file/.key`, and also config, profiles, the trust
   manifest, YubiKey metadata and secret entries) writes a fresh staging file beside the destination,
@@ -508,17 +544,22 @@ operation below. Two host operations publish keys:
   error naming the link. As on Linux, a chain of up to 40 links resolves and a longer one fails
   with `ELOOP`. Replacement by
   rename breaks hard links to the destination and fails (`EBUSY`) when the destination is a
-  single-file bind mount. On macOS, both hosts stage inside a private directory and clear
-  its inherited ACLs with `/bin/chmod -N` before creating the file; if that fails they return a
-  filesystem error before writing any bytes. This runs for every `write_file`, not only key writes.
+  single-file bind mount.
 - `write_file_if_absent` / `writeFileIfAbsent` (the wrapping key `.keys.wrap` and signing keys)
-  publishes without replacing an existing file. Its staging file gets the same verified `0600` mode,
-  but its ACLs are not cleared: on macOS the new file can inherit an ACL entry from the storage
-  directory.
+  publishes by hard link without replacing an existing file. Ordinary storage can use its existing
+  lock-guarded rename fallback on a filesystem without hard links.
+
+When macOS ACL removal fails, staging stops before any bytes are written and the operation returns a
+filesystem error with remediation. Both CLIs accept the per-invocation `--dangerously-skip-acl-check`
+flag. The TypeScript and WASM SDKs accept `dangerouslySkipAclCheck` in their initialization options.
+These options default to false and cannot be supplied in `config.json`. If enabled, the operation may
+continue after ACL removal fails and emits a warning for each affected write. The TypeScript SDK passes
+the opt-in to the configured backend factory so its file backend can apply the same policy to file-store
+and signing keys.
 
 Under Node's permission model, the Node/WASM host uses its vault filesystem grant to set the mode when
-descriptor-based `chmod` is blocked, skips the staging `fsync` that the permission model disables, and
-on macOS requires the child-process grant for every `writeFile`.
+descriptor-based `chmod` is blocked and skips the staging `fsync` that the permission model disables.
+On macOS, clearing the ACL requires the child-process grant.
 This contract assumes the vault owner controls mutation of the storage directory. Reads preserve the
 permissions of legacy keys.
 
@@ -942,6 +983,9 @@ edits and ratifies each line.** Tensions are flagged **⚠ OWNER-DECIDES**, not 
 | **signing key** | The ML-DSA-87 key a signing lease authorizes use of (private half never leaves the backend). | `createSigningKey`, `authorizeSigningKey`, `SigningBackend`; `signingKey` (profile entry) | Distinct from vault key; keep separate. |
 | **presence** | A human-in-the-loop approval at the moment of an operation. | `--require-presence-per-use` (CLI, see B5); `PresenceOperation`, `PresenceCapableBackend`; `pres` claim | ⚠ OWNER-DECIDES: **presence vs `perApprovalAction`** (the assurance-claim field). *Rec:* "presence" is the user/product term; `perApprovalAction` is the assurance wire field — document them as the same concept at two layers. |
 | **backend** | A storage adapter for a specific OS/store. | `backend` (CLI noun); `SecretBackend`, `BackendRegistry` | Stable. |
+| **custody** | The layer that holds material in a backend and operates on it. Returns material to whoever calls it; makes no decision. | (layer name; crate and package names per spec 003 §8.1 when they land) | Ratified §3.3.3 r.1. Spec 003 §2. |
+| **keeper** | The layer, and the single point, that decides, remembers and records every use. | (layer name; crate and package names per spec 003 §8.1 when they land) | Ratified §3.3.3 r.1, r.2. Spec 003 §3. |
+| **delivery** | The layer that puts material into a sink for a caller that never receives it. | (layer name; crate and package names per spec 003 §8.1 when they land) | Ratified §3.3.3 r.1. Spec 003 §4. |
 | **profile** | The named, committable **policy contract** for a launched context (var → source → materialization → policy). | `profile` (CLI noun); profile YAML (`.json` accepted, §G9) | Ratified §3.3.1 r.8. Defines an environment; never the reverse. |
 | **environment** | The **resolved output** a profile produces at launch — the materialized var set. **Not** an artifact name. | (none — banned as an artifact name, §3.3.1 r.8) | "A profile defines an environment," one-directional. |
 | **entry** | One binding within a profile. | `--entry` (CLI); profile `entries` map | Stable. |
@@ -1001,6 +1045,26 @@ The ratified vocabulary, shown in ordinary sentences — the register docs and h
 > lease revoke --key release-signer kills every outstanding lease under that key, instantly.
 
 > trust status ./deploy.sh reports whether trust is intact — the script still hashes to what you approved.
+
+#### 3.3.3 Adjudicated rulings (owner, 2026-12-14 and 2026-12-15) — layers, leases, signing suites
+
+These rulings are recorded from the owner's decisions on the layer-split design. The design itself is
+`docs/specs/003-layer-split.md`.
+
+1. **`custody` / `keeper` / `delivery` — RATIFIED (2026-12-15)** as the names of the three layers. Each
+   names the promise the layer makes about who receives protected material: custody returns it to whoever
+   calls, the keeper returns it to trusted embedding code after a recorded decision, and delivery puts it
+   into a sink and returns it to nobody. The dependency direction is delivery → keeper → custody.
+2. **"keeper" standing alone** now has a meaning, which answers the ⚠ on the **vaultkeeper** row: it is the
+   layer in r.1 and nothing else. "vault" remains adjectival only.
+3. **One kind of lease (2026-12-14).** A lease is a record held by the running keeper, and its token is an
+   opaque reference to that record. Sealed JWE leases and the **vault key** are retired. This supersedes
+   "encrypted" in §3.3.1 r.1, the **token** row's "compact JWE", and §3.3.1 r.4, **from the change that
+   implements spec 003 §6** and not before. Until that change lands, those rows describe the shipped
+   behaviour and stand as written.
+4. **Signing suite per key (2026-12-14).** A signing key declares its suite, the default is post-quantum,
+   and a verifier pins the key and its suite together (spec 003 §7). This supersedes "the ML-DSA-87 key" in
+   the **signing key** row from the change that implements it.
 
 ### 3.4 Vocabulary as lintable surface (SHOULD BE)
 

@@ -13,6 +13,13 @@ const staged = vi.hoisted(() => new Map<string, unknown>())
  */
 const readFileMock = vi.hoisted(() => vi.fn<(target: unknown) => Promise<string | Buffer>>())
 
+// This modeled filesystem has Unix modes but no ACL utility. The integration
+// tests exercise ACL removal against real directories and subprocesses.
+vi.mock('node:os', async (importOriginal) => ({
+  ...(await importOriginal<typeof os>()),
+  platform: () => (process.platform === 'darwin' ? 'linux' : process.platform),
+}))
+
 vi.mock('node:fs/promises', async () => {
   const { statSync } = await import('node:fs')
   const { fileURLToPath } = await import('node:url')
@@ -49,6 +56,7 @@ vi.mock('node:fs/promises', async () => {
           return Promise.resolve(undefined)
         }),
         chmod: vi.fn(() => Promise.resolve(undefined)),
+        stat: vi.fn(() => Promise.resolve({ mode: 0o600 })),
         sync: vi.fn(() => Promise.resolve(undefined)),
         close: vi.fn(() => Promise.resolve(undefined)),
       })

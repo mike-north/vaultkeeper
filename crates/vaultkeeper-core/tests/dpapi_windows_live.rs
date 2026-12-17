@@ -40,6 +40,9 @@ struct WindowsNativeHost {
 
 #[async_trait::async_trait]
 impl HostPlatform for WindowsNativeHost {
+    fn key_unlock(&self) -> vaultkeeper_core::backend::KeyUnlock {
+        vaultkeeper_core::backend::KeyUnlock::development_plain_key()
+    }
     async fn exec(
         &self,
         cmd: &str,

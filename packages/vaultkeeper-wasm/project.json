@@ -1,0 +1,19 @@
+{
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "name": "@vaultkeeper/wasm",
+  "targets": {
+    "build": {
+      // tsc leaves obsolete declarations in place. A cached dist must contain only this build's files.
+      "executor": "nx:run-commands",
+      "options": {
+        "cwd": "packages/vaultkeeper-wasm",
+        "commands": ["pnpm run clean", "pnpm run build"],
+        "parallel": false
+      }
+    },
+    "test": {
+      // The Node host bridge tests exercise filesystem limits and permissions on the current host.
+      "cache": false
+    }
+  }
+}

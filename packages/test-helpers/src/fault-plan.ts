@@ -23,7 +23,11 @@ export type FaultMode =
   | 'permission-denied'
   | 'session-expired'
 
-/** Options accepted by {@link FaultPlan.inject}. */
+/**
+ * Options accepted by {@link FaultPlan.inject}.
+ *
+ * @public
+ */
 export interface FaultOptions {
   /**
    * When `true`, the fault keeps firing on every matching call until removed

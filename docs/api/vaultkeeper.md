@@ -30,6 +30,17 @@ Thrown when `SecretAccessor.read()` is called after the accessor has already bee
 </td></tr>
 <tr><td>
 
+[AclStagingError](./vaultkeeper.aclstagingerror.md)
+
+
+</td><td>
+
+A macOS write refused because the temporary file could inherit a read grant.
+
+
+</td></tr>
+<tr><td>
+
 [AuthorizationDeniedError](./vaultkeeper.authorizationdeniederror.md)
 
 

@@ -3,6 +3,7 @@ import { VaultKeeper } from 'vaultkeeper'
 import { shouldSkipDoctor } from '../skip-doctor.js'
 import { formatError } from '../output.js'
 import { CONFIG_DIR_HELP_OPTION, CONFIG_DIR_HELP_ENV } from '../config-dir.js'
+import type { GlobalVaultOptions } from '../config-dir.js'
 
 function printRevokeKeyHelp(): void {
   process.stdout.write(
@@ -19,7 +20,19 @@ function printRevokeKeyHelp(): void {
   )
 }
 
-export async function revokeKeyCommand(args: string[], configDir: string): Promise<number> {
+/**
+ * Runs `vaultkeeper revoke-key`: revokes the active encryption key at once, invalidating every
+ * token issued under it.
+ *
+ * @returns The process exit code.
+ *
+ * @internal
+ */
+export async function revokeKeyCommand(
+  args: string[],
+  configDir: string,
+  vaultOptions: GlobalVaultOptions = {},
+): Promise<number> {
   if (args.includes('--help') || args.includes('-h')) {
     printRevokeKeyHelp()
     return 0
@@ -44,7 +57,7 @@ export async function revokeKeyCommand(args: string[], configDir: string): Promi
   const skipDoctor = shouldSkipDoctor(skipDoctorFlag)
 
   try {
-    const vault = await VaultKeeper.init({ configDir, skipDoctor })
+    const vault = await VaultKeeper.init({ configDir, skipDoctor, ...vaultOptions })
     await vault.revokeKey()
     process.stdout.write('Key revoked successfully.\n')
     return 0

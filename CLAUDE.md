@@ -70,10 +70,11 @@ All workspace-level scripts use Nx for dependency-graph-aware execution with cac
 | `pnpm clean`               | Clean all packages                                                           |
 | `pnpm test`                | Run all tests across all packages                                            |
 | `pnpm test:watch`          | Run tests in watch mode (vitest workspace)                                   |
-| `pnpm check`               | Run typecheck + lint + API report validation                                 |
+| `pnpm check`               | Run typecheck + lint + API report validation + dependency direction          |
 | `pnpm check:typecheck`     | `tsc --noEmit` in all packages                                               |
 | `pnpm check:lint-ts`       | `eslint .` in all packages                                                   |
 | `pnpm check:api-report`    | Validate API reports                                                         |
+| `pnpm check:syncpack`      | Enforce dependency direction between workspace packages (`.syncpackrc.json`) |
 | `pnpm generate:api-report` | Update API reports                                                           |
 | `pnpm check:api-docs`      | Validate `docs/api/` is not stale (CI-enforced)                              |
 | `pnpm generate:api-docs`   | Regenerate `docs/api/` markdown                                              |
@@ -261,7 +262,9 @@ Workflow:
 
 Every exported symbol in a package's `src/index.ts` must have a `@public` or `@packageDocumentation` JSDoc tag (or be marked `@internal` / `@alpha` / `@beta` if not yet stable).
 
-Publishable dual ESM/CJS packages (`vaultkeeper`, `@vaultkeeper/test-helpers`, `@vaultkeeper/cli-test-helpers`) do not set a top-level `package.json#types` field. The API Extractor `dtsRollup` output (`dist/<name>-public.d.ts`) is only produced by `generate:api-report`/`check:api-report`, which the release pipeline does not run before `changeset publish` — a top-level `types` pointing at it would reference a file missing from the published tarball. Types resolve entirely through the conditional `exports` map (`import.types` / `require.types`, pointing at the real per-format `tsup` output), which is sufficient for `moduleResolution: NodeNext`/`bundler` consumers and is what the packed-install and pack-contents tests in `packages/cli-tests/test/packaging/` verify.
+This is enforced twice. API Extractor treats `ae-missing-release-tag` and `ae-internal-missing-underscore` as errors in every package's `api-extractor.json`. ESLint (`@api-extractor-tools/eslint-plugin`) requires a release tag on every `export` under `packages/*/src/`, so a module-level export that is not re-exported from `src/index.ts` carries `@internal`. The TSDoc block must be the last comment before the declaration: a `//` comment between the two hides the tag from the lint rule.
+
+API Extractor writes its release-tag declaration rollups under each package's `tmp/api-extractor/rollups/` directory. Published declarations come from the build's `dist/` output. The dual ESM/CJS packages (`vaultkeeper`, `@vaultkeeper/test-helpers`, `@vaultkeeper/cli-test-helpers`) resolve types through the conditional `exports` map (`import.types` / `require.types`), which points at the per-format `tsup` declarations. The packed-install and pack-contents tests in `packages/cli-tests/test/packaging/` verify these entry points.
 
 ### Generated API docs (`docs/api/`)
 

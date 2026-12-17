@@ -10,12 +10,12 @@
  */
 
 import { execFile } from 'node:child_process'
-import * as fsSync from 'node:fs'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, it, expect } from 'vitest'
+import { findRustBinary } from '../native-artifacts.js'
 import { matchesOutput, type OutputMatcher } from './matches-output.js'
 
 // ─── Types mirroring the Rust ConformanceCase / OutputMatcher ────
@@ -41,31 +41,6 @@ const casesPath = path.join(__dirname, 'cases.json')
 const cases: ConformanceCase[] = JSON.parse(await fs.readFile(casesPath, 'utf8'))
 
 // ─── Find the native Rust CLI binary ─────────────────────────────
-
-function findRustBinary(): string | null {
-  // Check VAULTKEEPER_BIN env var first
-  const envBin = process.env.VAULTKEEPER_BIN
-  if (envBin) return envBin
-
-  // Look in typical cargo target directories relative to workspace root
-  const root = path.resolve(__dirname, '..', '..', '..', '..')
-  const ext = process.platform === 'win32' ? '.exe' : ''
-  const candidates = [
-    path.join(root, 'target', 'debug', `vaultkeeper${ext}`),
-    path.join(root, 'target', 'release', `vaultkeeper${ext}`),
-  ]
-
-  for (const candidate of candidates) {
-    try {
-      fsSync.accessSync(candidate)
-      return candidate
-    } catch {
-      // try next
-    }
-  }
-
-  return null
-}
 
 const RUST_BIN = findRustBinary()
 
@@ -241,8 +216,7 @@ describe('validateExtraFilePath', () => {
   })
 })
 
-// Skip the entire suite when the Rust binary isn't available (e.g., in CI
-// where only the TypeScript packages are built).
+// Local TypeScript-only runs may omit the native binary.
 describe.skipIf(RUST_BIN === null)('Rust CLI conformance', () => {
   it.each(cases.map((c): [string, ConformanceCase] => [c.name, c]))(
     '%s',
