@@ -4,10 +4,11 @@
 (* v2 envelopes authenticated under their entry ids.                       *)
 (*                                                                         *)
 (* Each migration step that touches persistent state is a distinct action: *)
-(* list, read, backup write, compare read, entry publication, verification  *)
-(* read, restore publication, backup removal, and marker publication. A     *)
-(* process may crash after any such action. The surviving disk and backup   *)
-(* state can then be consumed by a second run.                              *)
+(* list, read, completed backup write, compare read, entry publication,     *)
+(* verification read, restore publication, backup removal, and marker-path  *)
+(* occupation. Backup and marker writes use HostPlatform.write_file, whose  *)
+(* contract gives neither atomic publication nor crash durability. The      *)
+(* model never counts an interrupted backup write as a completed backup.    *)
 (*                                                                         *)
 (* FixedProtocol is a proposed cross-process contract, not current code. It *)
 (* serializes migrations and mutations, invalidates an entry's old backup   *)
@@ -21,10 +22,13 @@ CONSTANTS
   Ids, InitialIds, Migrators, MaxRuns, MaxCrashes,
   CurrentStoreIds, CurrentDeleteIds, OldStoreIds,
   AllowFailure, FixedProtocol, OldHonorsProtocol,
-  CurrentStoreWindow, OldStoreWindow
+  CurrentStoreWindow, CurrentDeleteWindow, OldStoreWindow,
+  ListOmitIds, StrictListing, AllowCleanupFailure,
+  RerunRequiresDeletes, CrashWindow
 
 NoId == "no-id"
 None == [version |-> 0, owner |-> NoId, value |-> 0, token |-> "none"]
+Damaged == [version |-> 0, owner |-> NoId, value |-> 0, token |-> "damaged"]
 Deleted == 2
 
 (***************************************************************************)
@@ -44,7 +48,7 @@ MigratedEntry(entry, migrator) ==
     THEN entry
     ELSE Entry(2, entry.owner, entry.value, migrator)
 
-Tokens == {"none", "initial", "current", "old"} \cup Migrators
+Tokens == {"none", "damaged", "initial", "current", "old"} \cup Migrators
 Entries ==
   [version : {1, 2}, owner : Ids, value : {0, 1}, token : Tokens]
 EntryOrNone ==
@@ -80,7 +84,7 @@ VARIABLES
   original, replacement, backupTodo, writeTodo, checked, written,
   verifyTodo, restoreTodo, cleanupTodo, failedOnce,
   lockOwner, currentStoresDone, currentDeletesDone, oldStoresDone,
-  checkP1, migrationSucceeded
+  migrationSucceeded
 
 vars ==
   <<disk, backup, marker, committed, everStored,
@@ -88,7 +92,7 @@ vars ==
     original, replacement, backupTodo, writeTodo, checked, written,
     verifyTodo, restoreTodo, cleanupTodo, failedOnce,
     lockOwner, currentStoresDone, currentDeletesDone, oldStoresDone,
-    checkP1, migrationSucceeded>>
+    migrationSucceeded>>
 
 EmptyEntries == [id \in Ids |-> None]
 EmptySets == [m \in Migrators |-> {}]
@@ -120,7 +124,6 @@ Init ==
   /\ currentStoresDone = {}
   /\ currentDeletesDone = {}
   /\ oldStoresDone = {}
-  /\ checkP1 = FALSE
   /\ migrationSucceeded = FALSE
 
 (***************************************************************************)
@@ -131,6 +134,8 @@ CanStart(m) ==
   /\ pc[m] \in Terminals
   /\ runs[m] < MaxRuns
   /\ ~FixedProtocol \/ lockOwner = {}
+  /\ ~RerunRequiresDeletes \/ runs[m] = 0 \/
+       CurrentDeleteIds \subseteq currentDeletesDone
 
 Start(m) ==
   /\ CanStart(m)
@@ -153,24 +158,31 @@ Start(m) ==
   /\ UNCHANGED
        <<disk, backup, marker, committed, everStored, crashes,
          currentStoresDone, currentDeletesDone, oldStoresDone,
-         checkP1, migrationSucceeded>>
+         migrationSucceeded>>
 
 (***************************************************************************)
-(* list() fixes the names to visit. A later read may find one absent, and a  *)
-(* new name created after this point is outside this run's snapshot.         *)
+(* list() fixes the names to visit. Current lists_legacy_entry semantics can *)
+(* omit a v1 name after an entry read or classification error. StrictListing *)
+(* is the smallest repair: fail traversal rather than treating an undecidable *)
+(* legacy name as absent. A later read may still find a listed name absent.  *)
 (***************************************************************************)
 ListEntries(m) ==
   /\ pc[m] = "list"
-  /\ LET names == {id \in Ids : disk[id] # None}
-     IN /\ listed' = [listed EXCEPT ![m] = names]
-        /\ unread' = [unread EXCEPT ![m] = names]
-  /\ pc' = [pc EXCEPT ![m] = "read"]
+  /\ LET present == {id \in Ids : disk[id] # None}
+         omitted == {id \in ListOmitIds :
+                       disk[id] # None /\ disk[id].version = 1}
+     IN IF StrictListing /\ omitted # {}
+          THEN /\ pc' = [pc EXCEPT ![m] = "fail"]
+               /\ UNCHANGED <<listed, unread>>
+          ELSE /\ listed' = [listed EXCEPT ![m] = present \ omitted]
+               /\ unread' = [unread EXCEPT ![m] = present \ omitted]
+               /\ pc' = [pc EXCEPT ![m] = "read"]
   /\ UNCHANGED
        <<disk, backup, marker, committed, everStored, runs, crashes,
          captured, original, replacement, backupTodo, writeTodo, checked,
          written, verifyTodo, restoreTodo, cleanupTodo, failedOnce,
          lockOwner, currentStoresDone, currentDeletesDone, oldStoresDone,
-         checkP1, migrationSucceeded>>
+         migrationSucceeded>>
 
 ReadOriginal(m, id) ==
   /\ pc[m] = "read"
@@ -187,7 +199,7 @@ ReadOriginal(m, id) ==
          listed, replacement, backupTodo, writeTodo, checked, written,
          verifyTodo, restoreTodo, cleanupTodo, failedOnce, lockOwner,
          currentStoresDone, currentDeletesDone, oldStoresDone,
-         checkP1, migrationSucceeded>>
+         migrationSucceeded>>
 
 Stale(m) == {id \in captured[m] : original[m][id].version = 1}
 
@@ -221,7 +233,7 @@ Prepare(m) ==
          listed, unread, captured, original, checked, written, verifyTodo,
          restoreTodo, cleanupTodo, failedOnce, lockOwner,
          currentStoresDone, currentDeletesDone, oldStoresDone,
-         checkP1, migrationSucceeded>>
+         migrationSucceeded>>
 
 BackupOne(m, id) ==
   /\ pc[m] = "backup"
@@ -235,7 +247,28 @@ BackupOne(m, id) ==
          captured, original, replacement, writeTodo, checked, written,
          verifyTodo, restoreTodo, cleanupTodo, failedOnce, lockOwner,
          currentStoresDone, currentDeletesDone, oldStoresDone,
-         checkP1, migrationSucceeded>>
+         migrationSucceeded>>
+
+(***************************************************************************)
+(* A crash can interrupt HostPlatform.write_file before a complete backup is *)
+(* published. Damaged is occupied but unusable; the live original is still  *)
+(* untouched because every backup call precedes replacement writes.          *)
+(***************************************************************************)
+CrashDuringBackupWrite(m, id) ==
+  /\ pc[m] = "backup"
+  /\ id \in backupTodo[m]
+  /\ crashes[m] < MaxCrashes
+  /\ CrashWindow = "any"
+  /\ backup' = [backup EXCEPT ![id] = Damaged]
+  /\ crashes' = [crashes EXCEPT ![m] = @ + 1]
+  /\ pc' = [pc EXCEPT ![m] = "crashed"]
+  /\ lockOwner' = IF lockOwner = {m} THEN {} ELSE lockOwner
+  /\ UNCHANGED
+       <<disk, marker, committed, everStored, runs, listed, unread, captured,
+         original, replacement, backupTodo, writeTodo, checked, written,
+         verifyTodo, restoreTodo, cleanupTodo, failedOnce,
+         currentStoresDone, currentDeletesDone, oldStoresDone,
+         migrationSucceeded>>
 
 (***************************************************************************)
 (* The equality read and rename publication are intentionally separate. A   *)
@@ -256,7 +289,7 @@ CheckOne(m, id) ==
          listed, unread, captured, original, replacement, backupTodo,
          writeTodo, written, verifyTodo, cleanupTodo, failedOnce, lockOwner,
          currentStoresDone, currentDeletesDone, oldStoresDone,
-         checkP1, migrationSucceeded>>
+         migrationSucceeded>>
 
 PublishOne(m, id) ==
   /\ pc[m] = "write"
@@ -274,7 +307,7 @@ PublishOne(m, id) ==
          listed, unread, captured, original, replacement, backupTodo,
          restoreTodo, cleanupTodo, failedOnce, lockOwner,
          currentStoresDone, currentDeletesDone, oldStoresDone,
-         checkP1, migrationSucceeded>>
+         migrationSucceeded>>
 
 EntryVerifies(entry, id) == CurrentReadable(entry, id)
 
@@ -296,7 +329,7 @@ VerifyOne(m, id) ==
          listed, unread, captured, original, replacement, backupTodo,
          writeTodo, checked, written, failedOnce, lockOwner,
          currentStoresDone, currentDeletesDone, oldStoresDone,
-         checkP1, migrationSucceeded>>
+         migrationSucceeded>>
 
 (***************************************************************************)
 (* An injected I/O or verification failure takes the same restore path as   *)
@@ -314,7 +347,7 @@ InjectFailure(m) ==
          listed, unread, captured, original, replacement, backupTodo,
          writeTodo, checked, written, verifyTodo, cleanupTodo, lockOwner,
          currentStoresDone, currentDeletesDone, oldStoresDone,
-         checkP1, migrationSucceeded>>
+         migrationSucceeded>>
 
 (***************************************************************************)
 (* Current restore republishes its snapshot unconditionally. The proposed   *)
@@ -335,7 +368,7 @@ RestoreOne(m, id) ==
          listed, unread, captured, original, replacement, backupTodo,
          writeTodo, checked, written, verifyTodo, cleanupTodo, failedOnce,
          lockOwner, currentStoresDone, currentDeletesDone, oldStoresDone,
-         checkP1, migrationSucceeded>>
+         migrationSucceeded>>
 
 RestoreIoFailure(m, id) ==
   /\ AllowFailure
@@ -349,7 +382,7 @@ RestoreIoFailure(m, id) ==
          listed, unread, captured, original, replacement, backupTodo,
          writeTodo, checked, written, verifyTodo, cleanupTodo, failedOnce,
          lockOwner, currentStoresDone, currentDeletesDone, oldStoresDone,
-         checkP1, migrationSucceeded>>
+         migrationSucceeded>>
 
 CleanupOne(m, id) ==
   /\ pc[m] = "cleanup"
@@ -363,7 +396,25 @@ CleanupOne(m, id) ==
          listed, unread, captured, original, replacement, backupTodo,
          writeTodo, checked, written, verifyTodo, restoreTodo, failedOnce,
          lockOwner, currentStoresDone, currentDeletesDone, oldStoresDone,
-         checkP1, migrationSucceeded>>
+         migrationSucceeded>>
+
+(***************************************************************************)
+(* The implementation deliberately discards each backup unlink result. A    *)
+(* failed unlink therefore advances the loop while leaving the file behind. *)
+(***************************************************************************)
+CleanupDeleteFailure(m, id) ==
+  /\ AllowCleanupFailure
+  /\ pc[m] = "cleanup"
+  /\ id \in cleanupTodo[m]
+  /\ cleanupTodo' = [cleanupTodo EXCEPT ![m] = @ \ {id}]
+  /\ pc' = [pc EXCEPT ![m] =
+       IF cleanupTodo[m] \ {id} = {} THEN "marker" ELSE "cleanup"]
+  /\ UNCHANGED
+       <<disk, backup, marker, committed, everStored, runs, crashes,
+         listed, unread, captured, original, replacement, backupTodo,
+         writeTodo, checked, written, verifyTodo, restoreTodo, failedOnce,
+         lockOwner, currentStoresDone, currentDeletesDone, oldStoresDone,
+         migrationSucceeded>>
 
 WriteMarker(m) ==
   /\ pc[m] = "marker"
@@ -374,13 +425,31 @@ WriteMarker(m) ==
          listed, unread, captured, original, replacement, backupTodo,
          writeTodo, checked, written, verifyTodo, restoreTodo, cleanupTodo,
          failedOnce, lockOwner, currentStoresDone, currentDeletesDone,
-         oldStoresDone, checkP1, migrationSucceeded>>
+         oldStoresDone, migrationSucceeded>>
+
+(***************************************************************************)
+(* marker records path occupation, not validated marker content. An          *)
+(* interrupted non-contractually-atomic write may therefore leave it true.   *)
+(***************************************************************************)
+CrashDuringMarkerWrite(m) ==
+  /\ pc[m] = "marker"
+  /\ crashes[m] < MaxCrashes
+  /\ CrashWindow = "any"
+  /\ marker' = TRUE
+  /\ crashes' = [crashes EXCEPT ![m] = @ + 1]
+  /\ pc' = [pc EXCEPT ![m] = "crashed"]
+  /\ lockOwner' = IF lockOwner = {m} THEN {} ELSE lockOwner
+  /\ UNCHANGED
+       <<disk, backup, committed, everStored, runs,
+         listed, unread, captured, original, replacement, backupTodo,
+         writeTodo, checked, written, verifyTodo, restoreTodo, cleanupTodo,
+         failedOnce, currentStoresDone, currentDeletesDone, oldStoresDone,
+         migrationSucceeded>>
 
 ReportSuccess(m) ==
   /\ pc[m] = "report"
   /\ pc' = [pc EXCEPT ![m] = "succeeded"]
   /\ migrationSucceeded' = TRUE
-  /\ checkP1' = (checkP1 \/ (runs[m] > 1))
   /\ lockOwner' = IF lockOwner = {m} THEN {} ELSE lockOwner
   /\ UNCHANGED
        <<disk, backup, marker, committed, everStored, runs, crashes,
@@ -391,7 +460,6 @@ ReportSuccess(m) ==
 FinishFailure(m) ==
   /\ pc[m] = "fail"
   /\ pc' = [pc EXCEPT ![m] = "failed"]
-  /\ checkP1' = (checkP1 \/ (runs[m] > 1))
   /\ lockOwner' = IF lockOwner = {m} THEN {} ELSE lockOwner
   /\ UNCHANGED
        <<disk, backup, marker, committed, everStored, runs, crashes,
@@ -401,17 +469,24 @@ FinishFailure(m) ==
          migrationSucceeded>>
 
 (***************************************************************************)
-(* A crash loses only process-local progress. A robust protocol lock is      *)
-(* process-owned and therefore released, while disk, backup, and marker      *)
-(* survive for the next run.                                                 *)
+(* A process crash loses local progress and releases a process-owned lock.   *)
+(* Completed persistent transitions remain available to a rerun; this is not *)
+(* a power-loss or directory-fsync durability claim.                         *)
 (***************************************************************************)
+CrashAllowed(m) ==
+  \/ CrashWindow = "any"
+  \/ /\ CrashWindow = "between-cleanup"
+     /\ pc[m] = "cleanup"
+     /\ cleanupTodo[m] # {}
+     /\ cleanupTodo[m] # captured[m]
+
 Crash(m) ==
   /\ pc[m] \in ActivePcs
   /\ crashes[m] < MaxCrashes
+  /\ CrashAllowed(m)
   /\ crashes' = [crashes EXCEPT ![m] = @ + 1]
   /\ pc' = [pc EXCEPT ![m] = "crashed"]
   /\ lockOwner' = IF lockOwner = {m} THEN {} ELSE lockOwner
-  /\ checkP1' = TRUE
   /\ UNCHANGED
        <<disk, backup, marker, committed, everStored, runs,
          listed, unread, captured, original, replacement, backupTodo,
@@ -431,6 +506,17 @@ CurrentStoreWindowOpen ==
   CurrentStoreWindow = "any" \/
   (CurrentStoreWindow = "verify" /\ \E m \in Migrators : pc[m] = "verify")
 
+CurrentDeleteWindowOpen ==
+  \/ CurrentDeleteWindow = "any"
+  \/ /\ CurrentDeleteWindow = "after-failure"
+     /\ \E m \in Migrators : pc[m] = "failed"
+  \/ /\ CurrentDeleteWindow = "after-crash"
+     /\ \E m \in Migrators : pc[m] = "crashed"
+  \/ /\ CurrentDeleteWindow = "after-success"
+     /\ \E m \in Migrators : pc[m] = "succeeded"
+  \/ /\ CurrentDeleteWindow = "after-run"
+     /\ \E m \in Migrators : pc[m] \in {"crashed", "failed", "succeeded"}
+
 CurrentStore(id) ==
   /\ id \in CurrentStoreIds \ currentStoresDone
   /\ ProtocolFree
@@ -444,11 +530,12 @@ CurrentStore(id) ==
        <<marker, pc, runs, crashes, listed, unread, captured, original,
          replacement, backupTodo, writeTodo, checked, written, verifyTodo,
          restoreTodo, cleanupTodo, failedOnce, lockOwner, currentDeletesDone,
-         oldStoresDone, checkP1, migrationSucceeded>>
+         oldStoresDone, migrationSucceeded>>
 
 CurrentDelete(id) ==
   /\ id \in CurrentDeleteIds \ currentDeletesDone
   /\ ProtocolFree
+  /\ CurrentDeleteWindowOpen
   /\ disk[id] # None
   /\ disk' = [disk EXCEPT ![id] = None]
   /\ backup' = IF FixedProtocol THEN [backup EXCEPT ![id] = None] ELSE backup
@@ -458,7 +545,7 @@ CurrentDelete(id) ==
        <<marker, everStored, pc, runs, crashes, listed, unread, captured,
          original, replacement, backupTodo, writeTodo, checked, written,
          verifyTodo, restoreTodo, cleanupTodo, failedOnce, lockOwner,
-         currentStoresDone, oldStoresDone, checkP1, migrationSucceeded>>
+         currentStoresDone, oldStoresDone, migrationSucceeded>>
 
 OldWindowOpen ==
   OldStoreWindow = "any" \/
@@ -485,20 +572,23 @@ OldStore(id) ==
        <<marker, pc, runs, crashes, listed, unread, captured, original,
          replacement, backupTodo, writeTodo, checked, written, verifyTodo,
          restoreTodo, cleanupTodo, failedOnce, lockOwner, currentStoresDone,
-         currentDeletesDone, checkP1, migrationSucceeded>>
+         currentDeletesDone, migrationSucceeded>>
 
 MigrationStep(m) ==
   \/ Start(m)
   \/ ListEntries(m)
   \/ \E id \in Ids : ReadOriginal(m, id)
   \/ Prepare(m)
-  \/ \E id \in Ids : BackupOne(m, id)
+  \/ \E id \in Ids :
+       \/ BackupOne(m, id)
+       \/ CrashDuringBackupWrite(m, id)
   \/ \E id \in Ids : CheckOne(m, id) \/ PublishOne(m, id)
   \/ \E id \in Ids : VerifyOne(m, id)
   \/ InjectFailure(m)
   \/ \E id \in Ids : RestoreOne(m, id) \/ RestoreIoFailure(m, id)
-  \/ \E id \in Ids : CleanupOne(m, id)
+  \/ \E id \in Ids : CleanupOne(m, id) \/ CleanupDeleteFailure(m, id)
   \/ WriteMarker(m)
+  \/ CrashDuringMarkerWrite(m)
   \/ ReportSuccess(m)
   \/ FinishFailure(m)
   \/ Crash(m)
@@ -512,15 +602,15 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 (***************************************************************************)
-(* P1: once a crash or rerun makes recovery observable, the latest value of *)
-(* every non-deleted secret remains in the live entry or durable backup.     *)
+(* P1: in every state, the latest value of every non-deleted secret remains  *)
+(* in the live entry or a completed migration backup. Interrupted backup     *)
+(* writes and write_file crash durability are deliberately not credited.     *)
 (***************************************************************************)
 Recoverable(id, value) ==
   \/ disk[id] # None /\ disk[id].owner = id /\ disk[id].value = value
   \/ backup[id] # None /\ backup[id].owner = id /\ backup[id].value = value
 
 P1 ==
-  ~checkP1 \/
   \A id \in Ids :
     committed[id] = Deleted \/ Recoverable(id, committed[id])
 
@@ -542,9 +632,20 @@ P2 ==
   /\ \A id \in Ids : LatestIsLive(id)
   /\ \A id \in Ids : DeletedHasNoBackup(id)
 
+RerunSucceeded ==
+  \E m \in Migrators : runs[m] > 1 /\ pc[m] = "succeeded"
+
+(* Setup states are intentionally ignored by the cleanup-crash scenario so  *)
+(* its counterexample reaches the later all-v2 rerun whose snapshot omits the *)
+(* deleted id. Other configurations assert P2 continuously.                  *)
+P2AfterRerun == ~RerunSucceeded \/ P2
+
 (***************************************************************************)
 (* P3: every value either generation of reader can return was stored under  *)
-(* that id. v2 additionally requires its cryptographic owner to match.       *)
+(* that id. Its explicit initial-state precondition is that each v1 file is  *)
+(* named for the id under which its plaintext was stored. A v1 envelope      *)
+(* cannot establish that fact; migration would bind swapped files to their   *)
+(* filenames. v2 additionally requires its authenticated owner to match.     *)
 (***************************************************************************)
 P3 ==
   \A id \in Ids :
@@ -565,6 +666,15 @@ TypeOK ==
   /\ CurrentStoreIds \subseteq Ids
   /\ CurrentDeleteIds \subseteq Ids
   /\ OldStoreIds \subseteq Ids
+  /\ ListOmitIds \subseteq Ids
+  /\ StrictListing \in BOOLEAN
+  /\ AllowCleanupFailure \in BOOLEAN
+  /\ RerunRequiresDeletes \in BOOLEAN
+  /\ CurrentStoreWindow \in {"any", "verify"}
+  /\ CurrentDeleteWindow \in
+       {"any", "after-failure", "after-crash", "after-success", "after-run"}
+  /\ OldStoreWindow \in {"any", "report"}
+  /\ CrashWindow \in {"any", "between-cleanup"}
   /\ disk \in [Ids -> EntryOrNone]
   /\ backup \in [Ids -> EntryOrNone]
   /\ marker \in BOOLEAN
@@ -591,6 +701,5 @@ TypeOK ==
   /\ currentStoresDone \subseteq CurrentStoreIds
   /\ currentDeletesDone \subseteq CurrentDeleteIds
   /\ oldStoresDone \subseteq OldStoreIds
-  /\ checkP1 \in BOOLEAN
   /\ migrationSucceeded \in BOOLEAN
 =============================================================================

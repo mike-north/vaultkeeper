@@ -7,14 +7,16 @@ pinned to commit
 
 ## Properties
 
-- **P1 — crash recovery:** after a crash, and after a migration rerun, every
-  non-deleted secret remains recoverable at its latest successfully stored
-  value from the live entry or durable migration backup.
+- **P1 — recovery:** in every modeled state, every non-deleted secret remains
+  recoverable at its latest successfully stored value from the live entry or
+  a completed migration-backup write. P1 is not gated on reaching a crash,
+  failure, or rerun state.
 - **P2 — mutation durability:** the live entry always represents the latest
   successful store or delete, and a successful delete leaves no same-id
   migration backup that can revive the deleted value.
-- **P3 — id integrity:** every value a current or previous-release reader can
-  return was stored under the requested id.
+- **P3 — id integrity:** provided every initial v1 file is named for the id
+  under which its plaintext was stored, every value a current or
+  previous-release reader can return was stored under the requested id.
 - **P4 — completed format:** migration success establishes an all-v2 store in
   which every entry opens under its id, and later successful writes preserve
   that format claim.
@@ -24,13 +26,44 @@ particular, P2 covers both live restoration and retained `.backup-v1` entries.
 
 ## Reading the results
 
-The pinned code states that the store must not be written while a migration
-runs, and `FileBackend::migrate` has no public caller at that commit. Under that
-condition the crash and failed-restore configurations hold all four properties.
-Every failing configuration breaks the condition: a second writer, a second
-migration, or a previous release writes during the run. Nothing in the code
-enforces the condition, so a public migrate command needs the exclusion and the
-release ordering described under each counterexample.
+The pinned code's warning not to write the store during migration is necessary
+but not sufficient.
+
+With no migration-time writer, no second migration, an accurate legacy-entry
+listing, correctly named initial v1 files, and no later mutation of an id whose
+backup survived, the crash/rerun and injected-failure configurations hold
+P1–P4. Those conditions say only what the explored configurations establish;
+they do not turn `.backup-v1` or `.format` into a transactional protocol.
+
+Excluding concurrent writers still leaves two current-code failures:
+
+- a failed or crashed run, or an ignored backup-cleanup error, can leave an old
+  same-id backup; a later ordinary delete does not remove it, and an all-v2
+  rerun cleans only ids in that rerun's snapshot;
+- best-effort `list()` can omit a v1 entry whose read or ownership
+  classification fails, allowing migration to publish `.format` and return
+  success while that v1 entry remains.
+
+The passing fixed configurations add the conditions the counterexamples
+require: store-wide migration/mutation exclusion, conditional restore,
+same-id backup invalidation before a mutation reports success, strict
+migration listing, and—when an earlier release can still write—the shared
+marker-aware protocol and release ordering. These are proposed contracts, not
+claims about the pinned implementation.
+
+P3 has a separate initial-state premise. A v1 envelope authenticates no id, so
+neither migration nor the model can prove that a v1 file has the right name.
+If two v1 files were swapped before migration, migration would decrypt each
+under the id derived from its filename and bind the plaintext to that wrong id
+in v2. P3 therefore does not cover such an input.
+
+The model's crash boundary is a process crash, not a power-loss guarantee.
+Migration uses `HostPlatform::write_file` for backup and marker writes, and
+that interface promises neither atomic publication nor crash durability. An
+interrupted backup write is modeled as damaged and is never credited to P1;
+an interrupted marker write may leave the marker path occupied because the
+code later tests only its existence. A completed write remains available to a
+modeled rerun, but the README makes no stronger durability claim.
 
 The model covers migration only. It does not model the period in which a release
 refuses older entries but offers no migrate command; in that period an existing
@@ -53,7 +86,8 @@ The native operation order comes from
    publish the replacement;
 5. read and verify every captured path;
 6. on failure, republish every original whose replacement completed;
-7. on success, delete each backup and write `.format`.
+7. on success, attempt to delete each backup while ignoring every unlink
+   error, then write `.format`.
 
 Failure restoration is the unconditional publication at
 [`file.rs:288–310`](https://github.com/mike-north/vaultkeeper/blob/ae8a52b049e4ef43acc70e030a5f75ab29c6d5b5/crates/vaultkeeper-core/src/backend/file.rs#L288-L310).
@@ -79,12 +113,31 @@ The mixed-release actor writes and reads the earlier three-field v1 format
 described at
 [`vaultkeeper-store-format:13–19`](https://github.com/mike-north/vaultkeeper/blob/ae8a52b049e4ef43acc70e030a5f75ab29c6d5b5/crates/vaultkeeper-store-format/src/lib.rs#L13-L19).
 
+Legacy listing is best-effort per entry: `lists_legacy_entry` returns `false`
+when a legacy file read or ownership classification fails, except for the
+explicit unsupported-read case
+([`file.rs:1582–1609`](https://github.com/mike-north/vaultkeeper/blob/ae8a52b049e4ef43acc70e030a5f75ab29c6d5b5/crates/vaultkeeper-core/src/backend/file.rs#L1582-L1609)).
+`list()` then omits that name
+([`file.rs:1616–1638`](https://github.com/mike-north/vaultkeeper/blob/ae8a52b049e4ef43acc70e030a5f75ab29c6d5b5/crates/vaultkeeper-core/src/backend/file.rs#L1616-L1638)).
+The listing-omission configuration applies those semantics only to v1 entries;
+the fixed variant makes migration fail instead of treating an undecidable
+legacy entry as absent.
+
+Backup and marker creation call `HostPlatform::write_file`, whose contract
+specifies content and permissions but no atomic or durability guarantee
+([`types.rs:214–216`](https://github.com/mike-north/vaultkeeper/blob/ae8a52b049e4ef43acc70e030a5f75ab29c6d5b5/crates/vaultkeeper-core/src/backend/types.rs#L214-L216)).
+They are therefore not modeled as `publish_file` operations. By contrast,
+entry replacement is modeled at the completed atomic publication boundary
+provided by `publish_file`.
+
 Each persistent operation is a separate transition. A crash may follow any
-list, read, backup write, compare, rename publication, verification read,
-restore publication, backup removal, or marker write. Private stage creation
-and cleanup are property-preserving stutters: a stage name is neither returned
-by readers nor consumed by migration, while the intervening rename is the
-modeled publication boundary.
+list, read, completed backup write, compare, rename publication, verification
+read, restore publication, backup removal, or marker-path occupation. The
+model also has explicit interrupted backup and marker-write transitions.
+Private entry-publication stage creation and cleanup are property-preserving
+stutters: a stage name is neither returned by readers nor consumed by
+migration, while the intervening rename is the modeled entry-publication
+boundary.
 
 ## Run
 
@@ -103,23 +156,75 @@ Every row below is an observed TLC result with one worker.
 
 | Configuration | Variation | Result |
 |---|---|---|
-| `crash_rerun` | one crash at any migration phase, then a second run over the surviving live files, marker, and existing backup | passes P1–P4; 185 distinct states |
+| `crash_rerun` | one process crash, including interrupted backup or marker writes, then a second run over surviving state | passes P1–P4; 215 distinct states |
 | `failure_restore` | one injected I/O or verification failure, including a failed restore publication | passes P1–P4; 89 distinct states |
-| `current_store` | one concurrent current-release store | fails P2; 48 distinct states reached before the counterexample |
+| `post_failure_delete` | a failed run retains completed backups; an ordinary delete runs only after failure | fails P2; 51 distinct states reached before the counterexample |
+| `cleanup_failure_delete` | one ignored backup-unlink error, migration success, then an ordinary delete | fails P2; 40 distinct states reached before the counterexample |
+| `cleanup_crash_rerun` | crash strictly between two cleanup steps, delete the id whose backup survived, then an all-v2 rerun that did not list that id | fails `P2AfterRerun`; 42 distinct states reached before the counterexample |
+| `fixed_post_run` | shared protocol plus same-id backup invalidation, with failures, ignored cleanup errors, a cleanup crash, delete, and rerun | passes P1–P4; 171 distinct states |
+| `listing_omission` | best-effort listing omits one v1 entry and migration returns success after marking the partially migrated store | fails P4; 12 distinct states reached before the counterexample |
+| `fixed_listing` | migration fails when that legacy entry cannot be classified | passes P1–P4; 4 distinct states |
+| `current_store` | one concurrent current-release store | fails P1; the counterexample state also falsifies P2; 48 distinct states reached |
 | `current_delete` | one concurrent current-release delete | fails P2; 25 distinct states reached before the counterexample |
-| `restore_race` | a current store after replacement, followed by failure restoration | fails P2; 74 distinct states reached before the counterexample |
+| `restore_race` | a current store after replacement, followed by failure restoration | fails P1; the counterexample state also falsifies P2; 74 distinct states reached |
 | `second_migrate` | two concurrent migrations, with an injected failure and restore | fails P4; 2,773 distinct states reached before the counterexample |
 | `old_release` | a previous-release v1 write after marker publication but before success returns | fails P4; 28 distinct states reached before the counterexample |
-| `fixed_current` | coordinated current writers, deleters, two migrations, crashes, reruns, failures, and backup invalidation | passes P1–P4; 557,373 distinct states |
-| `fixed_mixed_release` | the same protocol, also honored by a previous release that becomes marker-aware | passes P1–P4; 2,906,536 distinct states |
+| `fixed_current` | coordinated current writers, deleters, two migrations, crashes, reruns, failures, strict listing, and backup invalidation | passes P1–P4; 590,369 distinct states |
+| `fixed_mixed_release` | the same protocol, also honored by a previous release that becomes marker-aware | passes P1–P4; 3,064,048 distinct states |
 
-P3 held in every explored variation. It does not rescue P2: returning an
-older value that really was once stored under the id is still loss of the
-latest successful store or resurrection after delete.
+P1 was evaluated from the initial state onward in every passing configuration;
+`failure_restore` no longer passes through an unchecked P1 antecedent. P3 held
+in every explored variation under its stated initial-name precondition. It
+does not rescue P2: returning an older value that really was once stored under
+the id is still loss of the latest successful store or resurrection after
+delete.
 
 ## Counterexamples and smallest fixes
 
-### Current store: P2
+### Post-run backup retention: P2
+
+Three observed configurations reach the same defect without a writer running
+concurrently with migration:
+
+1. `post_failure_delete` completes the backup writes, injects a migration
+   failure, restores the live entry, and returns failure with `.backup-v1/a`
+   still present. A later ordinary delete removes live `a` but does not inspect
+   `.backup-v1`, so the old secret remains there.
+2. `cleanup_failure_delete` reaches the success cleanup loop. The unlink of
+   `.backup-v1/a` fails, but the implementation discards that result with
+   `let _ = ...`; migration publishes `.format` and returns success. A later
+   ordinary delete again leaves the old secret.
+3. `cleanup_crash_rerun` deletes one backup, crashes before deleting the
+   second, and then deletes the live id whose backup survived. The rerun lists
+   only the remaining live v2 id, takes the all-current branch, writes the
+   marker, and returns success. Its cleanup set came from its own captured ids,
+   so it never removes the deleted id's old backup.
+
+These behaviors follow the backup, cleanup, and marker order at
+[`file.rs:221–283`](https://github.com/mike-north/vaultkeeper/blob/ae8a52b049e4ef43acc70e030a5f75ab29c6d5b5/crates/vaultkeeper-core/src/backend/file.rs#L221-L283)
+and ordinary deletion at
+[`file.rs:1408–1493`](https://github.com/mike-north/vaultkeeper/blob/ae8a52b049e4ef43acc70e030a5f75ab29c6d5b5/crates/vaultkeeper-core/src/backend/file.rs#L1408-L1493).
+
+The smallest fix is to make same-id backup invalidation part of every
+successful store or delete under the shared protocol. If invalidation fails,
+the mutation cannot report success. `fixed_post_run` checks that rule across
+failure, ignored migration cleanup errors, a cleanup crash, delete, and rerun.
+
+### Legacy-list omission: P4
+
+`lists_legacy_entry` treats most per-entry read and ownership-classification
+errors as “do not list this name.” Migration consumes that best-effort result.
+The observed counterexample omits v1 `a`, migrates and verifies `b`, deletes
+`b`'s backup, publishes `.format`, and returns success with v1 `a` still live.
+If a later listing can classify `a`, the marker check refuses to migrate it at
+[`file.rs:196–205`](https://github.com/mike-north/vaultkeeper/blob/ae8a52b049e4ef43acc70e030a5f75ab29c6d5b5/crates/vaultkeeper-core/src/backend/file.rs#L196-L205).
+
+The smallest fix is a strict migration traversal, separate from user-facing
+best-effort listing if that behavior must remain: a legacy entry read or
+classification error must fail migration before `.format` can be written.
+`fixed_listing` checks that fail-closed behavior.
+
+### Current store: P1 and P2
 
 Observed interleaving:
 
@@ -135,7 +240,7 @@ compare-and-replace of the exact original bytes. Because ordinary filesystem
 rename does not provide that primitive, the smallest implementable protocol is
 store-wide cross-process exclusion covering migration and entry mutation.
 
-### Current delete and backup: P2
+### Concurrent current delete and backup: P2
 
 Observed interleaving:
 
@@ -150,7 +255,7 @@ The smallest fix is to make same-id backup invalidation part of a successful
 store or delete while holding the shared protocol. A delete cannot report
 success while an older restorable copy for that id remains.
 
-### Restore after a successful store: P2
+### Restore after a successful store: P1 and P2
 
 Observed interleaving:
 
@@ -210,8 +315,14 @@ successful); enable migration only after that protocol is deployed. The
 - File contents are abstract authenticated envelopes. AES-GCM, JSON, random IV
   generation, UTF-8 parsing, key repair, aliases, permissions, and directory
   fallback are outside the ordering question.
+- Initial v1 entries satisfy P3's explicit filename premise. The model does
+  not claim that v1 cryptography can validate it; swapped initial files are
+  outside P3 and would be rebound to the wrong ids by migration.
 - A completed entry publication is one atomic rename, matching
   `publish_file`; no directory-wide atomicity or lock is assumed.
+- Backup and marker writes are not entry publications. Interrupted writes are
+  represented separately, and completed writes have only process-crash
+  persistence in this model, not a power-loss durability guarantee.
 - The proposed `FixedProtocol` is a specification of the minimum coordination
   boundary demonstrated by the counterexamples. It is not present in the
   pinned implementation.
