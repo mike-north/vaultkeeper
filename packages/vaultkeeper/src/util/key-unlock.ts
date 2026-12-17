@@ -67,7 +67,7 @@ export function currentKeyUnlock(env: NodeJS.ProcessEnv = process.env): KeyUnloc
   return {
     passphrase: passphrase === undefined || passphrase === '' ? undefined : passphrase,
     allowPlainKey: env.VAULTKEEPER_DEV_PLAIN_KEY === '1',
-    memoryKib: validCost ? Math.min(memory, MAX_MEMORY_KIB) : DEFAULT_MEMORY_KIB,
+    memoryKib: validCost ? Math.min(Math.max(memory, 8), MAX_MEMORY_KIB) : DEFAULT_MEMORY_KIB,
     iterations: validCost ? Math.min(passes, MAX_ITERATIONS) : DEFAULT_ITERATIONS,
   }
 }
@@ -95,7 +95,8 @@ function derive(
       tagLength: KEY_BYTES,
     })
   } catch {
-    throw new DecryptionError('Invalid key material: unusable Argon2id parameters', '')
+    // Not a malformed-key error: a transient failure must never reach key repair.
+    throw new BackendLockedError('Argon2id derivation failed for the store key', false)
   } finally {
     message.fill(0)
   }

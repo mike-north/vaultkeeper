@@ -343,7 +343,7 @@ function relativeLockOperation(
         cwd: dir,
         // The worker has its own cwd and a fixed stdout protocol. Application
         // startup hooks are evaluated in the embedding process's context.
-        env: { ...process.env, NODE_OPTIONS: '' },
+        env: { ...process.env, NODE_OPTIONS: '', VAULTKEEPER_PASSPHRASE: undefined },
       },
       (error, stdout) => {
         if (error !== null) {
