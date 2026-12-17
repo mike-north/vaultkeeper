@@ -21,19 +21,18 @@ three states.
 | There is one kind of lease: a record held by the running keeper. Sealed JWE leases and the vault key are retired. | 2026-12-14 | §6 |
 | A signing key declares its signing suite. The default is post-quantum, and a verifier pins the key and its suite. | 2026-12-14 | §7 |
 | Policy is a CEL expression that sees whatever is known about an attempt and answers allow or deny. | 2026-12-16 | §5.5.1, §5.5.2 |
-| For the crawl stage the policy is embedded in the signed token (a JWS). There is no policy database and no lookup by reference; those are revisited for later stages. | 2026-12-16 | §5.5.3, §5.5.4 |
+| For the crawl stage the policy is embedded in a signed policy document (a JWS). There is no policy database and no lookup by reference; those are revisited for later stages. | 2026-12-16 | §5.5.3, §5.5.4 |
 | An embedded policy is at most 4 KB. A larger one is a hard error at configuration time and is not accepted. | 2026-12-16 | §5.5.3 |
+| The lease decision of 2026-12-14 holds. The JWS is the policy document and not the lease. | 2026-12-16 | §5.5.5 |
 
 **Proposed by this spec.** The building blocks and invariants (§2 to §4), the use flow and obligations (§5), the
-reason codes (§5.3), the field names of the attempt context (§5.5.2), the target layout and order of work (§8),
+reason codes (§5.3), the field names of the attempt context (§5.5.2), which key signs a policy document
+(§5.5.3), the target layout and order of work (§8),
 and every term in §9 that is marked proposed.
 Merging this spec accepts them as the design to build against. It does not ratify the proposed terms as
 glossary entries; that stays an owner edit of spec 001 §3.3.
 
 **Open.** Listed in §10. Nothing in §1 to §8 depends on how they are answered, except where a section says so.
-One open item is a conflict between two owner decisions and is called out where it arises: the token that
-carries a policy (§5.5.3, 2026-12-16) against the lease as a record with an opaque token (§6, 2026-12-14). It
-is stated in §5.5.5 and is not resolved by this spec.
 
 ## §1 The three layers (NORMATIVE)
 
@@ -256,68 +255,58 @@ depend on timestamp arithmetic behaving the same in every CEL implementation.
 
 #### 5.5.3 Where the policy lives in the crawl stage
 
-- The policy travels **inside the signed token** the caller presents: a compact JWS whose payload carries the
-  expression as text beside the token's other terms. The signature covers the policy, so the holder cannot
-  change it.
-- There is **no policy database and no lookup**. Everything needed to evaluate the policy is in the token and
-  the attempt context.
+- A policy is carried in a **policy document**: a compact JWS whose payload holds the expression as text and
+  the `contextVersion` it was written for. The signature covers both, so the document cannot be altered
+  without the signing key.
+- The keeper is **handed the document itself**, as part of the configuration it runs with. There is no policy
+  database and no lookup by name or id. Everything needed to evaluate a policy is the document and the attempt
+  context.
+- The keeper verifies the signature when it loads the document, against a key and suite it pins (§7). A
+  document that does not verify, or names a `contextVersion` the engine does not know, is a hard error at
+  configuration time. The keeper does not start with a policy it could not verify.
 - **Size limit: 4,096 bytes** of UTF-8 expression text. The limit is enforced at configuration time, which
-  means every place a policy is written down or bound: loading a profile, `profile lint`, and issuing. Over
+  means every place a policy is written down or bound: signing the document, linting it, and loading it. Over
   the limit is a hard error that names the size and the limit. An oversized policy is not truncated, not
   compressed to fit, and not replaced by a reference. It is not accepted.
-- The verifying side enforces the same limit. A token whose policy is over the limit is refused with
-  `policy-error`, so a fault in an issuer cannot widen what a verifier accepts.
-- A JWS is signed and not encrypted, so **the holder can read the policy**. A policy must not contain a
-  secret, and a rule should not rely on the caller being unable to see it.
-- With an ML-DSA-87 signature (4,627 bytes) a token that carries a full-size policy is about 12 KB as text. It
-  is carried in an environment variable, a file descriptor or a request body. It does not fit in an HTTP
-  header on common servers and is not sent in one.
+- Loading enforces the same limit as signing, so a fault in whatever produced the document cannot widen what a
+  keeper accepts.
+- A JWS is signed and not encrypted, so **anyone who can read the configuration can read the policy**. A
+  policy must not contain a secret, and a rule should not rely on a caller being unable to see it.
+- With an ML-DSA-87 signature (4,627 bytes) a document that carries a full-size policy is about 12 KB as
+  text.
+
+**How it meets a lease.** When the keeper issues a lease, the verified policy that governs it becomes part of
+the lease record (§6.1). A redeem evaluates the policy held in the record against the attempt context. The
+token the caller holds is unchanged by this: it is still an opaque reference and carries neither the policy
+nor anything else. A use with no lease is decided against the policy the keeper loaded.
+
+**What is stateless.** The policy is. A keeper that restarts loads the same documents from its configuration
+and needs nothing else to decide as it did before. The lease is not: §6.2 holds as decided, and a restart
+drops every lease.
+
+Which key signs a policy document, and how a keeper comes to pin it, is proposed here as a signing key held in
+custody and pinned in the keeper's configuration. It is specified with the keeper's configuration when
+§8.2 step 2 lands.
 
 #### 5.5.4 Later stages
 
 Naming a policy by reference and looking it up, which allows policies larger than the limit and allows a
-policy to be changed without re-issuing tokens, is revisited for the stages after crawl. It is not specified
-here, and nothing in the crawl stage may assume it.
+policy to be changed without replacing the document in every configuration that carries it, is revisited for
+the stages after crawl. It is not specified here, and nothing in the crawl stage may assume it.
 
-#### 5.5.5 OPEN: how the policy-carrying token sits with §6
+#### 5.5.5 How this sits with §6 (RESOLVED by the owner, 2026-12-16)
 
-Two owner decisions meet here and do not fully agree. This spec states the disagreement and does not settle
-it.
+A policy carried in a signed document invites making that document the lease itself: a token the caller
+holds that needs no stored record. That would have changed §6.1 (the token is opaque) and §6.2 (a restart
+drops every lease), and it cannot express a limit on uses or the revocation of one lease without state
+somewhere. The owner's ruling is that **the decision of 2026-12-14 holds**. The JWS is the policy document and
+nothing more. §6 is unchanged.
 
-| | §6, decided 2026-12-14 | §5.5.3, directed 2026-12-16 |
-|---|---|---|
-| What the token is | A random reference with nothing inside it. | A signed document that carries the policy. |
-| What a redeem needs | The record in the ledger of the keeper that issued it. | The token and a key to verify it. No stored state. |
-| What a restart does | Drops every lease. | Nothing, if the verifying key outlives the keeper. |
-| A limit on uses, and revoking one lease | A field and a state change on the record. | Not expressible in a signature. They need state somewhere. |
-
-What the two share is the reason §6 was decided: **no secret travels in a token**, there is no vault key that
-opens tokens, and material is fetched from the backend only after a decision. A signed token that carries a
-policy keeps all of that. The disagreement is only about where a lease's terms live and what survives a
-restart.
-
-Three ways to reconcile them:
-
-- **A. The signed token is the lease, and its key is a signing key in custody.** Any keeper that can see the
-  public key can redeem it, so a lease works across separate commands and survives a restart. §6.1 and §6.2
-  change: the token is no longer opaque, and a restart no longer drops leases. A limit on uses and the
-  revocation of a single lease are honoured only by a keeper that holds a ledger while it runs, and a lease
-  that asks for either is refused by a keeper that does not. Revoking the signing key ends every lease under
-  it.
-- **B. The signed token is the lease, and its key is made by the keeper at start and held in memory.** The
-  token carries the policy, and §6.2 holds exactly as decided: a restart drops every lease. A lease does not
-  work across separate commands. The ledger shrinks to use counts and revoked ids.
-- **C. The JWS is a signed policy document and not the lease.** The keeper loads it, and leases stay opaque
-  references to records, exactly as §6 says. Nothing in §6 changes. The policy is then stateless and the
-  lease is not.
-
-Until the owner chooses, §6 stands as written, §5.5.1 and §5.5.2 hold under any of the three, and §5.5.3 is
-read as far as all three agree: the policy is signed, embedded, limited to 4,096 bytes and never looked up.
+Two alternatives were considered and not taken: the signed document as the lease with its key in custody,
+which would let a lease work across separate commands and survive a restart, and the signed document as the
+lease with a key made by the keeper at start and held in memory.
 
 ## §6 Leases (DECIDED 2026-12-14)
-
-> An owner direction of 2026-12-16 on where a policy is carried touches §6.1 and §6.2. The conflict is stated in
-> §5.5.5 and is open. This section is unchanged and stands until it is resolved.
 
 ### 6.1 What a lease is
 
@@ -330,6 +319,7 @@ that record. It contains no secret and nothing to decrypt.
 | Asset and operation | One secret to reveal, or one signing key to sign with. |
 | Limits | Expiry and number of uses. |
 | Issued under | The evidence at issue time, for example presence at a stated time from a named backend. |
+| Policy | The verified policy that governs the lease, copied from its policy document at issue (§5.5.3). |
 | State | Live, ended (revoked or expired) or exhausted. |
 
 Redeeming a lease is an ordinary use (§5). The lease is one piece of evidence at step 2. It is not a bypass
@@ -432,8 +422,8 @@ ports that layer uses.
 2. Introduce the keeper and route every existing path through the use flow (§5). Add audit records,
    obligations, and the policy tier with its attempt context (§5.5.1, §5.5.2). Sealed leases still exist at
    this point.
-3. Give `run` a supervisor channel and issue leases through it (§6), in the form that open decision 4
-   settles (§5.5.5). Then delete the JWE and vault-key code (§6.5), which goes under every option.
+3. Give `run` a supervisor channel and issue record leases through it (§6). Then delete the JWE and vault-key
+   code (§6.5).
 4. Replace the TypeScript library's internals with the engine. This is issue #247, without that issue's
    requirement to keep the public API unchanged, because §6 and §7 change it.
 5. Move profiles and sinks into delivery.
@@ -471,6 +461,7 @@ Ratified terms are in spec 001 §3.3. This spec uses these additional terms.
 | **use** | One release of secret material or one signature. | Proposed |
 | **attempt** | One request for a use, whether or not it is allowed. | Proposed |
 | **attempt context** | What the keeper knows about an attempt, as the fields a policy can read. Never material. | Proposed |
+| **policy document** | A signed JWS that carries one policy as text. | Proposed |
 
 **Backend** keeps its ratified meaning and is the only noun for a storage adapter. This spec does not use
 "store" as a noun or "gate" for the decision point; the second would collide with the term of the same name in
@@ -487,7 +478,6 @@ reference.
 | 1 | Which keeper shape comes first after embedded: `run` as supervisor, or a per-user background process? | Supervisor. It needs no install step. | §8.2 step 3 |
 | 2 | Is there a caller that needs a lease redeemed where no keeper is running? | None was found. If one exists, add an encrypted export to custody and do not call it a lease. | §6.5 |
 | 3 | Are sets of environment variables modelled as profiles of bindings, with backend-side collections as an optional capability? | Yes. | §8.2 step 5. Not specified here. |
-| 4 | How does the policy-carrying token of §5.5.3 sit with the lease of §6? Options A, B and C in §5.5.5. | A, if a lease must work across separate commands with no running keeper. Otherwise B. | §6.1, §6.2, §8.2 step 3 |
 
 Not covered by this spec, and left to their own: approval of a change set with one signature, policy named
 by reference and looked up (§5.5.4), and remote approval.
