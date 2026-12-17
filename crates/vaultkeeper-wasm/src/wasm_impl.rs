@@ -1654,12 +1654,24 @@ pub fn init() {
 /// A malformed vault, an entry that does not authenticate, or a format
 /// version this build does not know.
 #[wasm_bindgen(js_name = "migrateStoreVault")]
-pub fn migrate_store_vault(key: &[u8], vault_json: &str) -> Result<String, JsValue> {
-    let migrated = vaultkeeper_store_format::migrate(key, vault_json, &mut |buf: &mut [u8]| {
+pub fn migrate_store_vault(
+    key: &js_sys::Uint8Array,
+    vault_json: &str,
+    marked: bool,
+) -> Result<String, JsValue> {
+    let failed = |message: &dyn std::fmt::Display| {
+        vault_error_to_js(&VaultError::Other(format!("Migration failed: {message}")))
+    };
+    let key = store_key_copy(key)?;
+    if marked {
+        let vault = serde_json::from_str(vault_json).map_err(|error| failed(&error))?;
+        vaultkeeper_store_format::require_current_entries(&vault)
+            .map_err(|error| failed(&error))?;
+    }
+    vaultkeeper_store_format::migrate(&key[..], vault_json, &mut |buf: &mut [u8]| {
         getrandom::fill(buf).is_ok()
     })
-    .map_err(|e| vault_error_to_js(&VaultError::Other(format!("Migration failed: {e}"))))?;
-    Ok(migrated)
+    .map_err(|error| failed(&error))
 }
 
 /// Check that every entry of a vault decrypts under its id, returning nothing.
@@ -1669,9 +1681,23 @@ pub fn migrate_store_vault(key: &[u8], vault_json: &str) -> Result<String, JsVal
 /// The first entry that is malformed, in an older format, or that fails
 /// authentication.
 #[wasm_bindgen(js_name = "verifyStoreVault")]
-pub fn verify_store_vault(key: &[u8], vault_json: &str) -> Result<(), JsValue> {
-    vaultkeeper_store_format::verify_vault(key, vault_json)
+pub fn verify_store_vault(key: &js_sys::Uint8Array, vault_json: &str) -> Result<(), JsValue> {
+    let key = store_key_copy(key)?;
+    vaultkeeper_store_format::verify_vault(&key[..], vault_json)
         .map_err(|e| vault_error_to_js(&VaultError::Other(format!("Verification failed: {e}"))))
+}
+
+/// Own the only copy in WebAssembly memory. A slice argument would have
+/// bindgen allocate and free an extra copy without clearing its contents.
+fn store_key_copy(key: &js_sys::Uint8Array) -> Result<Zeroizing<Vec<u8>>, JsValue> {
+    if key.length() != 32 {
+        return Err(vault_error_to_js(&VaultError::Other(
+            "Invalid store key length".into(),
+        )));
+    }
+    let mut owned = Zeroizing::new(vec![0; 32]);
+    key.copy_to(&mut owned[..]);
+    Ok(owned)
 }
 
 /// The canonical list of every machine-readable `vaultErrorCode` this WASM

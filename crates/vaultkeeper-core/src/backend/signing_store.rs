@@ -246,14 +246,7 @@ pub(super) async fn authenticates_envelope(
     let Some(wrap_key) = decode_proof_key(host, &wrap_path, wrap_key)? else {
         return Ok(false);
     };
-    let seal_key = derive_signing_seal_key(&wrap_key)?;
-    if decrypt_gcm(&seal_key, envelope).is_ok() {
-        return Ok(true);
-    }
-    // A classical (Ed25519) key sealed by an earlier version under the v1
-    // derivation is still a signing identity: it must be refused with
-    // replacement guidance, never classified or deleted as a secret.
-    Ok(authenticates_legacy_envelope(&wrap_key, envelope))
+    authenticates_signing_seal(&wrap_key, envelope)
 }
 
 /// Whether `envelope` authenticates under the pre-ML-DSA (v1, HKDF-SHA256)
@@ -279,13 +272,42 @@ pub(super) async fn authenticates_repair_envelope(
     let Some(wrap_key) = read_repair_candidate(host).await? else {
         return Ok(false);
     };
-    let seal_key = derive_signing_seal_key(&wrap_key)?;
-    if decrypt_gcm(&seal_key, envelope).is_ok() {
-        return Ok(true);
+    authenticates_signing_seal(&wrap_key, envelope)
+}
+
+/// Read the operation-scoped wrapping keys that can prove signing ownership.
+/// An unsettled or unreadable wrapping key cannot establish foreign ownership.
+pub(super) async fn snapshot_wrapping_keys(host: &dyn HostPlatform) -> Vec<Zeroizing<Vec<u8>>> {
+    let mut keys = Vec::new();
+    for name in [KEY_WRAP_FILE, ".keys.wrap.r"] {
+        let path = host.config_dir().join(name);
+        if let Ok(bytes) = host
+            .read_regular_file_snapshot(
+                &path,
+                crate::util::persistent_key::KEY_FILE_MAX_BYTES,
+                true,
+            )
+            .await
+            && let Ok(key) = crate::util::key_unlock::decode_key_uncached(
+                &host.key_unlock(),
+                &Zeroizing::new(bytes),
+                &path.display().to_string(),
+            )
+        {
+            keys.push(key);
+        }
     }
-    // A classical (Ed25519) identity sealed under the v1 derivation is still
-    // a signing identity while repair is pending.
-    Ok(authenticates_legacy_envelope(&wrap_key, envelope))
+    keys
+}
+
+/// Both supported seal derivations prove that an envelope belongs to signing.
+pub(super) fn authenticates_signing_seal(
+    wrap_key: &[u8],
+    envelope: &str,
+) -> Result<bool, VaultError> {
+    let seal_key = derive_signing_seal_key(wrap_key)?;
+    Ok(decrypt_gcm(&seal_key, envelope).is_ok()
+        || authenticates_legacy_envelope(wrap_key, envelope))
 }
 
 /// Read the `.keys.wrap.r` repair candidate without installing it. `None`
@@ -834,6 +856,22 @@ mod tests {
         async fn delete_file(&self, path: &Path) -> Result<(), VaultError> {
             self.files.lock().unwrap().remove(path);
             Ok(())
+        }
+        async fn try_create_lock_file(
+            &self,
+            path: &Path,
+            content: &[u8],
+        ) -> Result<(), VaultError> {
+            if self.write_file_if_absent(path, content, 0o600).await? {
+                Ok(())
+            } else {
+                Err(VaultError::Filesystem {
+                    message: "Lock contention".into(),
+                    path: path.display().to_string(),
+                    permission: "lock".into(),
+                    code: Some("EEXIST".into()),
+                })
+            }
         }
         async fn write_file_if_absent(
             &self,

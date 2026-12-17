@@ -111,6 +111,8 @@ export { redactSecrets, REDACTED } from './access/index.js'
 
 export { defaultBackendType, platformNativeBackendType } from './config.js'
 export { getDefaultConfigDir, getPlatformDefaultConfigDir, loadConfig } from './config.js'
+export { migrateFileStore } from './file-store-migration.js'
+export type { FileStoreMigrationOptions, FileStoreMigrationReport } from './file-store-migration.js'
 
 export { runDoctor } from './doctor/runner.js'
 export type { RunDoctorOptions } from './doctor/runner.js'

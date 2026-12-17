@@ -623,28 +623,27 @@ exports.init = init;
  * version this build does not know.
  * @param {Uint8Array} key
  * @param {string} vault_json
+ * @param {boolean} marked
  * @returns {string}
  */
-function migrateStoreVault(key, vault_json) {
-    let deferred4_0;
-    let deferred4_1;
+function migrateStoreVault(key, vault_json, marked) {
+    let deferred3_0;
+    let deferred3_1;
     try {
-        const ptr0 = passArray8ToWasm0(key, wasm.__wbindgen_malloc);
+        const ptr0 = passStringToWasm0(vault_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
-        const ptr1 = passStringToWasm0(vault_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len1 = WASM_VECTOR_LEN;
-        const ret = wasm.migrateStoreVault(ptr0, len0, ptr1, len1);
-        var ptr3 = ret[0];
-        var len3 = ret[1];
+        const ret = wasm.migrateStoreVault(key, ptr0, len0, marked);
+        var ptr2 = ret[0];
+        var len2 = ret[1];
         if (ret[3]) {
-            ptr3 = 0; len3 = 0;
+            ptr2 = 0; len2 = 0;
             throw takeFromExternrefTable0(ret[2]);
         }
-        deferred4_0 = ptr3;
-        deferred4_1 = len3;
-        return getStringFromWasm0(ptr3, len3);
+        deferred3_0 = ptr2;
+        deferred3_1 = len2;
+        return getStringFromWasm0(ptr2, len2);
     } finally {
-        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
     }
 }
 exports.migrateStoreVault = migrateStoreVault;
@@ -660,11 +659,9 @@ exports.migrateStoreVault = migrateStoreVault;
  * @param {string} vault_json
  */
 function verifyStoreVault(key, vault_json) {
-    const ptr0 = passArray8ToWasm0(key, wasm.__wbindgen_malloc);
+    const ptr0 = passStringToWasm0(vault_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
     const len0 = WASM_VECTOR_LEN;
-    const ptr1 = passStringToWasm0(vault_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len1 = WASM_VECTOR_LEN;
-    const ret = wasm.verifyStoreVault(ptr0, len0, ptr1, len1);
+    const ret = wasm.verifyStoreVault(key, ptr0, len0);
     if (ret[1]) {
         throw takeFromExternrefTable0(ret[0]);
     }
@@ -851,7 +848,7 @@ function __wbg_get_imports() {
                     const a = state0.a;
                     state0.a = 0;
                     try {
-                        return wasm_bindgen__convert__closures_____invoke__h271ed91ec25ed0d5(a, state0.b, arg0, arg1);
+                        return wasm_bindgen__convert__closures_____invoke__h1d09f6aac4bd3d03(a, state0.b, arg0, arg1);
                     } finally {
                         state0.a = a;
                     }
@@ -873,7 +870,7 @@ function __wbg_get_imports() {
                     const a = state0.a;
                     state0.a = 0;
                     try {
-                        return wasm_bindgen__convert__closures_____invoke__h271ed91ec25ed0d5(a, state0.b, arg0, arg1);
+                        return wasm_bindgen__convert__closures_____invoke__h1d09f6aac4bd3d03(a, state0.b, arg0, arg1);
                     } finally {
                         state0.a = a;
                     }
@@ -966,12 +963,12 @@ function __wbg_get_imports() {
         },
         __wbindgen_cast_0000000000000001: function(arg0, arg1) {
             // Cast intrinsic for `Closure(Closure { dtor_idx: 11, function: Function { arguments: [Externref], shim_idx: 12, ret: Boolean, inner_ret: Some(Boolean) }, mutable: false }) -> Externref`.
-            const ret = makeClosure(arg0, arg1, wasm.wasm_bindgen__closure__destroy__he5f729133403373b, wasm_bindgen__convert__closures_____invoke__h07fc0396c2a99cdc);
+            const ret = makeClosure(arg0, arg1, wasm.wasm_bindgen__closure__destroy__h92029cf7171ef77d, wasm_bindgen__convert__closures_____invoke__h221dce3e680b3006);
             return ret;
         },
         __wbindgen_cast_0000000000000002: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { dtor_idx: 339, function: Function { arguments: [Externref], shim_idx: 340, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm.wasm_bindgen__closure__destroy__hde7db3f37276f53c, wasm_bindgen__convert__closures_____invoke__h7f0932f474648314);
+            // Cast intrinsic for `Closure(Closure { dtor_idx: 347, function: Function { arguments: [Externref], shim_idx: 348, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            const ret = makeMutClosure(arg0, arg1, wasm.wasm_bindgen__closure__destroy__h1722208547e491cb, wasm_bindgen__convert__closures_____invoke__h8760ba3086f56474);
             return ret;
         },
         __wbindgen_cast_0000000000000003: function(arg0) {
@@ -1017,20 +1014,20 @@ function __wbg_get_imports() {
     };
 }
 
-function wasm_bindgen__convert__closures_____invoke__h07fc0396c2a99cdc(arg0, arg1, arg2) {
-    const ret = wasm.wasm_bindgen__convert__closures_____invoke__h07fc0396c2a99cdc(arg0, arg1, arg2);
+function wasm_bindgen__convert__closures_____invoke__h221dce3e680b3006(arg0, arg1, arg2) {
+    const ret = wasm.wasm_bindgen__convert__closures_____invoke__h221dce3e680b3006(arg0, arg1, arg2);
     return ret !== 0;
 }
 
-function wasm_bindgen__convert__closures_____invoke__h7f0932f474648314(arg0, arg1, arg2) {
-    const ret = wasm.wasm_bindgen__convert__closures_____invoke__h7f0932f474648314(arg0, arg1, arg2);
+function wasm_bindgen__convert__closures_____invoke__h8760ba3086f56474(arg0, arg1, arg2) {
+    const ret = wasm.wasm_bindgen__convert__closures_____invoke__h8760ba3086f56474(arg0, arg1, arg2);
     if (ret[1]) {
         throw takeFromExternrefTable0(ret[0]);
     }
 }
 
-function wasm_bindgen__convert__closures_____invoke__h271ed91ec25ed0d5(arg0, arg1, arg2, arg3) {
-    wasm.wasm_bindgen__convert__closures_____invoke__h271ed91ec25ed0d5(arg0, arg1, arg2, arg3);
+function wasm_bindgen__convert__closures_____invoke__h1d09f6aac4bd3d03(arg0, arg1, arg2, arg3) {
+    wasm.wasm_bindgen__convert__closures_____invoke__h1d09f6aac4bd3d03(arg0, arg1, arg2, arg3);
 }
 
 const WasmAuthorizationFinalization = (typeof FinalizationRegistry === 'undefined')
@@ -1216,13 +1213,6 @@ function makeMutClosure(arg0, arg1, dtor, f) {
     };
     CLOSURE_DTORS.register(real, state, state);
     return real;
-}
-
-function passArray8ToWasm0(arg, malloc) {
-    const ptr = malloc(arg.length * 1, 1) >>> 0;
-    getUint8ArrayMemory0().set(arg, ptr / 1);
-    WASM_VECTOR_LEN = arg.length;
-    return ptr;
 }
 
 function passArrayJsValueToWasm0(array, malloc) {

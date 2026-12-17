@@ -920,7 +920,8 @@ describe('BackendConfig.path plumbing (file backend)', () => {
 
     await backend.delete('key')
 
-    expect(unlink).toHaveBeenCalledExactlyOnceWith(path.join(configDir, 'file', entryFile('key')))
+    const recordDeletes = unlink.mock.calls.filter(([file]) => /\.(?:enc|sec)$/u.test(String(file)))
+    expect(recordDeletes).toEqual([[path.join(configDir, 'file', entryFile('key'))]])
     await expect(backend.retrieve('key')).rejects.toBeInstanceOf(SecretNotFoundError)
   })
 
@@ -942,7 +943,8 @@ describe('BackendConfig.path plumbing (file backend)', () => {
 
     await backend.delete('rotated-key')
 
-    expect(unlink).toHaveBeenCalledTimes(1)
+    const recordDeletes = unlink.mock.calls.filter(([file]) => /\.(?:enc|sec)$/u.test(String(file)))
+    expect(recordDeletes).toEqual([[path.join(defaultConfigDir, 'file', entryFile('rotated-key'))]])
     await expect(writer.retrieve('rotated-key')).resolves.toBe('replacement-value')
   })
 

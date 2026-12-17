@@ -321,7 +321,7 @@ export function init(): void;
  * A malformed vault, an entry that does not authenticate, or a format
  * version this build does not know.
  */
-export function migrateStoreVault(key: Uint8Array, vault_json: string): string;
+export function migrateStoreVault(key: Uint8Array, vault_json: string, marked: boolean): string;
 
 /**
  * Check that every entry of a vault decrypts under its id, returning nothing.

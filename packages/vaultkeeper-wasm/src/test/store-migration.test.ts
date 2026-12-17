@@ -9,7 +9,11 @@
 import { describe, it } from 'node:test'
 import * as assert from 'node:assert/strict'
 import * as crypto from 'node:crypto'
-import { migrateStoreVault, verifyStoreVault } from '../store-migration.js'
+import {
+  _migrateStoreVault as migrateStoreVault,
+  _verifyStoreVault as verifyStoreVault,
+} from '../index.js'
+import * as bindings from '../../wasm/vaultkeeper_wasm.js'
 
 const KEY = crypto.randomBytes(32)
 
@@ -85,5 +89,58 @@ describe('store migration', () => {
   it('refuses a vault from a future format version', async () => {
     const future = JSON.stringify({ version: 99, entries: [] })
     await assert.rejects(migrateStoreVault(KEY, future))
+  })
+
+  it('refuses older envelopes in a marked store', async () => {
+    await assert.rejects(
+      migrateStoreVault(KEY, vaultOf(['alpha', 'one']), true),
+      /already migrated/u,
+    )
+  })
+
+  it('clears the WASM key copy on success and authentication failure', () => {
+    const original: unknown = Reflect.get(Uint8Array.prototype, 'set')
+    assert.ok(typeof original === 'function')
+    const descriptor = Object.getOwnPropertyDescriptor(Uint8Array.prototype, 'set')
+    // Observe the destination of the key transfer without retaining a second
+    // copy. The same allocation must be scrubbed before either call returns.
+    const check = (key: Uint8Array, run: () => void): void => {
+      let copy: Uint8Array | undefined
+      Uint8Array.prototype.set = function (values: ArrayLike<number>, offset = 0): void {
+        if (values === key && this instanceof Uint8Array) copy = this.subarray(offset, offset + 32)
+        Reflect.apply(original, this, [values, offset])
+      }
+      try {
+        run()
+        assert.ok(copy?.length === 32)
+        // The allocator may reuse the beginning of a freed allocation for
+        // bookkeeping. The trailing key bytes must still have been scrubbed.
+        assert.ok(
+          copy.subarray(24).every((byte) => byte === 0),
+          'the transferred bytes must be cleared',
+        )
+      } finally {
+        if (descriptor === undefined) Reflect.deleteProperty(Uint8Array.prototype, 'set')
+        else Object.defineProperty(Uint8Array.prototype, 'set', descriptor)
+      }
+    }
+
+    const vault = vaultOf(['alpha', 'one'])
+    let migrated = ''
+    check(KEY, () => {
+      migrated = bindings.migrateStoreVault(KEY, vault, false)
+    })
+    check(KEY, () => {
+      bindings.verifyStoreVault(KEY, migrated)
+    })
+    const wrong = Buffer.alloc(32, 42)
+    check(wrong, () => {
+      assert.throws(() => bindings.migrateStoreVault(wrong, vault, false))
+    })
+    check(wrong, () => {
+      assert.throws(() => {
+        bindings.verifyStoreVault(wrong, migrated)
+      })
+    })
   })
 })

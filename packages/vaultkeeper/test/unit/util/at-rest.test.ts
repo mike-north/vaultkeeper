@@ -123,7 +123,7 @@ describe('encryptEntry / decryptEntry', () => {
 
   it('refuses an older envelope with a migrate instruction', () => {
     const legacy = encryptGcm(KEY, 'hunter2')
-    expect(() => decryptEntry(KEY, 'alpha', legacy)).toThrow(/Migrate the store/u)
+    expect(() => decryptEntry(KEY, 'alpha', legacy)).toThrow('vaultkeeper migrate')
   })
 
   it('rejects a v2 envelope that is not exactly four strict parts', () => {

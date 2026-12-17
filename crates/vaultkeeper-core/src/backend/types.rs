@@ -218,6 +218,21 @@ pub trait HostPlatform: Send + Sync {
     /// test double) can delegate to `read_file`.
     async fn read_regular_file(&self, path: &Path, max_len: u64) -> Result<Vec<u8>, VaultError>;
 
+    /// Read a regular file for a file-store snapshot without modifying disk.
+    /// Enforce the same size and link-count checks as `read_regular_file`,
+    /// but refuse an unsettled publication instead of taking its lock. With
+    /// `follow`, hosts may follow the final link for a signing wrapping key.
+    /// Hosts whose ordinary read settles publication by writing must override
+    /// this method. The default conservatively refuses links in either mode.
+    async fn read_regular_file_snapshot(
+        &self,
+        path: &Path,
+        max_len: u64,
+        _follow: bool,
+    ) -> Result<Vec<u8>, VaultError> {
+        self.read_regular_file(path, max_len).await
+    }
+
     /// Write a file with the given Unix permission `mode` (e.g. `0o600`).
     /// On non-Unix platforms the mode hint may be ignored.
     async fn write_file(&self, path: &Path, content: &[u8], mode: u32) -> Result<(), VaultError>;

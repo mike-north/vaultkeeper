@@ -356,4 +356,4 @@ Tokens are compact JWE strings. The TS library uses the `jose` npm package; the 
 
 ## Dependency notes
 
-The only runtime dependency for `vaultkeeper` (TS) is `jose` (JWE/JWT). The `@vaultkeeper/wasm` package has no runtime npm dependencies — it ships a committed `.wasm` binary. The `@vaultkeeper/test-helpers` package depends on `vaultkeeper` via `workspace:*`. Everything else is dev-only. Do not add runtime dependencies without discussion.
+The runtime dependencies of `vaultkeeper` (TS) are `jose` for JWE/JWT and `@vaultkeeper/wasm` for file store migration. The `@vaultkeeper/wasm` package has no runtime npm dependencies — it ships a committed `.wasm` binary. The `@vaultkeeper/test-helpers` package depends on `vaultkeeper` via `workspace:*`. Do not add runtime dependencies without discussion.

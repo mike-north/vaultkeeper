@@ -147,7 +147,10 @@ describe('@vaultkeeper/test-helpers — never a runtime dependency', () => {
 
   it('does not appear in node_modules after a production install of the vaultkeeper library', async () => {
     const packDestination = await makeTempDir('vaultkeeper-test-helpers-isolation-pack-')
-    const tarball = await pnpmPack('vaultkeeper', packDestination)
+    const [tarball, wasmTarball] = await Promise.all([
+      pnpmPack('vaultkeeper', packDestination),
+      pnpmPack('vaultkeeper-wasm', packDestination),
+    ])
 
     const projectDir = await makeTempDir('vaultkeeper-test-helpers-isolation-install-')
     await writeFile(
@@ -159,7 +162,7 @@ describe('@vaultkeeper/test-helpers — never a runtime dependency', () => {
       ),
     )
 
-    await installTarballs(projectDir, tarball)
+    await installTarballs(projectDir, tarball, wasmTarball)
 
     const nodeModules = path.join(projectDir, 'node_modules')
     const entries = await readdir(nodeModules, { recursive: true })

@@ -1705,6 +1705,15 @@ impl HostPlatform for NativeHostPlatform {
         settle_key_read(path, || checked_file_read(path, max_len, false))
     }
 
+    async fn read_regular_file_snapshot(
+        &self,
+        path: &Path,
+        max_len: u64,
+        follow: bool,
+    ) -> Result<Vec<u8>, VaultError> {
+        checked_file_read(path, max_len, follow)
+    }
+
     async fn publish_file_if_absent(
         &self,
         path: &Path,

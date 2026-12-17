@@ -238,6 +238,22 @@ pub struct Vault {
     pub entries: Vec<VaultEntry>,
 }
 
+/// A marked store only admits entries already bound to their filenames.
+/// Inspect envelopes before migration can re-encrypt any unbound entry.
+///
+/// # Errors
+/// Returns a format error for unreadable envelopes or any older entry.
+pub fn require_current_entries(vault: &Vault) -> Result<(), FormatError> {
+    for entry in &vault.entries {
+        if Envelope::parse(&entry.envelope)?.version() < CURRENT_VERSION {
+            return Err(FormatError::Vault(
+                "This store was already migrated. Restore entries in the current format from a trusted backup".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Trial-decrypt every entry of `vault_json` under `key` with its id and
 /// require the vault to be at [`CURRENT_VERSION`], returning nothing.
 ///

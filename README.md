@@ -124,6 +124,25 @@ pnpm add @vaultkeeper/wasm
 
 **Requirements:** Node >= 24.7.0
 
+## File store migration
+
+Run `vaultkeeper migrate --dry-run` to authenticate the file store and count
+entries that would be upgraded and entries already current. Run
+`vaultkeeper migrate` to apply the upgrade. Both commands use the first enabled
+file backend's configured path, or the `file` directory under the selected
+configuration directory. Use the store's existing passphrase. The former
+default at `~/.vaultkeeper/file` is outside the migration.
+
+In TypeScript, call `migrateFileStore({ configDir, dryRun })` from `vaultkeeper`.
+In Rust, call `FileBackend::migrate(dry_run)`. Both return counts and keep the
+unlocked store key and decrypted values in process for the operation only.
+
+The upgrade retains encrypted originals in `.backup-v1` until the
+replacements are authenticated from disk. It restores the originals if the
+upgrade fails before committing the `.format` marker. A marked store refuses
+older entries. If filesystem trouble also prevents restoration, the error
+identifies the directory containing the originals.
+
 ## CLI usage
 
 Both the native Rust CLI and the Node.js CLI share the same command surface:
@@ -156,6 +175,10 @@ echo "my-secret-value" | vaultkeeper store --name MY_API_KEY
 
 # Delete a secret
 vaultkeeper delete --name MY_API_KEY
+
+# Check and upgrade older entries in the file store
+vaultkeeper migrate --dry-run
+vaultkeeper migrate
 
 # Enroll a signing key, then export its public half to pin/register elsewhere
 vaultkeeper key create --name approval-signing-key --type ml-dsa-87

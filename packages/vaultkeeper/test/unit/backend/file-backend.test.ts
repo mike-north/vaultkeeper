@@ -201,8 +201,9 @@ describe('FileBackend', () => {
         expect.objectContaining({ recursive: true }),
       )
       // The link must publish the private sibling opened exclusively for this key.
-      const [stage] = mockFs.open.mock.calls.find(([, flags]) => flags === 'wx') ?? []
       const keyPath = path.join(defaultStorageDir, '.key')
+      const [stage] =
+        mockFs.link.mock.calls.find(([, destination]) => destination === keyPath) ?? []
       expect(typeof stage).toBe('string')
       expect(path.dirname(String(stage))).toBe(defaultStorageDir)
       expect(stage).not.toBe(keyPath)
@@ -534,7 +535,7 @@ describe('FileBackend', () => {
 
       await expect(customBackend.delete('shared')).rejects.toBeInstanceOf(FilesystemError)
 
-      expect(mockFs.unlink).not.toHaveBeenCalled()
+      expect(mockFs.unlink).not.toHaveBeenCalledWith(expect.stringMatching(/\.(?:enc|sec)$/u))
     })
 
     // Unlink failures must identify the blocked cleanup and leave the delete retryable.
@@ -556,7 +557,10 @@ describe('FileBackend', () => {
         code: 'EACCES',
         message: `Failed to delete older secret file at ${established}: Permission denied. Check the file and directory permissions and retry deletion.`,
       })
-      expect(mockFs.unlink.mock.calls).toEqual([[established]])
+      const recordDeletes = mockFs.unlink.mock.calls.filter(([file]) =>
+        /\.(?:enc|sec)$/u.test(String(file)),
+      )
+      expect(recordDeletes).toEqual([[established]])
     })
 
     // Regression: issue #115 — a non-ENOENT unlink error (e.g. EPERM/EACCES)

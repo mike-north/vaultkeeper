@@ -103,214 +103,12 @@ impl StorageLayout {
     }
 }
 
-/// What [`FileBackend::migrate`] did.
-#[derive(Debug, Clone, PartialEq, Eq)]
-// Not public until the migrate command lands (follow-up).
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) struct MigrationReport {
-    /// Entries rewritten into the current format.
-    pub(crate) migrated: usize,
-    /// Entries that were already in the current format.
-    pub(crate) already_current: usize,
-}
+mod migration;
 
-/// Written once a store has been migrated. Afterwards `migrate` refuses
-/// older entries instead of binding them to whatever name they sit under.
-const FORMAT_MARKER: &str = ".format";
-const FORMAT_MARKER_CONTENT: &[u8] = b"vaultkeeper-file-store:2\n";
+pub use migration::MigrationReport;
 
+#[cfg(test)]
 impl FileBackend {
-    /// Upgrade every secret in the store to the current entry format.
-    ///
-    /// The store key is read once (the host's [`KeyUnlock`](crate::backend::KeyUnlock)
-    /// must be able to open it). The entries go through the pure, forward-only
-    /// migrator in `vaultkeeper-store-format`; this method does the file IO:
-    /// it copies the old entries into a `.backup-v1` directory inside the
-    /// store first, replaces each entry atomically (checking first that the
-    /// file still holds what was read), then trial-decrypts every entry from
-    /// disk under its id. Any failure restores the copies and keeps them;
-    /// success deletes them and writes a `.format` marker, after which older
-    /// entries are refused. Entries already in the current format are left
-    /// untouched, so an interrupted migration can simply be run again. Whole
-    /// directory replacement is not atomic: individual entries are, and the
-    /// store is not safe to write to while this runs.
-    ///
-    /// # Errors
-    ///
-    /// Any key, filesystem or authentication failure. A failed verification
-    /// restores the pre-migration entries before returning.
-    // Not public until the migrate command lands (follow-up).
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) async fn migrate(&self) -> Result<MigrationReport, VaultError> {
-        let layout = self.storage_layout().await?;
-        let ids = self.list().await?;
-        let mut entries = Vec::new();
-        let mut originals = Vec::new();
-        let mut key: Option<Zeroizing<Vec<u8>>> = None;
-        for id in ids {
-            let path = self.entry_path(&id).await?;
-            let Some(bytes) = self.read_if_present(&path).await? else {
-                continue;
-            };
-            let envelope =
-                String::from_utf8(bytes.clone()).map_err(|e| VaultError::Decryption {
-                    message: format!("Encrypted file is not valid UTF-8: {e}"),
-                    path: path.display().to_string(),
-                })?;
-            if key.is_none() {
-                key = Some(self.read_store_key(&path).await?);
-            }
-            originals.push((path, bytes));
-            entries.push(store_format::VaultEntry { id, envelope });
-        }
-        let Some(key) = key else {
-            return Ok(MigrationReport {
-                migrated: 0,
-                already_current: 0,
-            });
-        };
-        let mut stale = Vec::new();
-        for (index, entry) in entries.iter().enumerate() {
-            let parsed =
-                EncryptedEntry::parse(&entry.envelope).map_err(|e| VaultError::Decryption {
-                    message: format!("Entry cannot be migrated: {e}"),
-                    path: originals
-                        .get(index)
-                        .map(|(p, _)| p.display().to_string())
-                        .unwrap_or_default(),
-                })?;
-            if parsed.version() < 2 {
-                stale.push(index);
-            }
-        }
-        let already_current = entries.len() - stale.len();
-        let marker = layout.directory.join(FORMAT_MARKER);
-        if stale.is_empty() {
-            self.host
-                .write_file(&marker, FORMAT_MARKER_CONTENT, 0o600)
-                .await?;
-            return Ok(MigrationReport {
-                migrated: 0,
-                already_current,
-            });
-        }
-        if self.host.file_exists(&marker).await.unwrap_or(false) {
-            return Err(VaultError::Decryption {
-                message: "This store was already migrated, so older entries are not trusted; \
-                          remove them or restore the entry from the current format"
-                    .to_string(),
-                path: layout.directory.display().to_string(),
-            });
-        }
-
-        let vault = store_format::Vault {
-            version: 1,
-            entries,
-        };
-        let vault_json = serde_json::to_string(&vault)
-            .map_err(|e| VaultError::Other(format!("Failed to encode vault: {e}")))?;
-        let migrated_json = store_format::migrate(&key, &vault_json, &mut |buf: &mut [u8]| {
-            getrandom::fill(buf).is_ok()
-        })
-        .map_err(|e| VaultError::Other(format!("Migration failed: {e}")))?;
-        store_format::verify_vault(&key, &migrated_json)
-            .map_err(|e| VaultError::Other(format!("Migration verification failed: {e}")))?;
-        let migrated: store_format::Vault = serde_json::from_str(&migrated_json)
-            .map_err(|e| VaultError::Other(format!("Failed to decode vault: {e}")))?;
-
-        // Keep the old entries until the new ones have been read back.
-        let backup_dir = backup_directory(&layout.directory);
-        for (path, bytes) in &originals {
-            let name = path.file_name().unwrap_or_default();
-            self.host
-                .write_file(&backup_dir.join(name), bytes, 0o600)
-                .await?;
-        }
-        let mut written = Vec::new();
-        let outcome: Result<(), VaultError> = async {
-            for (index, ((path, original), entry)) in
-                originals.iter().zip(&migrated.entries).enumerate()
-            {
-                if !stale.contains(&index) {
-                    continue;
-                }
-                // Another writer must not lose an update to this one.
-                if self.read_if_present(path).await?.as_deref() != Some(original.as_slice()) {
-                    return Err(VaultError::Decryption {
-                        message: "Entry changed during migration".to_string(),
-                        path: path.display().to_string(),
-                    });
-                }
-                self.publish_file(path, entry.envelope.as_bytes()).await?;
-                written.push(index);
-            }
-            // Trial-decrypt everything from disk, under each entry's id.
-            for ((path, _), entry) in originals.iter().zip(&migrated.entries) {
-                let on_disk = self
-                    .read_if_present(path)
-                    .await?
-                    .ok_or_else(|| secret_not_found(&entry.id))?;
-                let text = std::str::from_utf8(&on_disk).map_err(|_| VaultError::Decryption {
-                    message: "Migrated entry is not valid UTF-8".to_string(),
-                    path: path.display().to_string(),
-                })?;
-                store_format::verify_entry(&key, &entry.id, text).map_err(|e| {
-                    VaultError::Decryption {
-                        message: format!("Migrated entry failed verification: {e}"),
-                        path: path.display().to_string(),
-                    }
-                })?;
-            }
-            Ok(())
-        }
-        .await;
-        if let Err(error) = outcome {
-            return Err(self
-                .restore_entries(&originals, &written, &backup_dir, error)
-                .await);
-        }
-        // The new entries read back: the old copies must not linger.
-        for (path, _) in &originals {
-            let name = path.file_name().unwrap_or_default();
-            let _ = self.host.delete_file(&backup_dir.join(name)).await;
-        }
-        self.host
-            .write_file(&marker, FORMAT_MARKER_CONTENT, 0o600)
-            .await?;
-        Ok(MigrationReport {
-            migrated: stale.len(),
-            already_current,
-        })
-    }
-
-    /// Put back the entries a failed migration had already replaced. The
-    /// error returned says where the originals are if any could not be put back.
-    async fn restore_entries(
-        &self,
-        originals: &[(PathBuf, Vec<u8>)],
-        written: &[usize],
-        backup_dir: &Path,
-        error: VaultError,
-    ) -> VaultError {
-        let mut unrestored = 0usize;
-        for index in written {
-            if let Some((path, bytes)) = originals.get(*index)
-                && self.publish_file(path, bytes).await.is_err()
-            {
-                unrestored += 1;
-            }
-        }
-        if unrestored == 0 {
-            error
-        } else {
-            VaultError::Other(format!(
-                "Migration failed ({error}) and {unrestored} entries could not be restored; \
-                 the originals are in {}",
-                backup_dir.display()
-            ))
-        }
-    }
-
     /// Check that every secret in the store decrypts under its id, returning
     /// nothing. This reads each entry and discards the plaintext, so it proves
     /// the store opens without anything consuming the secrets.
@@ -340,11 +138,6 @@ impl FileBackend {
         }
         Ok(ids.len())
     }
-}
-
-/// The directory, inside the store, that keeps pre-migration entries.
-fn backup_directory(directory: &Path) -> PathBuf {
-    directory.join(".backup-v1")
 }
 
 impl FileBackend {
@@ -901,6 +694,17 @@ impl FileBackend {
     /// with only best-effort reservation the original `ENAMETOOLONG` error is
     /// reported instead (#468).
     async fn publish_file(&self, path: &Path, content: &[u8]) -> Result<(), VaultError> {
+        self.publish_file_checked(path, content, None).await
+    }
+
+    /// For migration, compare the original ciphertext once the stage is ready
+    /// so a changed destination is refused before that stage can replace it.
+    async fn publish_file_checked(
+        &self,
+        path: &Path,
+        content: &[u8],
+        expected: Option<&[u8]>,
+    ) -> Result<(), VaultError> {
         let destination_len = path.file_name().map_or(0, |name| name.len());
         // The error that refused the ordinary stage name, once one has.
         let mut too_long: Option<VaultError> = None;
@@ -912,7 +716,10 @@ impl FileBackend {
                 stage_name()?
             };
             let temp = path.with_file_name(name);
-            match self.publish_stage(&temp, path, content, compact).await {
+            match self
+                .publish_stage(&temp, path, content, compact, expected)
+                .await
+            {
                 Ok(StageOutcome::Published) => return Ok(()),
                 Ok(StageOutcome::Occupied) => {}
                 Ok(StageOutcome::NameTooLong(error)) => {
@@ -945,6 +752,7 @@ impl FileBackend {
         path: &Path,
         content: &[u8],
         exclusive_only: bool,
+        expected: Option<&[u8]>,
     ) -> Result<StageOutcome, VaultError> {
         let reserved = match self.host.write_file_if_absent(temp, content, 0o600).await {
             // The host leaves the destination untouched on failure, so
@@ -960,7 +768,7 @@ impl FileBackend {
         };
         match reserved {
             Ok(true) => {
-                self.rename_owned_stage(temp, path).await?;
+                self.rename_owned_stage(temp, path, expected).await?;
                 Ok(StageOutcome::Published)
             }
             Ok(false) => Ok(StageOutcome::Occupied),
@@ -1013,8 +821,13 @@ impl FileBackend {
         &self,
         stage_path: &Path,
         target_path: &Path,
+        expected: Option<&[u8]>,
     ) -> Result<(), VaultError> {
-        let check = if target_path
+        let check = if let Some(expected) = expected {
+            self.require_ciphertext(target_path, expected)
+                .await
+                .map(drop)
+        } else if target_path
             .extension()
             .is_some_and(|ext| ext == "enc" || ext == "sec")
         {
@@ -1440,11 +1253,14 @@ impl SecretBackend for FileBackend {
     async fn store(&self, id: &str, secret: &str) -> Result<(), VaultError> {
         self.ensure_storage_dir().await?;
         let layout = self.storage_layout().await?;
-        let entry_path = self.select_entry(&layout, id).await?;
-        self.check_record_links(&entry_path).await?;
-        let key = self.open_key_for_store(&layout, &entry_path).await?;
-        let encrypted = encrypt_gcm(&key, id, secret)?;
-        self.publish_file(&entry_path, encrypted.as_bytes()).await
+        self.with_file_writer(&layout.directory, async {
+            let entry_path = self.select_entry(&layout, id).await?;
+            self.check_record_links(&entry_path).await?;
+            let key = self.open_key_for_store(&layout, &entry_path).await?;
+            let encrypted = encrypt_gcm(&key, id, secret)?;
+            self.publish_file(&entry_path, encrypted.as_bytes()).await
+        })
+        .await
     }
 
     async fn retrieve(&self, id: &str) -> Result<String, VaultError> {
@@ -1470,9 +1286,10 @@ impl SecretBackend for FileBackend {
         })?;
         if entry.version() < store_format::CURRENT_VERSION {
             return Err(VaultError::Decryption {
-                message: "The secret is stored in an older file store format. Migrate the store \
+                message:
+                    "The secret is stored in an older file store format. Run `vaultkeeper migrate` \
                           before reading it"
-                    .to_string(),
+                        .to_string(),
                 path: entry_path.display().to_string(),
             });
         }
@@ -1492,6 +1309,20 @@ impl SecretBackend for FileBackend {
 
     async fn delete(&self, id: &str) -> Result<(), VaultError> {
         let layout = self.storage_layout().await?;
+        self.with_file_writer(&layout.directory, self.delete_secret(&layout, id))
+            .await
+    }
+
+    async fn exists(&self, id: &str) -> Result<bool, VaultError> {
+        let entry_path = self.entry_path(id).await?;
+        self.host.file_exists(&entry_path).await
+    }
+}
+
+impl FileBackend {
+    /// Retire the primary and any fallback names while registered as a writer
+    /// of the primary directory.
+    async fn delete_secret(&self, layout: &StorageLayout, id: &str) -> Result<(), VaultError> {
         let legacy_paths = match (
             self.legacy_entry_paths(id),
             self.host.legacy_file_store_dir(),
@@ -1503,11 +1334,11 @@ impl SecretBackend for FileBackend {
             }
             _ => None,
         };
-        let entry_path = match self.select_entry(&layout, id).await {
+        let entry_path = match self.select_entry(layout, id).await {
             Ok(entry_path) => entry_path,
             Err(error) => {
                 return match legacy_paths {
-                    Some(paths) if is_linked_entry_refusal(&error, &layout, id) => {
+                    Some(paths) if is_linked_entry_refusal(&error, layout, id) => {
                         self.refuse_linked_entry_with_legacy(id, &paths, error)
                             .await
                     }
@@ -1523,7 +1354,7 @@ impl SecretBackend for FileBackend {
                 if !self.host.file_exists(&entry_path).await? {
                     return Err(secret_not_found(id));
                 }
-                return self.delete_current(&layout, id, &entry_path).await;
+                return self.delete_current(layout, id, &entry_path).await;
             }
         };
 
@@ -1544,7 +1375,7 @@ impl SecretBackend for FileBackend {
                 // delete stays retryable without exposing the retired value.
                 self.publish_deletion_marker(id).await?;
                 if current_exists {
-                    self.delete_current(&layout, id, &entry_path).await?;
+                    self.delete_current(layout, id, &entry_path).await?;
                 }
                 return Err(legacy_error);
             }
@@ -1569,20 +1400,15 @@ impl SecretBackend for FileBackend {
             // current entry this delete owns, then report the failure.
             if !marker_published {
                 self.publish_deletion_marker(id).await?;
-                self.delete_current(&layout, id, &entry_path).await?;
+                self.delete_current(layout, id, &entry_path).await?;
             }
             return Err(legacy_error);
         }
 
         if current_exists {
-            self.delete_current(&layout, id, &entry_path).await?;
+            self.delete_current(layout, id, &entry_path).await?;
         }
         Ok(())
-    }
-
-    async fn exists(&self, id: &str) -> Result<bool, VaultError> {
-        let entry_path = self.entry_path(id).await?;
-        self.host.file_exists(&entry_path).await
     }
 }
 
@@ -1874,6 +1700,7 @@ mod tests {
         after_regular_read: Mutex<HashMap<PathBuf, Arc<OperationPause>>>,
         /// One-shot pauses after a publication stage is ready but before its
         /// rename replaces the selected destination.
+        fail_rename: std::sync::Mutex<HashSet<PathBuf>>,
         before_rename: Mutex<HashMap<PathBuf, Arc<OperationPause>>>,
         /// Number of upcoming stage reservations that find another writer's
         /// stage already occupying the chosen name.
@@ -2231,12 +2058,37 @@ mod tests {
             }
             Ok(())
         }
+        fn supports_atomic_rename(&self) -> bool {
+            true
+        }
+        async fn try_create_lock_file(
+            &self,
+            path: &Path,
+            content: &[u8],
+        ) -> Result<(), VaultError> {
+            use std::collections::hash_map::Entry;
+            match self.files.lock().unwrap().entry(path.to_path_buf()) {
+                Entry::Vacant(entry) => {
+                    entry.insert(content.to_vec());
+                    Ok(())
+                }
+                Entry::Occupied(_) => Err(VaultError::Filesystem {
+                    message: "Lock contention".into(),
+                    path: path.display().to_string(),
+                    permission: "lock".into(),
+                    code: Some("EEXIST".into()),
+                }),
+            }
+        }
         async fn rename_file(&self, from: &Path, to: &Path) -> Result<(), VaultError> {
             *self.rename_count.lock().unwrap() += 1;
             let pause = self.before_rename.lock().unwrap().remove(to);
             if let Some(pause) = pause {
                 pause.reached.notify_one();
                 pause.resume.notified().await;
+            }
+            if self.fail_rename.lock().unwrap().remove(to) {
+                return Err(VaultError::Other("Injected rename failure".into()));
             }
             let data = self.read_file(from).await?;
             self.write_file(to, &data, 0o600).await?;
@@ -2315,6 +2167,7 @@ mod tests {
             insertion_after_exists: Mutex::new(HashMap::new()),
             before_exists: Mutex::new(HashMap::new()),
             after_regular_read: Mutex::new(HashMap::new()),
+            fail_rename: Default::default(),
             before_rename: Mutex::new(HashMap::new()),
             stage_collisions: Mutex::new(0),
             exclusive_unsupported: Mutex::new(false),
@@ -2380,7 +2233,34 @@ mod tests {
         backend.store("alpha", "one").await.unwrap();
         downgrade_to_legacy(&host, &backend, "alpha", "one").await;
         let err = backend.retrieve("alpha").await.unwrap_err();
-        assert!(err.to_string().to_lowercase().contains("migrate"), "{err}");
+        assert!(err.to_string().contains("vaultkeeper migrate"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn migration_preview_authenticates_without_mutating_a_mixed_store() {
+        let host = make_test_host();
+        let backend = FileBackend::new(host.clone());
+        backend.store("old", "old value").await.unwrap();
+        backend.store("current", "current value").await.unwrap();
+        downgrade_to_legacy(&host, &backend, "old", "old value").await;
+        let before = host.files.lock().unwrap().clone();
+        let report = backend.migrate(true).await.unwrap();
+        assert_eq!((report.migrated, report.already_current), (1, 1));
+        assert_eq!(*host.files.lock().unwrap(), before);
+
+        let old = backend.entry_path("old").await.unwrap();
+        host.files.lock().unwrap().remove(&old);
+        let current = backend.entry_path("current").await.unwrap();
+        let key = backend.read_store_key(&current).await.unwrap();
+        let swapped = encrypt_gcm(&key, "different-id", "current value").unwrap();
+        host.files
+            .lock()
+            .unwrap()
+            .insert(current, swapped.into_bytes());
+        let before = host.files.lock().unwrap().clone();
+        assert!(backend.migrate(true).await.is_err());
+        assert!(backend.migrate(false).await.is_err());
+        assert_eq!(*host.files.lock().unwrap(), before);
     }
 
     #[tokio::test]
@@ -2394,7 +2274,7 @@ mod tests {
         downgrade_to_legacy(&host, &backend, "beta", "two").await;
         assert!(backend.verify_all().await.is_err());
 
-        let report = backend.migrate().await.unwrap();
+        let report = backend.migrate(false).await.unwrap();
         assert_eq!(report.migrated, 2);
         assert_eq!(report.already_current, 1);
         assert_eq!(backend.retrieve("alpha").await.unwrap(), "one");
@@ -2402,7 +2282,7 @@ mod tests {
         assert_eq!(backend.retrieve("gamma").await.unwrap(), "three");
         assert_eq!(backend.verify_all().await.unwrap(), 3);
         // The old copies do not outlive a verified migration.
-        let backup = backup_directory(&backend.storage_dir());
+        let backup = backend.storage_dir().join(".backup-v1");
         assert!(
             !host
                 .files
@@ -2412,7 +2292,7 @@ mod tests {
                 .any(|p| p.starts_with(&backup))
         );
 
-        let again = backend.migrate().await.unwrap();
+        let again = backend.migrate(false).await.unwrap();
         assert_eq!(again.migrated, 0);
         assert_eq!(again.already_current, 3);
     }
@@ -2422,10 +2302,10 @@ mod tests {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
         backend.store("alpha", "one").await.unwrap();
-        backend.migrate().await.unwrap();
+        backend.migrate(false).await.unwrap();
         // An older envelope turning up afterwards is not rebound to its name.
         downgrade_to_legacy(&host, &backend, "alpha", "one").await;
-        let err = backend.migrate().await.unwrap_err();
+        let err = backend.migrate(false).await.unwrap_err();
         assert!(err.to_string().contains("already migrated"), "{err}");
         assert!(backend.retrieve("alpha").await.is_err());
     }
@@ -2447,34 +2327,41 @@ mod tests {
         let other = encrypt_gcm(&key, "other", "two").unwrap();
         host.files.lock().unwrap().insert(beta, other.into_bytes());
 
-        assert!(backend.migrate().await.is_err());
+        assert!(backend.migrate(false).await.is_err());
         assert_eq!(host.files.lock().unwrap().get(&path).unwrap(), &before);
     }
 
     #[tokio::test]
-    async fn restore_puts_replaced_entries_back() {
+    async fn a_failed_marker_publish_restores_entries_and_keeps_the_backup() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
         backend.store("alpha", "one").await.unwrap();
         downgrade_to_legacy(&host, &backend, "alpha", "one").await;
         let path = backend.entry_path("alpha").await.unwrap();
         let bytes = host.files.lock().unwrap().get(&path).unwrap().clone();
-        // The entry was replaced by a damaged migrated copy.
-        host.files
+        let marker = backend.storage_dir().join(".format");
+        let pause = Arc::new(OperationPause::new());
+        host.before_rename
             .lock()
             .unwrap()
-            .insert(path.clone(), b"damaged".to_vec());
-
-        let error = backend
-            .restore_entries(
-                &[(path.clone(), bytes.clone())],
-                &[0],
-                &backup_directory(&backend.storage_dir()),
-                VaultError::Other("verification failed".to_string()),
-            )
-            .await;
-        assert!(error.to_string().contains("verification failed"));
-        assert_eq!(host.files.lock().unwrap().get(&path).unwrap(), &bytes);
+            .insert(marker.clone(), pause.clone());
+        let (result, ()) = tokio::join!(backend.migrate(false), async {
+            pause.reached.notified().await;
+            assert!(host.files.lock().unwrap()[&path].starts_with(b"v2:"));
+            assert!(backend.store("other", "value").await.is_err());
+            assert!(backend.delete("alpha").await.is_err());
+            host.fail_rename.lock().unwrap().insert(marker.clone());
+            pause.resume.notify_one();
+        });
+        assert!(result.is_err());
+        assert_eq!(host.files.lock().unwrap()[&path], bytes);
+        let backup = backend
+            .storage_dir()
+            .join(".backup-v1")
+            .join(path.file_name().unwrap());
+        assert_eq!(host.files.lock().unwrap()[&backup], bytes);
+        assert!(!host.files.lock().unwrap().contains_key(&marker));
+        assert_eq!(backend.migrate(false).await.unwrap().migrated, 1);
     }
 
     /// Seed an identity at the legacy `.enc` name without making enrollment
