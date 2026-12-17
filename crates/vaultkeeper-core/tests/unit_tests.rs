@@ -1233,6 +1233,10 @@ mod vault_keeper {
 
         let host = Arc::new(TestHost::with_config());
         let backend = FileBackend::new(host);
+        assert_eq!(
+            backend.signing_suites().await.unwrap(),
+            vec![SigningAlgorithm::MlDsa87]
+        );
         backend
             .generate_signing_key("real-backend-key", SigningAlgorithm::MlDsa87)
             .await

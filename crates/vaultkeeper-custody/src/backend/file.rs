@@ -1653,11 +1653,16 @@ fn secret_not_found(id: &str) -> VaultError {
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 impl SigningBackend for FileBackend {
+    async fn signing_suites(&self) -> Result<Vec<SigningAlgorithm>, VaultError> {
+        Ok(vec![SigningAlgorithm::MlDsa87])
+    }
+
     async fn generate_signing_key(
         &self,
         id: &str,
         algorithm: SigningAlgorithm,
     ) -> Result<(), VaultError> {
+        super::types::require_signing_suite(algorithm, &self.signing_suites().await?)?;
         signing_store::generate_signing_key(self.host.as_ref(), id, algorithm).await
     }
 

@@ -3,12 +3,13 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// A signing algorithm, identified by its fully-specified JOSE `alg` value.
+/// A signing suite, identified by its fully-specified JOSE `alg` value.
 ///
 /// Each variant names exactly one algorithm *and* parameter set, so the JWS
 /// `alg` header alone determines how a signature must be verified and which
 /// SPKI key type it binds to (the RFC 9864 "fully-specified algorithms"
-/// rule).
+/// rule). The signature format is detached compact JWS with an unencoded
+/// payload; custody's signing operation supplies its raw signature bytes.
 ///
 /// Only post-quantum algorithms are supported. `ML-DSA-87` (FIPS 204,
 /// security category 5) is the CNSA 2.0 signature parameter set. Classical
