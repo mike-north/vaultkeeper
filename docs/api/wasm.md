@@ -498,30 +498,6 @@ Equivalent to `VaultKeeper.create(options, configDir)`<!-- -->.
 
 
 </td></tr>
-<tr><td>
-
-[migrateStoreVault(key, vaultJson)](./wasm.migratestorevault.md)
-
-
-</td><td>
-
-Upgrade a file store's still-encrypted entries to the current entry format.
-
-A pure function over data: `vaultJson` is the whole store as `{"version":1,"entries":[{"id":"...","envelope":"..."}]}` and the result is the same vault in the current format. No file IO happens here. The caller loads the vault, stages the result beside the store, swaps it in atomically, keeps the old entries until [verifyStoreVault()](./wasm.verifystorevault.md) passes, and clears `key` afterwards.
-
-
-</td></tr>
-<tr><td>
-
-[verifyStoreVault(key, vaultJson)](./wasm.verifystorevault.md)
-
-
-</td><td>
-
-Check that every entry of a serialized vault decrypts under its own id, returning nothing. Use it after a migration to reject a swap that does not read back cleanly.
-
-
-</td></tr>
 </tbody></table>
 
 ## Interfaces

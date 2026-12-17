@@ -105,11 +105,13 @@ impl StorageLayout {
 
 /// What [`FileBackend::migrate`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MigrationReport {
+// Not public until the migrate command lands (follow-up).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct MigrationReport {
     /// Entries rewritten into the current format.
-    pub migrated: usize,
+    pub(crate) migrated: usize,
     /// Entries that were already in the current format.
-    pub already_current: usize,
+    pub(crate) already_current: usize,
 }
 
 /// Written once a store has been migrated. Afterwards `migrate` refuses
@@ -137,7 +139,9 @@ impl FileBackend {
     ///
     /// Any key, filesystem or authentication failure. A failed verification
     /// restores the pre-migration entries before returning.
-    pub async fn migrate(&self) -> Result<MigrationReport, VaultError> {
+    // Not public until the migrate command lands (follow-up).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn migrate(&self) -> Result<MigrationReport, VaultError> {
         let layout = self.storage_layout().await?;
         let ids = self.list().await?;
         let mut entries = Vec::new();
@@ -315,7 +319,8 @@ impl FileBackend {
     ///
     /// The first entry that is missing, malformed, in an older format, or that
     /// fails authentication.
-    pub async fn verify_all(&self) -> Result<usize, VaultError> {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn verify_all(&self) -> Result<usize, VaultError> {
         let ids = self.list().await?;
         for id in &ids {
             let path = self.entry_path(id).await?;

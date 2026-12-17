@@ -440,8 +440,8 @@ it is set. A plain key left by an earlier version needs that flag until the stor
 under a passphrase.
 
 Each stored entry is bound to its own id, so an entry copied under another name does not open.
-Stores written by an earlier version are upgraded with `FileBackend::migrate` (Rust) or
-`migrateStoreVault` (`@vaultkeeper/wasm`); until then reading an older entry fails and says so.
+Stores written by an earlier version are upgraded by a migrate command that follows in a later
+release; until then reading an older entry fails and says so.
 
 ## Platforms
 

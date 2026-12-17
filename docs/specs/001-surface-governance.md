@@ -459,14 +459,15 @@ lives in the `vaultkeeper-store-format` crate (`no_std`, no file IO), shared by 
 the WASM build. Its migrator is a forward-only chain of integer-versioned steps and a pure function:
 a serialized vault of still-encrypted entries and the unlocked key go in, the vault in the current
 format comes out; versions it does not know are refused, and every entry is authenticated even when
-nothing needs upgrading. Hosts do the file work. `FileBackend::migrate` (Rust) copies the old entries
+nothing needs upgrading. Hosts do the file work. `FileBackend::migrate` (Rust, crate-private until the migrate command exists) copies the old entries
 to a `.backup-v1` directory inside the store, replaces each entry atomically after checking it still
 holds what was read, then trial-decrypts every entry from disk under its id and restores the copies
 on any failure. On success it deletes the copies and writes a `.format` marker; once that exists,
 older entries are refused rather than migrated. Replacing the entries is not atomic as a whole, and
 the store must not be written while it runs. `FileBackend::verify_all` (Rust) and
-`verifyStoreVault` (`@vaultkeeper/wasm`) decrypt every entry and return nothing; `migrateStoreVault`
-exposes the migrator to TypeScript hosts. Signing-key envelopes keep the first format.
+the wasm `verifyStoreVault` decrypt every entry and return nothing; the wasm `migrateStoreVault`
+exposes the migrator to TypeScript hosts. None of these is public API yet: the Rust methods are
+crate-private and the TypeScript wrappers are not exported from the package index. Signing-key envelopes keep the first format.
 
 The Rust `FileBackend::from_config` constructor selects the first enabled
 file backend's configured path for encrypted secret storage, falling back to

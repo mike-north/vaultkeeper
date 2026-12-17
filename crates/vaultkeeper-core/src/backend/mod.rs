@@ -14,7 +14,7 @@ mod types;
 pub mod yubikey;
 
 pub use dpapi::DpapiBackend;
-pub use file::{FileBackend, MigrationReport};
+pub use file::FileBackend;
 pub use in_memory::InMemoryBackend;
 pub use keychain::KeychainBackend;
 pub use registry::BackendRegistry;
