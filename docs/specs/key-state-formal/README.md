@@ -84,9 +84,10 @@ row is expected to produce the named counterexample.
 
 The trace has a native rotation pass its fence and then pause long enough (over
 30 seconds) for its marker to go stale. A TypeScript revocation takes the marker
-over, enters despite the native OS lock, publishes, and reports success. The already
-fenced native writer performs its later unconditional rename, restoring the
-revoked key as the grace-period key. This is the safety gap tracked by #489.
+over, enters despite the native OS lock, and publishes. The already
+fenced native writer then performs its later unconditional rename, restoring the
+revoked key as the grace-period key, and the revocation still reports success.
+This is the safety gap tracked by #489.
 
 This is confirmed against the current code. The Rust fence explicitly documents
 the gap and mixed-runtime exposure in
@@ -204,8 +205,8 @@ Line references on this page are to commit `5d0cce57`.
 | `BlockOpeningOsLock` | Unix OS-lock open fallback and later validation: `crates/vaultkeeper-cli/src/host.rs:1936-1945`, `crates/vaultkeeper-cli/src/host.rs:1982-2021` |
 | `EnterMarkerProtocol` | Optional outer OS lock followed by marker lock, including the `LockingNotSupported` marker-only branch: `crates/vaultkeeper-core/src/keys/storage.rs:1795-1864`; OS-lock host contract and WASM default: `crates/vaultkeeper-core/src/backend/types.rs:297-335` |
 | `AcquireMarker` | Rust acquisition: `crates/vaultkeeper-core/src/keys/storage.rs:1613-1748`; TypeScript acquisition: `packages/vaultkeeper/src/keys/state-lock.ts:395-532`; WASM Node exclusive create: `packages/vaultkeeper-wasm/src/node-host.ts:901-949` |
-| `WaitBudgetExpires` | Shared 10-second wait budget and marker timeout: `crates/vaultkeeper-core/src/keys/storage.rs:661-674`, `crates/vaultkeeper-core/src/keys/storage.rs:1769-1791`; TypeScript budget and timeout: `packages/vaultkeeper/src/keys/state-lock.ts:75-83`, `packages/vaultkeeper/src/keys/state-lock.ts:516-531` |
-| `RetryTimedOutCall` | A timeout returns a retryable lock error to the caller; a later public mutation call starts the lock protocol again. |
+| `WaitBudgetExpires` | The 10-second wait budget: `crates/vaultkeeper-core/src/keys/storage.rs:693-710`; `packages/vaultkeeper/src/util/publication-lock.ts:70`. The timeout error: `crates/vaultkeeper-core/src/keys/storage.rs:1776-1793`; `packages/vaultkeeper/src/keys/state-lock.ts:516-531` |
+| `RetryTimedOutCall` | The timeout error asks the caller to retry (`crates/vaultkeeper-core/src/keys/storage.rs:1776-1793`); a later public mutation call starts the lock protocol again (`crates/vaultkeeper-core/src/vault.rs:402-454`; `packages/vaultkeeper/src/vault.ts:1232-1297`) |
 | `ExpireGracePeriod` | Expired previous keys are omitted on load and hydration: `crates/vaultkeeper-core/src/keys/storage.rs:533-563`; `crates/vaultkeeper-core/src/keys/manager.rs:108-134` |
 | `Prepare` | Reload authoritative state, mutate, and prepare replacement: `crates/vaultkeeper-core/src/keys/storage.rs:2014-2058`; `packages/vaultkeeper/src/keys/storage.ts:584-648`; rotation/revocation semantics: `crates/vaultkeeper-core/src/keys/manager.rs:63-84`, `crates/vaultkeeper-core/src/keys/manager.rs:168-180` |
 | `RejectRotationInProgress` | Existing previous key refuses another rotation: `crates/vaultkeeper-core/src/keys/manager.rs:63-76`; `packages/vaultkeeper/src/keys/manager.ts:164-202` |
@@ -258,6 +259,10 @@ Line references on this page are to commit `5d0cce57`.
   tombstones, aside sweeping, retry jitter, and release errors are omitted
   because they refine availability without closing the fence-to-rename safety
   gap.
+- The revocation counterexample assumes the grace period outlasts the stall.
+  Rust grace periods are whole days; a TypeScript configuration with a
+  fractional `gracePeriodDays` under 30 seconds could expire the restored key
+  before it is observed. The lost-update counterexample does not depend on this.
 - `AgeMarker` abstracts the 30-second wall-clock threshold into one transition.
   `WaitBudgetExpires` similarly abstracts each 10-second per-call wait budget.
   The model preserves their ordering consequence—a call can leave before a
