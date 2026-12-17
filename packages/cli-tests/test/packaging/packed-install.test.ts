@@ -28,22 +28,13 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { installTarballs } from './npm-install-fixture.js'
+import { installTarballs, packTarball } from './npm-install-fixture.js'
 
 const execFileAsync = promisify(execFile)
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
-const repoRoot = path.resolve(__dirname, '..', '..', '..', '..')
-
-interface PnpmPackResult {
-  // pnpm's `pack --json` output has varied across versions: some emit
-  // `filename` (observed as a full path under --pack-destination on the
-  // pnpm version pinned in this repo's packageManager field), others emit
-  // `tarball` (documented as a basename). Accept either and resolve
-  // whichever we get against destDir so this doesn't drift silently.
-  filename?: string
-  tarball?: string
-}
+const packagesDir = path.resolve(__dirname, '..', '..', '..')
+const cliDir = path.join(packagesDir, 'cli')
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return (
@@ -55,47 +46,12 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   )
 }
 
-function isPnpmPackResult(value: unknown): value is PnpmPackResult {
-  if (!isPlainObject(value)) {
-    return false
-  }
-  if (value.filename !== undefined && typeof value.filename !== 'string') {
-    return false
-  }
-  if (value.tarball !== undefined && typeof value.tarball !== 'string') {
-    return false
-  }
-  return typeof value.filename === 'string' || typeof value.tarball === 'string'
-}
-
 interface PackageJsonVersion {
   version: string
 }
 
 function isPackageJsonVersion(value: unknown): value is PackageJsonVersion {
   return isPlainObject(value) && typeof value.version === 'string'
-}
-
-async function pnpmPack(packageDir: string, destDir: string): Promise<string> {
-  const cwd = path.join(repoRoot, 'packages', packageDir)
-  const { stdout } = await execFileAsync(
-    'pnpm',
-    ['pack', '--pack-destination', destDir, '--json'],
-    { cwd },
-  )
-  const parsed: unknown = JSON.parse(stdout)
-  if (!isPnpmPackResult(parsed)) {
-    throw new Error(`Unexpected pnpm pack output for ${packageDir}: ${stdout}`)
-  }
-  const tarballPath = parsed.filename ?? parsed.tarball
-  if (tarballPath === undefined) {
-    throw new Error(
-      `pnpm pack output for ${packageDir} had neither filename nor tarball: ${stdout}`,
-    )
-  }
-  // Resolve against destDir in case this pnpm version returned a basename
-  // (`tarball`) rather than the full path (`filename`).
-  return path.isAbsolute(tarballPath) ? tarballPath : path.join(destDir, tarballPath)
 }
 
 const tempDirs: string[] = []
@@ -114,14 +70,11 @@ describe('packed-install smoke test', () => {
   it('installs the packed tarballs and resolves the vaultkeeper bin and library entry point', async () => {
     const packDestination = await makeTempDir('vaultkeeper-pack-')
     const [vaultkeeperTarball, cliTarball] = await Promise.all([
-      pnpmPack('vaultkeeper', packDestination),
-      pnpmPack('cli', packDestination),
+      packTarball(path.join(packagesDir, 'vaultkeeper'), packDestination),
+      packTarball(cliDir, packDestination),
     ])
 
-    const cliPackageJsonRaw = await readFile(
-      path.join(repoRoot, 'packages', 'cli', 'package.json'),
-      'utf8',
-    )
+    const cliPackageJsonRaw = await readFile(path.join(cliDir, 'package.json'), 'utf8')
     const cliPackageJson: unknown = JSON.parse(cliPackageJsonRaw)
     if (!isPackageJsonVersion(cliPackageJson)) {
       throw new Error('Could not read @vaultkeeper/cli package.json#version')

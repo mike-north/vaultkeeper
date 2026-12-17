@@ -9,8 +9,8 @@
  *     `dependencies` is exactly `{ jose }`, and `@1password/sdk` lives in
  *     `peerDependencies` marked optional (never in `dependencies`).
  *  2. A real `npm install <tarball>` into an isolated temp project, asserting
- *     the installed dependency closure contains `jose` and does NOT pull
- *     `@1password/sdk` / `@1password/sdk-core`.
+ *     the installed dependency closure contains `jose` and leaves out
+ *     `@1password/sdk`, `@1password/sdk-core`, and `@vaultkeeper/test-helpers`.
  *
  * See https://github.com/mike-north/vaultkeeper/issues/113.
  *
@@ -21,19 +21,16 @@
  * auto-install them — is what the test exercises.
  */
 import { describe, it, expect, afterAll, vi } from 'vitest'
-import { execFile } from 'node:child_process'
-import { promisify } from 'node:util'
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { installTarballs } from './npm-install-fixture.js'
-
-const execFileAsync = promisify(execFile)
+import { installTarballs, packTarball } from './npm-install-fixture.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const repoRoot = path.resolve(__dirname, '..', '..', '..', '..')
+const packageDir = path.join(repoRoot, 'packages', 'vaultkeeper')
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return (
@@ -43,18 +40,6 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
     Object.getPrototypeOf(value) === Object.prototype &&
     Object.getOwnPropertySymbols(value).length === 0
   )
-}
-
-interface PnpmPackResult {
-  filename?: string
-  tarball?: string
-}
-
-function isPnpmPackResult(value: unknown): value is PnpmPackResult {
-  if (!isPlainObject(value)) return false
-  if (value.filename !== undefined && typeof value.filename !== 'string') return false
-  if (value.tarball !== undefined && typeof value.tarball !== 'string') return false
-  return typeof value.filename === 'string' || typeof value.tarball === 'string'
 }
 
 interface VaultkeeperManifest {
@@ -86,30 +71,12 @@ function isVaultkeeperManifest(value: unknown): value is VaultkeeperManifest {
 }
 
 async function readVaultkeeperManifest(): Promise<VaultkeeperManifest> {
-  const raw = await readFile(path.join(repoRoot, 'packages', 'vaultkeeper', 'package.json'), 'utf8')
+  const raw = await readFile(path.join(packageDir, 'package.json'), 'utf8')
   const parsed: unknown = JSON.parse(raw)
   if (!isVaultkeeperManifest(parsed)) {
     throw new Error('Malformed packages/vaultkeeper/package.json')
   }
   return parsed
-}
-
-async function pnpmPack(packageDir: string, destDir: string): Promise<string> {
-  const cwd = path.join(repoRoot, 'packages', packageDir)
-  const { stdout } = await execFileAsync(
-    'pnpm',
-    ['pack', '--pack-destination', destDir, '--json'],
-    { cwd },
-  )
-  const parsed: unknown = JSON.parse(stdout)
-  if (!isPnpmPackResult(parsed)) {
-    throw new Error(`Unexpected pnpm pack output for ${packageDir}: ${stdout}`)
-  }
-  const tarballPath = parsed.filename ?? parsed.tarball
-  if (tarballPath === undefined) {
-    throw new Error(`pnpm pack output for ${packageDir} had no path: ${stdout}`)
-  }
-  return path.isAbsolute(tarballPath) ? tarballPath : path.join(destDir, tarballPath)
 }
 
 const tempDirs: string[] = []
@@ -138,9 +105,9 @@ describe('vaultkeeper dependency closure', () => {
     expect(pkg.peerDependenciesMeta?.['@1password/sdk']?.optional).toBe(true)
   })
 
-  it('does not pull @1password/sdk into node_modules on a default install', async () => {
+  it('installs jose without the optional 1Password SDKs or nested test helpers', async () => {
     const packDestination = await makeTempDir('vaultkeeper-closure-pack-')
-    const tarball = await pnpmPack('vaultkeeper', packDestination)
+    const tarball = await packTarball(packageDir, packDestination)
 
     const projectDir = await makeTempDir('vaultkeeper-closure-install-')
     await writeFile(
@@ -174,5 +141,13 @@ describe('vaultkeeper dependency closure', () => {
       : []
     expect(scoped).not.toContain('sdk')
     expect(scoped).not.toContain('sdk-core')
+
+    // A test-only dependency can also be installed beneath a transitive dependency.
+    const entries = await readdir(nodeModules, { recursive: true })
+    const matches = entries.filter((entry) => entry.includes('test-helpers'))
+    expect(
+      matches,
+      `installed node_modules must not contain @vaultkeeper/test-helpers; found: ${matches.join(', ')}`,
+    ).toEqual([])
   }, 120_000)
 })
