@@ -196,7 +196,7 @@ and, later, money. An owner can say "up to 1,000,000 tokens, and come back for m
 - **A separate keeper gets a share.** A pod's keeper cannot charge its parent's counter while it runs alone. So
   the keeper that holds the parent's counts sets an amount aside from every limited link above the pod's
   statement, and signs a **share**, a statement type of its own: that statement's id, the amount and the pod keeper's
-  instance id. It does so on a request signed by the statement's signer or holder, after checking the whole chain
+  instance id. It does so only on a request signed by the statement's signer, so a holder cannot lock away a supervisor's budget, after checking the whole chain
   as for a use. The pod's keeper accepts shares only from a keeper key that the **owner** signed into the pod
   keeper's token (§3.2). `vault-setup` cannot add one, so every budget a keeper honors traces to the owner. A signature by a holder alone moves no budget,
   so without a share the pod's keeper refuses a limited chain that names another instance.
