@@ -36,7 +36,7 @@ impl AuditSink for NativeAudit {
             .map_err(|_| VaultError::Filesystem {
                 message: format!(
                     "Could not save a keeper audit record to {}. Check that it is a writable, \
-                 owner-only regular file with complete records, then retry.",
+                 owner-only regular file, then retry.",
                     self.path.display()
                 ),
                 path: self.path.display().to_string(),
@@ -47,8 +47,8 @@ impl AuditSink for NativeAudit {
 }
 
 /// A single advisory lock serializes appends across launches. If an interrupted
-/// append leaves an incomplete tail, later calls refuse it instead of extending
-/// it into a line no reader can interpret.
+/// append leaves an incomplete tail, a separator preserves that fragment while
+/// giving the next acknowledged record a line of its own.
 async fn append(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::fs::TryLockError;
     use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
@@ -67,17 +67,19 @@ async fn append(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             Err(TryLockError::WouldBlock) => sleep(Duration::from_millis(10)).await,
         }
     }
+    let mut torn = false;
     if file.metadata()?.len() != 0 {
         file.seek(SeekFrom::End(-1))?;
         let mut tail = [0];
         file.read_exact(&mut tail)?;
-        if tail != *b"\n" {
-            return Err(ErrorKind::InvalidData.into());
-        }
+        torn = tail != *b"\n";
     }
     // Windows needs generic write access to flush the file. The lock orders
     // the seek and write there, while Unix also enforces append at open time.
     file.seek(SeekFrom::End(0))?;
+    if torn {
+        file.write_all(b"\n")?;
+    }
     file.write_all(bytes)?;
     file.sync_all()?;
     // The first record must survive loss of the newly published directory entry.
@@ -214,6 +216,36 @@ mod tests {
     use vaultkeeper_keeper::{
         Decision, Operation, Outcome, ReadRequest, Reason, RequestDigest, Sink,
     };
+
+    /// A torn append remains visible but cannot absorb later acknowledged records.
+    #[tokio::test]
+    async fn torn_tail_does_not_block_later_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let audit = NativeAudit::new(dir.path());
+        let request = ReadRequest::new(
+            "test".into(),
+            "test".into(),
+            Operation::Reveal,
+            Sink::TrustedEmbedder,
+        );
+        let record = AuditRecord::new(
+            RequestDigest::for_request(&request),
+            Decision::Allow,
+            Reason::Allowed,
+            Outcome::Decision,
+        );
+        audit.record(&record).await.unwrap();
+        let first = std::fs::read(&audit.path).unwrap();
+        let mut torn = first.clone();
+        torn.extend_from_slice(b"{\"partial\":");
+        std::fs::write(&audit.path, &torn).unwrap();
+        audit.record(&record).await.unwrap();
+        audit.record(&record).await.unwrap();
+        torn.push(b'\n');
+        torn.extend_from_slice(&first);
+        torn.extend_from_slice(&first);
+        assert_eq!(std::fs::read(&audit.path).unwrap(), torn);
+    }
 
     /// A new audit file uses an explicit private DACL. A preexisting file
     /// with ordinary inherited permissions must never receive a record.

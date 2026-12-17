@@ -170,14 +170,7 @@ fn profile_and_set_audit_each_read_before_launch() {
 /// Unsafe audit targets cannot cause retrieval or a child launch.
 #[test]
 fn profile_refuses_an_unsafe_audit_file() {
-    for unsafe_target in [
-        "directory",
-        "symlink",
-        "hardlink",
-        "shared",
-        "read-only",
-        "torn",
-    ] {
+    for unsafe_target in ["directory", "symlink", "hardlink", "shared", "read-only"] {
         let dir = run_test_env(&single_secret_profile());
         let audit = dir.path().join("keeper-audit.jsonl");
         let other = dir.path().join("untouched");
@@ -194,10 +187,6 @@ fn profile_refuses_an_unsafe_audit_file() {
             "read-only" => {
                 fs::write(&audit, b"").unwrap();
                 fs::set_permissions(&audit, fs::Permissions::from_mode(0o400)).unwrap();
-            }
-            "torn" => {
-                fs::write(&audit, b"{\"outcome\":").unwrap();
-                fs::set_permissions(&audit, fs::Permissions::from_mode(0o600)).unwrap();
             }
             _ => unreachable!(),
         }
@@ -217,6 +206,36 @@ fn profile_refuses_an_unsafe_audit_file() {
         );
         assert_eq!(fs::read(&other).unwrap(), b"untouched");
     }
+}
+
+/// An interrupted audit append does not prevent a subsequent governed launch.
+#[test]
+fn profile_launch_preserves_a_torn_audit_tail() {
+    let dir = run_test_env(&single_secret_profile());
+    store_secret(&dir, "greeting", "private");
+    let audit = dir.path().join("keeper-audit.jsonl");
+    fs::write(&audit, b"{\"outcome\":").unwrap();
+    fs::set_permissions(&audit, fs::Permissions::from_mode(0o600)).unwrap();
+    let output = Command::new(vk_bin())
+        .env("VAULTKEEPER_CONFIG_DIR", dir.path())
+        .args(["run", "--profile", "uat", "--", "echo", "child-launched"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"child-launched\n");
+    let contents = fs::read_to_string(audit).unwrap();
+    let mut lines = contents.lines();
+    assert_eq!(lines.next(), Some("{\"outcome\":"));
+    let records: Vec<serde_json::Value> = lines
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["outcome"], "decision");
+    assert_eq!(records[1]["outcome"], "released");
 }
 
 /// A new sink can be shared by concurrent launches without losing records or
