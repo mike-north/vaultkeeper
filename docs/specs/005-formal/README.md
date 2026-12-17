@@ -132,7 +132,8 @@ signed context and the bounded adversary input, time, and request histories.
 Cryptography and signature formats, signing-device custody and presence,
 request freshness and replay protection, owner rotation, authorization and
 transport of end notices, crash and restart, rollback and durable storage,
-separate keepers or budget shares, policy syntax and the keeper's policy
+separate keepers or budget shares (see [Budgets.tla](Budgets.tla) for
+restart and share accounting), policy syntax and the keeper's policy
 floor, backend and delivery behavior, secret bytes and side channels, and
 liveness. Only the opaque placeholder and its direct reference and use kind
 are modeled. The successful resolution and its charges form one atomic
@@ -157,3 +158,107 @@ remaining budget at every link before atomically adding one use to each.
 Every finite limit therefore still bounds the number of successful uses at
 or below its link after the step. The same argument applies when different
 descendants share the link, since they check and increment the same count.
+
+## Metered budgets and keeper instances
+
+[Budgets.tla](Budgets.tla) checks two complementary finite abstractions of
+[§§4.4–4.5](../005-actor-tokens.md#44-using-a-secret-through-a-chain).
+The metering abstraction follows four calls, two local siblings and a
+child at a separate keeper. The issuer has six units, each local child four,
+and the separate child receives a share of two. Atomic admission charges
+each local link; the issuer sets the share aside before the child can use it.
+Counts, reservations, settlement and the share debit are in memory only.
+The provider honors the clamped output cap, and input can exceed its estimate
+by at most one unit. Missing reports retain the full reservation. A lost
+report is represented while the keeper is still running.
+
+The instance abstraction checks two parent statements and their separate
+child shares, two keepers and up to two restarts per keeper. Each start has
+a fresh identity. It records immutable signed statement identities and
+proof-only history independently of the keeper's memory. Restart clears
+all counts at that keeper. The owner can issue a new parent statement;
+the old signed statement remains bound to its original instance. A child
+statement names the child keeper's instance, and issuing it charges the
+parent's current budget. Restarting the child does not return its share.
+The model allows either keeper to be presented with a statement. A child
+share is independent once issued, including when the parent restarts.
+The two abstractions run separately, not as a combined state space.
+
+`StatementLimit` checks uses plus allocated shares against each signed
+statement's limit using history, not memory. `NamedInstanceOnly` checks
+the instance on each honored use. `FundedShares` checks child issuance.
+For exact use counts, no statement yields more than its limit. For model
+tokens, the same ceiling applies to reservations and funded shares;
+actual provider usage can exceed it by the input-estimation error described
+below. The model does not assert a strict ceiling on actual model tokens.
+
+For any finite number of restarts and keepers, the intended argument is:
+fresh IDs prevent an old limited statement from being honored after its
+keeper restarts or at any other instance. While its named instance lives,
+atomic checks and charges bound its uses and allocated shares. A separate
+child spends only its set-aside share and cannot return it on restart. A
+new statement is a new signed budget, not a refill of the old one. Local
+descendants are checked and charged along their chain as in ActorTokens;
+the independently funded child uses the share accounting above. This is
+an argument from the stated rules, not an unbounded TLC proof. It assumes
+fresh, nonreused IDs and that each keeper enforces the check. The finite
+instance abstraction has one child share per parent and does not compose
+the full ActorTokens authorization model with metered dispatch.
+
+### Overshoot
+
+For a link, let **L** be its limit, **B** its booked units including issued
+shares, **O = max(0, B − L)**, **H** its live holds, **F** dispatched calls
+in flight, **U** dispatched calls with missing or lost reports, **C** its
+concurrent hold capacity, and **e** the maximum input underestimate.
+The metering abstraction checks **O + e × H ≤ e × C** and
+**Exposure ≤ L + O + e × (F + U)**. The pooled bound adds the remote
+keeper's error allowance to the parent's. A strict provider-spend ceiling
+requires reserving worst-case input or provider-enforced input bounds.
+These bounds apply to a live statement's accounting; exposure from a call
+already dispatched before a restart can still arrive afterward. A new
+statement has its own limit and does not erase the old statement's exposure.
+
+The live and unknown-outcome probes negate reachable maximum states. The
+literal in-flight-only bound fails because a reported overrun can remain
+after a call finishes. The instance reachability probe negates a state with
+an original parent, a restart, a newly issued parent and a child share from
+that new parent. A violation of that probe is evidence of reachability.
+
+### TLC results
+
+All configurations were run from this directory with TLC 2.16, one worker,
+seed 1 and fingerprint polynomial 0. `-deadlock` disables deadlock
+reporting. Generated counts include duplicates; failing runs stop at their
+first violation. The passing instance run explores the complete bounded
+state graph; the reachability run uses the same rules and stops at its
+witness.
+
+```sh
+java -XX:+UseParallelGC -Xmx4g \
+  -cp /path/to/tla2tools.jar \
+  tlc2.TLC -deadlock -workers 1 -seed 1 -fp 0 \
+  -config Budgets_ok.cfg Budgets.tla
+```
+
+| Configuration | Generated | Distinct | Result |
+| --- | ---: | ---: | --- |
+| `Budgets_ok.cfg` | 394,403 | 127,304 | Pass |
+| `Budgets_instances_ok.cfg` | 9,980 | 5,423 | Pass |
+| `Budgets_bad_leaf_only.cfg` | 52 | 32 | `AdmissionSafety` violated |
+| `Budgets_bad_nonatomic.cfg` | 332 | 183 | `AdmissionSafety` violated |
+| `Budgets_bad_share.cfg` | 2 | 2 | `ShareBacked` violated |
+| `Budgets_bad_missing_report.cfg` | 80 | 51 | `MissingReportCharged` violated |
+| `Budgets_bad_restart.cfg` | 460 | 244 | `StatementLimit` violated |
+| `Budgets_instances_reachable.cfg` | 157 | 109 | `BeforeRestartReissueShare` violated: witness reached |
+| `Budgets_tight_live.cfg` | 8,031 | 3,564 | `BelowLiveMaximum` violated: witness reached |
+| `Budgets_tight_unknown.cfg` | 109,970 | 40,248 | `BelowUnknownMaximum` violated: witness reached |
+| `Budgets_literal_inflight.cfg` | 218 | 134 | `LiteralInFlightBound` violated |
+
+The restart fault omits the start-generation check while retaining keeper
+routing. Its trace spends the child's one-unit share, restarts that keeper,
+and spends the same signed share a second time. The other fault runs,
+respectively, charge only the leaf, split check from reservation, issue an
+unfunded share, or refund a missing report.
+
+Remove the generated `states/` directory and trace files after running TLC.

@@ -27,9 +27,10 @@ This spec states a target design. It changes no committed surface artifact. It b
 | Sharing limited access with another person works like a remote vault whose daemon holds authority over that vault. | §6    |
 | `enroll` is in the first set of scopes. A supervisor enrolls keys within its own permissions.                      | §4.3  |
 | That authority only narrows is to be demonstrated with a formal model.                                             | §10   |
+| Limits count uses and model tokens. Counts live in memory, and nothing limited is honored after a restart.         | §4.4  |
 
 **Proposed by this spec, not ratified.** Everything else. In particular: the other scopes (§4.1),
-narrowing (§4.2), the enrollment rules (§4.3), the policy chain (§4.4), a second owner key (§3.3), post-quantum as the default here
+narrowing (§4.2), the enrollment rules (§4.3), the policy chain (§4.4), metered budgets (§4.5), a second owner key (§3.3), post-quantum as the default here
 (§3.4), and every term in §8. Merging this spec accepts them as the design to build against. It does not add
 glossary rows to spec 001 §3.3.
 
@@ -173,18 +174,47 @@ sub-agent's placeholder refers directly to the reference, and the keeper keeps t
   4 KB limit each). The keeper allows a use only if every policy on the chain allows it, as well as its own
   floor. A supervisor may write a looser policy than its parent's; it changes nothing.
 - **Every limit is charged.** One use counts against the use limit of every link, reserved in one atomic step
-  (spec 003 §5.2). Intersecting policies alone would not do this: five sub-agents could each spend the whole of
+  (spec 003 §5.2; separate keepers, §4.5). Intersecting policies alone would not do this: five sub-agents could each spend the whole of
   their supervisor's limit.
-- **A limit does not outlive its count** (proposed, §9). The keeper counts uses in memory, like leases (spec 003
-  §6.2). So a token or enrollment that carries a use limit names one keeper start, and is refused by any other
-  keeper and after a restart until it is signed again. Otherwise a restart, or a second keeper, would refill it.
+- **A limit does not outlive its count.** The keeper holds every count in memory, like leases (spec 003 §6.2),
+  and writes none of them to disk. Each start of a keeper draws a new random instance id. A token or enrollment
+  that carries a limit names one instance id, and a keeper with any other id refuses it, and with it everything
+  issued under it. So after a restart nothing limited is honored until the owner or a supervisor issues it again,
+  and no signed statement ever yields more than its limit.
 - **Policies see the actual caller.** Each policy on the chain is evaluated against the sub-agent's attempt, so
   a parent policy that names one executable also refuses the sub-agents it did not foresee.
 
-### 4.5 Metered budgets (deferred)
+### 4.5 Metered budgets
 
-Limits in model tokens or money ("up to 1,000,000 tokens, then come back") are not part of this design. The only
-budget here is a count of uses.
+A use limit is one kind of **budget**: an amount in a unit that a link may spend. Other units are model tokens
+and, later, money. An owner can say "up to 1,000,000 tokens, and come back for more".
+
+- **Charged at every link**, like a use limit (§4.4). Where links are served by one keeper, the charge is one
+  atomic step.
+- **A separate keeper gets a share.** A pod's keeper cannot charge its parent's counter while it runs alone. So
+  the issuer sets the share aside from its own budget when it issues the pod's token, and the shares plus what
+  the issuer spends never exceed its limit. The pod's token names the pod keeper's instance id. A restarted pod
+  keeper refuses it, and the share is not returned.
+- **No spending is recorded on disk.** A restart ends every limited token and enrollment (§4.4), so there is no
+  balance to recover.
+- **Metered units need proxied delivery**, where the keeper makes the call to the provider itself and reads the
+  usage the provider reports, including at the end of a streamed response. A caller that holds the secret, or
+  calls the provider directly, cannot be metered, so a metered budget refuses every other sink.
+- **Every other way to the API is walled off** (precondition, stated by the owner). The main wall is that only
+  keepers hold the real key, so a metered actor has nothing to call with. A budget says nothing about calls made
+  with a key the actor got some other way. Blocking network egress, as a pod can, is the environment's job:
+  vaultkeeper does not change host or network settings.
+- **Reserve, then settle.** Before a call the keeper reserves its estimate of the input plus the output cap, and
+  lowers the request's output cap (`max_tokens` or the provider's equivalent) to what remains. Afterwards it
+  charges the reported usage and returns the rest. A call with no usage report is charged its whole
+  reservation.
+- **Overshoot is bounded, not zero.** The output cap does not limit input. Spending can exceed a limit by at
+  most the largest input underestimate, times the calls that can be in flight at once plus the dispatched calls
+  that never reported. It does not fall back when those calls end. A strict ceiling needs the worst-case input
+  reserved before the call, or a provider that enforces an input bound.
+- **Running out is a refusal** with its own reason code. The holder asks its supervisor for more, and the
+  supervisor asks its own supervisor or the owner when it has no more to pass on. A top-up is a new token or
+  enrollment, checked like any other, so it cannot give more than the issuer has.
 
 ## §5 Ending a token
 
@@ -240,12 +270,13 @@ This spec uses "issue" and does not use "grant" or "mint", which spec 001 §3.3 
 | 7   | How long may a token for a remote keeper live before renewal?                                                                                                      | Hours to days, set per token.                                        |
 | 8   | A signed policy document for a pod (spec 003 §5.5.3) says what secrets may be used, and an actor token says what may be done. Is one owner key the signer of both? | Yes, as two statement types.                                         |
 | 9   | Must a keeper detect that its record of ended tokens was deleted or rolled back?                                                                                   | Not in the first build. Keep expiry short.                           |
-| 10  | After a restart, is a use-limited token signed again, or does the keeper record uses on disk?                                                                      | Signed again. It needs no spend record.                              |
+| 10  | Which units come first? Money needs a price table that goes stale.                                                                                                 | Uses and model tokens.                                               |
+| 11  | When a remote keeper's token ends, can its unspent share be issued again? It can keep spending until it expires.                                                   | Not until expiry, and only from a report it signed.                  |
 
 ## §10 Verification
 
 A TLA+ model in [`005-formal/`](005-formal/README.md) checks that authority only narrows (AT1, AT2): no chain of
 tokens and enrollments, however signed, gets a key an operation, target, policy or number of uses beyond what
 the owner issued. Each rule in §4.3 and §4.4 has a configuration that breaks it on purpose and fails. The model
-checks bounded sizes; its README gives the argument for longer chains. Restart and loss of an owner key (AT7,
-§3.3) are not modeled yet, and neither is a provider's usage report being wrong.
+checks bounded sizes; its README gives the argument for longer chains. Loss of an owner key (§3.3) is not modeled yet, and neither is a provider's usage report being wrong. A second model in the same folder checks the accounting
+of §4.5: reserving, settling, set-aside shares, restart and the overshoot bound.
