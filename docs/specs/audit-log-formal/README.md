@@ -2,292 +2,255 @@
 
 `AuditLog.tla` models the acknowledgement boundary for secret release, the
 native `keeper-audit.jsonl` writer, concurrent appenders, ordinary I/O errors,
-process and storage crashes, and legitimate audit-file rotation or replacement.
-All code references on this page are pinned to commit
-`267c9ede1e06a02eb786800e199de08a4dfa0b07`.
+and process and storage crashes. All code references on this page are pinned to
+commit `267c9ede1e06a02eb786800e199de08a4dfa0b07`.
 
-The required property is:
+At that revision, Vaultkeeper has no audit-log rotator, rotation command, or
+promise to provide one. Replacing or rewriting the file from outside
+Vaultkeeper is the same-user file rewrite already excluded by the layer-split
+threat boundary (`docs/specs/003-layer-split.md:123-152`), so it is not an
+action in this model.
 
-> Whenever secret material leaves the keeper or an executable release path, a
-> complete record of that release already exists and remains reachable through
-> the configured audit root. If the record cannot be acknowledged, the material
-> is not released.
+The property evaluated here is:
 
-“Remains reachable” is stronger than “was once appended.” It includes a later
-legitimate rotation or replacement of the append target. It does not promise
-survival against an unsandboxed same-user process deliberately rewriting or
-deleting the log and its trust material. The layer-split threat statement says
-that such a process can rewrite user-owned files and that deletion and rollback
-are not prevented (`docs/specs/003-layer-split.md:123-152`). The model's
-`RotateAuditPath` is therefore a cooperating operational action, not an attacker
-action.
+> Whenever secret material leaves the keeper or another release surface, a
+> complete, synchronized audit record of that release already exists. If the
+> record cannot be acknowledged, the material is not released.
 
-## Governing promises and delivery scope
+Any future rotation feature must preserve reachability of every acknowledged
+record.
 
-The layer-split design defines an audit record and requires every decision and
-release to be recorded before custody access or material handoff (KP4 at
-`docs/specs/003-layer-split.md:201-229`). It also says every eventual deployment
+## Governing intent and delivered scope
+
+The layer-split design defines the target architecture: every decision is
+recorded before custody access and every release before material leaves the
+keeper (KP4 at `docs/specs/003-layer-split.md:201-229`), and every deployment
 shape is intended to use the same keeper flow
-(`docs/specs/003-layer-split.md:252-279`). That is target architecture, not a
-claim that every pinned runtime already uses it.
+(`docs/specs/003-layer-split.md:252-279`). The frozen implementation has a
+narrower delivered surface:
 
-The delivered, narrower contract is explicit:
+- `Keeper<A>` records an outcome before returning material, and a failed
+  `AuditSink::record` prevents that return
+  (`crates/vaultkeeper-keeper/src/flow.rs:277-305`);
+- native profile and `--set` overlay reads use `ProfileAudit`, fail when a
+  record cannot be saved, and start the child only after all entries resolve
+  (`docs/specs/001-surface-governance.md:245-260`); and
+- the generic `AuditSink` contract establishes only that the caller-supplied
+  sink returned success (`crates/vaultkeeper-keeper/src/audit.rs:93-99`). File
+  completeness and synchronization are conditional on using a sink with the
+  concrete preconditions modeled here.
 
-- the Rust keeper records an outcome before releasing material, and an
-  unacknowledged record prevents release
-  (`docs/specs/001-surface-governance.md:268-277`);
-- native profile and `--set` overlay reads use `keeper-audit.jsonl`, fail the
-  launch when a record cannot be saved, and start the child only after all
-  entries resolve (`docs/specs/001-surface-governance.md:239-261`); and
-- a generic `Keeper<A>` can establish only that its caller-supplied
-  `AuditSink::record` returned success. File completeness, durability and path
-  reachability are properties of a concrete sink, not of the trait alone
-  (`crates/vaultkeeper-keeper/src/audit.rs:93-99`).
+The uncovered paths below are implementation gaps relative to the property
+being evaluated and proposed keeper architecture. They are not described as
+violations of a narrower shipped promise that those paths already use
+`keeper-audit.jsonl`.
 
-Accordingly, two findings below are current-code gaps relative to the stronger
-property requested here, but only native profile/overlay reachability is within
-the currently delivered file-sink promise. Missing audit coverage in native
-token launch, TypeScript, and WASM is a proposed expansion toward the layer-split
-architecture, not mislabeled as a violation of the narrower shipped promise.
+## Release-surface coverage at the pinned revision
 
-## Runtime coverage at the pinned revision
+The operation names are model values, not invented runtime components. Where
+one value represents several calls, the mapping is explicit below.
 
-| Executable path | Actual release order | Audit writer at this revision | Model operation |
+| Release surface | Verified release path | Audit at this revision | Model operation |
 |---|---|---|---|
-| Native `run --profile` and profile-backed `--set` | `resolve_profile` completes before launch (`crates/vaultkeeper-cli/src/main.rs:713-735`); each keeper read acknowledges a released record before returning bytes (`crates/vaultkeeper-keeper/src/flow.rs:259-290`) | `ProfileAudit` at the configuration directory (`crates/vaultkeeper-cli/src/main.rs:738-748`) | `Profile` / `ProfileA` / `ProfileB` in `CurrentAuditedOps` |
-| Native `run --token`; deprecated native `exec` delegates to it | authorize, reserve, `read_secret`, build environment, launch (`crates/vaultkeeper-cli/src/main.rs:831-900` and `crates/vaultkeeper-cli/src/main.rs:959`); the alias delegates at `crates/vaultkeeper-cli/src/main.rs:464-485` | None for the primary token secret. A nonempty `--set` overlay separately uses `ProfileAudit` (`crates/vaultkeeper-cli/src/main.rs:902-956`) | `NativeToken` |
-| TypeScript `run --token` | authorize, read accessor, launch (`packages/cli/src/commands/run.ts:161-175`) | None | `TypeScriptRun` |
-| TypeScript `exec --secret` | authorize, read accessor, spawn child (`packages/cli/src/commands/exec.ts:397-451`) | None | `TypeScriptExec` |
-| WASM secret export | `authorize` eagerly consumes the core handle into `WasmAuthorization` (`crates/vaultkeeper-wasm/src/wasm_impl.rs:1970-2006`), and `readSecret` moves it to JavaScript (`crates/vaultkeeper-wasm/src/wasm_impl.rs:2193-2217`) | None. No native file-writer path is assigned to browser WASM. | `WasmExport` |
-| Direct Rust `Keeper<A>` use | decision record, custody retrieval, released record, return (`crates/vaultkeeper-keeper/src/flow.rs:235-305`) | Embedder-supplied `A`; the concrete file claims apply only when `A` supplies them | Same audited protocol, conditional on the sink preconditions |
+| `Keeper::read` and `Keeper::read_profile_secret` | `read_governed` acknowledges the released outcome before returning `outcome.value` (`crates/vaultkeeper-keeper/src/flow.rs:179-232` and `crates/vaultkeeper-keeper/src/flow.rs:235-305`) | Caller-supplied `AuditSink`; native profile callers supply `ProfileAudit` | `KeeperRead`, conditional on a sink satisfying the modeled file preconditions |
+| Native `run --profile`, `run --profile-file`, and profile or token `--set` entries | `resolve_profile` uses `Keeper::read_profile_secret`; the command launches only after resolution (`crates/vaultkeeper-cli/src/main.rs:713-748` and `crates/vaultkeeper-cli/src/main.rs:922-959`) | `ProfileAudit` at the configuration directory | `NativeProfile`; `NativeProfileOne` and `NativeProfileTwo` are two concurrent attempts of this same surface |
+| Native `run --token`; deprecated native `exec` | Authorize, reserve, `VaultKeeper::read_secret`, place the value in the environment, then launch (`crates/vaultkeeper-cli/src/main.rs:831-900` and `crates/vaultkeeper-cli/src/main.rs:959`); `exec` delegates to that path (`crates/vaultkeeper-cli/src/main.rs:464-485`) | None for the primary token secret; any `--set` entries separately use `NativeProfile` | `NativeToken` |
+| TypeScript library `VaultKeeper.fetch` | `#resolveSecrets` yields plaintext and `delegatedFetch` injects it before dispatch (`packages/vaultkeeper/src/vault.ts:906-915`; `packages/vaultkeeper/src/access/delegated-fetch.ts:349-408`) | None | `TypeScriptLibrary` |
+| TypeScript library `VaultKeeper.exec` | `#resolveSecrets` yields plaintext and `delegatedExec` injects it before `spawn` (`packages/vaultkeeper/src/vault.ts:954-963`; `packages/vaultkeeper/src/access/delegated-exec.ts:36-104`) | None | `TypeScriptLibrary` |
+| TypeScript library `VaultKeeper.getSecret` | `createSecretAccessor` obtains the string and passes a buffer to the caller's callback (`packages/vaultkeeper/src/vault.ts:980-1021`; `packages/vaultkeeper/src/access/controlled-direct.ts:55-92`) | None | `TypeScriptLibrary` |
+| TypeScript CLI `run --token` | Authorize, call `getSecret`, read the accessor, then launch (`packages/cli/src/commands/run.ts:161-174`) | None | `TypeScriptCli` |
+| TypeScript CLI `exec --secret` | Authorize, call `getSecret`, read the accessor, then spawn; the cache retry uses the same path (`packages/cli/src/commands/exec.ts:397-451`) | None | `TypeScriptCli` |
+| WASM `authorize` followed by `secret.read` | `authorize` eagerly calls core `read_secret` and stores the value in `WasmAuthorization` (`crates/vaultkeeper-wasm/src/wasm_impl.rs:1970-2006`); the package accessor calls `readSecret`, which returns a JavaScript string to its callback (`packages/vaultkeeper-wasm/src/index.ts:193-213` and `packages/vaultkeeper-wasm/src/index.ts:343-356`; `crates/vaultkeeper-wasm/src/wasm_impl.rs:2193-2217`) | None | `WasmReadSecret`, representing the combined eager-read and JavaScript-release path |
+| WASM `VaultKeeper.retrieve` | Constructs `FileBackend`, calls `retrieve`, converts the result to text, and returns it; it does not authorize a token (`crates/vaultkeeper-wasm/src/wasm_impl.rs:2108-2117`; `packages/vaultkeeper-wasm/src/index.ts:402-410`) | None | `WasmRetrieve` |
+| Rust core `VaultKeeper::read_secret` | Directly returns `handle_table.read_secret(handle)` (`crates/vaultkeeper-core/src/vault.rs:1251-1257`) | None | `RustCoreReadSecret` |
 
-A targeted search of product implementations at the pinned revision finds one
-production `AuditSink` implementation: native `ProfileAudit`. There is no
-TypeScript or WASM audit writer to model. `WasmExport` models an executable
-release that the WASM runtime really performs; it does not invent a filesystem
-writer that runtime lacks.
+The three TypeScript access helpers are therefore fully accounted for:
+`delegatedFetch` is the handoff inside library `fetch`, `delegatedExec` is the
+handoff inside library `exec`, and `createSecretAccessor` is the handoff inside
+library `getSecret`. They are implementation helpers, not additional package
+root release methods. A search of production `AuditSink` implementations at
+the pinned revision finds only native `ProfileAudit`.
 
 ## Model boundary and preconditions
 
-- An operation begins after the authorization decision is accepted and, for a
-  keeper read, after custody has returned material to the keeper, but before
-  the terminal released record is written or material leaves the keeper. The
-  earlier decision record is outside the state space; its successful
+- An operation begins after its authorization decision is accepted and, for a
+  keeper read, after custody returns material to the keeper, but before the
+  material reaches a resolver, caller, child, request, or JavaScript string.
+  The earlier decision record is outside the state space; its successful
   acknowledgement is a precondition.
-- The initial audit target is an empty, owner-only regular file at the
-  configured path. Creation publication, ownership, mode, hard-link, symlink,
+- The audit target is an empty, owner-only regular file at the configured
+  pathname. Creation publication, ownership, mode, hard-link, symlink,
   reparse-point, and extended-ACL checks are implemented by the concrete sink
-  but abstracted as this entry precondition
+  but abstracted as entry preconditions
   (`crates/vaultkeeper-cli/src/profile_audit.rs:174-219` and
   `crates/vaultkeeper-cli/src/profile_audit/windows.rs:116-197`).
-- All cooperating appenders use the modeled protocol. An unrelated program
-  ignoring the advisory lock is not a Vaultkeeper concurrent writer. The model
-  does not treat a malicious same-user rewrite as a product bug.
-- Encoding succeeds only with all schema fields present. `encode` constructs
-  the allowlisted object and appends a newline before any file access
-  (`crates/vaultkeeper-cli/src/profile_audit.rs:49-103`). The model represents
-  those bytes as adjacent begin/body/end tokens and derives completeness from
-  their sequence; no action writes a pass/fail variable.
-- `write_all` is not assumed atomic. Its fragments are separate actions. An
-  advisory lock is what prevents cooperating writers from interleaving them.
-- When `DurableAppend` is true, the storage system honors successful file and
-  directory synchronization. The current sink calls `write_all`, `sync_all`,
-  and the Unix publication sync in that order
-  (`crates/vaultkeeper-cli/src/profile_audit.rs:115-143` and
-  `crates/vaultkeeper-cli/src/profile_audit.rs:146-171`). Windows opens with
-  write-through and later takes the same `sync_all` path
+- All cooperating appenders use the modeled protocol. An unrelated same-user
+  program that ignores the lock or edits the file is outside the property.
+- `encode` constructs the allowlisted object and appends a newline before file
+  access (`crates/vaultkeeper-cli/src/profile_audit.rs:49-103`). Adjacent
+  begin/body/end tokens represent one complete line; no action writes a
+  pass/fail variable.
+- `write_all` is not assumed atomic. Separate token actions expose possible
+  fragments, and the advisory lock prevents cooperating writers from
+  interleaving them.
+- With `DurableAppend = TRUE`, a successful file synchronization establishes
+  the whole modeled byte sequence as crash durable. The concrete sink calls
+  `write_all`, `sync_all`, and Unix publication sync in that order
+  (`crates/vaultkeeper-cli/src/profile_audit.rs:115-171`); Windows opens with
+  write-through and follows the same `sync_all` path
   (`crates/vaultkeeper-cli/src/profile_audit/windows.rs:149-164`). The model
-  does not turn those calls into proof of every platform's storage contract;
-  the negative configuration makes the required effect explicit.
-- A process crash releases its operating-system advisory lock. At most one
-  storage crash and the finite set of configured rotations occur. Each bounded
-  operation may otherwise interleave freely at every modeled phase.
-- `StableAuditPath` gives the configured root directory/index semantics that
-  retain prior segments. It is a proposed protocol, not the meaning of the
-  current single pathname.
-- `NoStuck` is a state invariant about lock ownership: a waiter sees an empty
-  lock or a live operation still in a lock-holding phase. It is not a scheduler
-  fairness or eventual-completion claim.
+  makes the required effect explicit without claiming more platform semantics
+  than those calls provide.
+- A process crash releases its operating-system advisory lock and leaves bytes
+  already written to the file. A storage crash restores the last whole state
+  established by modeled synchronization. A torn, unsynchronized tail that
+  survives a storage crash is not modeled.
+- `NoStuck` describes lock-state recoverability: a waiter sees no owner or a
+  live operation in a lock-holding phase. It is not a fairness or eventual
+  completion claim.
+
+### Incomplete-tail behavior
+
+The concrete sink locks the file, reads its final byte, and returns
+`InvalidData` when a nonempty file does not end in a newline
+(`crates/vaultkeeper-cli/src/profile_audit.rs:106-133`). It does not truncate,
+complete, or otherwise repair that tail. Consequently, after a process dies
+mid-append, every later append sees the same incomplete final line and refuses
+it. Because every profile secret read must acknowledge its decision and
+release records, profile launches remain unavailable until the file is
+manually repaired. The model has the same behavior: a process crash preserves
+partial `bytes`, `RejectIncompleteTail` fails each later attempt, and there is
+no repair action.
+
+This is distinct from the storage-crash abstraction. `StorageCrash` restores
+only `durableBytes`; it does not preserve an unsynchronized fragment as a torn
+tail. The durability counterexample tests loss of an acknowledged record, not
+storage tear behavior.
 
 ## Actions and properties
 
-The model follows the concrete sink's order rather than assuming an atomic
-append API: encode; open the configured path; acquire the opened inode's
-advisory lock; inspect the tail; append fragments; sync the file; sync the
-publication; return acknowledgement and release the lock; then let the keeper
-release material. Ordinary errors and process crashes may occur at every audit
-phase. A storage crash restores only modeled durable state. Rotation may occur
-between any two steps, including after `open` and after material release.
+The modeled order follows the concrete sink: encode; open the audit file;
+acquire its advisory lock; inspect the tail; append fragments; synchronize;
+acknowledge and release the lock; then release material. Ordinary errors and
+process crashes may occur at every audit I/O phase. One storage crash may
+restore only modeled durable bytes.
 
 | TLA+ invariant | Meaning |
 |---|---|
-| `ReleasedRecordsComplete` | Every released operation has one adjacent begin/body/end record on some modeled inode. Partial or interleaved JSON is not a record. |
-| `ReleasedRecordsReachable` | Every released operation has a complete record on an inode still reachable through the configured audit root. |
+| `ReleasedRecordsComplete` | Every released operation has one adjacent begin/body/end record in the audit file. Partial or interleaved JSON is not a record. |
 | `NoStuck` | Every append waiter can acquire now or is waiting on a live lock-holding operation. |
 
 Every configuration includes `NoStuck`. Each negative configuration disables
 exactly one protection. TLC stops at the first invariant violation, so a
-negative row establishes only that violation and counterexample prefix. The
-coverage companion omits both record invariants, which necessarily fail for a
-direct release, and completes `TypeOK` plus `NoStuck`. The stable-path companion
-omits only reachability, allowing TLC to establish that the detached inode still
-contains a complete record and that `NoStuck` holds.
+negative result establishes only that counterexample prefix. The coverage
+companion uses one audited and one direct operation and omits the necessarily
+failing record invariant so `TypeOK` and `NoStuck` can complete.
 
-## Current protections and proposed protections
+## Current and proposed protections
 
 | Switch | Pinned implementation or proposal |
 |---|---|
-| `CoverAllReleases` | **Proposed.** False matches current runtime routing: only native profile/overlay and explicit keeper uses reach an audit sink. |
-| `FailClosed` | **Current keeper behavior.** `acknowledge` maps any sink error to `ReadFailure::Audit`; terminal release occurs only after the released record is acknowledged (`crates/vaultkeeper-keeper/src/flow.rs:277-305`). `ProfileAudit::record` returns append failures (`crates/vaultkeeper-cli/src/profile_audit.rs:30-46`). |
-| `SerializeAppends` | **Current concrete-sink behavior for cooperating writers.** The opened file is locked before tail inspection and stays locked through append and sync (`crates/vaultkeeper-cli/src/profile_audit.rs:106-143`). |
-| `DurableAppend` | **Required effect of current synchronization calls.** The code attempts it with file and publication sync; the passing model assumes the platform actually supplies that effect. A platform without it must not acknowledge. |
-| `StableAuditPath` | **Proposed.** The current sink validates and writes an opened handle but never binds the acknowledgement to continued reachability from the configured pathname. |
+| `CoverAllReleases` | **Proposed.** False matches current routing: native profile/overlay and explicit keeper reads reach an audit sink; the other table rows do not. |
+| `FailClosed` | **Current keeper behavior.** Sink errors become `ReadFailure::Audit`, and terminal release occurs only after the released record is acknowledged (`crates/vaultkeeper-keeper/src/flow.rs:277-305`). `ProfileAudit::record` returns append failures (`crates/vaultkeeper-cli/src/profile_audit.rs:30-46`). |
+| `SerializeAppends` | **Current concrete-sink behavior.** The file is locked before tail inspection and stays locked through append and synchronization (`crates/vaultkeeper-cli/src/profile_audit.rs:106-143`). |
+| `DurableAppend` | **Required effect of current synchronization calls.** The passing model assumes successful synchronization supplies this effect. A host that cannot supply it must return an audit error rather than acknowledge. |
 
-`AuditLog_ok.cfg` is therefore a proposed complete protocol, not a claim that
-all pinned release paths already satisfy the property.
+`AuditLog_ok.cfg` is a proposed complete release gate exercised with the real
+native profile and token surfaces. It is not a claim that the pinned token path
+already uses the sink.
 
 ## Running TLC
 
-TLC 2.16 and Java 11 or later are required. From this directory, use a distinct
-metadata directory for each configuration:
+TLC 2.16 and Java 11 or later are required. From this directory, give each
+configuration a distinct metadata directory:
 
 ```sh
 java -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 \
-  -metadir "$TMPDIR/tlc-audit-ok" \
-  -config AuditLog_ok.cfg AuditLog.tla
+  -metadir "$TMPDIR/tlc-au3-<name>" -config <cfg> AuditLog.tla
 ```
 
 ## Observed results
 
-All rows were run on 2026-12-17 with TLC 2.16 and one worker. These are only the
-results actually observed.
+All rows were run on 2026-12-17 with TLC 2.16, deadlock checking, and one
+worker. The table contains only the results observed from the final files.
 
-| Configuration | One disabled protection or companion scope | Observed result |
+| Configuration | Disabled protection or companion scope | Observed result |
 |---|---|---|
-| `AuditLog_ok.cfg` | All five protections enabled | Pass: 9,137 generated states; 2,658 distinct states; depth 27 |
-| `AuditLog_no_coverage.cfg` | `CoverAllReleases = FALSE` | First violation: `ReleasedRecordsComplete`; 39 generated states; 34 distinct states; depth 3 |
-| `AuditLog_no_coverage_companion.cfg` | Same switch; omits both necessarily failing record invariants | Pass: 122,225 generated states; 18,480 distinct states; depth 23 |
-| `AuditLog_no_fail_closed.cfg` | `FailClosed = FALSE` | First violation: `ReleasedRecordsComplete`; 14 generated states; 11 distinct states; depth 4 |
-| `AuditLog_no_serialization.cfg` | `SerializeAppends = FALSE` | First violation: `ReleasedRecordsComplete`; 3,514 generated states; 1,411 distinct states; depth 19 |
-| `AuditLog_no_durable_append.cfg` | `DurableAppend = FALSE` | First violation: `ReleasedRecordsComplete`; 58 generated states; 28 distinct states; depth 14 |
-| `AuditLog_no_stable_path.cfg` | `StableAuditPath = FALSE` | First violation: `ReleasedRecordsReachable`; 191 generated states; 86 distinct states; depth 14 |
-| `AuditLog_no_stable_path_companion.cfg` | Same switch; omits only reachability | Pass: 201 generated states; 90 distinct states; depth 15 |
+| `AuditLog_ok.cfg` | All four protections enabled | Pass: 1,429 generated states; 442 distinct states; depth 24 |
+| `AuditLog_no_coverage.cfg` | `CoverAllReleases = FALSE`; all mapped release groups present | First violation: `ReleasedRecordsComplete`; 89 generated states; 75 distinct states; depth 3 |
+| `AuditLog_no_coverage_companion.cfg` | Same switch; omits the necessarily failing record invariant | Pass: 301 generated states; 98 distinct states; depth 15 |
+| `AuditLog_no_fail_closed.cfg` | `FailClosed = FALSE` | First violation: `ReleasedRecordsComplete`; 14 generated states; 8 distinct states; depth 4 |
+| `AuditLog_no_serialization.cfg` | `SerializeAppends = FALSE` | First violation: `ReleasedRecordsComplete`; 2,154 generated states; 772 distinct states; depth 18 |
+| `AuditLog_no_durable_append.cfg` | `DurableAppend = FALSE` | First violation: `ReleasedRecordsComplete`; 52 generated states; 23 distinct states; depth 13 |
 
 ## Counterexamples and smallest fixes
 
-### A release path bypasses the audit gate
+### A release surface bypasses the audit gate
 
-Status: current code relative to the stronger target; proposed scope expansion
-outside the narrower native profile/overlay file promise.
+Status: current implementation gap relative to the property evaluated here;
+not a claim that the narrower shipped file-sink documentation promises these
+paths are already covered.
 
-User-level interleaving:
+With `CoverAllReleases = FALSE`, any uncovered operation moves directly from
+ready to released without adding bytes. The full coverage configuration names
+the current gaps: native token release; TypeScript library `fetch`, `exec`, and
+`getSecret`; TypeScript CLI `run` and `exec`; the WASM eager/readSecret path;
+WASM `retrieve`; and Rust core `read_secret`. TLC first chooses the native
+token path, but every uncovered model value has the same two-step
+counterexample.
 
-1. A user invokes native `run --token`, TypeScript `run --token`, TypeScript
-   `exec`, or a WASM secret export.
-2. The runtime authorizes and reads the secret directly from its capability
-   accessor.
-3. It gives the secret to an environment, command, WASM wrapper, or JavaScript
-   caller without calling any audit writer.
-4. The release exists, but neither a complete record nor a configured audit
-   path exists for it. TLC reports `ReleasedRecordsComplete` first; reachability
-   necessarily fails too.
+The smallest architecture-consistent repair is to put the keeper release gate
+at each point where plaintext first leaves its owning boundary:
 
-The exact native, TypeScript and WASM orders are pinned in the runtime table
-above. The smallest architecture-consistent fix is to route each secret
-accessor through a keeper release API that creates the complete terminal event
-and awaits a concrete sink before yielding plaintext. Native token redemption
-can reuse `ProfileAudit`. A Node-hosted TypeScript or WASM path needs an
-equivalent durable sink; browser WASM must require an embedder-provided sink or
-decline the audited-release capability. Merely appending after `spawn` or after
-returning a JavaScript string is too late.
+- route native token redemption through `Keeper` with `ProfileAudit` before
+  inserting the value into the child environment;
+- route TypeScript library `fetch`, `exec`, and `getSecret` through an audited
+  release operation before `delegatedFetch`, `delegatedExec`, or the accessor
+  callback receives plaintext; the TypeScript CLI paths then use that same
+  covered library boundary;
+- make WASM `authorize` use the gate before its eager core read can populate
+  `WasmAuthorization`, and make `retrieve` authorize and use that same gate
+  rather than calling `FileBackend::retrieve` directly; a host without a
+  suitable sink must decline the audited release capability; and
+- make Rust core `read_secret` internal to the keeper path or require an audit
+  acknowledgement before it returns material.
+
+`Keeper::read` already has the acknowledgement gate. A concrete deployment
+still must provide a sink whose durability behavior meets the modeled
+preconditions. Recording after a child starts, a request dispatches, a callback
+runs, or a JavaScript string is returned is too late.
 
 ### An audit error is ignored
 
 Status: counterfactual regression check; current keeper behavior has the
 protection.
 
-User-level interleaving:
-
-1. The keeper encodes a terminal release event.
-2. Opening, checking, writing, or syncing the audit target returns an I/O error.
-3. With `FailClosed` disabled, the error becomes release readiness.
-4. The keeper releases material with no complete record.
-
-Current code already applies the smallest fix: propagate every sink error
-through `ReadFailure::Audit` and return without the value
-(`crates/vaultkeeper-keeper/src/flow.rs:179-191` and
-`crates/vaultkeeper-keeper/src/flow.rs:300-305`). Any future sink or release
-path must preserve that same acknowledgement gate.
+An I/O error before acknowledgement moves to `audit-error`. With
+`FailClosed = FALSE`, that state can release material without a complete
+record. The current fix is already present: map every sink failure to
+`ReadFailure::Audit` and return without the value
+(`crates/vaultkeeper-keeper/src/flow.rs:300-305`). Every added release path must
+preserve that gate.
 
 ### Concurrent append fragments interleave
 
 Status: counterfactual regression check; current `ProfileAudit` has the
 protection for cooperating writers.
 
-User-level interleaving:
-
-1. Writers A and B open the same file and both observe a complete empty tail.
-2. A writes its begin and body fragments.
-3. B writes its begin fragment before A writes its end fragment.
-4. A syncs, acknowledges and releases material, although A's three tokens are
-   no longer adjacent and therefore do not form a complete JSON record.
-
-The current sink's lock orders tail inspection, `write_all`, and sync at
-`crates/vaultkeeper-cli/src/profile_audit.rs:115-143`. The smallest fix for any
-new cooperating writer is to take that same per-file lock for the entire
-tail-check/append/sync interval. Do not substitute assumptions about regular
-file append atomicity.
+Without serialization, two native profile attempts both accept the empty tail.
+The second writes its begin token between the first attempt's body and end
+tokens. The first then synchronizes, acknowledges, and releases even though its
+three tokens are not adjacent. The existing fix is to hold the same file lock
+across tail inspection, `write_all`, and synchronization. A new writer must use
+that protocol rather than assume regular-file append atomicity.
 
 ### Acknowledgement is not crash durable
 
-Status: required-effect check. Current code issues synchronization calls; the
-model does not claim platform semantics beyond their observed success.
+Status: required-effect check. The code issues synchronization calls; the
+model does not claim platform behavior beyond the configured effect.
 
-User-level interleaving:
-
-1. The writer appends a complete line.
-2. File and publication synchronization return, but with `DurableAppend`
-   disabled those returns establish no durable state.
-3. The sink acknowledges and the keeper releases material.
-4. A storage crash restores the prior empty file, so the released operation has
-   no complete or reachable record.
-
-The current call order is `write_all`, `sync_all`, then Unix publication sync at
-`crates/vaultkeeper-cli/src/profile_audit.rs:127-143`. The smallest protocol fix
-where a host cannot honor those semantics is to make durable append an explicit
-host capability and return an audit error rather than acknowledge. A durable
-implementation must flush the complete record and its first-publication or
-rotation metadata before returning success.
-
-### Rotation detaches an acknowledged record
-
-Status: current concrete-sink gap relative to the stronger reachability target.
-It is a legitimate rotation race, not a same-user attacker finding.
-
-User-level interleaving:
-
-1. A profile read opens and validates inode A through
-   `keeper-audit.jsonl` (`crates/vaultkeeper-cli/src/profile_audit.rs:177-219`).
-2. It locks A, appends the complete released record, syncs it, returns
-   acknowledgement, and the keeper hands bytes to the resolver
-   (`crates/vaultkeeper-cli/src/profile_audit.rs:115-143` and
-   `crates/vaultkeeper-keeper/src/flow.rs:277-290`).
-3. A legitimate rotator replaces the configured pathname with empty inode B.
-4. The complete record remains on inode A, but a reader following the configured
-   audit path reaches only B. TLC therefore reports
-   `ReleasedRecordsReachable`, while the companion completes
-   `ReleasedRecordsComplete`.
-
-The same failure can occur when replacement happens after `open` but before the
-append: the writer continues using its validated handle and never revalidates
-the pathname before acknowledgement. A post-write identity check alone would
-still lose the record to a later rotation, so it cannot satisfy “stays
-reachable.”
-
-The smallest fix that meets the stated property is to make the configured audit
-path a stable root containing immutable segments plus a durably published index
-or manifest. Writers and the legitimate rotator share one namespace protocol;
-rotation selects a fresh append segment while retaining every prior segment in
-the root's reachability graph. The sink acknowledges only after both the record
-and the index entry that reaches its segment are durable. Arbitrary same-user
-deletion remains outside the property, as required by the threat model.
+With `DurableAppend = FALSE`, an attempt appends a complete line,
+synchronization establishes no durable bytes, the sink acknowledges, and the
+keeper releases material. A later storage crash restores the prior empty file,
+violating `ReleasedRecordsComplete`. A host unable to make the complete line
+durable must return an audit error instead of acknowledgement.
