@@ -45,13 +45,9 @@ glossary rows to spec 001 §3.3.
   end what it issued, and ending a token ends everything signed under it.
 - **AT5. vaultkeeper never holds an owner private key.** Neither a keeper nor a client can read it.
 - **AT6. No operation requires a person.** Presence is a setting of a key (spec 004 CS8).
-- **AT7. Lost state never restores authority.** A restart, a deleted file or a stale copy can remove authority
-  and cannot bring back a token that was ended.
-
-**Supervision is a role, not a kind of actor (principle, stated by the owner).** An agent with high initiative
-and high agency is expected to supervise. Whether it may is a question of what scope it was given, never of
-whether it is an agent. In this design an actor comes to supervise by enrolling others (§4.3), so until
-`enroll` is in the set, only an owner supervises. §9 question 1 is whether that wait is acceptable.
+- **AT7. Losing state in normal operation never restores authority.** A restart, a crash or an unreadable
+  record can remove authority and cannot bring back a token that was ended. Someone who can rewrite the keeper's
+  own storage is outside this (§5).
 
 ## §2 Actor tokens and credential placeholders
 
@@ -159,8 +155,11 @@ owner action. Supervision is one level deep below a token the owner issued. Whet
 ## §5 Ending a token
 
 The owner, or the token's supervisor, or a holder of `revoke` over its issuer, ends a token by id. A keeper
-keeps ended ids on disk, signed, until the token would have expired, and does not start if it cannot read and
-verify that record (AT7).
+records ended ids on disk until the token would have expired, and does not start if the record it expects is
+unreadable (AT7).
+
+That record does not protect against someone who can delete it or put an older copy back: an ended token that
+has not expired would work again. Short expiry bounds this. Whether a keeper must detect it is open (§9).
 
 A keeper that cannot be reached does not learn of an ending. Its exposure is bounded by the token's expiry, so
 tokens for remote keepers are short-lived and renewed.
@@ -206,6 +205,7 @@ This spec uses "issue" and does not use "grant" or "mint", which spec 001 §3.3 
 | 6   | Should signing a daemon's token also unlock its store, so starting it is one act?                                                                                  | No. Keep authority and unlock apart.                                                                         |
 | 7   | How long may a token for a remote keeper live before renewal?                                                                                                      | Hours to days, set per token.                                                                                |
 | 8   | A signed policy document for a pod (spec 003 §5.5.3) says what secrets may be used, and an actor token says what may be done. Is one owner key the signer of both? | Yes, as two statement types.                                                                                 |
+| 9   | Must a keeper detect that its record of ended tokens was deleted or rolled back?                                                                                   | Not in the first build. Keep expiry short.                                                                   |
 
 ## §10 Verification
 
