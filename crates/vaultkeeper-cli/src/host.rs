@@ -5614,6 +5614,14 @@ mod tests {
                 leftovers.is_empty(),
                 "iteration {iteration}: lock files left behind: {leftovers:?}; writer errors: {failed:#?}"
             );
+            // No writer may still hold a lock: one more write gets through.
+            mutate_revocation_state(host.as_ref(), |state| {
+                state.revoke_jti("jti-after".to_string(), 9_999_999_999)
+            })
+            .await
+            .unwrap_or_else(|error| {
+                panic!("iteration {iteration}: a lock was never released: {error:?}")
+            });
         }
     }
 
