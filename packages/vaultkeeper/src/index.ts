@@ -12,6 +12,7 @@ export {
   BackendLockedError,
   DeviceNotPresentError,
   AuthorizationDeniedError,
+  FiniteUseTokenError,
   NotCapableError,
   PresenceDeclinedError,
   PresenceTimeoutError,
@@ -99,6 +100,7 @@ export { VaultKeeper } from './vault.js'
 export type {
   VaultKeeperOptions,
   SetupOptions,
+  AuthorizeOptions,
   SetupOptionsBase,
   PresenceRequirementOptions,
   SecretTokenMap,

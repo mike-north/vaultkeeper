@@ -41,10 +41,11 @@
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import * as crypto from 'node:crypto'
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { createCliTestEnv } from '@vaultkeeper/cli-test-helpers'
 import type { CliTestEnv } from '@vaultkeeper/cli-test-helpers'
-import { VaultError } from 'vaultkeeper'
+import { VaultError, VaultKeeper } from 'vaultkeeper'
 
 const SECRET_NAME = 'API_KEY'
 const SECRET_VALUE = 's3cr3t-value'
@@ -55,7 +56,7 @@ let homeDir: string
 beforeEach(async () => {
   homeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-exec-home-'))
   env = await createCliTestEnv({
-    env: { HOME: homeDir, VAULTKEEPER_SKIP_DOCTOR: '1' },
+    env: { HOME: homeDir, XDG_RUNTIME_DIR: homeDir, VAULTKEEPER_SKIP_DOCTOR: '1' },
   })
   // Store the secret in the file backend (rooted at the isolated HOME).
   const stored = await env.runWithStdin(['store', '--name', SECRET_NAME], `${SECRET_VALUE}\n`)
@@ -96,6 +97,32 @@ function execArgs(caller: string, extraFlags: string[] = []): string[] {
 }
 
 describe('exec trust gate', () => {
+  it('refuses a cached finite-use token without replacing it or launching the command', async () => {
+    if (env === undefined) throw new Error('env not initialized')
+    const caller = await writeCaller('#!/bin/sh\necho hi\n')
+    expect((await env.run(['approve', '--script', caller])).exitCode).toBe(0)
+    const vault = await VaultKeeper.init({ configDir: env.configDir, skipDoctor: true })
+    const token = await vault.setup(SECRET_NAME, { skipTrust: true, useLimit: 1 })
+    const cacheDir = path.join(homeDir, 'vaultkeeper')
+    await fs.mkdir(cacheDir, { recursive: true })
+    const hash = crypto
+      .createHash('sha384')
+      .update(caller)
+      .update('\0')
+      .update(SECRET_NAME)
+      .digest('hex')
+    const cacheFile = path.join(cacheDir, `${hash}.jwe`)
+    await fs.writeFile(cacheFile, token)
+    const result = await env.run(execArgs(caller, ['--cache']))
+    expect(result.exitCode).toBe(1)
+    expect(result.stdout).toBe('')
+    expect(result.stderr).toContain('FiniteUseTokenError:')
+    expect(result.stderr).toContain('cannot count token uses across processes')
+    expect(result.stderr).toContain('native CLI')
+    expect(result.stderr).toContain('without a use limit')
+    expect(result.stderr).not.toContain('re-authenticating')
+    expect(await fs.readFile(cacheFile, 'utf8')).toBe(token)
+  })
   // Issue #57 criterion 3 / issue #58 criterion 1: after approve, a trusted
   // caller runs exec with NO prompt on non-TTY stdin, reporting a trusted state.
   it('does not prompt for an approved caller and injects the secret', async () => {

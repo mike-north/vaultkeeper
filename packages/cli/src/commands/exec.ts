@@ -34,6 +34,7 @@ import {
   IdentityMismatchError,
   SecretNotFoundError,
   ExecError,
+  FiniteUseTokenError,
   defaultBackendType,
 } from 'vaultkeeper'
 import { promptApproval, NonInteractiveApprovalError } from '../approval.js'
@@ -396,22 +397,22 @@ export async function execCommand(
     // Authorize and get secret
     let secretValue: string | undefined
     try {
-      const { token } = await vault.authorize(jwe)
+      const { token } = await vault.authorize(jwe, { requireUnlimitedUse: true })
       const accessor = vault.getSecret(token)
       accessor.read((buf) => {
         secretValue = buf.toString('utf8')
       })
     } catch (err) {
-      // Only a token that came from the cache is transparently recoverable: the
-      // caller was already trusted (the trust gate ran above), so we can mint a
-      // fresh token without re-prompting. A freshly-minted token that fails to
-      // authorize is a genuine error and must surface unchanged.
+      // A rejected use-limit policy must reach the caller, even for a cached
+      // token: replacing it would bypass the token issuer's limit. Other cached
+      // authorization failures may be recovered for an already-trusted caller;
+      // a freshly minted token's failure must surface unchanged.
       //
       // Crucially, we report the ACTUAL failure (e.g. KeyRevokedError,
       // TokenExpiredError) rather than mislabeling every failure as "expired" —
       // the previous behavior hid key-revocation and other faults behind a
       // generic "Cached token expired" message.
-      if (!jweFromCache) {
+      if (!jweFromCache || err instanceof FiniteUseTokenError) {
         throw err
       }
       await invalidateCache(callerPath, secret)
@@ -424,7 +425,7 @@ export async function execCommand(
       })
       // Write the new token back to cache so subsequent invocations benefit
       await writeCachedToken(callerPath, secret, jwe)
-      const retryResult = await vault.authorize(jwe)
+      const retryResult = await vault.authorize(jwe, { requireUnlimitedUse: true })
       const retryAccessor = vault.getSecret(retryResult.token)
       retryAccessor.read((buf) => {
         secretValue = buf.toString('utf8')

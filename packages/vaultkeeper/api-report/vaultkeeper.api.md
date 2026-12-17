@@ -25,6 +25,11 @@ export class AuthorizationDeniedError extends VaultError {
 }
 
 // @public
+export interface AuthorizeOptions {
+    requireUnlimitedUse?: boolean | undefined;
+}
+
+// @public
 export interface BackendCapabilities {
     readonly presenceEnforcedOperations?: readonly PresenceOperation[];
     readonly presencePerUse: boolean;
@@ -165,6 +170,11 @@ export class FilesystemError extends VaultError {
     readonly code: string | undefined;
     readonly path: string;
     readonly permission: string;
+}
+
+// @public
+export class FiniteUseTokenError extends VaultError {
+    constructor();
 }
 
 // @public
@@ -518,7 +528,7 @@ export class VaultError extends Error {
 export class VaultKeeper {
     get activeBackendType(): string;
     approveExecutable(executablePath: string): Promise<ExecutableTrustStatus>;
-    authorize(jwe: string): Promise<{
+    authorize(jwe: string, options?: AuthorizeOptions): Promise<{
         token: CapabilityToken;
         vaultResponse: VaultResponse;
     }>;
