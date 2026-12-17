@@ -267,7 +267,9 @@ record is acknowledged, the keeper rechecks the authenticating key against
 published state and checks expiry before handing the value to the launcher.
 A failed final check withholds the value and voids that release. An `attemptId`
 correlates the decision, release and any void for one presentation, even
-when multiple processes present the same token. A release records handoff to
+when multiple processes present the same token. The last outcome record for an
+`attemptId` is the one that counts: a void supersedes an earlier release, so a
+reader MUST NOT count releases without grouping by `attemptId`. A release records handoff to
 the launcher. The ledger keeps an admitted use spent if handoff or launch fails.
 Unlimited-use tokens have no ledger entry and still require audit and key checks.
 
