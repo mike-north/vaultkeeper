@@ -66,12 +66,17 @@ use crate::backend::types::{
     BackendCapabilities, ExecOptions, HostPlatform, ListableBackend, PresenceCapableBackend,
     PresenceOperation, SecretBackend,
 };
+use crate::backend::{CustodyOutcome, PresenceEvidence, VouchingParty};
 use crate::errors::VaultError;
 
 const YKMAN_INSTALL_URL: &str = "https://developers.yubico.com/yubikey-manager/";
 const STORAGE_SUBDIR: &str = "yubikey";
 const METADATA_FILE: &str = "metadata.json";
 const DEVICE_TIMEOUT_MS: u64 = 5000;
+
+/// The diagnostic `ykman otp calculate` emits for the OTP protocol's
+/// `STATUS_UPNEEDED` keepalive. Ordinary success does not imply a touch.
+const CHALLENGE_TOUCH_PROMPT: &str = "Touch your YubiKey...";
 
 /// AES-256-GCM constants.
 const GCM_IV_BYTES: usize = 12;
@@ -240,10 +245,8 @@ const HMAC_RESPONSE_HEX_LENGTH: usize = 40;
 /// omitting the paths.
 pub struct YubikeyBackend {
     host: Arc<dyn HostPlatform>,
-    /// Whether the configured challenge-response slot enforces a touch for
-    /// every operation. Sourced from configuration (mirroring the TS
-    /// backend's `requireTouch` constructor parameter), never hardcoded by
-    /// backend type — see [`YubikeyBackend::get_capabilities`].
+    /// The operator's declaration that the challenge-response slot requires
+    /// touch. Used for capability reporting, independently of evidence from a call.
     require_touch: bool,
 }
 
@@ -252,10 +255,8 @@ impl YubikeyBackend {
     /// filesystem I/O.
     ///
     /// `require_touch` mirrors the TS backend's `requireTouch` constructor
-    /// parameter: whether the configured challenge-response slot enforces a
-    /// touch-per-operation policy (verify with `ykman otp info`). Defaults
-    /// are the caller's responsibility, matching every other constructor in
-    /// this module (no built-in default is assumed here).
+    /// parameter. Set it when slot 2 was configured to require touch for
+    /// challenge-response. The caller supplies the declaration for its device.
     pub fn new(host: Arc<dyn HostPlatform>, require_touch: bool) -> Self {
         Self {
             host,
@@ -546,7 +547,8 @@ impl YubikeyBackend {
     }
 
     /// Perform the YubiKey HMAC-SHA1 challenge-response for `id` and return
-    /// the raw hex response string. The challenge is `hex("vaultkeeper:{id}")`
+    /// the raw hex response with any touch observed during that invocation.
+    /// The challenge is `hex("vaultkeeper:{id}")`
     /// — only this id-derived hex value ever reaches `ykman`'s argv, never
     /// the secret itself.
     ///
@@ -554,7 +556,10 @@ impl YubikeyBackend {
     /// and is returned wrapped in [`Zeroizing`] so it is scrubbed from memory
     /// as soon as its last owner (the caller) drops it, mirroring
     /// `signing_store`'s handling of derived key material end-to-end.
-    async fn challenge_response(&self, id: &str) -> Result<Zeroizing<String>, VaultError> {
+    async fn challenge_response(
+        &self,
+        id: &str,
+    ) -> Result<(Zeroizing<String>, Option<PresenceEvidence>), VaultError> {
         let challenge = hex_encode(format!("vaultkeeper:{id}").as_bytes());
         let output = self
             .host
@@ -573,9 +578,21 @@ impl YubikeyBackend {
                 command: "ykman".to_string(),
             });
         }
-        Ok(Zeroizing::new(
-            String::from_utf8_lossy(&output.stdout).trim().to_string(),
-        ))
+        // The prompt is sent only when the device reports that this command
+        // is waiting for a touch. The same command must also succeed. A slot
+        // configured for touch, or a diagnostic from any other invocation,
+        // does not establish that this challenge needed a fresh action.
+        let evidence = std::str::from_utf8(&output.stderr)
+            .is_ok_and(|stderr| stderr.lines().any(|line| line == CHALLENGE_TOUCH_PROMPT))
+            .then(|| self.host.unix_time_secs())
+            .flatten()
+            .map(|at| PresenceEvidence {
+                mechanism: "hardware-touch".to_string(),
+                at,
+                vouched_by: VouchingParty::Vaultkeeper,
+            });
+        let response = Zeroizing::new(String::from_utf8_lossy(&output.stdout).trim().to_string());
+        Ok((response, evidence))
     }
 
     async fn require_device(&self) -> Result<(), VaultError> {
@@ -940,6 +957,16 @@ impl SecretBackend for YubikeyBackend {
     }
 
     async fn store(&self, id: &str, secret: &SecretValue) -> Result<(), VaultError> {
+        self.store_with_outcome(id, secret)
+            .await
+            .map(|outcome| outcome.value)
+    }
+
+    async fn store_with_outcome(
+        &self,
+        id: &str,
+        secret: &SecretValue,
+    ) -> Result<CustodyOutcome<()>, VaultError> {
         self.require_device().await?;
 
         let legacy_path = self.read_legacy_entry(id).await?.map(|(path, _)| path);
@@ -949,7 +976,7 @@ impl SecretBackend for YubikeyBackend {
         {
             return Err(ambiguous_generations(path));
         }
-        let hmac_response = self.challenge_response(id).await?;
+        let (hmac_response, evidence) = self.challenge_response(id).await?;
         let key = derive_key(&hmac_response, id)?;
         let identity = exact_identity(id);
         let encrypted = Zeroizing::new(encrypt_gcm_versioned(
@@ -965,10 +992,23 @@ impl SecretBackend for YubikeyBackend {
             self.delete_entry(&path).await?;
         }
         self.update_index_hint(id, Some(&entry_path)).await;
-        Ok(())
+        Ok(CustodyOutcome {
+            value: (),
+            version: None,
+            evidence,
+        })
     }
 
     async fn retrieve(&self, id: &str) -> Result<SecretValue, VaultError> {
+        self.retrieve_with_outcome(id)
+            .await
+            .map(|outcome| outcome.value)
+    }
+
+    async fn retrieve_with_outcome(
+        &self,
+        id: &str,
+    ) -> Result<CustodyOutcome<SecretValue>, VaultError> {
         self.require_device().await?;
 
         let (entry_path, data, identity) = match self.read_exact_entry(id).await? {
@@ -999,15 +1039,20 @@ impl SecretBackend for YubikeyBackend {
         // `fs.readFile(path, 'utf8')` (which never throws on invalid UTF-8).
         let encoded = String::from_utf8_lossy(&data);
 
-        let hmac_response = self.challenge_response(id).await?;
+        let (hmac_response, evidence) = self.challenge_response(id).await?;
         let key = derive_key(&hmac_response, id)?;
 
-        decrypt_gcm_versioned(
+        let value = decrypt_gcm_versioned(
             &key,
             &encoded,
             identity.as_deref(),
             &entry_path.display().to_string(),
-        )
+        )?;
+        Ok(CustodyOutcome {
+            value,
+            version: None,
+            evidence,
+        })
     }
 
     async fn delete(&self, id: &str) -> Result<(), VaultError> {
@@ -1269,17 +1314,14 @@ fn exact_record_id(entry: &[u8], filename: &str) -> ExactRecord {
     }
 }
 
-/// `presence_per_use` is `true` only when the configured slot enforces a
-/// touch-per-operation policy (`require_touch`), matching the TS backend's
-/// `getCapabilities` exactly: the answer always comes from the
-/// operator-declared configuration, never derived from the backend type
-/// alone.
+/// `presence_per_use` reflects the slot's operator-declared touch policy
+/// (`require_touch`), matching the TS backend's `getCapabilities`.
 ///
 /// **Operation coverage (issue #326):** the touch-per-operation policy only
 /// actually fires for `store()` and `retrieve()` — both perform the
 /// HMAC-SHA1 challenge-response (`ykman otp calculate 2 ...`) that demands
 /// the physical tap. [`SecretBackend::delete`] only calls `require_device()`
-/// (a presence *probe*: is a YubiKey plugged in at all) plus a filesystem
+/// (checks for an attached YubiKey) plus a filesystem
 /// unlink — it never invokes challenge-response, so it never actually
 /// demands a fresh touch. Reporting `presence_enforced_operations: None`
 /// (meaning "all keyed operations") would therefore be dishonest: a caller
@@ -1335,6 +1377,10 @@ mod tests {
         /// calculate` invocation answers with, regardless of the challenge —
         /// mirrors the TS test suite's `FAKE_HMAC_RESPONSE`.
         hmac_response: Mutex<String>,
+        /// A one-shot diagnostic and exit status from `otp calculate`, scoped to that subprocess.
+        next_calculate_status: Mutex<Option<(&'static str, i32)>>,
+        /// The host clock may be absent even when the device can require touch.
+        unix_time_secs: Mutex<Option<u64>>,
         device_available: bool,
         ykman_installed: bool,
         /// Paths that must fail `read_file`/`delete_file` with a
@@ -1364,6 +1410,8 @@ mod tests {
                 files: Mutex::new(HashMap::new()),
                 calls: Mutex::new(Vec::new()),
                 hmac_response: Mutex::new(FAKE_HMAC_RESPONSE.to_string()),
+                next_calculate_status: Mutex::new(None),
+                unix_time_secs: Mutex::new(Some(1_700_000_000)),
                 device_available: true,
                 ykman_installed: true,
                 deny_read: Mutex::new(HashSet::new()),
@@ -1383,6 +1431,8 @@ mod tests {
                 files: Mutex::new(HashMap::new()),
                 calls: Mutex::new(Vec::new()),
                 hmac_response: Mutex::new(FAKE_HMAC_RESPONSE.to_string()),
+                next_calculate_status: Mutex::new(None),
+                unix_time_secs: Mutex::new(None),
                 device_available: false,
                 ykman_installed: true,
                 deny_read: Mutex::new(HashSet::new()),
@@ -1402,6 +1452,8 @@ mod tests {
                 files: Mutex::new(HashMap::new()),
                 calls: Mutex::new(Vec::new()),
                 hmac_response: Mutex::new(FAKE_HMAC_RESPONSE.to_string()),
+                next_calculate_status: Mutex::new(None),
+                unix_time_secs: Mutex::new(None),
                 device_available: false,
                 ykman_installed: false,
                 deny_read: Mutex::new(HashSet::new()),
@@ -1428,6 +1480,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl HostPlatform for TestHost {
+        fn unix_time_secs(&self) -> Option<u64> {
+            *self.unix_time_secs.lock().unwrap()
+        }
+
         fn key_unlock(&self) -> crate::backend::KeyUnlock {
             crate::backend::KeyUnlock::development_plain_key()
         }
@@ -1474,11 +1530,18 @@ mod tests {
                 panic!("unexpected ykman invocation: {args_owned:?}");
             }
 
-            Ok(ExecOutput {
+            let mut output = ExecOutput {
                 stdout: result.stdout,
                 stderr: result.stderr,
                 exit_code: result.exit_code,
-            })
+            };
+            if args.starts_with(&["otp", "calculate"])
+                && let Some((stderr, exit_code)) = self.next_calculate_status.lock().unwrap().take()
+            {
+                output.stderr = stderr.as_bytes().to_vec();
+                output.exit_code = exit_code;
+            }
+            Ok(output)
         }
         /// This double has no links or special files to refuse.
         async fn read_regular_file(
@@ -2764,6 +2827,104 @@ mod tests {
         let backend = YubikeyBackend::new(host.clone(), false);
         assert!(!backend.exists("id").await.unwrap());
         assert!(host.calls.lock().unwrap().is_empty());
+    }
+
+    /// A declared touch policy does not establish that any particular call waited for a touch.
+    #[tokio::test]
+    async fn custody_evidence_describes_only_the_completed_challenge_that_waited() {
+        let host = TestHost::new();
+        let backend = YubikeyBackend::new(host.clone(), true);
+        let secrets: &dyn SecretBackend = &backend;
+        assert!(
+            backend
+                .get_capabilities()
+                .await
+                .unwrap()
+                .enforces(PresenceOperation::Read)
+        );
+        let value = SecretValue::from(vec![0, 0xff]);
+
+        *host.next_calculate_status.lock().unwrap() = Some(("Touch your YubiKey...\n", 0));
+        let written = secrets.store_with_outcome("item", &value).await.unwrap();
+        let evidence = written.evidence.unwrap();
+        assert_eq!(evidence.mechanism, "hardware-touch");
+        assert_eq!(evidence.vouched_by, VouchingParty::Vaultkeeper);
+        assert!(evidence.per_approval_action());
+        assert_eq!(evidence.at, 1_700_000_000);
+        assert!(written.version.is_none());
+
+        let unattended = secrets.retrieve_with_outcome("item").await.unwrap();
+        assert_eq!(unattended.value.as_bytes(), &[0, 0xff]);
+        assert!(unattended.evidence.is_none());
+
+        // The observation still applies if the operator did not declare a touch policy.
+        let undeclared = YubikeyBackend::new(host.clone(), false);
+        *host.unix_time_secs.lock().unwrap() = Some(1_700_000_002);
+        *host.next_calculate_status.lock().unwrap() = Some(("Touch your YubiKey...\r\n", 0));
+        let revealed = undeclared.retrieve_with_outcome("item").await.unwrap();
+        assert_eq!(revealed.value.as_bytes(), &[0, 0xff]);
+        let evidence = revealed.evidence.unwrap();
+        assert!(evidence.per_approval_action());
+        assert_eq!(evidence.at, 1_700_000_002);
+        assert!(revealed.version.is_none());
+
+        *host.next_calculate_status.lock().unwrap() = Some(("debug: Touch your YubiKey...\n", 0));
+        assert!(
+            secrets
+                .retrieve_with_outcome("item")
+                .await
+                .unwrap()
+                .evidence
+                .is_none()
+        );
+        assert!(
+            secrets
+                .delete_with_outcome("item")
+                .await
+                .unwrap()
+                .evidence
+                .is_none()
+        );
+    }
+
+    /// A successful operation still returns its value if a required evidence field is unavailable.
+    #[tokio::test]
+    async fn a_touch_observation_without_a_clock_produces_no_evidence() {
+        let host = TestHost::new();
+        let backend = YubikeyBackend::new(host.clone(), true);
+        *host.unix_time_secs.lock().unwrap() = None;
+        *host.next_calculate_status.lock().unwrap() = Some(("Touch your YubiKey...\n", 0));
+
+        let written = backend
+            .store_with_outcome("item", &"value".into())
+            .await
+            .unwrap();
+        assert!(written.evidence.is_none());
+        assert!(backend.exists("item").await.unwrap());
+    }
+
+    /// A touch request can time out. Only a successful challenge and custody operation yield evidence.
+    #[tokio::test]
+    async fn a_touch_request_without_success_produces_no_custody_outcome() {
+        let host = TestHost::new();
+        let backend = YubikeyBackend::new(host.clone(), true);
+        let value = SecretValue::from(vec![1]);
+
+        *host.next_calculate_status.lock().unwrap() =
+            Some(("Touch your YubiKey...\nTimed out\n", 1));
+        assert!(matches!(
+            backend.store_with_outcome("item", &value).await,
+            Err(VaultError::Exec { .. })
+        ));
+        assert!(!backend.exists("item").await.unwrap());
+
+        *host.next_calculate_status.lock().unwrap() = Some(("Touch your YubiKey...\n", 0));
+        *host.hmac_response.lock().unwrap() = "malformed".to_string();
+        assert!(matches!(
+            backend.store_with_outcome("item", &value).await,
+            Err(VaultError::Setup { .. })
+        ));
+        assert!(!backend.exists("item").await.unwrap());
     }
 
     #[tokio::test]

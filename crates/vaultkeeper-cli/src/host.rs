@@ -1628,6 +1628,13 @@ fn write_file_secure_unix(
 
 #[async_trait::async_trait]
 impl HostPlatform for NativeHostPlatform {
+    fn unix_time_secs(&self) -> Option<u64> {
+        std::time::UNIX_EPOCH
+            .elapsed()
+            .ok()
+            .map(|duration| duration.as_secs())
+    }
+
     /// The passphrase comes from `VAULTKEEPER_PASSPHRASE`. A plain key file is
     /// used only when `VAULTKEEPER_DEV_PLAIN_KEY=1`, for development.
     fn key_unlock(&self) -> vaultkeeper_core::backend::KeyUnlock {
