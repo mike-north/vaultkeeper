@@ -79,9 +79,8 @@ export async function delegatedExec(
     const spawnOptions: Parameters<typeof spawn>[2] = {
       stdio: ['ignore', 'pipe', 'pipe'],
     }
-    if (env !== undefined) {
-      spawnOptions.env = { ...process.env, ...env }
-    }
+    // The store passphrase never reaches a child process.
+    spawnOptions.env = { ...process.env, VAULTKEEPER_PASSPHRASE: undefined, ...env }
     const cwd = request.cwd
     if (cwd !== undefined) {
       spawnOptions.cwd = cwd

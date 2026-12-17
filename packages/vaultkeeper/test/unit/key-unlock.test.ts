@@ -3,6 +3,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { FileBackend } from '../../src/backend/file-backend.js'
+import { authenticatesUnderKeyFile } from '../../src/util/at-rest.js'
 import { BackendLockedError, DecryptionError } from '../../src/errors.js'
 import {
   decodeKeyFile,
@@ -90,6 +91,31 @@ describe('FileBackend unlock', () => {
     // The development flag does not open a passphrase-protected key.
     vi.stubEnv('VAULTKEEPER_DEV_PLAIN_KEY', '1')
     await expect(new FileBackend(dir).retrieve('a')).rejects.toBeInstanceOf(BackendLockedError)
+  })
+
+  it('refuses plain keys while a passphrase is set, even with the development flag', () => {
+    expect(() =>
+      decodeKeyFile(Buffer.alloc(32, 3), 'k', {
+        passphrase: 'p',
+        allowPlainKey: true,
+        memoryKib: 8,
+        iterations: 1,
+      }),
+    ).toThrow(BackendLockedError)
+  })
+
+  it('proves record ownership through a wrapped key', async () => {
+    vi.stubEnv('VAULTKEEPER_PASSPHRASE', 'correct horse')
+    const backend = new FileBackend(dir)
+    await backend.store('a', 'value')
+    const entry = (await fs.readdir(dir)).find((name) => name.endsWith('.enc'))
+    expect(entry).toBeDefined()
+    const encoded = await fs.readFile(path.join(dir, entry ?? ''), 'utf8')
+    expect(await authenticatesUnderKeyFile(path.join(dir, '.key'), encoded)).toBe(true)
+    vi.stubEnv('VAULTKEEPER_PASSPHRASE', 'wrong')
+    await expect(authenticatesUnderKeyFile(path.join(dir, '.key'), encoded)).rejects.toBeInstanceOf(
+      BackendLockedError,
+    )
   })
 
   it('refuses to create a plain key without the development flag', async () => {

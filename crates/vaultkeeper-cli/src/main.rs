@@ -986,6 +986,8 @@ async fn launch_and_wait(command: &[String], mut env: Zeroizing<ResolvedEnvMap>)
 
     let mut cmd = tokio::process::Command::new(&command[0]);
     cmd.args(&command[1..]);
+    // The store passphrase never reaches a child process.
+    cmd.env_remove("VAULTKEEPER_PASSPHRASE");
     cmd.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     // Fd inheritance, not piping: the child gets the wrapper's real stdin/
     // stdout/stderr file descriptors directly, which is what makes

@@ -2038,7 +2038,10 @@ fn file_store_key_is_wrapped_under_the_passphrase() {
         "value",
     )
     .success();
-    run(Some("wrong"), false, &["store", "--name", "c"], "value").failure();
+    run(Some("wrong"), false, &["store", "--name", "c"], "value")
+        .failure()
+        .stderr(predicate::str::contains("Wrong passphrase"));
+    assert_eq!(fs::read(dir.path().join("file/.key")).unwrap(), key);
     run(None, false, &["store", "--name", "c"], "value").failure();
     // A passphrase-protected key is not opened by the development flag alone.
     run(None, true, &["store", "--name", "c"], "value").failure();

@@ -47,7 +47,7 @@ pkcs8 = { version = "0.11", features = ["alloc", "pem"] }
 hkdf = "0.12"
 # Argon2id (RFC 9106) wraps the file store key under a passphrase. Pure Rust,
 # wasm32-compatible; `alloc` only, so no threading or `std` requirement.
-argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
 
 # WASM
 wasm-bindgen = "0.2"

@@ -49,6 +49,7 @@ import {
   readWrapKey,
   replaceFile,
 } from '../util/at-rest.js'
+import { decodeKeyFileForProof } from '../util/key-unlock.js'
 import { makeOwnerOnlyDir, publishKeyFile } from '../util/publish-file.js'
 import { getDefaultConfigDir, getPlatformDefaultConfigDir } from '../config.js'
 import type { ListableBackend, SigningBackend } from './types.js'
@@ -896,7 +897,13 @@ export class FileBackend implements ListableBackend, SigningBackend {
     }
 
     try {
-      return authenticateGcm(key, encoded, entryPath)
+      const opened = decodeKeyFileForProof(key, keyPath)
+      if (opened === undefined) return false
+      try {
+        return authenticateGcm(opened, encoded, entryPath)
+      } finally {
+        opened.fill(0)
+      }
     } finally {
       key.fill(0)
     }
@@ -1003,13 +1010,15 @@ export class FileBackend implements ListableBackend, SigningBackend {
       return false
     }
 
+    let rawWrapKey: Buffer | undefined
     try {
-      if (wrapKey.length !== 32) {
+      rawWrapKey = decodeKeyFileForProof(wrapKey, wrapPath)
+      if (rawWrapKey?.length !== 32) {
         return false
       }
       for (const { digest, info } of NATIVE_SIGNING_HKDF_DERIVATIONS) {
         const sealKey = Buffer.from(
-          crypto.hkdfSync(digest, wrapKey, Buffer.alloc(0), Buffer.from(info, 'utf8'), 32),
+          crypto.hkdfSync(digest, rawWrapKey, Buffer.alloc(0), Buffer.from(info, 'utf8'), 32),
         )
         try {
           if (authenticateGcm(sealKey, encoded)) {
@@ -1021,6 +1030,7 @@ export class FileBackend implements ListableBackend, SigningBackend {
       }
       return false
     } finally {
+      rawWrapKey?.fill(0)
       wrapKey.fill(0)
     }
   }

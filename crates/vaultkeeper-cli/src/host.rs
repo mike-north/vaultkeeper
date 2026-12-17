@@ -1526,6 +1526,8 @@ impl HostPlatform for NativeHostPlatform {
 
         let mut command = Command::new(cmd);
         command.args(args);
+        // The store passphrase never reaches a child process.
+        command.env_remove("VAULTKEEPER_PASSPHRASE");
         if let Some(env) = options.env {
             for (key, value) in env {
                 command.env(key, value);

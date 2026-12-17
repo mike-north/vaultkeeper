@@ -26,9 +26,9 @@ const IV_BYTES = 12
 const TAG_BYTES = 16
 
 /** Largest parameters accepted from a key file, so a planted file cannot demand unbounded work. */
-const MAX_MEMORY_KIB = 1 << 20
-const MAX_ITERATIONS = 16
-const MAX_LANES = 16
+const MAX_MEMORY_KIB = 256 * 1024
+const MAX_ITERATIONS = 8
+const MAX_LANES = 4
 
 /** Default Argon2id cost: 19 MiB, two passes, one lane (OWASP minimum profile). */
 const DEFAULT_MEMORY_KIB = 19 * 1024
@@ -67,8 +67,8 @@ export function currentKeyUnlock(env: NodeJS.ProcessEnv = process.env): KeyUnloc
   return {
     passphrase: passphrase === undefined || passphrase === '' ? undefined : passphrase,
     allowPlainKey: env.VAULTKEEPER_DEV_PLAIN_KEY === '1',
-    memoryKib: validCost ? memory : DEFAULT_MEMORY_KIB,
-    iterations: validCost ? passes : DEFAULT_ITERATIONS,
+    memoryKib: validCost ? Math.min(memory, MAX_MEMORY_KIB) : DEFAULT_MEMORY_KIB,
+    iterations: validCost ? Math.min(passes, MAX_ITERATIONS) : DEFAULT_ITERATIONS,
   }
 }
 
@@ -84,14 +84,21 @@ function derive(
   passes: number,
   parallelism: number,
 ): Buffer {
-  return crypto.argon2Sync('argon2id', {
-    message: Buffer.from(passphrase, 'utf8'),
-    nonce: salt,
-    memory,
-    passes,
-    parallelism,
-    tagLength: KEY_BYTES,
-  })
+  const message = Buffer.from(passphrase, 'utf8')
+  try {
+    return crypto.argon2Sync('argon2id', {
+      message,
+      nonce: salt,
+      memory,
+      passes,
+      parallelism,
+      tagLength: KEY_BYTES,
+    })
+  } catch {
+    throw new DecryptionError('Invalid key material: unusable Argon2id parameters', '')
+  } finally {
+    message.fill(0)
+  }
 }
 
 /** Turn a key into the bytes written to a key file. @internal */
@@ -132,10 +139,11 @@ export function decodeKeyFile(
     new DecryptionError(`Invalid key material: ${detail}`, keyPath)
   if (!isWrappedKeyFile(bytes)) {
     if (bytes.byteLength !== KEY_BYTES) throw invalid('expected 32 bytes')
-    if (!unlock.allowPlainKey) {
+    if (!unlock.allowPlainKey || unlock.passphrase !== undefined) {
       throw new BackendLockedError(
         `The store key at ${keyPath} is not protected by a passphrase and plain keys are ` +
-          `refused. Wrap it under a passphrase, or set ${DEV_PLAIN_KEY_ENV}=1 for development only`,
+          `refused. Re-create the store under a passphrase (a key that rested in plain form ` +
+          `should be rotated), or set ${DEV_PLAIN_KEY_ENV}=1 without a passphrase for development only`,
         false,
       )
     }
@@ -162,6 +170,9 @@ export function decodeKeyFile(
   const memory = number(rawM, MAX_MEMORY_KIB)
   const passes = number(rawT, MAX_ITERATIONS)
   const parallelism = number(rawP, MAX_LANES)
+  if (![rawSalt, rawIv, rawSealed].every((f) => /^[A-Za-z0-9+/]+={0,2}$/.test(f))) {
+    throw invalid('bad base64')
+  }
   const salt = Buffer.from(rawSalt, 'base64')
   const iv = Buffer.from(rawIv, 'base64')
   const sealed = Buffer.from(rawSealed, 'base64')
@@ -184,10 +195,30 @@ export function decodeKeyFile(
     const decipher = crypto.createDecipheriv('aes-256-gcm', wrapping, iv)
     decipher.setAAD(Buffer.from(header))
     decipher.setAuthTag(sealed.subarray(KEY_BYTES))
-    return Buffer.concat([decipher.update(sealed.subarray(0, KEY_BYTES)), decipher.final()])
+    const head = decipher.update(sealed.subarray(0, KEY_BYTES))
+    try {
+      return Buffer.concat([head, decipher.final()])
+    } finally {
+      head.fill(0)
+    }
   } catch {
     throw new BackendLockedError(`Wrong passphrase for the store key at ${keyPath}`, false)
   } finally {
     wrapping.fill(0)
+  }
+}
+
+/**
+ * Decode a key file only to prove ownership of a record. Malformed key
+ * material proves nothing (`undefined`); a locked store still throws.
+ *
+ * @internal
+ */
+export function decodeKeyFileForProof(bytes: Buffer, keyPath: string): Buffer | undefined {
+  try {
+    return decodeKeyFile(bytes, keyPath)
+  } catch (error) {
+    if (error instanceof DecryptionError) return undefined
+    throw error
   }
 }

@@ -32,9 +32,9 @@ const TAG_BYTES: usize = 16;
 
 /// Largest memory cost (KiB) accepted from a key file, so a planted file cannot
 /// demand unbounded memory.
-const MAX_MEMORY_KIB: u32 = 1 << 20;
-const MAX_ITERATIONS: u32 = 16;
-const MAX_LANES: u32 = 16;
+const MAX_MEMORY_KIB: u32 = 256 * 1024;
+const MAX_ITERATIONS: u32 = 8;
+const MAX_LANES: u32 = 4;
 
 /// Default Argon2id cost: 19 MiB, two passes, one lane (OWASP minimum profile).
 const DEFAULT_MEMORY_KIB: u32 = 19 * 1024;
@@ -110,8 +110,8 @@ impl KeyUnlock {
     /// Override the Argon2id cost used for newly wrapped keys.
     #[must_use]
     pub fn with_cost(mut self, memory_kib: u32, iterations: u32) -> Self {
-        self.memory_kib = memory_kib;
-        self.iterations = iterations;
+        self.memory_kib = memory_kib.clamp(8, MAX_MEMORY_KIB);
+        self.iterations = iterations.clamp(1, MAX_ITERATIONS);
         self
     }
 
@@ -216,11 +216,12 @@ pub(crate) fn decode_key(
         if bytes.len() != KEY_BYTES {
             return Err(invalid("expected 32 bytes"));
         }
-        if !unlock.allow_plain_key {
+        if !unlock.allow_plain_key || unlock.passphrase.is_some() {
             return Err(locked_error(format!(
                 "The store key at {path} is not protected by a passphrase and plain keys are \
-                 refused. Wrap it under a passphrase, or set VAULTKEEPER_DEV_PLAIN_KEY=1 for \
-                 development only"
+                 refused. Re-create the store under a passphrase (a key that rested in plain \
+                 form should be rotated), or set VAULTKEEPER_DEV_PLAIN_KEY=1 without a \
+                 passphrase for development only"
             )));
         }
         return Ok(Zeroizing::new(bytes.to_vec()));
@@ -231,9 +232,9 @@ pub(crate) fn decode_key(
         return Err(invalid("malformed wrapped key"));
     };
     let number = |value: &str, max: u32| -> Result<u32, VaultError> {
-        value
-            .parse::<u32>()
-            .ok()
+        Some(value)
+            .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|v| v.parse::<u32>().ok())
             .filter(|n| (1..=max).contains(n))
             .ok_or_else(|| invalid("Argon2id parameters out of range"))
     };
@@ -255,7 +256,8 @@ pub(crate) fn decode_key(
     let header_len =
         PREFIX.len() + fields[2..5].iter().map(|f| f.len() + 1).sum::<usize>() + fields[5].len();
     let header = &text[..header_len];
-    let wrapping = derive(passphrase, &salt, m, t, p)?;
+    let wrapping =
+        derive(passphrase, &salt, m, t, p).map_err(|_| invalid("unusable Argon2id parameters"))?;
     let cipher = Aes256Gcm::new_from_slice(wrapping.as_ref())
         .map_err(|err| VaultError::Other(format!("Invalid wrapping key: {err}")))?;
     let key = cipher
@@ -314,6 +316,15 @@ mod tests {
         assert!(matches!(
             decode_key(&cheap("p"), text.as_bytes(), "k"),
             Err(VaultError::Decryption { .. })
+        ));
+    }
+
+    #[test]
+    fn plain_keys_are_refused_while_a_passphrase_is_set() {
+        let unlock = KeyUnlock::with_passphrase("p").allowing_plain_key(true);
+        assert!(matches!(
+            decode_key(&unlock, &[3u8; 32], "k"),
+            Err(VaultError::BackendLocked { .. })
         ));
     }
 

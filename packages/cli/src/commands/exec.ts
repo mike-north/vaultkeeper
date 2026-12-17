@@ -444,7 +444,8 @@ export async function execCommand(
     }
 
     const child = spawn(commandName, command.slice(1), {
-      env: { ...process.env, [envVar]: secretValue },
+      // The store passphrase never reaches a child process.
+      env: { ...process.env, VAULTKEEPER_PASSPHRASE: undefined, [envVar]: secretValue },
       stdio: ['inherit', 'pipe', 'pipe'],
     })
 

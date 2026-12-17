@@ -719,7 +719,8 @@ export function createNodeHost(
           args,
           {
             encoding: 'buffer',
-            env: options?.env ? { ...process.env, ...options.env } : undefined,
+            // The store passphrase never reaches a child process.
+            env: { ...process.env, VAULTKEEPER_PASSPHRASE: undefined, ...options?.env },
             cwd: options?.cwd,
           },
           (error, stdout, stderr) => {
