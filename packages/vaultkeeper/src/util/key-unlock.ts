@@ -72,6 +72,42 @@ export function currentKeyUnlock(env: NodeJS.ProcessEnv = process.env): KeyUnloc
   }
 }
 
+/**
+ * Unwrapped keys already derived by this process, so one command that reads a
+ * key file many times (listing a store) runs Argon2id once. An entry is keyed
+ * by a digest of the exact file bytes and the passphrase, so a changed file or
+ * a different passphrase never hits. Holds a few keys, oldest dropped first,
+ * zeroed on eviction.
+ */
+const keyCache = new Map<string, Buffer>()
+const KEY_CACHE_ENTRIES = 8
+
+function cacheId(file: Buffer, passphrase: string): string {
+  return crypto
+    .createHash('sha256')
+    .update(String(file.byteLength))
+    .update(':')
+    .update(file)
+    .update(passphrase)
+    .digest('hex')
+}
+
+function cachePut(id: string, key: Buffer): void {
+  const previous = keyCache.get(id)
+  if (previous !== undefined) {
+    previous.fill(0)
+    keyCache.delete(id)
+  }
+  if (keyCache.size >= KEY_CACHE_ENTRIES) {
+    const oldest = keyCache.keys().next()
+    if (oldest.done !== true) {
+      keyCache.get(oldest.value)?.fill(0)
+      keyCache.delete(oldest.value)
+    }
+  }
+  keyCache.set(id, Buffer.from(key))
+}
+
 /** Whether `bytes` is a wrapped key file. @internal */
 export function isWrappedKeyFile(bytes: Buffer): boolean {
   return bytes.subarray(0, PREFIX.length).toString('latin1') === PREFIX
@@ -124,7 +160,9 @@ export function encodeKeyFile(
     const cipher = crypto.createCipheriv('aes-256-gcm', wrapping, iv)
     cipher.setAAD(Buffer.from(header))
     const sealed = Buffer.concat([cipher.update(key), cipher.final(), cipher.getAuthTag()])
-    return Buffer.from(`${header}:${iv.toString('base64')}:${sealed.toString('base64')}`)
+    const file = Buffer.from(`${header}:${iv.toString('base64')}:${sealed.toString('base64')}`)
+    cachePut(cacheId(file, unlock.passphrase), key)
+    return file
   } finally {
     wrapping.fill(0)
   }
@@ -190,6 +228,9 @@ export function decodeKeyFile(
       false,
     )
   }
+  const id = cacheId(bytes, unlock.passphrase)
+  const cached = keyCache.get(id)
+  if (cached !== undefined) return Buffer.from(cached)
   const header = fields.slice(0, 6).join(':')
   const wrapping = derive(unlock.passphrase, salt, memory, passes, parallelism)
   try {
@@ -198,7 +239,9 @@ export function decodeKeyFile(
     decipher.setAuthTag(sealed.subarray(KEY_BYTES))
     const head = decipher.update(sealed.subarray(0, KEY_BYTES))
     try {
-      return Buffer.concat([head, decipher.final()])
+      const key = Buffer.concat([head, decipher.final()])
+      cachePut(id, key)
+      return key
     } finally {
       head.fill(0)
     }
@@ -222,4 +265,10 @@ export function decodeKeyFileForProof(bytes: Buffer, keyPath: string): Buffer | 
     if (error instanceof DecryptionError) return undefined
     throw error
   }
+}
+
+/** Drop every cached key (tests). @internal */
+export function clearKeyCache(): void {
+  for (const key of keyCache.values()) key.fill(0)
+  keyCache.clear()
 }
