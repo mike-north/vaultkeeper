@@ -1107,6 +1107,18 @@ async fn abandon_markers(host: &dyn HostPlatform, lock_path: &Path, markers: &[V
 
 /// The error for a waiter that ran out of [`LOCK_WAIT_BUDGET_MS`].
 pub fn lock_timeout(lock_path: &Path, wait: &LockWait) -> VaultError {
+    if lock_path.file_name().is_some_and(|name| name == ".vkm") {
+        return VaultError::Filesystem {
+            message: format!(
+                "Timed out waiting for the file store lock at {} after {}. If no vaultkeeper process is using the store, the abandoned lock can be deleted",
+                lock_path.display(),
+                wait.describe()
+            ),
+            path: lock_path.display().to_string(),
+            permission: "lock".into(),
+            code: Some("EEXIST".into()),
+        };
+    }
     VaultError::Filesystem {
         message: format!(
             "Timed out waiting for the marker lock at {} after {}. Another \

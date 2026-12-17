@@ -4,7 +4,7 @@
 
 use super::{FileBackend, RecordBeforeWrite, SECRET_SUFFIX, hex_decode, hex_encode, signing_store};
 use crate::errors::VaultError;
-use crate::marker_lock::{LockWait, acquire_lock_at};
+use crate::marker_lock::{LOCK_WAIT_BUDGET_MS, LockWait, acquire_lock_at, pause_before_retry};
 use std::path::{Path, PathBuf};
 use vaultkeeper_store_format::{self as format, Vault, VaultEntry};
 
@@ -101,24 +101,34 @@ impl FileBackend {
     ) -> Result<T, VaultError> {
         let path = directory.join(MIGRATION_LOCK);
         let map_contention = |error| {
-            if super::has_fs_code(&error, "EEXIST") {
+            if !wait && super::has_fs_code(&error, "EEXIST") {
                 busy(&path)
             } else {
                 error
             }
         };
-        let process = self
-            .host
-            .lock_file_store(directory, wait)
-            .await
-            .map_err(map_contention)?;
+        let mut setup_wait = LockWait::start(LOCK_WAIT_BUDGET_MS);
+        let process = loop {
+            match self.host.lock_file_store(directory, wait).await {
+                Ok(process) => break process,
+                Err(error)
+                    if wait
+                        && matches!(&error, VaultError::Filesystem { path, code: Some(code), .. } if path == &directory.display().to_string() && code == "EEXIST")
+                        && !setup_wait.exhausted() =>
+                {
+                    pause_before_retry(setup_wait.attempts).await;
+                    setup_wait.record_attempt();
+                }
+                Err(error) => return Err(map_contention(error)),
+            }
+        };
         if !wait && process.is_none() {
             return Err(VaultError::LockingNotSupported {
                 message: "File store migration requires a process-lifetime store lock".into(),
             });
         }
         let budget = if wait {
-            LockWait::unbounded()
+            LockWait::start(LOCK_WAIT_BUDGET_MS)
         } else {
             LockWait::start(0)
         };
@@ -132,9 +142,9 @@ impl FileBackend {
         } else {
             Ok(())
         };
-        process_released?;
         let value = result?;
         released?;
+        process_released?;
         Ok(value)
     }
 

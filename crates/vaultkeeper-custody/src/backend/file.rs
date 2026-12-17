@@ -1793,6 +1793,8 @@ mod tests {
         files: Mutex<HashMap<PathBuf, Vec<u8>>>,
         /// Directory-scoped ownership within this in-memory filesystem.
         store_locks: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+        /// Simulates a competing creator winning directory setup.
+        store_setup_collisions: Mutex<usize>,
         config_dir: PathBuf,
         /// Unlock policy used by probes and key operations in this host.
         unlock: Mutex<crate::backend::KeyUnlock>,
@@ -1861,6 +1863,54 @@ mod tests {
             drop(self);
             Ok(())
         }
+    }
+
+    /// A cleanup failure must not hide the operation's recovery guidance.
+    #[tokio::test]
+    async fn writer_preserves_operation_error_when_marker_release_fails() {
+        let host = make_test_host();
+        let directory = PathBuf::from("/store");
+        host.deny_delete
+            .lock()
+            .unwrap()
+            .insert(directory.join(".vkm"));
+        let backend = FileBackend::new(host);
+        let result: Result<(), VaultError> = backend
+            .with_file_writer(&directory, async {
+                Err(VaultError::Other("Originals are in the backup".into()))
+            })
+            .await;
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Originals are in the backup")
+        );
+    }
+
+    /// A transient setup collision is retried by an ordinary writer.
+    #[tokio::test]
+    async fn writer_retries_a_concurrent_store_directory_creation() {
+        let host = make_test_host();
+        *host.store_setup_collisions.lock().unwrap() = 1;
+        let backend = FileBackend::new(host);
+        let result = backend
+            .with_file_writer(Path::new("/store"), async { Ok(42) })
+            .await;
+        assert_eq!(result.unwrap(), 42);
+    }
+
+    /// A guarded marker that cannot be reclaimed needs manual recovery guidance.
+    #[test]
+    fn store_marker_timeout_names_safe_cleanup() {
+        let path = Path::new("/store/.vkm");
+        let error = crate::marker_lock::lock_timeout(path, &crate::marker_lock::LockWait::start(0));
+        assert!(
+            error
+                .to_string()
+                .contains("If no vaultkeeper process is using the store")
+        );
+        assert!(error.to_string().contains("/store/.vkm"));
     }
 
     /// Publication stages are `.<hex>.t` siblings of their target, or the
@@ -2197,6 +2247,18 @@ mod tests {
             directory: &Path,
             wait: bool,
         ) -> Result<Option<Box<dyn crate::backend::FileStoreGuard>>, VaultError> {
+            {
+                let mut collisions = self.store_setup_collisions.lock().unwrap();
+                if *collisions > 0 {
+                    *collisions -= 1;
+                    return Err(VaultError::Filesystem {
+                        message: "Directory already created".into(),
+                        path: directory.display().to_string(),
+                        permission: "write".into(),
+                        code: Some("EEXIST".into()),
+                    });
+                }
+            }
             let lock = self
                 .store_locks
                 .lock()
@@ -2299,6 +2361,7 @@ mod tests {
             aliases: Mutex::new(HashMap::new()),
             files: Mutex::new(HashMap::new()),
             store_locks: Mutex::new(HashMap::new()),
+            store_setup_collisions: Mutex::new(0),
             config_dir: PathBuf::from(config_dir),
             unlock: Mutex::new(crate::backend::KeyUnlock::development_plain_key()),
             legacy_file_store_dir: None,

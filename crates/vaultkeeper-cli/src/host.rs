@@ -4162,31 +4162,12 @@ mod tests {
                     })
                 })
                 .collect();
-            let mut admitted = 0;
             for writer in writers {
-                match writer.await.unwrap() {
-                    Ok(()) => admitted += 1,
-                    Err(VaultError::Filesystem {
-                        permission,
-                        code: Some(code),
-                        ..
-                    }) if permission == "lock" && code == "EEXIST" => {
-                        // The shared lock refuses contention. Retry below once
-                        // all the racing writers have settled.
-                    }
-                    Err(error) => panic!("unexpected first write failure: {error}"),
-                }
+                writer.await.unwrap().unwrap();
             }
-            assert!(admitted > 0);
 
             let reopened = open();
             for i in 0..4 {
-                if !reopened.exists(&format!("s{i}")).await.unwrap() {
-                    reopened
-                        .store(&format!("s{i}"), &format!("v{i}").as_str().into())
-                        .await
-                        .unwrap();
-                }
                 assert_eq!(
                     reopened
                         .retrieve(&format!("s{i}"))

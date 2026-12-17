@@ -21,6 +21,8 @@ import { setTimeout } from 'node:timers/promises'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { FilesystemError, migrateFileStore } from '../../../src/index.js'
 import { FileBackend } from '../../../src/backend/file-backend.js'
+import { withFileWriter } from '../../../src/backend/file-migration.js'
+import { withMarkerLock } from '../../../src/keys/state-lock.js'
 
 vi.mock('node:fs/promises', async (load) => {
   const fs = await load<typeof import('node:fs/promises')>()
@@ -56,6 +58,28 @@ afterEach(async () => {
   vi.mocked(lstat).mockReset()
   vi.mocked(rmdir).mockReset()
   await rm(configDir, { recursive: true, force: true })
+})
+
+it('preserves the operation error when releasing the store guard also fails', async () => {
+  const failure = new Error('Originals are in the recovery directory')
+  const actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises')
+  vi.mocked(unlink).mockImplementation(async (...args) => {
+    if (String(args[0]).includes('/.vkg/'))
+      throw Object.assign(new Error('denied'), { code: 'EACCES' })
+    return actual.unlink(...args)
+  })
+  await expect(withFileWriter(store, () => Promise.reject(failure))).rejects.toBe(failure)
+})
+
+it('explains safe cleanup when an unprovable marker blocks the store', async () => {
+  const lock = join(store, '.vkm')
+  await writeFile(lock, 'guarded:unknown')
+  const error: unknown = await withMarkerLock(lock, () => Promise.resolve(), 0).catch(
+    (e: unknown) => e,
+  )
+  expect(error).toMatchObject({ path: lock, code: 'EEXIST' })
+  expect(String(error)).toContain('If no vaultkeeper process is using the store')
+  expect(await readFile(lock, 'utf8')).toBe('guarded:unknown')
 })
 
 it.each(['migrate', 'delete'] as const)(
@@ -98,6 +122,7 @@ it.each(['store', 'delete'] as const)(
   async (operation) => {
     const actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises')
     for (const failure of ['unlink', 'rmdir'] as const) {
+      if (operation === 'delete') await writeFile(entry, older)
       vi.mocked(unlink).mockImplementation(async (path) => {
         if (failure === 'unlink' && String(path).includes('/.vkg/'))
           throw Object.assign(new Error('denied'), { code: 'EACCES' })

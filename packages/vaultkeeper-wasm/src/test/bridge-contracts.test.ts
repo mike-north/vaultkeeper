@@ -1226,21 +1226,10 @@ describe('persistent keys on the WASM host bridge', () => {
         const [one, two] = await Promise.all([first, second])
         try {
           const records = ['one', 'two']
-          const [left, right] = await Promise.allSettled([
-            one.store('one', 'one'),
-            two.store('two', 'two'),
-          ])
-          if (left.status === 'rejected') {
-            assert.ok(mapWasmError(left.reason).message.includes('File store is busy'))
-            await one.store('one', 'one')
-          }
-          if (right.status === 'rejected') {
-            assert.ok(mapWasmError(right.reason).message.includes('File store is busy'))
-            await two.store('two', 'two')
-          }
           const tokens = await Promise.all(
-            [one, two].map((vault, index) => {
+            [one, two].map(async (vault, index) => {
               const record = records[index] ?? 'unexpected'
+              await vault.store(record, record)
               return vault.setup(record, record, { skipTrust: true })
             }),
           )

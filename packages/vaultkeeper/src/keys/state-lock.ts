@@ -529,6 +529,15 @@ async function acquire(
       const waited = performance.now() - started
       if (waited >= waitBudgetMs) {
         const contention = Object.assign(new VaultError('Lock is held'), { code: 'EEXIST' })
+        if (path.basename(lockPath) === '.vkm') {
+          throw new FilesystemError(
+            `Timed out waiting for the file store lock at ${lockPath}. ` +
+              'If no vaultkeeper process is using the store, the abandoned lock can be deleted',
+            lockPath,
+            'lock',
+            contention,
+          )
+        }
         throw new FilesystemError(
           `Timed out waiting for the key-state lock at ${lockPath} after ` +
             `${String(attempt + 1)} attempts over ${String(Math.round(waited))}ms. Another ` +

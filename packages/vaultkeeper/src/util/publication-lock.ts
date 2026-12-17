@@ -605,7 +605,8 @@ export async function acquirePublicationLock(
     const identity = await processIdentity(process.pid)
     await files.writeMarker(marker, `${String(process.pid)}\n${scope}\n${identity}`)
     if (platform() !== 'win32') await files.chmod(marker, 0o600)
-    const started = Date.now()
+    let started = performance.now()
+    let holder: string | undefined
     for (let attempt = 0; ; attempt++) {
       try {
         await files.rename(stage, lock)
@@ -624,7 +625,17 @@ export async function acquirePublicationLock(
           (process.platform === 'win32' && codeIs(error, 'EACCES', 'EPERM'))
         if (!occupied) throw error
         await reclaimLock(files, lock, scope)
-        const waited = Date.now() - started
+        // A different owner shows the queue is progressing; charge each
+        // holder its own budget rather than the time spent behind others.
+        if (lock === '.vkg' && waitBudgetMs > 0) {
+          const entries = await files.readDirectory(lock).catch(() => [])
+          const current = entries.length === 1 ? entries[0] : undefined
+          if (current !== undefined && current !== holder) {
+            holder = current
+            started = performance.now()
+          }
+        }
+        const waited = Math.floor(performance.now() - started)
         // A try-lock retries once after inspecting a possibly abandoned owner.
         if (waitBudgetMs === 0 && attempt === 0) continue
         if (waited >= waitBudgetMs) {

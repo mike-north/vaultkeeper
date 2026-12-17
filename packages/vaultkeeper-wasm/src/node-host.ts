@@ -32,6 +32,7 @@ import { lockTrustManifest } from '../host/trust-lock.js'
 import { LockingNotSupportedError, VaultError } from './errors.js'
 import {
   PublicationLockTimeoutError,
+  LOCK_WAIT_BUDGET_MS,
   acquirePublicationLock,
   withPublicationLock,
 } from './publication-lock.js'
@@ -722,9 +723,11 @@ export function createNodeHost(
       await makeOwnerOnlyDir(directory)
       const release = await acquirePublicationLock(
         directory,
-        wait ? Number.POSITIVE_INFINITY : 0,
+        wait ? LOCK_WAIT_BUDGET_MS : 0,
         '.vkg',
-      )
+      ).catch((error: unknown) => {
+        throw toHostFilesystemError(error, directory)
+      })
       return { release }
     },
   }

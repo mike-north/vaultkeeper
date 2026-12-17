@@ -6,7 +6,11 @@ import { FilesystemError, VaultError, toFilesystemError } from '../errors.js'
 import { withMarkerLock } from '../keys/state-lock.js'
 import { readFileThroughHandle, readWrapKey, replaceFile } from '../util/at-rest.js'
 import { makeOwnerOnlyDir, publishKeyFile } from '../util/publish-file.js'
-import { acquirePublicationLock } from '../util/publication-lock.js'
+import {
+  acquirePublicationLock,
+  LOCK_WAIT_BUDGET_MS,
+  PublicationLockTimeoutError,
+} from '../util/publication-lock.js'
 import type { FileStoreMigrationReport } from '../file-store-migration.js'
 
 /** Wire names shared with Rust's file/migration module. */
@@ -67,7 +71,7 @@ export async function withFileWriter<T>(
   const resolved = await fs.realpath(directory).catch((error: unknown) => {
     throw toFilesystemError(error, 'file store directory', directory, 'read')
   })
-  return withStoreLock(resolved, Number.POSITIVE_INFINITY, () => operation(resolved))
+  return withStoreLock(resolved, LOCK_WAIT_BUDGET_MS, () => operation(resolved))
 }
 
 /** Protect the marker protocol itself with a process-lifetime owner, since
@@ -83,20 +87,32 @@ async function withStoreLock<T>(
     release = await acquirePublicationLock(directory, waitMs, '.vkg')
   } catch (error) {
     if (hasCode(error, 'EEXIST') && waitMs === 0) throw busy(lock)
-    throw toFilesystemError(error, 'file store lock', lock, 'lock')
+    throw toFilesystemError(
+      error,
+      'file store lock',
+      error instanceof PublicationLockTimeoutError ? error.path : lock,
+      'lock',
+    )
   }
+  let result: T
   try {
-    return await withMarkerLock(lock, operation, waitMs, true)
+    result = await withMarkerLock(lock, operation, waitMs, true)
   } catch (error) {
-    if (error instanceof FilesystemError && error.path === lock && hasCode(error, 'EEXIST')) {
+    await release().catch(() => undefined)
+    if (
+      waitMs === 0 &&
+      error instanceof FilesystemError &&
+      error.path === lock &&
+      hasCode(error, 'EEXIST')
+    ) {
       throw busy(lock)
     }
     throw error
-  } finally {
-    await release().catch((error: unknown) => {
-      throw toFilesystemError(error, 'file store lock', join(directory, '.vkg'), 'lock')
-    })
   }
+  await release().catch((error: unknown) => {
+    throw toFilesystemError(error, 'file store lock', join(directory, '.vkg'), 'lock')
+  })
+  return result
 }
 
 /** Enumerate the primary directory strictly. Public listing may omit entries
