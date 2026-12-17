@@ -12,10 +12,11 @@
 (* explicit environmental precondition rather than a key-state transition.  *)
 (*                                                                           *)
 (* Every persistent operation is separated from the next one. Atomic key    *)
-(* and record publication changes a destination in one step. The deliberately*)
-(* unsafe "write-file" variation exposes PartialKey before completing a raw *)
-(* write, because HostPlatform.write_file makes no atomicity promise. A      *)
-(* crash or I/O failure may occur at every file-operation program counter.   *)
+(* and record publication changes a destination in one step. Deliberately    *)
+(* unsafe variations expose PartialKey during raw creation or repair through *)
+(* the default copying rename, because HostPlatform.write_file makes no      *)
+(* atomicity promise. A crash or I/O failure may occur at every               *)
+(* file-operation program counter.                                           *)
 (*                                                                           *)
 (* Private, randomly named publication stages are represented only while a  *)
 (* repair attempt can rename one. An abandoned private name is unreachable  *)
@@ -30,9 +31,11 @@ CONSTANTS
   Processes,
   NativeProcesses, TypeScriptProcesses, WasmProcesses,
   SecretWriters, TypeScriptSigningWriters, NativeSigningWriters,
-  InitialRecords, RepairDomains, CreateMode,
+  InitialRecords, InitialMissingDomains, InitialMalformedDomains,
+  RepairDomains, CreateMode,
   SharedRepairCandidate, RecheckActiveBeforeRepair,
-  GuardRepairWithRecords, AllowCleanupFailure, RecoverStaleRepair,
+  GuardRepairWithRecords, SupportsAtomicRename, RequireAtomicRepairRename,
+  AllowCleanupFailure, RecoverStaleRepair,
   MaxCrashes, MaxIoFailures
 
 VARIABLES
@@ -75,17 +78,22 @@ KindOf(p) ==
 
 (***************************************************************************)
 (* InitialRecords makes preservation claims non-vacuous in variations whose *)
-(* first-use writer must refuse. At most one initial record owns each domain,*)
-(* so its key unambiguously establishes that domain's active key.             *)
+(* first-use writer must refuse. At most one initial record owns each domain.*)
+(* Its key establishes the ordinary initial active key; the explicit missing *)
+(* and malformed domain sets override that relation only for guard checks.    *)
 (***************************************************************************)
 HasInitialRecord(domain) ==
   \E p \in InitialRecords : DomainOf(p) = domain
 InitialOwner(domain) ==
   CHOOSE p \in InitialRecords : DomainOf(p) = domain
 InitialActive(domain) ==
-  IF HasInitialRecord(domain)
-    THEN KeyFile(InitialOwner(domain))
-    ELSE IF domain \in RepairDomains THEN BadKey ELSE NoKey
+  IF domain \in InitialMissingDomains
+    THEN NoKey
+    ELSE IF domain \in InitialMalformedDomains
+      THEN BadKey
+      ELSE IF HasInitialRecord(domain)
+        THEN KeyFile(InitialOwner(domain))
+        ELSE IF domain \in RepairDomains THEN BadKey ELSE NoKey
 InitialRecord(p) ==
   IF p \in InitialRecords
     THEN LiveRecord(DomainOf(p), p, KindOf(p))
@@ -96,14 +104,17 @@ LiveInDomain(domain) ==
   \E p \in Processes : record[p].state = "live" /\ record[p].domain = domain
 
 ActivePcs ==
-  {"read", "scan", "candidate-create", "publish-create", "finish-raw",
-   "pre-repair-read", "candidate-repair", "publish-repair", "read-repair", "recheck",
-   "stage-repair", "install-repair", "cleanup-repair", "cleanup-stale", "seal",
-   "publish-record", "report", "succeeded", "retry", "crashed"}
+  {"read", "scan-create", "scan-repair", "pre-create-read",
+   "candidate-create", "publish-create", "finish-raw", "pre-repair-read",
+   "candidate-repair", "publish-repair", "read-repair", "recheck",
+   "stage-repair", "install-repair", "finish-copy-repair", "cleanup-repair",
+   "cleanup-stale", "seal", "publish-record", "report", "succeeded",
+   "retry", "crashed"}
 IoPcs ==
-  {"read", "scan", "pre-repair-read", "publish-create", "finish-raw", "publish-repair",
-   "read-repair", "recheck", "stage-repair", "install-repair",
-   "cleanup-repair", "cleanup-stale", "publish-record"}
+  {"read", "scan-create", "scan-repair", "pre-create-read", "pre-repair-read",
+   "publish-create", "finish-raw", "publish-repair", "read-repair", "recheck",
+   "stage-repair", "install-repair", "finish-copy-repair", "cleanup-repair",
+   "cleanup-stale", "publish-record"}
 Pcs == ActivePcs \cup {"done"}
 
 vars ==
@@ -126,8 +137,8 @@ Init ==
 
 (***************************************************************************)
 (* Read and unlock the active key. A complete wrapper yields its underlying  *)
-(* key. Absence starts creation; malformed or interrupted bytes start the    *)
-(* guarded repair path. Wrong or missing passphrases are excluded by the     *)
+(* key. Absence starts guarded creation; malformed or interrupted bytes      *)
+(* start guarded repair. Wrong or missing passphrases are excluded by the    *)
 (* stated precondition and in the implementation return BackendLocked.       *)
 (***************************************************************************)
 ReadActive(p) ==
@@ -142,9 +153,9 @@ ReadActive(p) ==
                       THEN "cleanup-stale"
                       ELSE "seal"]
           ELSE IF active[domain] = NoKey
-            THEN /\ pc' = [pc EXCEPT ![p] = "candidate-create"]
+            THEN /\ pc' = [pc EXCEPT ![p] = "scan-create"]
                  /\ UNCHANGED held
-            ELSE /\ pc' = [pc EXCEPT ![p] = "scan"]
+            ELSE /\ pc' = [pc EXCEPT ![p] = "scan-repair"]
                  /\ UNCHANGED held
   /\ UNCHANGED
        <<active, repair, record, candidate, sealed, stage, crashes,
@@ -171,19 +182,41 @@ CleanupStaleRepair(p) ==
          committed, deleted>>
 
 (***************************************************************************)
-(* Repair may replace malformed key material only when no persisted record   *)
-(* depends on it. The scan fails closed: an unreadable location is modeled   *)
-(* as an I/O failure, never as an empty store.                                *)
+(* Creation or repair may establish key material only when no persisted      *)
+(* record already depends on the missing or malformed key. The scan fails    *)
+(* closed: an unreadable location is never modeled as an empty store.         *)
 (***************************************************************************)
 ScanSealedRecords(p) ==
-  /\ pc[p] = "scan"
+  /\ pc[p] \in {"scan-create", "scan-repair"}
   /\ LET domain == DomainOf(p)
      IN pc' = [pc EXCEPT ![p] =
           IF GuardRepairWithRecords /\ LiveInDomain(domain)
             THEN "done"
-            ELSE "pre-repair-read"]
+            ELSE IF pc[p] = "scan-create"
+              THEN "pre-create-read"
+              ELSE "pre-repair-read"]
   /\ UNCHANGED
        <<active, repair, record, held, candidate, sealed, stage, crashes,
+         ioFailures, committed, deleted>>
+
+(***************************************************************************)
+(* Creation remembers that its first read found no key. After the empty     *)
+(* record scan it adopts a raced valid key or creates at a still-absent     *)
+(* path, but it does not reinterpret newly malformed bytes as repairable.    *)
+(***************************************************************************)
+ReadActiveBeforeCreate(p) ==
+  /\ pc[p] = "pre-create-read"
+  /\ LET domain == DomainOf(p)
+     IN IF IsValid(active[domain])
+          THEN /\ held' = [held EXCEPT ![p] = active[domain].key]
+               /\ pc' = [pc EXCEPT ![p] = "seal"]
+          ELSE IF active[domain] = NoKey
+            THEN /\ pc' = [pc EXCEPT ![p] = "candidate-create"]
+                 /\ UNCHANGED held
+            ELSE /\ pc' = [pc EXCEPT ![p] = "done"]
+                 /\ UNCHANGED held
+  /\ UNCHANGED
+       <<active, repair, record, candidate, sealed, stage, crashes,
          ioFailures, committed, deleted>>
 
 (***************************************************************************)
@@ -198,8 +231,11 @@ ReadActiveBeforeRepair(p) ==
      IN IF IsValid(active[domain])
           THEN /\ held' = [held EXCEPT ![p] = active[domain].key]
                /\ pc' = [pc EXCEPT ![p] = "seal"]
-          ELSE /\ pc' = [pc EXCEPT ![p] = "candidate-repair"]
-               /\ UNCHANGED held
+          ELSE IF active[domain] = NoKey
+            THEN /\ pc' = [pc EXCEPT ![p] = "candidate-create"]
+                 /\ UNCHANGED held
+            ELSE /\ pc' = [pc EXCEPT ![p] = "candidate-repair"]
+                 /\ UNCHANGED held
   /\ UNCHANGED
        <<active, repair, record, candidate, sealed, stage, crashes,
          ioFailures, committed, deleted>>
@@ -271,6 +307,7 @@ FinishRawCreate(p) ==
 
 ChooseRepairCandidate(p) ==
   /\ pc[p] = "candidate-repair"
+  /\ SupportsAtomicRename \/ ~RequireAtomicRepairRename
   /\ IF SharedRepairCandidate
        THEN /\ pc' = [pc EXCEPT ![p] = "publish-repair"]
             /\ UNCHANGED candidate
@@ -279,6 +316,20 @@ ChooseRepairCandidate(p) ==
   /\ UNCHANGED
        <<active, repair, record, held, sealed, stage, crashes, ioFailures,
          committed, deleted>>
+
+(***************************************************************************)
+(* A strengthened host contract can refuse repair before electing or        *)
+(* publishing a candidate when replacement is not a genuine atomic rename.  *)
+(* The implementation pinned by this model does not yet make this check.     *)
+(***************************************************************************)
+RefuseNonAtomicRepair(p) ==
+  /\ pc[p] = "candidate-repair"
+  /\ ~SupportsAtomicRename
+  /\ RequireAtomicRepairRename
+  /\ pc' = [pc EXCEPT ![p] = "done"]
+  /\ UNCHANGED
+       <<active, repair, record, held, candidate, sealed, stage, crashes,
+         ioFailures, committed, deleted>>
 
 (***************************************************************************)
 (* .k.r and .keys.wrap.r are atomic, no-replace elections. All repairers     *)
@@ -329,8 +380,10 @@ RecheckActive(p) ==
          ioFailures, committed, deleted>>
 
 (***************************************************************************)
-(* Replacement is write-to-private-stage followed by atomic rename. A crash *)
-(* can strand a private stage but cannot expose its partial bytes as active. *)
+(* Replacement is write-to-private-stage followed by rename. A genuinely    *)
+(* atomic rename changes the active path in one step. The inherited host     *)
+(* default instead copies through write_file, whose partial destination is   *)
+(* visible as a separate state before the copy completes.                    *)
 (***************************************************************************)
 StageRepair(p) ==
   /\ pc[p] = "stage-repair"
@@ -341,8 +394,35 @@ StageRepair(p) ==
        <<active, repair, record, held, candidate, sealed, crashes, ioFailures,
          committed, deleted>>
 
-InstallRepair(p) ==
+InstallRepairAtomically(p) ==
   /\ pc[p] = "install-repair"
+  /\ SupportsAtomicRename
+  /\ IsValid(stage[p])
+  /\ LET domain == DomainOf(p)
+     IN active' = [active EXCEPT ![domain] = stage[p]]
+  /\ held' = [held EXCEPT ![p] = stage[p].key]
+  /\ stage' = [stage EXCEPT ![p] = NoKey]
+  /\ pc' = [pc EXCEPT ![p] = "cleanup-repair"]
+  /\ UNCHANGED
+       <<repair, record, candidate, sealed, crashes, ioFailures,
+         committed, deleted>>
+
+BeginCopyRepair(p) ==
+  /\ pc[p] = "install-repair"
+  /\ ~SupportsAtomicRename
+  /\ ~RequireAtomicRepairRename
+  /\ IsValid(stage[p])
+  /\ LET domain == DomainOf(p)
+     IN active' = [active EXCEPT ![domain] = PartialKey]
+  /\ pc' = [pc EXCEPT ![p] = "finish-copy-repair"]
+  /\ UNCHANGED
+       <<repair, record, held, candidate, sealed, stage, crashes, ioFailures,
+         committed, deleted>>
+
+FinishCopyRepair(p) ==
+  /\ pc[p] = "finish-copy-repair"
+  /\ ~SupportsAtomicRename
+  /\ ~RequireAtomicRepairRename
   /\ IsValid(stage[p])
   /\ LET domain == DomainOf(p)
      IN active' = [active EXCEPT ![domain] = stage[p]]
@@ -476,6 +556,7 @@ Retry(p) ==
 ProcessStep(p) ==
   \/ ReadActive(p)
   \/ ScanSealedRecords(p)
+  \/ ReadActiveBeforeCreate(p)
   \/ ReadActiveBeforeRepair(p)
   \/ ChooseCreateCandidate(p)
   \/ PublishCreateAtomically(p)
@@ -483,11 +564,14 @@ ProcessStep(p) ==
   \/ BeginRawCreate(p)
   \/ FinishRawCreate(p)
   \/ ChooseRepairCandidate(p)
+  \/ RefuseNonAtomicRepair(p)
   \/ PublishRepairCandidate(p)
   \/ ReadRepairCandidate(p)
   \/ RecheckActive(p)
   \/ StageRepair(p)
-  \/ InstallRepair(p)
+  \/ InstallRepairAtomically(p)
+  \/ BeginCopyRepair(p)
+  \/ FinishCopyRepair(p)
   \/ CleanupRepair(p)
   \/ CleanupStaleRepair(p)
   \/ SealRecord(p)
@@ -548,6 +632,38 @@ UnsupportedHostRefuses ==
     /\ record = [p \in Processes |-> InitialRecord(p)]
     /\ committed = InitialRecords
 
+(***************************************************************************)
+(* A missing or malformed initial key may already have dependent records.   *)
+(* Refusal preserves that durable evidence exactly instead of replacing the *)
+(* key or publishing a new record that would make abandonment look valid.   *)
+(***************************************************************************)
+BrokenInitialDomains == InitialMissingDomains \cup InitialMalformedDomains
+BrokenDomainWriters ==
+  {p \in Processes : DomainOf(p) \in BrokenInitialDomains}
+BrokenKeyWithRecordsRefuses ==
+  /\ \A domain \in BrokenInitialDomains :
+       /\ active[domain] = InitialActive(domain)
+       /\ repair[domain] = NoKey
+  /\ \A p \in BrokenDomainWriters :
+       /\ record[p] = InitialRecord(p)
+       /\ stage[p] = NoKey
+  /\ committed \cap BrokenDomainWriters =
+       InitialRecords \cap BrokenDomainWriters
+  /\ deleted \cap BrokenDomainWriters = {}
+
+(***************************************************************************)
+(* The proposed capability check leaves all durable state unchanged on a    *)
+(* host whose rename operation is only the inherited copy implementation.   *)
+(***************************************************************************)
+NonAtomicRepairHostRefuses ==
+  SupportsAtomicRename \/ ~RequireAtomicRepairRename \/
+    /\ active = [domain \in Domains |-> InitialActive(domain)]
+    /\ repair = [domain \in Domains |-> NoKey]
+    /\ record = [p \in Processes |-> InitialRecord(p)]
+    /\ stage = [p \in Processes |-> NoKey]
+    /\ committed = InitialRecords
+    /\ deleted = {}
+
 TypeOK ==
   /\ Processes # {}
   /\ NativeProcesses \cup TypeScriptProcesses \cup WasmProcesses = Processes
@@ -562,11 +678,19 @@ TypeOK ==
   /\ InitialRecords \subseteq Processes
   /\ \A p, q \in InitialRecords :
        DomainOf(p) = DomainOf(q) => p = q
+  /\ InitialMissingDomains \subseteq Domains
+  /\ InitialMalformedDomains \subseteq Domains
+  /\ InitialMissingDomains \cap InitialMalformedDomains = {}
+  /\ BrokenInitialDomains \subseteq
+       {DomainOf(p) : p \in InitialRecords}
   /\ RepairDomains \subseteq Domains
+  /\ RepairDomains \cap BrokenInitialDomains = {}
   /\ CreateMode \in {"atomic", "write-file", "unsupported"}
   /\ SharedRepairCandidate \in BOOLEAN
   /\ RecheckActiveBeforeRepair \in BOOLEAN
   /\ GuardRepairWithRecords \in BOOLEAN
+  /\ SupportsAtomicRename \in BOOLEAN
+  /\ RequireAtomicRepairRename \in BOOLEAN
   /\ AllowCleanupFailure \in BOOLEAN
   /\ RecoverStaleRepair \in BOOLEAN
   /\ active \in [Domains -> KeyFiles]
