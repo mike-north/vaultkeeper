@@ -161,11 +161,16 @@ impl PresenceCapableBackend for InMemoryBackend {
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 impl SigningBackend for InMemoryBackend {
+    async fn signing_suites(&self) -> Result<Vec<SigningAlgorithm>, VaultError> {
+        Ok(vec![SigningAlgorithm::MlDsa87])
+    }
+
     async fn generate_signing_key(
         &self,
         id: &str,
         algorithm: SigningAlgorithm,
     ) -> Result<(), VaultError> {
+        super::types::require_signing_suite(algorithm, &self.signing_suites().await?)?;
         // `SigningAlgorithm` currently has exactly one variant (`MlDsa87`);
         // this match is exhaustive today and, like `signing_store`, will fail to
         // compile if a second algorithm is ever added until this backend
@@ -325,6 +330,26 @@ mod tests {
     // `SigningBackend`: it generates a keypair, signs, and the signature
     // verifies against the public key — matching the TS double's behavior.
     // -----------------------------------------------------------------
+
+    #[tokio::test]
+    async fn signing_suite_capability_reports_supported_suite() {
+        let backend = InMemoryBackend::new();
+        assert_eq!(
+            backend.signing_suites().await.unwrap(),
+            vec![SigningAlgorithm::MlDsa87]
+        );
+    }
+
+    #[test]
+    fn unadvertised_suite_is_refused_with_actionable_error() {
+        let error =
+            super::super::types::require_signing_suite(SigningAlgorithm::MlDsa87, &[]).unwrap_err();
+        assert!(matches!(error, VaultError::InvalidAlgorithm { .. }));
+        let message = error.to_string();
+        assert!(message.contains("ML-DSA-87"));
+        assert!(message.contains("backend"));
+        assert!(message.contains("choose"));
+    }
 
     #[tokio::test]
     async fn sign_with_key_produces_a_signature_verifiable_against_the_public_key() {

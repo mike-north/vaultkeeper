@@ -787,7 +787,15 @@ pub async fn get_backend_capabilities(
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 pub trait SigningBackend: SecretBackend {
+    /// Probe the suites this configured instance can create and use now.
+    /// An implementation that cannot report its capabilities claims none.
+    async fn signing_suites(&self) -> Result<Vec<SigningAlgorithm>, VaultError> {
+        Ok(Vec::new())
+    }
+
     /// Enroll a new signing keypair under `id`.
+    /// Implementations must probe `signing_suites` on each call and refuse an
+    /// unadvertised suite before generating or writing any key material.
     ///
     /// # Errors
     /// Returns [`VaultError::SigningKeyAlreadyExists`] if a signing key
@@ -813,4 +821,21 @@ pub trait SigningBackend: SecretBackend {
     /// Returns [`VaultError::SigningKeyNotFound`] if no signing key exists
     /// under `id`.
     async fn sign_with_key(&self, id: &str, data: &[u8]) -> Result<Vec<u8>, VaultError>;
+}
+
+/// Refuse an unadvertised suite before generating or persisting key material.
+pub(crate) fn require_signing_suite(
+    algorithm: SigningAlgorithm,
+    suites: &[SigningAlgorithm],
+) -> Result<(), VaultError> {
+    if suites.contains(&algorithm) {
+        return Ok(());
+    }
+    Err(VaultError::InvalidAlgorithm {
+        message: format!(
+            "Signing suite {algorithm} is unavailable because this backend does not advertise it; choose an advertised suite or another backend."
+        ),
+        algorithm: algorithm.to_string(),
+        allowed: suites.iter().map(ToString::to_string).collect(),
+    })
 }
