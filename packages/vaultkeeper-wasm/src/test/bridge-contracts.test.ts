@@ -786,6 +786,18 @@ describe('JsSecretBackend scaffold — store/retrieve/delete/exists/list (issue 
     assert.deepEqual([...ids].sort(), ['a', 'b'])
   })
 
+  it('refuses binary host values when the diagnostic export must return text', async () => {
+    const bindings = await loadDiagnosticBindings()
+    const backend = {
+      ...createMockSecretBackend(),
+      retrieve: () => Promise.resolve(new Uint8Array([0xff])),
+    }
+    await assert.rejects(() => bindings.__testJsSecretBackendRetrieve(backend, 'binary'), {
+      vaultErrorCode: 'vault-error',
+      message: /Cannot return secret as text.*requires UTF-8.*Use a UTF-8 secret/,
+    })
+  })
+
   it('list() rejects with a typed NotCapableError when the mock omits list()', async () => {
     const bindings = await loadDiagnosticBindings()
     const backend = createMockSecretBackend({ withList: false })

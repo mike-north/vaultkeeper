@@ -375,6 +375,18 @@ mod store_delete {
     }
 
     #[test]
+    fn store_refuses_invalid_utf8_stdin_with_remediation() {
+        let (mut cmd, _dir) = cli_test_env();
+        cmd.args(["store", "--name", "binary"])
+            .write_stdin(vec![0xff])
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("Cannot store secret from stdin"))
+            .stderr(predicate::str::contains("requires UTF-8"))
+            .stderr(predicate::str::contains("Supply UTF-8 text"));
+    }
+
+    #[test]
     fn store_succeeds_with_valid_secret() {
         let (mut cmd, _dir) = cli_test_env();
         cmd.args(["store", "--name", "my-key"])

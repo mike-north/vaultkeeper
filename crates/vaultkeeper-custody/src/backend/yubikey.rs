@@ -48,6 +48,7 @@
 //! blob written by a different OpenSSL version rather than failing cleanly.
 //! This port matches that behavior exactly (see issue #293 discussion).
 
+use crate::SecretValue;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -58,7 +59,7 @@ use base64ct::{Base64, Encoding};
 use hkdf::Hkdf;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use sha2::{Digest, Sha384};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::backend::file::hex_encode;
 use crate::backend::types::{
@@ -718,9 +719,10 @@ fn hex_decode(hex: &str) -> Result<Vec<u8>, VaultError> {
 // `3:<iv>:<authTag>:<ciphertext>:<id>`, with Base64 binary fields.
 // ---------------------------------------------------------------------------
 
+/// Seal the original secret bytes using the existing envelope and identity binding.
 fn encrypt_gcm_versioned(
     key: &[u8],
-    plaintext: &str,
+    plaintext: &[u8],
     identity: Option<&[u8]>,
 ) -> Result<String, VaultError> {
     let cipher = Aes256Gcm::new_from_slice(key)
@@ -735,7 +737,7 @@ fn encrypt_gcm_versioned(
         .encrypt(
             nonce,
             Payload {
-                msg: plaintext.as_bytes(),
+                msg: plaintext,
                 aad: identity.unwrap_or_default(),
             },
         )
@@ -781,18 +783,14 @@ fn encrypt_gcm_versioned(
 /// All failure branches return [`VaultError::Decryption`] carrying `path`,
 /// mirroring the TS backend's typed `DecryptionError`.
 ///
-/// The decrypted plaintext is the secret itself, so it is returned wrapped in
-/// [`Zeroizing`] — mirroring `signing_store::decrypt_gcm`'s handling of its
-/// own decrypted private-key material, including the same treatment of the
-/// non-UTF-8 failure path: `String::from_utf8`'s error owns the raw decrypted
-/// bytes, so they are recovered from it and explicitly zeroized before the
-/// error is returned, rather than left to a plain `Vec<u8>` drop.
+/// The plaintext is returned as a zeroizing value with all authenticated bytes
+/// intact. The envelope format constrains the encoding of ciphertext only.
 fn decrypt_gcm_versioned(
     key: &[u8],
     encoded: &str,
     expected_identity: Option<&[u8]>,
     path: &str,
-) -> Result<Zeroizing<String>, VaultError> {
+) -> Result<SecretValue, VaultError> {
     let legacy_err = || VaultError::Decryption {
         message: "Encrypted file uses a legacy format (AES-256-CBC). Delete the secret and \
                   re-store it to migrate to AES-256-GCM."
@@ -923,24 +921,7 @@ fn decrypt_gcm_versioned(
             path: path.to_string(),
         })?;
 
-    match String::from_utf8(plaintext) {
-        Ok(s) => Ok(Zeroizing::new(s)),
-        Err(e) => {
-            // The decrypted bytes are the secret (or, on a corrupt/tampered
-            // envelope, whatever GCM happened to decrypt to — still
-            // sensitive enough to treat the same way) even though they
-            // failed UTF-8 validation. `FromUtf8Error` owns those bytes;
-            // recover and zeroize them before the error is dropped rather
-            // than leaving them to a plain `Vec<u8>` drop.
-            let message = format!("Decrypted data is not valid UTF-8: {}", e.utf8_error());
-            let mut plaintext = e.into_bytes();
-            plaintext.zeroize();
-            Err(VaultError::Decryption {
-                message,
-                path: path.to_string(),
-            })
-        }
-    }
+    Ok(SecretValue::from(plaintext))
 }
 
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
@@ -958,7 +939,7 @@ impl SecretBackend for YubikeyBackend {
         self.is_available_inner().await
     }
 
-    async fn store(&self, id: &str, secret: &str) -> Result<(), VaultError> {
+    async fn store(&self, id: &str, secret: &SecretValue) -> Result<(), VaultError> {
         self.require_device().await?;
 
         let legacy_path = self.read_legacy_entry(id).await?.map(|(path, _)| path);
@@ -971,7 +952,11 @@ impl SecretBackend for YubikeyBackend {
         let hmac_response = self.challenge_response(id).await?;
         let key = derive_key(&hmac_response, id)?;
         let identity = exact_identity(id);
-        let encrypted = Zeroizing::new(encrypt_gcm_versioned(&key, secret, identity.as_deref())?);
+        let encrypted = Zeroizing::new(encrypt_gcm_versioned(
+            &key,
+            secret.as_bytes(),
+            identity.as_deref(),
+        )?);
 
         self.publish_entry(&entry_path, encrypted.as_bytes())
             .await?;
@@ -983,7 +968,7 @@ impl SecretBackend for YubikeyBackend {
         Ok(())
     }
 
-    async fn retrieve(&self, id: &str) -> Result<String, VaultError> {
+    async fn retrieve(&self, id: &str) -> Result<SecretValue, VaultError> {
         self.require_device().await?;
 
         let (entry_path, data, identity) = match self.read_exact_entry(id).await? {
@@ -1017,20 +1002,12 @@ impl SecretBackend for YubikeyBackend {
         let hmac_response = self.challenge_response(id).await?;
         let key = derive_key(&hmac_response, id)?;
 
-        let plaintext = decrypt_gcm_versioned(
+        decrypt_gcm_versioned(
             &key,
             &encoded,
             identity.as_deref(),
             &entry_path.display().to_string(),
-        )?;
-        // The `SecretBackend` trait returns a plain `String` — this is the
-        // one point where the secret must leave `Zeroizing` custody and be
-        // handed to the caller, who becomes responsible for it from here.
-        // `Zeroizing<String>` exposes no `into_inner` (it would let a caller
-        // silently opt out of the zero-on-drop guarantee), so the contained
-        // value is cloned out; the original `Zeroizing` copy is still
-        // scrubbed when it drops at the end of this scope.
-        Ok((*plaintext).clone())
+        )
     }
 
     async fn delete(&self, id: &str) -> Result<(), VaultError> {
@@ -1729,7 +1706,7 @@ mod tests {
     async fn inventory_fails_closed_on_a_host_without_strict_listing() {
         let host = TestHost::new();
         YubikeyBackend::new(host.clone(), false)
-            .store("alpha", "value")
+            .store("alpha", &"value".into())
             .await
             .unwrap();
         let backend = YubikeyBackend::new(Arc::new(PreStrictListingHost(host)), false);
@@ -1737,7 +1714,10 @@ mod tests {
             backend.list().await,
             Err(VaultError::Filesystem { code: Some(code), .. }) if code == "ENOTSUP"
         ));
-        assert_eq!(backend.retrieve("alpha").await.unwrap(), "value");
+        assert_eq!(
+            backend.retrieve("alpha").await.unwrap().as_bytes(),
+            b"value"
+        );
     }
 
     /// Unwrap the aggregated inventory error into its identified IDs and unidentified paths.
@@ -1760,7 +1740,10 @@ mod tests {
         let backend = YubikeyBackend::new(host.clone(), false);
         const SENTINEL: &str = "argv-sentinel-should-never-appear-in-args";
 
-        backend.store("sentinel-id", SENTINEL).await.unwrap();
+        backend
+            .store("sentinel-id", &SENTINEL.into())
+            .await
+            .unwrap();
 
         let calls = host.calls.lock().unwrap();
         assert!(!calls.is_empty());
@@ -1779,9 +1762,9 @@ mod tests {
         let backend = YubikeyBackend::new(host.clone(), false);
         const SENTINEL: &str = "super-secret-value-42";
 
-        backend.store("rt-id", SENTINEL).await.unwrap();
+        backend.store("rt-id", &SENTINEL.into()).await.unwrap();
         let retrieved = backend.retrieve("rt-id").await.unwrap();
-        assert_eq!(retrieved, SENTINEL);
+        assert_eq!(retrieved.as_bytes(), SENTINEL.as_bytes());
         backend.delete("rt-id").await.unwrap();
 
         let calls = host.calls.lock().unwrap();
@@ -1805,10 +1788,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn yubikey_envelope_preserves_binary_plaintext() {
+        let host = TestHost::new();
+        let bytes = b"\0\xff\r\n";
+        YubikeyBackend::new(host.clone(), false)
+            .store("binary", &SecretValue::from(bytes.to_vec()))
+            .await
+            .unwrap();
+        let reopened = YubikeyBackend::new(host, false);
+        assert_eq!(reopened.retrieve("binary").await.unwrap().as_bytes(), bytes);
+    }
+
+    #[tokio::test]
     async fn challenge_argv_is_hex_encoded_vaultkeeper_prefixed_id() {
         let host = TestHost::new();
         let backend = YubikeyBackend::new(host.clone(), false);
-        backend.store("my-id", "value").await.unwrap();
+        backend.store("my-id", &"value".into()).await.unwrap();
 
         let calls = host.calls.lock().unwrap();
         let otp_call = calls
@@ -1824,19 +1819,19 @@ mod tests {
     #[tokio::test]
     async fn versioned_gcm_envelope_round_trips() {
         let key = derive_key(FAKE_HMAC_RESPONSE, "id-a").unwrap();
-        let encoded = encrypt_gcm_versioned(&key, "hello yubikey", None).unwrap();
+        let encoded = encrypt_gcm_versioned(&key, b"hello yubikey", None).unwrap();
         let parts: Vec<&str> = encoded.split(':').collect();
         assert_eq!(parts.len(), 4);
         assert_eq!(parts[0], "2");
         let decoded = decrypt_gcm_versioned(&key, &encoded, None, "/fake/path").unwrap();
-        assert_eq!(*decoded, "hello yubikey");
+        assert_eq!(decoded.as_bytes(), b"hello yubikey");
     }
 
     #[tokio::test]
     async fn store_writes_a_versioned_four_part_blob() {
         let host = TestHost::new();
         let backend = YubikeyBackend::new(host.clone(), false);
-        backend.store("v-id", "secret-value").await.unwrap();
+        backend.store("v-id", &"secret-value".into()).await.unwrap();
 
         let entry_path = backend.entry_path("v-id");
         let raw = host
@@ -1877,7 +1872,7 @@ mod tests {
     async fn retired_version_records_stay_listed_for_cleanup() {
         let host = TestHost::new();
         let backend = YubikeyBackend::new(host.clone(), false);
-        backend.store("current", "value").await.unwrap();
+        backend.store("current", &"value".into()).await.unwrap();
         let retired = backend.entry_path("retired");
         let truncated = backend.entry_path("truncated");
         host.files.lock().unwrap().extend([
@@ -1976,7 +1971,7 @@ mod tests {
     async fn inventory_excludes_other_envelopes_and_keeps_openssl_records() {
         let host = TestHost::new();
         let backend = YubikeyBackend::new(host.clone(), false);
-        backend.store("current", "value").await.unwrap();
+        backend.store("current", &"value".into()).await.unwrap();
         host.files.lock().unwrap().extend([
             (
                 backend.entry_path("foreign"),
@@ -1995,8 +1990,8 @@ mod tests {
     async fn strict_inventory_resolves_reachable_case_aliases() {
         let host = TestHost::new();
         let backend = YubikeyBackend::new(host.clone(), false);
-        backend.store("alpha", "first value").await.unwrap();
-        backend.store("beta", "second value").await.unwrap();
+        backend.store("alpha", &"first value".into()).await.unwrap();
+        backend.store("beta", &"second value".into()).await.unwrap();
         let canonical = backend.entry_path("beta");
         let uppercase = backend.storage_dir().join("62657461.ENC");
         host.rename_file(&canonical, &uppercase).await.unwrap();
@@ -2007,7 +2002,10 @@ mod tests {
             .unwrap()
             .insert(canonical, uppercase);
         assert!(backend.exists("beta").await.unwrap());
-        assert_eq!(backend.retrieve("beta").await.unwrap(), "second value");
+        assert_eq!(
+            backend.retrieve("beta").await.unwrap().as_bytes(),
+            b"second value"
+        );
         assert_eq!(backend.list().await.unwrap(), ["alpha", "beta"]);
     }
 
@@ -2016,8 +2014,8 @@ mod tests {
     async fn inventory_ignores_directories_and_reports_unreadable_records() {
         let host = TestHost::new();
         let backend = YubikeyBackend::new(host.clone(), false);
-        backend.store("alpha", "first value").await.unwrap();
-        backend.store("beta", "second value").await.unwrap();
+        backend.store("alpha", &"first value".into()).await.unwrap();
+        backend.store("beta", &"second value".into()).await.unwrap();
         let directory = backend.entry_path("c");
         host.directories.lock().unwrap().extend([
             (directory.clone(), Some("EISDIR")),
@@ -2039,8 +2037,8 @@ mod tests {
         let host = TestHost::new();
         let backend = YubikeyBackend::new(host.clone(), false);
         let id = format!("{}\u{fffd}", "a".repeat(47));
-        backend.store("alpha", "first value").await.unwrap();
-        backend.store(&id, "second value").await.unwrap();
+        backend.store("alpha", &"first value".into()).await.unwrap();
+        backend.store(&id, &"second value".into()).await.unwrap();
         let record = backend.entry_path(&id);
         assert!(is_hashed_record_name(
             record.file_name().unwrap().to_str().unwrap()
@@ -2048,7 +2046,10 @@ mod tests {
 
         let reopened = YubikeyBackend::new(host.clone(), false);
         assert_eq!(reopened.list().await.unwrap(), [id.as_str(), "alpha"]);
-        assert_eq!(reopened.retrieve(&id).await.unwrap(), "second value");
+        assert_eq!(
+            reopened.retrieve(&id).await.unwrap().as_bytes(),
+            b"second value"
+        );
         let data = Zeroizing::new(host.read_file(&record).await.unwrap());
         let fields = std::str::from_utf8(&data).unwrap();
         let (envelope, _) = fields.rsplit_once(':').unwrap();
@@ -2076,12 +2077,12 @@ mod tests {
     async fn inventory_reports_a_short_id_stored_under_its_hashed_name() {
         let host = TestHost::new();
         let backend = YubikeyBackend::new(host.clone(), false);
-        backend.store("alpha", "value").await.unwrap();
+        backend.store("alpha", &"value".into()).await.unwrap();
         let id = "\u{fffd}";
         let identity = exact_identity(id).unwrap();
         let key = derive_key(FAKE_HMAC_RESPONSE, id).unwrap();
         let phantom = backend.storage_dir().join(hashed_entry_name(&identity));
-        let record = encrypt_gcm_versioned(&key, "value", Some(&identity)).unwrap();
+        let record = encrypt_gcm_versioned(&key, b"value", Some(&identity)).unwrap();
         host.write_file(&phantom, record.as_bytes(), 0o600)
             .await
             .unwrap();
@@ -2098,7 +2099,7 @@ mod tests {
     async fn inventory_reports_record_files_too_short_to_identify() {
         let host = TestHost::new();
         let backend = YubikeyBackend::new(host.clone(), false);
-        backend.store("alpha", "value").await.unwrap();
+        backend.store("alpha", &"value".into()).await.unwrap();
         let long_id = format!("{}\u{fffd}", "a".repeat(47));
         let short = [
             (backend.entry_path("beta"), &b""[..]),
@@ -2128,7 +2129,7 @@ mod tests {
     async fn inventory_reports_noncanonical_compact_records() {
         let host = TestHost::new();
         let backend = YubikeyBackend::new(host.clone(), false);
-        backend.store("alpha", "value").await.unwrap();
+        backend.store("alpha", &"value".into()).await.unwrap();
         let odd = [
             backend.storage_dir().join("616263.vk3"),
             backend.storage_dir().join("ffffff.vk3"),
@@ -2159,10 +2160,10 @@ mod tests {
         let host = TestHost::new();
         let backend = YubikeyBackend::new(host.clone(), false);
         let id = "\u{fffd}";
-        backend.store(id, "upgraded value").await.unwrap();
+        backend.store(id, &"upgraded value".into()).await.unwrap();
         let legacy_path = backend.legacy_entry_path(id);
         let key = derive_key(FAKE_HMAC_RESPONSE, id).unwrap();
-        let legacy = encrypt_gcm_versioned(&key, "older client value", None).unwrap();
+        let legacy = encrypt_gcm_versioned(&key, b"older client value", None).unwrap();
         host.files.lock().unwrap().extend([
             (legacy_path.clone(), legacy.as_bytes().to_vec()),
             (
@@ -2173,7 +2174,7 @@ mod tests {
 
         for result in [
             backend.retrieve(id).await.map(drop),
-            backend.store(id, "new value").await,
+            backend.store(id, &"new value".into()).await,
         ] {
             assert!(matches!(
                 result,
@@ -2192,8 +2193,8 @@ mod tests {
             backend.retrieve(id).await,
             Err(VaultError::SecretNotFound { .. })
         ));
-        backend.store(id, "new value").await.unwrap();
-        assert_eq!(backend.retrieve(id).await.unwrap(), "new value");
+        backend.store(id, &"new value".into()).await.unwrap();
+        assert_eq!(backend.retrieve(id).await.unwrap().as_bytes(), b"new value");
     }
 
     /// A TypeScript ID with an unpaired surrogate is outside Rust's ID domain.
@@ -2202,7 +2203,7 @@ mod tests {
     async fn rust_inventory_reports_typescript_only_lone_surrogate_records() {
         let host = TestHost::new();
         let backend = YubikeyBackend::new(host.clone(), false);
-        backend.store("alpha", "value").await.unwrap();
+        backend.store("alpha", &"value".into()).await.unwrap();
         let identity = 0xd800_u16.to_le_bytes();
         let hashed = backend.storage_dir().join(hashed_entry_name(&identity));
         let envelope = format!("3:iv:tag:ciphertext:{}", Base64::encode_string(&identity));
@@ -2231,7 +2232,7 @@ mod tests {
         let host = TestHost::new();
         let backend = YubikeyBackend::new(host.clone(), false);
         let id = "\u{fffd}";
-        backend.store(id, "value").await.unwrap();
+        backend.store(id, &"value".into()).await.unwrap();
         let bytes = host.read_file(&backend.entry_path(id)).await.unwrap();
         let encoded = String::from_utf8(bytes).unwrap();
 
@@ -2239,7 +2240,7 @@ mod tests {
         assert_eq!(encoded.split(':').next_back(), Some("/f8="));
         assert_eq!(backend.entry_path(id).file_name().unwrap(), "efbfbd.vk3");
         assert_eq!(backend.list().await.unwrap(), [id]);
-        assert_eq!(backend.retrieve(id).await.unwrap(), "value");
+        assert_eq!(backend.retrieve(id).await.unwrap().as_bytes(), b"value");
     }
 
     #[tokio::test]
@@ -2249,7 +2250,7 @@ mod tests {
         let id = "\u{fffd}";
         let legacy_path = backend.legacy_entry_path(id);
         let key = derive_key(FAKE_HMAC_RESPONSE, id).unwrap();
-        let legacy = encrypt_gcm_versioned(&key, "legacy value", None).unwrap();
+        let legacy = encrypt_gcm_versioned(&key, b"legacy value", None).unwrap();
         host.files.lock().unwrap().extend([
             (legacy_path.clone(), legacy.as_bytes().to_vec()),
             (
@@ -2263,8 +2264,11 @@ mod tests {
         let (ids, paths) = incomplete_inventory(backend.list().await);
         assert!(ids.is_empty());
         assert_eq!(paths, [display(&legacy_path)]);
-        backend.store(id, "canonical value").await.unwrap();
-        assert_eq!(backend.retrieve(id).await.unwrap(), "canonical value");
+        backend.store(id, &"canonical value".into()).await.unwrap();
+        assert_eq!(
+            backend.retrieve(id).await.unwrap().as_bytes(),
+            b"canonical value"
+        );
         backend.delete(id).await.unwrap();
         assert_eq!(
             host.read_file(&legacy_path).await.unwrap(),
@@ -2281,7 +2285,7 @@ mod tests {
         let id = "\u{fffd}";
         let legacy_path = backend.legacy_entry_path(id);
         let key = derive_key(FAKE_HMAC_RESPONSE, id).unwrap();
-        let legacy = encrypt_gcm_versioned(&key, "legacy value", None).unwrap();
+        let legacy = encrypt_gcm_versioned(&key, b"legacy value", None).unwrap();
         let metadata_path = backend.storage_dir().join("metadata.json");
         host.files.lock().unwrap().extend([
             (legacy_path.clone(), legacy.as_bytes().to_vec()),
@@ -2290,7 +2294,7 @@ mod tests {
                 br#"{"entries":{"\ud800":"efbfbd.enc"}}"#.to_vec(),
             ),
         ]);
-        backend.store("alpha", "first value").await.unwrap();
+        backend.store("alpha", &"first value".into()).await.unwrap();
         host.write_file(&metadata_path, b"{broken", 0o600)
             .await
             .unwrap();
@@ -2321,7 +2325,7 @@ mod tests {
         let legacy_path = backend.legacy_entry_path(id);
         let metadata_path = backend.storage_dir().join("metadata.json");
         let key = derive_key(FAKE_HMAC_RESPONSE, id).unwrap();
-        let legacy = encrypt_gcm_versioned(&key, "legacy value", None).unwrap();
+        let legacy = encrypt_gcm_versioned(&key, b"legacy value", None).unwrap();
         host.files.lock().unwrap().extend([
             (legacy_path.clone(), legacy.as_bytes().to_vec()),
             (
@@ -2329,8 +2333,11 @@ mod tests {
                 br#"{"entries":{"\ufffd":"efbfbd.enc"}}"#.to_vec(),
             ),
         ]);
-        assert_eq!(backend.retrieve(id).await.unwrap(), "legacy value");
-        backend.store(id, "new value").await.unwrap();
+        assert_eq!(
+            backend.retrieve(id).await.unwrap().as_bytes(),
+            b"legacy value"
+        );
+        backend.store(id, &"new value".into()).await.unwrap();
         assert!(!host.file_exists(&legacy_path).await.unwrap());
         host.write_file(&metadata_path, b"{broken", 0o600)
             .await
@@ -2338,7 +2345,10 @@ mod tests {
 
         let reopened = YubikeyBackend::new(host.clone(), false);
         assert_eq!(reopened.list().await.unwrap(), [id]);
-        assert_eq!(reopened.retrieve(id).await.unwrap(), "new value");
+        assert_eq!(
+            reopened.retrieve(id).await.unwrap().as_bytes(),
+            b"new value"
+        );
         reopened.delete(id).await.unwrap();
         assert!(reopened.list().await.unwrap().is_empty());
         assert!(!host.file_exists(&legacy_path).await.unwrap());
@@ -2363,7 +2373,7 @@ mod tests {
         assert!(ids.is_empty());
         assert_eq!(paths, [display(&legacy_path)]);
         assert!(matches!(
-            backend.store(id, "value").await,
+            backend.store(id, &"value".into()).await,
             Err(VaultError::Decryption { .. })
         ));
         assert_eq!(
@@ -2390,7 +2400,7 @@ mod tests {
         *host.directory_snapshot.lock().unwrap() = Some(DirectorySnapshot { captured, release });
         let inventory = tokio::spawn(async move { YubikeyBackend::new(host, false).list().await });
         ready.await.unwrap();
-        backend.store(id, "value").await.unwrap();
+        backend.store(id, &"value".into()).await.unwrap();
         resume.send(()).unwrap();
 
         assert_eq!(inventory.await.unwrap().unwrap(), [id]);
@@ -2401,10 +2411,10 @@ mod tests {
         let host = TestHost::new();
         let backend = YubikeyBackend::new(host.clone(), false);
         let id = "\u{fffd}".repeat(50);
-        backend.store(&id, "value").await.unwrap();
+        backend.store(&id, &"value".into()).await.unwrap();
         let reopened = YubikeyBackend::new(host, false);
         assert_eq!(reopened.list().await.unwrap(), [id.as_str()]);
-        assert_eq!(reopened.retrieve(&id).await.unwrap(), "value");
+        assert_eq!(reopened.retrieve(&id).await.unwrap().as_bytes(), b"value");
         reopened.delete(&id).await.unwrap();
         assert!(!reopened.exists(&id).await.unwrap());
         assert!(reopened.list().await.unwrap().is_empty());
@@ -2416,7 +2426,9 @@ mod tests {
         let first = YubikeyBackend::new(host.clone(), false);
         let second = YubikeyBackend::new(host.clone(), false);
         *host.metadata_barrier.lock().unwrap() = Some(Arc::new(tokio::sync::Barrier::new(2)));
-        let (a, b) = tokio::join!(first.store("alpha", "a"), second.store("beta", "b"));
+        let alpha = SecretValue::from("a");
+        let beta = SecretValue::from("b");
+        let (a, b) = tokio::join!(first.store("alpha", &alpha), second.store("beta", &beta));
         a.unwrap();
         b.unwrap();
         *host.metadata_barrier.lock().unwrap() = None;
@@ -2461,7 +2473,7 @@ mod tests {
         assert_eq!(ids, vec![TS_FIXTURE_ID.to_string()]);
 
         let secret = backend.retrieve(TS_FIXTURE_ID).await.unwrap();
-        assert_eq!(secret, TS_FIXTURE_PLAINTEXT);
+        assert_eq!(secret.as_bytes(), TS_FIXTURE_PLAINTEXT.as_bytes());
     }
 
     /// `metadata.json` stays a best-effort hint for readers that list from it.
@@ -2473,8 +2485,8 @@ mod tests {
         let index = |host: &TestHost| -> serde_json::Value {
             serde_json::from_slice(host.files.lock().unwrap().get(&metadata_path).unwrap()).unwrap()
         };
-        backend.store("alpha", "a").await.unwrap();
-        backend.store("\u{fffd}", "b").await.unwrap();
+        backend.store("alpha", &"a".into()).await.unwrap();
+        backend.store("\u{fffd}", &"b".into()).await.unwrap();
         let entries = index(&host)["entries"].clone();
         assert_eq!(
             entries["alpha"],
@@ -2498,13 +2510,13 @@ mod tests {
             .lock()
             .unwrap()
             .insert(metadata_path.clone(), lone_surrogate.clone());
-        backend.store("beta", "c").await.unwrap();
+        backend.store("beta", &"c".into()).await.unwrap();
         assert_eq!(
             host.files.lock().unwrap().get(&metadata_path).unwrap(),
             &lone_surrogate
         );
         host.deny_read.lock().unwrap().insert(metadata_path.clone());
-        backend.store("gamma", "d").await.unwrap();
+        backend.store("gamma", &"d".into()).await.unwrap();
         assert_eq!(backend.list().await.unwrap(), ["beta", "gamma", "\u{fffd}"]);
     }
 
@@ -2512,8 +2524,8 @@ mod tests {
     async fn list_returns_all_stored_record_ids() {
         let host = TestHost::new();
         let backend = YubikeyBackend::new(host.clone(), false);
-        backend.store("alpha", "val-a").await.unwrap();
-        backend.store("beta", "val-b").await.unwrap();
+        backend.store("alpha", &"val-a".into()).await.unwrap();
+        backend.store("beta", &"val-b".into()).await.unwrap();
         let mut ids = backend.list().await.unwrap();
         ids.sort();
         assert_eq!(ids, vec!["alpha", "beta"]);
@@ -2530,7 +2542,7 @@ mod tests {
     async fn delete_removes_the_record_from_inventory() {
         let host = TestHost::new();
         let backend = YubikeyBackend::new(host.clone(), false);
-        backend.store("gone-soon", "value").await.unwrap();
+        backend.store("gone-soon", &"value".into()).await.unwrap();
         assert_eq!(backend.list().await.unwrap(), vec!["gone-soon".to_string()]);
 
         backend.delete("gone-soon").await.unwrap();
@@ -2543,7 +2555,7 @@ mod tests {
     async fn store_never_writes_a_keep_sentinel_file() {
         let host = TestHost::new();
         let backend = YubikeyBackend::new(host.clone(), false);
-        backend.store("no-sentinel", "value").await.unwrap();
+        backend.store("no-sentinel", &"value".into()).await.unwrap();
 
         let files = host.files.lock().unwrap();
         assert!(
@@ -2562,7 +2574,10 @@ mod tests {
     async fn corrupted_ciphertext_surfaces_typed_decryption_error() {
         let host = TestHost::new();
         let backend = YubikeyBackend::new(host.clone(), false);
-        backend.store("corrupt-me", "original-value").await.unwrap();
+        backend
+            .store("corrupt-me", &"original-value".into())
+            .await
+            .unwrap();
 
         let entry_path = backend.entry_path("corrupt-me");
         {
@@ -2584,7 +2599,7 @@ mod tests {
         let host = TestHost::new();
         let backend = YubikeyBackend::new(host.clone(), false);
         backend
-            .store("truncate-me", "original-value")
+            .store("truncate-me", &"original-value".into())
             .await
             .unwrap();
 
@@ -2608,7 +2623,7 @@ mod tests {
         let backend = YubikeyBackend::new(host.clone(), false);
         let entry_path = backend.entry_path("orphan");
         let key = derive_key(FAKE_HMAC_RESPONSE, "orphan").unwrap();
-        let blob = encrypt_gcm_versioned(&key, "orphaned-secret", None).unwrap();
+        let blob = encrypt_gcm_versioned(&key, b"orphaned-secret", None).unwrap();
         host.files
             .lock()
             .unwrap()
@@ -2616,14 +2631,17 @@ mod tests {
 
         assert_eq!(backend.list().await.unwrap(), vec!["orphan"]);
         let retrieved = backend.retrieve("orphan").await.unwrap();
-        assert_eq!(retrieved, "orphaned-secret");
+        assert_eq!(retrieved.as_bytes(), b"orphaned-secret");
     }
 
     #[tokio::test]
     async fn wrong_key_decrypt_surfaces_typed_error_never_a_garbage_secret() {
         let host = TestHost::new();
         let backend = YubikeyBackend::new(host.clone(), false);
-        backend.store("wrong-key-id", "value").await.unwrap();
+        backend
+            .store("wrong-key-id", &"value".into())
+            .await
+            .unwrap();
 
         // Retrieve with a different HMAC response than what was used to
         // store — simulating a different YubiKey (or a different slot 2
@@ -2644,7 +2662,7 @@ mod tests {
         *host.hmac_response.lock().unwrap() = "deadbeef".to_string();
         let backend = YubikeyBackend::new(host, false);
 
-        let err = backend.store("id", "value").await.unwrap_err();
+        let err = backend.store("id", &"value".into()).await.unwrap_err();
         match err {
             VaultError::Setup { dependency, .. } => assert_eq!(dependency, "ykman"),
             other => panic!("expected VaultError::Setup, got {other:?}"),
@@ -2657,7 +2675,7 @@ mod tests {
     async fn store_fails_with_plugin_not_found_when_ykman_missing() {
         let host = TestHost::not_installed();
         let backend = YubikeyBackend::new(host, false);
-        let err = backend.store("id", "value").await.unwrap_err();
+        let err = backend.store("id", &"value".into()).await.unwrap_err();
         assert!(matches!(err, VaultError::PluginNotFound { .. }));
     }
 
@@ -2665,7 +2683,7 @@ mod tests {
     async fn store_fails_with_device_not_present_when_no_device_connected() {
         let host = TestHost::unavailable_device();
         let backend = YubikeyBackend::new(host, false);
-        let err = backend.store("id", "value").await.unwrap_err();
+        let err = backend.store("id", &"value".into()).await.unwrap_err();
         assert!(matches!(err, VaultError::DeviceNotPresent { .. }));
     }
 
@@ -2696,7 +2714,10 @@ mod tests {
     async fn retrieve_permission_denied_returns_filesystem_not_secret_not_found() {
         let host = TestHost::new();
         let backend = YubikeyBackend::new(host.clone(), false);
-        backend.store("locked-secret", "value").await.unwrap();
+        backend
+            .store("locked-secret", &"value".into())
+            .await
+            .unwrap();
         let entry_path = backend.entry_path("locked-secret");
         host.deny_read.lock().unwrap().insert(entry_path.clone());
 
@@ -2716,7 +2737,10 @@ mod tests {
     async fn delete_permission_denied_returns_filesystem_not_secret_not_found() {
         let host = TestHost::new();
         let backend = YubikeyBackend::new(host.clone(), false);
-        backend.store("locked-delete", "value").await.unwrap();
+        backend
+            .store("locked-delete", &"value".into())
+            .await
+            .unwrap();
         let entry_path = backend.entry_path("locked-delete");
         host.deny_delete.lock().unwrap().insert(entry_path.clone());
 

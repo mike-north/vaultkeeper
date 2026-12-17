@@ -772,7 +772,10 @@ mod backend_registry {
         assert_eq!(backend.backend_type(), "dpapi");
         assert_eq!(backend.display_name(), "Windows DPAPI");
 
-        backend.store("id", "secret").await.unwrap();
+        backend
+            .store("id", &vaultkeeper_core::SecretValue::from("secret"))
+            .await
+            .unwrap();
 
         let write_calls = host.write_file_calls.lock().unwrap();
         assert!(
@@ -2480,11 +2483,15 @@ mod signing {
             true
         }
 
-        async fn store(&self, _id: &str, _secret: &str) -> Result<(), VaultError> {
+        async fn store(
+            &self,
+            _id: &str,
+            _secret: &vaultkeeper_core::SecretValue,
+        ) -> Result<(), VaultError> {
             Err(VaultError::Other("not a secret store".into()))
         }
 
-        async fn retrieve(&self, _id: &str) -> Result<String, VaultError> {
+        async fn retrieve(&self, _id: &str) -> Result<vaultkeeper_core::SecretValue, VaultError> {
             Err(VaultError::Other("not a secret store".into()))
         }
 

@@ -8,6 +8,7 @@
 //!   `v2:<iv>:<authTag>:<ciphertext>`, with the entry id as associated data.
 //! The first format, `<iv>:<authTag>:<ciphertext>`, is read only by `migrate`.
 
+use crate::SecretValue;
 use crate::backend::signing_store;
 use crate::backend::types::{
     HostPlatform, ListableBackend, Platform, SecretBackend, SigningBackend,
@@ -1375,11 +1376,12 @@ fn has_fs_code(err: &VaultError, code: &str) -> bool {
 // would silently omit every entry from `list`.
 use persistent_key::is_unsupported_read;
 
-fn encrypt_gcm(key: &[u8], id: &str, plaintext: &str) -> Result<String, VaultError> {
+/// Seal the original secret bytes in the existing versioned file envelope.
+fn encrypt_gcm(key: &[u8], id: &str, plaintext: &[u8]) -> Result<String, VaultError> {
     let mut iv = [0u8; GCM_IV_BYTES];
     getrandom::fill(&mut iv)
         .map_err(|e| VaultError::Other(format!("Failed to generate IV: {e}")))?;
-    store_format::encrypt_entry(key, id, plaintext.as_bytes(), iv)
+    store_format::encrypt_entry(key, id, plaintext, iv)
         .map_err(|e| VaultError::Other(format!("Encryption failed: {e}")))
 }
 
@@ -1477,17 +1479,17 @@ impl SecretBackend for FileBackend {
         self.ensure_storage_dir().await.is_ok()
     }
 
-    async fn store(&self, id: &str, secret: &str) -> Result<(), VaultError> {
+    async fn store(&self, id: &str, secret: &SecretValue) -> Result<(), VaultError> {
         self.ensure_storage_dir().await?;
         let layout = self.storage_layout().await?;
         let entry_path = self.select_entry(&layout, id).await?;
         self.check_record_links(&entry_path).await?;
         let key = self.open_key_for_store(&layout, &entry_path).await?;
-        let encrypted = encrypt_gcm(&key, id, secret)?;
+        let encrypted = encrypt_gcm(&key, id, secret.as_bytes())?;
         self.publish_file(&entry_path, encrypted.as_bytes()).await
     }
 
-    async fn retrieve(&self, id: &str) -> Result<String, VaultError> {
+    async fn retrieve(&self, id: &str) -> Result<SecretValue, VaultError> {
         let entry_path = self.entry_path(id).await?;
         let data = self
             .read_if_present(&entry_path)
@@ -1516,16 +1518,11 @@ impl SecretBackend for FileBackend {
                 path: entry_path.display().to_string(),
             });
         }
-        let plaintext = entry
+        entry
             .decrypt(&key, id)
+            .map(SecretValue::from)
             .map_err(|e| VaultError::Decryption {
                 message: format!("Failed to decrypt secret: {e}"),
-                path: entry_path.display().to_string(),
-            })?;
-        std::str::from_utf8(&plaintext)
-            .map(str::to_owned)
-            .map_err(|e| VaultError::Decryption {
-                message: format!("Decrypted data is not valid UTF-8: {e}"),
                 path: entry_path.display().to_string(),
             })
     }
@@ -1808,7 +1805,7 @@ mod tests {
     fn encrypt_decrypt_round_trip() {
         let mut key = [0u8; 32];
         getrandom::fill(&mut key).unwrap();
-        let encrypted = encrypt_gcm(&key, "test-id", "hello secret").unwrap();
+        let encrypted = encrypt_gcm(&key, "test-id", b"hello secret").unwrap();
         let decrypted = decrypt_gcm(&key, "test-id", &encrypted).unwrap();
         assert_eq!(decrypted.as_slice(), b"hello secret");
     }
@@ -1819,7 +1816,7 @@ mod tests {
         let mut key2 = [0u8; 32];
         getrandom::fill(&mut key1).unwrap();
         getrandom::fill(&mut key2).unwrap();
-        let encrypted = encrypt_gcm(&key1, "test-id", "secret").unwrap();
+        let encrypted = encrypt_gcm(&key1, "test-id", b"secret").unwrap();
         assert!(decrypt_gcm(&key2, "test-id", &encrypted).is_err());
     }
 
@@ -2413,8 +2410,8 @@ mod tests {
     async fn swapped_entries_fail_to_open() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
-        backend.store("alpha", "one").await.unwrap();
-        backend.store("beta", "two").await.unwrap();
+        backend.store("alpha", &"one".into()).await.unwrap();
+        backend.store("beta", &"two".into()).await.unwrap();
         let a = backend.entry_path("alpha").await.unwrap();
         let b = backend.entry_path("beta").await.unwrap();
         {
@@ -2433,7 +2430,7 @@ mod tests {
     async fn legacy_entry_is_refused_with_a_migrate_hint() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
-        backend.store("alpha", "one").await.unwrap();
+        backend.store("alpha", &"one".into()).await.unwrap();
         downgrade_to_legacy(&host, &backend, "alpha", "one").await;
         let err = backend.retrieve("alpha").await.unwrap_err();
         assert!(err.to_string().to_lowercase().contains("migrate"), "{err}");
@@ -2443,9 +2440,9 @@ mod tests {
     async fn migrate_upgrades_legacy_entries_and_marks_the_store() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
-        backend.store("alpha", "one").await.unwrap();
-        backend.store("beta", "two").await.unwrap();
-        backend.store("gamma", "three").await.unwrap();
+        backend.store("alpha", &"one".into()).await.unwrap();
+        backend.store("beta", &"two".into()).await.unwrap();
+        backend.store("gamma", &"three".into()).await.unwrap();
         downgrade_to_legacy(&host, &backend, "alpha", "one").await;
         downgrade_to_legacy(&host, &backend, "beta", "two").await;
         assert!(backend.verify_all().await.is_err());
@@ -2453,9 +2450,12 @@ mod tests {
         let report = backend.migrate().await.unwrap();
         assert_eq!(report.migrated, 2);
         assert_eq!(report.already_current, 1);
-        assert_eq!(backend.retrieve("alpha").await.unwrap(), "one");
-        assert_eq!(backend.retrieve("beta").await.unwrap(), "two");
-        assert_eq!(backend.retrieve("gamma").await.unwrap(), "three");
+        assert_eq!(backend.retrieve("alpha").await.unwrap().as_bytes(), b"one");
+        assert_eq!(backend.retrieve("beta").await.unwrap().as_bytes(), b"two");
+        assert_eq!(
+            backend.retrieve("gamma").await.unwrap().as_bytes(),
+            b"three"
+        );
         assert_eq!(backend.verify_all().await.unwrap(), 3);
         // The old copies do not outlive a verified migration.
         let backup = backup_directory(&backend.storage_dir());
@@ -2477,7 +2477,7 @@ mod tests {
     async fn migrate_refuses_older_entries_once_the_store_is_marked() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
-        backend.store("alpha", "one").await.unwrap();
+        backend.store("alpha", &"one".into()).await.unwrap();
         backend.migrate().await.unwrap();
         // An older envelope turning up afterwards is not rebound to its name.
         downgrade_to_legacy(&host, &backend, "alpha", "one").await;
@@ -2490,17 +2490,17 @@ mod tests {
     async fn migrate_leaves_originals_when_an_entry_does_not_authenticate() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
-        backend.store("alpha", "one").await.unwrap();
+        backend.store("alpha", &"one".into()).await.unwrap();
         downgrade_to_legacy(&host, &backend, "alpha", "one").await;
         let path = backend.entry_path("alpha").await.unwrap();
         let before = host.files.lock().unwrap().get(&path).unwrap().clone();
-        backend.store("beta", "two").await.unwrap();
+        backend.store("beta", &"two".into()).await.unwrap();
         let beta = backend.entry_path("beta").await.unwrap();
         let key = host
             .read_file(&backend.storage_dir().join(KEY_FILE))
             .await
             .unwrap();
-        let other = encrypt_gcm(&key, "other", "two").unwrap();
+        let other = encrypt_gcm(&key, "other", b"two").unwrap();
         host.files.lock().unwrap().insert(beta, other.into_bytes());
 
         assert!(backend.migrate().await.is_err());
@@ -2511,7 +2511,7 @@ mod tests {
     async fn restore_puts_replaced_entries_back() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
-        backend.store("alpha", "one").await.unwrap();
+        backend.store("alpha", &"one".into()).await.unwrap();
         downgrade_to_legacy(&host, &backend, "alpha", "one").await;
         let path = backend.entry_path("alpha").await.unwrap();
         let bytes = host.files.lock().unwrap().get(&path).unwrap().clone();
@@ -2561,7 +2561,9 @@ mod tests {
         let first = FileBackend::new(host.clone());
         let second = FileBackend::new(host.clone());
         let (one, two) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            tokio::join!(first.store("first", "one"), second.store("second", "two"))
+            let one = SecretValue::from("one");
+            let two = SecretValue::from("two");
+            tokio::join!(first.store("first", &one), second.store("second", &two))
         })
         .await
         .unwrap();
@@ -2569,15 +2571,18 @@ mod tests {
         two.unwrap();
 
         let reopened = FileBackend::new(host.clone());
-        assert_eq!(reopened.retrieve("first").await.unwrap(), "one");
-        assert_eq!(reopened.retrieve("second").await.unwrap(), "two");
+        assert_eq!(reopened.retrieve("first").await.unwrap().as_bytes(), b"one");
+        assert_eq!(
+            reopened.retrieve("second").await.unwrap().as_bytes(),
+            b"two"
+        );
     }
 
     #[tokio::test]
     async fn reading_existing_record_does_not_replace_missing_master_key() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
-        backend.store("record", "secret").await.unwrap();
+        backend.store("record", &"secret".into()).await.unwrap();
         let path = backend.storage_dir().join(KEY_FILE);
         host.delete_file(&path).await.unwrap();
 
@@ -2599,10 +2604,13 @@ mod tests {
             .unwrap()
             .insert(key_path, vec![0; GCM_KEY_BYTES - 1]);
 
-        backend.store("record", "secret").await.unwrap();
+        backend.store("record", &"secret".into()).await.unwrap();
 
         let reopened = FileBackend::new(host);
-        assert_eq!(reopened.retrieve("record").await.unwrap(), "secret");
+        assert_eq!(
+            reopened.retrieve("record").await.unwrap().as_bytes(),
+            b"secret"
+        );
     }
 
     /// Existing records are sealed under the current master key. A write must
@@ -2612,7 +2620,7 @@ mod tests {
     async fn writing_refuses_to_replace_a_malformed_master_key_under_existing_records() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
-        backend.store("record", "secret").await.unwrap();
+        backend.store("record", &"secret".into()).await.unwrap();
         let key_path = backend.storage_dir().join(KEY_FILE);
         let malformed = vec![7; GCM_KEY_BYTES - 1];
         host.files
@@ -2620,7 +2628,7 @@ mod tests {
             .unwrap()
             .insert(key_path.clone(), malformed.clone());
 
-        let err = backend.store("another", "value").await.unwrap_err();
+        let err = backend.store("another", &"value".into()).await.unwrap_err();
         assert!(
             matches!(&err, VaultError::Decryption { message, path }
                 if message.contains("expected 32 bytes")
@@ -2647,7 +2655,7 @@ mod tests {
         // authenticates it.
         let mut lost = [0u8; GCM_KEY_BYTES];
         getrandom::fill(&mut lost).unwrap();
-        let sealed = encrypt_gcm(&lost, "test-id", "sealed")
+        let sealed = encrypt_gcm(&lost, "test-id", b"sealed")
             .unwrap()
             .into_bytes();
         for record in [
@@ -2663,7 +2671,7 @@ mod tests {
                 .insert(backend.storage_dir().join(record), sealed.clone());
             let key_path = backend.storage_dir().join(KEY_FILE);
 
-            let err = backend.store("another", "value").await.unwrap_err();
+            let err = backend.store("another", &"value".into()).await.unwrap_err();
             assert!(
                 matches!(&err, VaultError::Decryption { message, .. }
                 if message.contains("Missing key material")
@@ -2680,8 +2688,11 @@ mod tests {
 
         // A first store into an empty directory still creates the key.
         let backend = FileBackend::new(make_test_host());
-        backend.store("first", "value").await.unwrap();
-        assert_eq!(backend.retrieve("first").await.unwrap(), "value");
+        backend.store("first", &"value".into()).await.unwrap();
+        assert_eq!(
+            backend.retrieve("first").await.unwrap().as_bytes(),
+            b"value"
+        );
     }
 
     /// A directory that cannot be listed may hold records, so it must never
@@ -2698,7 +2709,7 @@ mod tests {
             .insert(key_path.clone(), malformed.clone());
         host.deny_list.lock().unwrap().insert(backend.storage_dir());
 
-        let err = backend.store("record", "secret").await.unwrap_err();
+        let err = backend.store("record", &"secret".into()).await.unwrap_err();
         assert!(
             matches!(&err, VaultError::Decryption { message, .. }
                 if message.contains("could not be listed")),
@@ -2731,13 +2742,27 @@ mod tests {
     async fn file_backend_store_and_retrieve() {
         let host = make_test_host();
         let backend = FileBackend::new(host);
-        backend.store("my-key", "my-secret").await.unwrap();
+        backend.store("my-key", &"my-secret".into()).await.unwrap();
 
         assert!(backend.exists("my-key").await.unwrap());
         assert!(!backend.exists("other-key").await.unwrap());
 
         let retrieved = backend.retrieve("my-key").await.unwrap();
-        assert_eq!(retrieved, "my-secret");
+        assert_eq!(retrieved.as_bytes(), b"my-secret");
+    }
+
+    #[tokio::test]
+    async fn file_backend_reopens_binary_secret_without_changing_bytes() {
+        let host = make_test_host();
+        let bytes = b"\0\xff\r\n";
+        let backend = FileBackend::new(host.clone());
+        backend
+            .store("binary", &SecretValue::from(bytes.to_vec()))
+            .await
+            .unwrap();
+
+        let reopened = FileBackend::new(host);
+        assert_eq!(reopened.retrieve("binary").await.unwrap().as_bytes(), bytes);
     }
 
     #[tokio::test]
@@ -2771,7 +2796,10 @@ mod tests {
     async fn retrieve_permission_denied_returns_filesystem_not_secret_not_found() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
-        backend.store("locked-secret", "value").await.unwrap();
+        backend
+            .store("locked-secret", &"value".into())
+            .await
+            .unwrap();
         let entry_path = backend.entry_path("locked-secret").await.unwrap();
         host.deny_read.lock().unwrap().insert(entry_path.clone());
 
@@ -2795,7 +2823,7 @@ mod tests {
     async fn exists_does_not_read_ordinary_default_legacy_entry() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
-        backend.store("unreadable", "value").await.unwrap();
+        backend.store("unreadable", &"value".into()).await.unwrap();
         let entry = backend.storage_dir().join("756e7265616461626c65.enc");
         host.deny_read.lock().unwrap().insert(entry);
 
@@ -2808,7 +2836,7 @@ mod tests {
     async fn list_does_not_read_ordinary_default_legacy_entry() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
-        backend.store("unreadable", "value").await.unwrap();
+        backend.store("unreadable", &"value".into()).await.unwrap();
         let entry = backend.storage_dir().join("756e7265616461626c65.enc");
         host.deny_read.lock().unwrap().insert(entry);
 
@@ -2822,7 +2850,7 @@ mod tests {
     async fn delete_does_not_read_ordinary_default_legacy_entry() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
-        backend.store("unreadable", "value").await.unwrap();
+        backend.store("unreadable", &"value".into()).await.unwrap();
         let entry = backend.storage_dir().join("756e7265616461626c65.enc");
         host.deny_read.lock().unwrap().insert(entry.clone());
 
@@ -2836,13 +2864,16 @@ mod tests {
     async fn store_does_not_read_ordinary_default_legacy_entry() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
-        backend.store("unreadable", "old").await.unwrap();
+        backend.store("unreadable", &"old".into()).await.unwrap();
         let entry = backend.storage_dir().join("756e7265616461626c65.enc");
         host.deny_read.lock().unwrap().insert(entry.clone());
 
-        backend.store("unreadable", "new").await.unwrap();
+        backend.store("unreadable", &"new".into()).await.unwrap();
         host.deny_read.lock().unwrap().remove(&entry);
-        assert_eq!(backend.retrieve("unreadable").await.unwrap(), "new");
+        assert_eq!(
+            backend.retrieve("unreadable").await.unwrap().as_bytes(),
+            b"new"
+        );
     }
 
     /// Regression test for PR #135 review feedback: when the read fails AND
@@ -2856,7 +2887,7 @@ mod tests {
     async fn retrieve_read_failure_survives_exists_probe_failure() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
-        backend.store("probe-fails", "value").await.unwrap();
+        backend.store("probe-fails", &"value".into()).await.unwrap();
         let entry_path = backend.entry_path("probe-fails").await.unwrap();
         host.deny_read.lock().unwrap().insert(entry_path.clone());
         host.deny_exists.lock().unwrap().insert(entry_path.clone());
@@ -2918,7 +2949,10 @@ mod tests {
     async fn delete_permission_denied_returns_filesystem() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
-        backend.store("locked-delete", "value").await.unwrap();
+        backend
+            .store("locked-delete", &"value".into())
+            .await
+            .unwrap();
         let entry_path = backend.entry_path("locked-delete").await.unwrap();
         host.deny_delete.lock().unwrap().insert(entry_path.clone());
 
@@ -2941,7 +2975,7 @@ mod tests {
     async fn retrieve_corrupt_ciphertext_returns_decryption_error() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
-        backend.store("corrupt-me", "value").await.unwrap();
+        backend.store("corrupt-me", &"value".into()).await.unwrap();
         let entry_path = backend.entry_path("corrupt-me").await.unwrap();
 
         // Flip a byte in the stored `iv:authTag:ciphertext` encoding so the
@@ -2970,7 +3004,7 @@ mod tests {
     async fn retrieve_non_utf8_entry_returns_decryption_error() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
-        backend.store("garbled", "value").await.unwrap();
+        backend.store("garbled", &"value".into()).await.unwrap();
         let entry_path = backend.entry_path("garbled").await.unwrap();
 
         // Overwrite with raw bytes that are not valid UTF-8 at all (0xFF is
@@ -2993,7 +3027,7 @@ mod tests {
     async fn file_backend_delete_removes_secret() {
         let host = make_test_host();
         let backend = FileBackend::new(host);
-        backend.store("delete-me", "temp").await.unwrap();
+        backend.store("delete-me", &"temp".into()).await.unwrap();
         assert!(backend.exists("delete-me").await.unwrap());
         backend.delete("delete-me").await.unwrap();
         assert!(!backend.exists("delete-me").await.unwrap());
@@ -3017,11 +3051,13 @@ mod tests {
     ) -> Vec<u8> {
         let key_path = backend.storage_dir().join(KEY_FILE);
         if !host.files.lock().unwrap().contains_key(&key_path) {
-            backend.store("warm-up", "warm-up").await.unwrap();
+            backend.store("warm-up", &"warm-up".into()).await.unwrap();
             backend.delete("warm-up").await.unwrap();
         }
         let key = host.files.lock().unwrap().get(&key_path).unwrap().clone();
-        encrypt_gcm(&key, "rotated", secret).unwrap().into_bytes()
+        encrypt_gcm(&key, "rotated", secret.as_bytes())
+            .unwrap()
+            .into_bytes()
     }
 
     /// Deletion must cover every lookup location shared with the TypeScript
@@ -3031,7 +3067,7 @@ mod tests {
     async fn file_backend_delete_removes_current_and_legacy_copies() {
         let host = make_test_host_with_legacy_store();
         let backend = FileBackend::new(host.clone());
-        backend.store("rotated", "current").await.unwrap();
+        backend.store("rotated", &"current".into()).await.unwrap();
         let current_entry = backend.entry_path("rotated").await.unwrap();
         let legacy_entry = legacy_path(&host, "rotated", SECRET_SUFFIX);
         let legacy_secret_only = legacy_path(&host, "rotated", SECRET_ONLY_SUFFIX);
@@ -3072,7 +3108,7 @@ mod tests {
     async fn file_backend_delete_retires_legacy_copy_of_secret_only_entry() {
         let host = make_test_host_with_legacy_store();
         let backend = FileBackend::new(host.clone());
-        backend.store("rotated", "current").await.unwrap();
+        backend.store("rotated", &"current".into()).await.unwrap();
         let established = backend.entry_path("rotated").await.unwrap();
         let secret_only = established.with_extension("sec");
         {
@@ -3105,7 +3141,7 @@ mod tests {
     async fn file_backend_delete_suppresses_legacy_when_legacy_unlink_fails() {
         let host = make_test_host_with_legacy_store();
         let backend = FileBackend::new(host.clone());
-        backend.store("rotated", "current").await.unwrap();
+        backend.store("rotated", &"current".into()).await.unwrap();
         let current_entry = backend.entry_path("rotated").await.unwrap();
         let legacy_entry = legacy_path(&host, "rotated", SECRET_SUFFIX);
         host.files
@@ -3146,7 +3182,7 @@ mod tests {
     async fn file_backend_delete_revokes_current_when_legacy_probe_fails() {
         let host = make_test_host_with_legacy_store();
         let backend = FileBackend::new(host.clone());
-        backend.store("rotated", "current").await.unwrap();
+        backend.store("rotated", &"current".into()).await.unwrap();
         let current_entry = backend.entry_path("rotated").await.unwrap();
         host.deny_exists
             .lock()
@@ -3194,11 +3230,14 @@ mod tests {
             assert!(!files.contains_key(&key_path));
         }
 
-        backend.store("fresh", "value").await.unwrap();
+        backend.store("fresh", &"value".into()).await.unwrap();
 
         assert!(host.files.lock().unwrap().contains_key(&key_path));
         assert!(host.files.lock().unwrap().contains_key(&marker));
-        assert_eq!(backend.retrieve("fresh").await.unwrap(), "value");
+        assert_eq!(
+            backend.retrieve("fresh").await.unwrap().as_bytes(),
+            b"value"
+        );
         assert_eq!(backend.list().await.unwrap(), ["fresh"]);
     }
 
@@ -3415,11 +3454,11 @@ mod tests {
     async fn file_backend_delete_unlinks_unclassified_legacy_entries() {
         let host = make_test_host_with_legacy_store();
         let backend = FileBackend::new(host.clone());
-        backend.store("rotated", "current").await.unwrap();
+        backend.store("rotated", &"current".into()).await.unwrap();
         let legacy_entry = legacy_path(&host, "rotated", SECRET_SUFFIX);
         let legacy_secret_only = legacy_path(&host, "rotated", SECRET_ONLY_SUFFIX);
         // Well-formed envelope shape under no key this host knows.
-        let foreign = encrypt_gcm(&[7u8; 32], "test-id", "not this store's secret").unwrap();
+        let foreign = encrypt_gcm(&[7u8; 32], "test-id", b"not this store's secret").unwrap();
         for path in [&legacy_entry, &legacy_secret_only] {
             host.files
                 .lock()
@@ -3445,12 +3484,12 @@ mod tests {
     async fn file_backend_store_retries_stage_collisions_without_touching_them() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
-        backend.store("warm-up", "value").await.unwrap();
+        backend.store("warm-up", &"value".into()).await.unwrap();
         *host.stage_collisions.lock().unwrap() = 2;
 
-        backend.store("", "value").await.unwrap();
+        backend.store("", &"value".into()).await.unwrap();
 
-        assert_eq!(backend.retrieve("").await.unwrap(), "value");
+        assert_eq!(backend.retrieve("").await.unwrap().as_bytes(), b"value");
         let files = host.files.lock().unwrap();
         let stages: Vec<_> = files.keys().filter(|path| is_stage(path)).collect();
         assert_eq!(stages.len(), 2);
@@ -3469,14 +3508,14 @@ mod tests {
     async fn file_backend_store_falls_back_to_a_compact_stage_name_at_the_path_limit() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
-        backend.store("warm-up", "value").await.unwrap();
+        backend.store("warm-up", &"value".into()).await.unwrap();
         *host.max_name_len.lock().unwrap() = Some("61.enc".len());
         host.stage_attempts.lock().unwrap().clear();
         *host.stage_collisions.lock().unwrap() = 2;
 
-        backend.store("a", "value").await.unwrap();
+        backend.store("a", &"value".into()).await.unwrap();
 
-        assert_eq!(backend.retrieve("a").await.unwrap(), "value");
+        assert_eq!(backend.retrieve("a").await.unwrap().as_bytes(), b"value");
         let attempts = host.stage_attempts.lock().unwrap().clone();
         assert_eq!(attempts.len(), 4, "{attempts:?}");
         assert!(attempts[0].starts_with('.') && attempts[0].ends_with(".t"));
@@ -3509,12 +3548,12 @@ mod tests {
     async fn file_backend_store_refuses_a_compact_stage_without_exclusive_creation() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
-        backend.store("warm-up", "value").await.unwrap();
+        backend.store("warm-up", &"value".into()).await.unwrap();
         *host.max_name_len.lock().unwrap() = Some("61.enc".len());
         *host.exclusive_unsupported.lock().unwrap() = true;
         let writes_before = host.files.lock().unwrap().len();
 
-        let error = backend.store("a", "value").await.unwrap_err();
+        let error = backend.store("a", &"value".into()).await.unwrap_err();
 
         match &error {
             VaultError::Filesystem {
@@ -3542,13 +3581,13 @@ mod tests {
     async fn best_effort_reservation_retries_a_stage_that_vanished_before_its_re_read() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
-        backend.store("warm-up", "value").await.unwrap();
+        backend.store("warm-up", &"value".into()).await.unwrap();
         *host.exclusive_unsupported.lock().unwrap() = true;
         *host.vanish_stage_writes.lock().unwrap() = 2;
 
-        backend.store("a", "value").await.unwrap();
+        backend.store("a", &"value".into()).await.unwrap();
 
-        assert_eq!(backend.retrieve("a").await.unwrap(), "value");
+        assert_eq!(backend.retrieve("a").await.unwrap().as_bytes(), b"value");
         assert_eq!(*host.vanish_stage_writes.lock().unwrap(), 0);
         assert!(!host.files.lock().unwrap().keys().any(|path| is_stage(path)));
     }
@@ -3559,11 +3598,11 @@ mod tests {
     async fn best_effort_reservation_leaves_a_stage_it_cannot_verify() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
-        backend.store("warm-up", "value").await.unwrap();
+        backend.store("warm-up", &"value".into()).await.unwrap();
         *host.exclusive_unsupported.lock().unwrap() = true;
         *host.deny_stage_reads.lock().unwrap() = true;
 
-        let error = backend.store("a", "value").await.unwrap_err();
+        let error = backend.store("a", &"value".into()).await.unwrap_err();
 
         assert!(
             matches!(&error, VaultError::Filesystem { code: None, message, .. }
@@ -3596,13 +3635,13 @@ mod tests {
     async fn best_effort_reservation_never_publishes_a_stage_another_writer_overwrote() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
-        backend.store("warm-up", "value").await.unwrap();
+        backend.store("warm-up", &"value".into()).await.unwrap();
         *host.exclusive_unsupported.lock().unwrap() = true;
         *host.clobber_stage_writes.lock().unwrap() = 2;
 
-        backend.store("a", "value").await.unwrap();
+        backend.store("a", &"value".into()).await.unwrap();
 
-        assert_eq!(backend.retrieve("a").await.unwrap(), "value");
+        assert_eq!(backend.retrieve("a").await.unwrap().as_bytes(), b"value");
         // The two overwritten stages stay with the writer that owns them.
         let files = host.files.lock().unwrap();
         let stages: Vec<_> = files.keys().filter(|path| is_stage(path)).collect();
@@ -3621,11 +3660,11 @@ mod tests {
     async fn file_backend_store_reports_a_directory_too_deep_for_any_stage() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
-        backend.store("warm-up", "value").await.unwrap();
+        backend.store("warm-up", &"value".into()).await.unwrap();
         *host.max_name_len.lock().unwrap() = Some(3);
         host.stage_attempts.lock().unwrap().clear();
 
-        let error = backend.store("a", "value").await.unwrap_err();
+        let error = backend.store("a", &"value".into()).await.unwrap_err();
 
         assert!(matches!(
             error,
@@ -3641,11 +3680,11 @@ mod tests {
     async fn file_backend_store_removes_stage_after_write_failure() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
-        backend.store("warm-up", "value").await.unwrap();
+        backend.store("warm-up", &"value".into()).await.unwrap();
         *host.exclusive_unsupported.lock().unwrap() = true;
         *host.fail_stage_write.lock().unwrap() = true;
 
-        let error = backend.store("id", "value").await.unwrap_err();
+        let error = backend.store("id", &"value".into()).await.unwrap_err();
 
         assert!(matches!(
             error,
@@ -3708,7 +3747,10 @@ mod tests {
                 .unwrap()
                 .contains_key(&backend.deletion_path("rotated"))
         );
-        assert_eq!(backend.retrieve("rotated").await.unwrap(), "replacement");
+        assert_eq!(
+            backend.retrieve("rotated").await.unwrap().as_bytes(),
+            b"replacement"
+        );
     }
 
     /// A store published before a delete that observes its ciphertext is
@@ -3770,7 +3812,10 @@ mod tests {
             assert!(files.contains_key(&current_entry));
             assert!(files.contains_key(&deletion_entry));
         }
-        assert_eq!(backend.retrieve("rotated").await.unwrap(), "replacement");
+        assert_eq!(
+            backend.retrieve("rotated").await.unwrap().as_bytes(),
+            b"replacement"
+        );
     }
 
     /// Stores make their current entry authoritative without erasing the
@@ -3785,10 +3830,16 @@ mod tests {
             .unwrap()
             .insert(deletion_entry.clone(), DELETED_ENTRY_MARKER.to_vec());
 
-        backend.store("rotated", "replacement").await.unwrap();
+        backend
+            .store("rotated", &"replacement".into())
+            .await
+            .unwrap();
 
         assert!(host.files.lock().unwrap().contains_key(&deletion_entry));
-        assert_eq!(backend.retrieve("rotated").await.unwrap(), "replacement");
+        assert_eq!(
+            backend.retrieve("rotated").await.unwrap().as_bytes(),
+            b"replacement"
+        );
     }
 
     /// Deletion requires directory authority, not permission to read the
@@ -3797,7 +3848,7 @@ mod tests {
     async fn file_backend_delete_removes_unreadable_current_entry() {
         let host = make_test_host_with_legacy_store();
         let backend = FileBackend::new(host.clone());
-        backend.store("rotated", "current").await.unwrap();
+        backend.store("rotated", &"current".into()).await.unwrap();
         let current_entry = backend.entry_path("rotated").await.unwrap();
         host.deny_read.lock().unwrap().insert(current_entry.clone());
 
@@ -3813,7 +3864,7 @@ mod tests {
     async fn file_backend_metadata_operations_never_read_current_ciphertext() {
         let host = make_test_host_with_legacy_store();
         let backend = FileBackend::new(host.clone());
-        backend.store("protected", "current").await.unwrap();
+        backend.store("protected", &"current".into()).await.unwrap();
         let current_entry = backend.entry_path("protected").await.unwrap();
         host.deny_read.lock().unwrap().insert(current_entry.clone());
         *host.entry_read_count.lock().unwrap() = 0;
@@ -3855,7 +3906,7 @@ mod tests {
     async fn file_backend_alias_delete_preserves_concurrent_replacement() {
         let host = make_test_host_with_legacy_store();
         let backend = FileBackend::new(host.clone());
-        backend.store("rotated", "current").await.unwrap();
+        backend.store("rotated", &"current".into()).await.unwrap();
         let current_dir = backend.storage_dir();
         let legacy_dir = host.legacy_file_store_dir.as_ref().unwrap().clone();
         let canonical_dir = PathBuf::from("/canonical/shared-file-store");
@@ -3891,7 +3942,10 @@ mod tests {
                 .unwrap()
                 .contains_key(&backend.deletion_path("rotated"))
         );
-        assert_eq!(backend.retrieve("rotated").await.unwrap(), "replacement");
+        assert_eq!(
+            backend.retrieve("rotated").await.unwrap().as_bytes(),
+            b"replacement"
+        );
     }
 
     #[tokio::test]
@@ -3907,8 +3961,8 @@ mod tests {
     async fn file_backend_list_returns_stored_names() {
         let host = make_test_host();
         let backend = FileBackend::new(host);
-        backend.store("alpha", "val-a").await.unwrap();
-        backend.store("beta", "val-b").await.unwrap();
+        backend.store("alpha", &"val-a".into()).await.unwrap();
+        backend.store("beta", &"val-b".into()).await.unwrap();
         let mut names = backend.list().await.unwrap();
         names.sort();
         assert_eq!(names, vec!["alpha", "beta"]);
@@ -3923,7 +3977,7 @@ mod tests {
         let mut config = default_backend_entries();
         config[0].path = Some(storage.display().to_string());
         let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
-        backend.store("alpha", "value").await.unwrap();
+        backend.store("alpha", &"value".into()).await.unwrap();
         host.write_file(&storage.join("aéb.sec"), b"unrelated", 0o600)
             .await
             .unwrap();
@@ -3940,7 +3994,7 @@ mod tests {
         let mut config = default_backend_entries();
         config[0].path = Some(storage.display().to_string());
         let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
-        backend.store("alpha", "value").await.unwrap();
+        backend.store("alpha", &"value".into()).await.unwrap();
         let dangling = storage.join(format!("{}.sec", hex_encode(b"ghost")));
         host.write_file(&dangling, b"", 0o600).await.unwrap();
         host.dangling.lock().unwrap().insert(dangling);
@@ -3958,7 +4012,7 @@ mod tests {
         let mut config = default_backend_entries();
         config[0].path = Some(storage.display().to_string());
         let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
-        backend.store("alpha", "value").await.unwrap();
+        backend.store("alpha", &"value".into()).await.unwrap();
         let locked = storage.join(format!("{}.sec", hex_encode(b"locked")));
         host.write_file(&locked, b"opaque", 0o600).await.unwrap();
         host.deny_read.lock().unwrap().insert(locked);
@@ -3978,7 +4032,7 @@ mod tests {
         let mut config = default_backend_entries();
         config[0].path = Some(storage.display().to_string());
         let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
-        backend.store("alpha", "value").await.unwrap();
+        backend.store("alpha", &"value".into()).await.unwrap();
         assert!(
             host.files
                 .lock()
@@ -4003,7 +4057,7 @@ mod tests {
         let mut config = default_backend_entries();
         config[0].path = Some(storage.display().to_string());
         let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
-        backend.store("alpha", "value").await.unwrap();
+        backend.store("alpha", &"value".into()).await.unwrap();
         let only = storage.join(format!("{}{SECRET_ONLY_SUFFIX}", hex_encode(b"only")));
         host.write_file(&only, b"opaque", 0o600).await.unwrap();
         *host.regular_reads_unsupported.lock().unwrap() = true;
@@ -4025,7 +4079,7 @@ mod tests {
         let mut config = default_backend_entries();
         config[0].path = Some(storage.display().to_string());
         let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
-        backend.store("alpha", "value").await.unwrap();
+        backend.store("alpha", &"value".into()).await.unwrap();
         let only = storage.join(format!("{}{SECRET_ONLY_SUFFIX}", hex_encode(b"only")));
         host.write_file(&only, b"opaque", 0o600).await.unwrap();
         host.regular_read_caps.lock().unwrap().clear();
@@ -4053,7 +4107,7 @@ mod tests {
         let mut config = default_backend_entries();
         config[0].path = Some(storage.display().to_string());
         let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
-        backend.store("alpha", "value").await.unwrap();
+        backend.store("alpha", &"value".into()).await.unwrap();
         let entry = storage.join(format!("{}{SECRET_SUFFIX}", hex_encode(b"alpha")));
         let oversized = vec![b'x'; usize::try_from(RECORD_MAX_BYTES).unwrap() + 1];
         host.files.lock().unwrap().insert(entry, oversized);
@@ -4087,8 +4141,11 @@ mod tests {
         let envelope = host.read_file(&identity).await.unwrap();
         assert!(!backend.exists("shared").await.unwrap());
         assert!(backend.list().await.unwrap().is_empty());
-        backend.store("shared", "secret").await.unwrap();
-        assert_eq!(backend.retrieve("shared").await.unwrap(), "secret");
+        backend.store("shared", &"secret".into()).await.unwrap();
+        assert_eq!(
+            backend.retrieve("shared").await.unwrap().as_bytes(),
+            b"secret"
+        );
         assert_eq!(backend.list().await.unwrap(), ["shared"]);
         backend.delete("shared").await.unwrap();
         assert!(
@@ -4119,7 +4176,10 @@ mod tests {
             config[0].path = Some(signing.display().to_string());
             let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
             let before = seed_legacy_signing_identity(&backend, host.as_ref(), "shared").await;
-            backend.store("shared", "replacement").await.unwrap();
+            backend
+                .store("shared", &"replacement".into())
+                .await
+                .unwrap();
             let wrap = host.config_dir.join(".keys.wrap");
             let original = host.read_file(&wrap).await.unwrap();
             let established = signing.join("736861726564.enc");
@@ -4132,7 +4192,10 @@ mod tests {
             assert!(matches!(error, VaultError::Filesystem { .. }));
             assert!(error.to_string().contains("Restore .keys.wrap"));
             assert_eq!(host.read_file(&established).await.unwrap(), identity);
-            assert_eq!(backend.retrieve("shared").await.unwrap(), "replacement");
+            assert_eq!(
+                backend.retrieve("shared").await.unwrap().as_bytes(),
+                b"replacement"
+            );
             host.write_file(&wrap, &original, 0o600).await.unwrap();
             assert_eq!(
                 backend
@@ -4154,7 +4217,10 @@ mod tests {
         let mut config = default_backend_entries();
         config[0].path = Some(signing.display().to_string());
         let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
-        backend.store("shared", "replacement").await.unwrap();
+        backend
+            .store("shared", &"replacement".into())
+            .await
+            .unwrap();
         let established = signing.join("736861726564.enc");
         let identity = encrypt_legacy_envelope(&[3; 32], "identity");
         host.write_file(&established, identity.as_bytes(), 0o600)
@@ -4169,7 +4235,10 @@ mod tests {
         assert!(message.contains("Cannot classify"));
         assert!(message.contains("signing"));
         assert!(message.contains("retry"));
-        assert_eq!(backend.retrieve("shared").await.unwrap(), "replacement");
+        assert_eq!(
+            backend.retrieve("shared").await.unwrap().as_bytes(),
+            b"replacement"
+        );
         assert_eq!(
             host.read_file(&established).await.unwrap(),
             identity.as_bytes()
@@ -4189,12 +4258,15 @@ mod tests {
             let mut config = default_backend_entries();
             config[0].path = Some(signing.display().to_string());
             let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
-            backend.store("shared", "replacement").await.unwrap();
+            backend
+                .store("shared", &"replacement".into())
+                .await
+                .unwrap();
             let entry = signing.join("736861726564.enc");
             let secret = encrypt_gcm(
                 &host.read_file(&signing.join(KEY_FILE)).await.unwrap(),
                 "shared",
-                "old",
+                b"old",
             )
             .unwrap();
             host.write_file(&entry, data.unwrap_or(secret.as_bytes()), 0o600)
@@ -4224,7 +4296,10 @@ mod tests {
         config[0].path = Some(signing.display().to_string());
         let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
         seed_legacy_signing_identity(&backend, host.as_ref(), "shared").await;
-        backend.store("shared", "replacement").await.unwrap();
+        backend
+            .store("shared", &"replacement".into())
+            .await
+            .unwrap();
         let active = host.config_dir.join(".keys.wrap");
         let original = host.read_file(&active).await.unwrap();
         host.write_file(&host.config_dir.join(".keys.wrap.r"), &original, 0o600)
@@ -4250,7 +4325,10 @@ mod tests {
         let mut config = default_backend_entries();
         config[0].path = Some(signing.display().to_string());
         let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
-        backend.store("shared", "replacement").await.unwrap();
+        backend
+            .store("shared", &"replacement".into())
+            .await
+            .unwrap();
         let entry = signing.join("736861726564.enc");
         let envelope = encrypt_legacy_envelope(&[3; 32], "unknown");
         host.write_file(&entry, envelope.as_bytes(), 0o600)
@@ -4266,7 +4344,10 @@ mod tests {
         assert!(error.to_string().contains(".keys.wrap.r"));
         assert!(error.to_string().contains("Restore .keys.wrap"));
         assert_eq!(host.read_file(&entry).await.unwrap(), envelope.as_bytes());
-        assert_eq!(backend.retrieve("shared").await.unwrap(), "replacement");
+        assert_eq!(
+            backend.retrieve("shared").await.unwrap().as_bytes(),
+            b"replacement"
+        );
     }
 
     /// A wrapped signing key must be unlocked before either file can be removed.
@@ -4281,7 +4362,10 @@ mod tests {
             crate::backend::KeyUnlock::with_passphrase("correct".to_string()).with_cost(8, 1);
         *host.unlock.lock().unwrap() = unlock.clone();
         seed_legacy_signing_identity(&backend, host.as_ref(), "shared").await;
-        backend.store("shared", "replacement").await.unwrap();
+        backend
+            .store("shared", &"replacement".into())
+            .await
+            .unwrap();
         let established = signing.join("736861726564.enc");
         let original = host.read_file(&established).await.unwrap();
         *host.unlock.lock().unwrap() =
@@ -4317,7 +4401,10 @@ mod tests {
         let mut config = default_backend_entries();
         config[0].path = Some(signing.display().to_string());
         let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
-        backend.store("shared", "replacement").await.unwrap();
+        backend
+            .store("shared", &"replacement".into())
+            .await
+            .unwrap();
         let wrap = host.config_dir.join(".keys.wrap");
         host.write_file(&wrap, &[9; 32], 0o600).await.unwrap();
         host.deny_read.lock().unwrap().insert(wrap);
@@ -4349,17 +4436,26 @@ mod tests {
         host.write_file(&key_path, old_key.as_ref(), 0o600)
             .await
             .unwrap();
-        let stale = encrypt_gcm(old_key.as_ref(), "shared", "old value").unwrap();
+        let stale = encrypt_gcm(old_key.as_ref(), "shared", b"old value").unwrap();
         host.write_file(&established, stale.as_bytes(), 0o600)
             .await
             .unwrap();
-        assert_eq!(backend.retrieve("shared").await.unwrap(), "old value");
+        assert_eq!(
+            backend.retrieve("shared").await.unwrap().as_bytes(),
+            b"old value"
+        );
 
         host.write_file(&key_path, current_key.as_ref(), 0o600)
             .await
             .unwrap();
-        backend.store("shared", "replacement").await.unwrap();
-        assert_eq!(backend.retrieve("shared").await.unwrap(), "replacement");
+        backend
+            .store("shared", &"replacement".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.retrieve("shared").await.unwrap().as_bytes(),
+            b"replacement"
+        );
         assert_eq!(
             host.read_file(&established).await.unwrap(),
             stale.as_bytes()
@@ -4391,7 +4487,10 @@ mod tests {
         let mut config = default_backend_entries();
         config[0].path = Some(signing.display().to_string());
         let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
-        backend.store("shared", "replacement").await.unwrap();
+        backend
+            .store("shared", &"replacement".into())
+            .await
+            .unwrap();
         let established = signing.join("736861726564.enc");
         let unrelated = signing.join("73686172656432.enc");
         let damaged = b"damaged envelope";
@@ -4406,7 +4505,10 @@ mod tests {
         assert!(message.contains("Failed to delete older secret file"));
         assert!(message.contains("Permission denied"));
         assert!(message.contains("Check the file and directory permissions and retry deletion."));
-        assert_eq!(backend.retrieve("shared").await.unwrap(), "replacement");
+        assert_eq!(
+            backend.retrieve("shared").await.unwrap().as_bytes(),
+            b"replacement"
+        );
         host.deny_delete.lock().unwrap().remove(&established);
 
         backend.delete("shared").await.unwrap();
@@ -4431,7 +4533,7 @@ mod tests {
             let mut config = default_backend_entries();
             config[0].path = Some(directory.to_string());
             let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
-            backend.store("record", "secret").await.unwrap();
+            backend.store("record", &"secret".into()).await.unwrap();
             let suffix = if directory.ends_with("signing") {
                 SECRET_ONLY_SUFFIX
             } else {
@@ -4450,7 +4552,7 @@ mod tests {
             );
             host.delete_file(&key_path).await.unwrap();
 
-            let err = backend.store("another", "value").await.unwrap_err();
+            let err = backend.store("another", &"value".into()).await.unwrap_err();
             assert!(
                 matches!(&err, VaultError::Decryption { message, .. }
                     if message.contains("Refusing to create a new key")
@@ -4470,7 +4572,7 @@ mod tests {
     async fn unauthenticated_established_entry_blocks_key_creation_in_every_layout() {
         let mut unknown_key = [0u8; GCM_KEY_BYTES];
         getrandom::fill(&mut unknown_key).unwrap();
-        let envelope = encrypt_gcm(&unknown_key, "test-id", "unknown-owner").unwrap();
+        let envelope = encrypt_gcm(&unknown_key, "test-id", b"unknown-owner").unwrap();
         for (directory, refused) in [("/custom/file", true), ("/test/config/signing", true)] {
             let host = make_test_host();
             let mut config = default_backend_entries();
@@ -4482,7 +4584,7 @@ mod tests {
                 .unwrap()
                 .insert(unknown.clone(), envelope.clone().into_bytes());
 
-            let result = backend.store("fresh", "value").await;
+            let result = backend.store("fresh", &"value".into()).await;
             if refused {
                 assert!(
                     matches!(&result, Err(VaultError::Decryption { message, .. })
@@ -4497,7 +4599,10 @@ mod tests {
                 );
             } else {
                 result.unwrap();
-                assert_eq!(backend.retrieve("fresh").await.unwrap(), "value");
+                assert_eq!(
+                    backend.retrieve("fresh").await.unwrap().as_bytes(),
+                    b"value"
+                );
             }
             assert_eq!(host.read_file(&unknown).await.unwrap(), envelope.as_bytes());
         }
@@ -4521,7 +4626,7 @@ mod tests {
                         FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap()
                     }
                 };
-                backend.store("record", "secret").await.unwrap();
+                backend.store("record", &"secret".into()).await.unwrap();
                 let directory = backend.storage_layout().await.unwrap().directory;
                 let record = directory.join(format!("{}{SECRET_SUFFIX}", hex_encode(b"record")));
                 assert!(host.file_exists(&record).await.unwrap(), "{record:?}");
@@ -4540,7 +4645,7 @@ mod tests {
                     host.delete_file(&key_path).await.unwrap();
                 }
 
-                let err = backend.store("another", "value").await.unwrap_err();
+                let err = backend.store("another", &"value".into()).await.unwrap_err();
                 let refusal = if malformed {
                     "Refusing to replace it"
                 } else {
@@ -4572,7 +4677,7 @@ mod tests {
         let legacy = directory.join(format!("{}{SECRET_SUFFIX}", hex_encode(b"legacy")));
         host.write_file(
             &legacy,
-            encrypt_gcm(&key, "legacy", "secret").unwrap().as_bytes(),
+            encrypt_gcm(&key, "legacy", b"secret").unwrap().as_bytes(),
             0o600,
         )
         .await
@@ -4581,7 +4686,7 @@ mod tests {
         config[0].path = Some(directory.display().to_string());
         let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
 
-        let err = backend.store("fresh", "value").await.unwrap_err();
+        let err = backend.store("fresh", &"value".into()).await.unwrap_err();
         assert!(
             matches!(&err, VaultError::Decryption { message, .. }
                 if message.contains("Refusing to create a new key")
@@ -4603,8 +4708,11 @@ mod tests {
             .generate_signing_key("identity", SigningAlgorithm::MlDsa87)
             .await
             .unwrap();
-        backend.store("fresh", "value").await.unwrap();
-        assert_eq!(backend.retrieve("fresh").await.unwrap(), "value");
+        backend.store("fresh", &"value".into()).await.unwrap();
+        assert_eq!(
+            backend.retrieve("fresh").await.unwrap().as_bytes(),
+            b"value"
+        );
         backend.sign_with_key("identity", b"message").await.unwrap();
     }
 
@@ -4617,7 +4725,7 @@ mod tests {
         use crate::util::persistent_key::{FileStoreSecrets, ForeignRecords};
         let mut key = [0u8; GCM_KEY_BYTES];
         getrandom::fill(&mut key).unwrap();
-        let envelope = encrypt_gcm(&key, "record", "secret").unwrap();
+        let envelope = encrypt_gcm(&key, "record", b"secret").unwrap();
         let host = make_test_host();
         let signing = host.config_dir.join("signing");
         let enc = signing.join(format!("{}{SECRET_SUFFIX}", hex_encode(b"record")));
@@ -4713,8 +4821,11 @@ mod tests {
                 .is_err()
         );
 
-        backend.store("alpha", "secret").await.unwrap();
-        assert_eq!(backend.retrieve("alpha").await.unwrap(), "secret");
+        backend.store("alpha", &"secret".into()).await.unwrap();
+        assert_eq!(
+            backend.retrieve("alpha").await.unwrap().as_bytes(),
+            b"secret"
+        );
         assert_eq!(backend.list().await.unwrap(), ["alpha"]);
     }
 
@@ -4732,7 +4843,7 @@ mod tests {
         let isolated_backend =
             FileBackend::from_backend_configs(host.clone(), &isolated_config[..]).unwrap();
         isolated_backend
-            .store("shared", "secret-value")
+            .store("shared", &"secret-value".into())
             .await
             .unwrap();
 
@@ -4771,8 +4882,8 @@ mod tests {
         }
 
         assert_eq!(
-            shared_backend.retrieve("shared").await.unwrap(),
-            "secret-value"
+            shared_backend.retrieve("shared").await.unwrap().as_bytes(),
+            b"secret-value"
         );
         let signature = shared_backend
             .sign_with_key("shared", b"payload")
@@ -4802,7 +4913,7 @@ mod tests {
         let isolated_backend =
             FileBackend::from_backend_configs(host.clone(), &isolated_config[..]).unwrap();
         isolated_backend
-            .store("shared", "secret-value")
+            .store("shared", &"secret-value".into())
             .await
             .unwrap();
 
@@ -4831,8 +4942,8 @@ mod tests {
             "lookup must not create wrapping state for a secret-owned filename"
         );
         assert_eq!(
-            shared_backend.retrieve("shared").await.unwrap(),
-            "secret-value"
+            shared_backend.retrieve("shared").await.unwrap().as_bytes(),
+            b"secret-value"
         );
     }
 
@@ -4861,7 +4972,7 @@ mod tests {
         let secret_only = signing.join("736861726564.sec");
         host.write_file(
             &secret_only,
-            encrypt_gcm(&secret_key, "shared", "secret")
+            encrypt_gcm(&secret_key, "shared", b"secret")
                 .unwrap()
                 .as_bytes(),
             0o600,
@@ -4915,7 +5026,7 @@ mod tests {
         let established = signing.join("736861726564.enc");
         host.write_file(
             &established,
-            encrypt_gcm(&secret_key, "shared", "old secret")
+            encrypt_gcm(&secret_key, "shared", b"old secret")
                 .unwrap()
                 .as_bytes(),
             0o600,
@@ -4929,7 +5040,8 @@ mod tests {
             .unwrap()
             .insert(established.clone(), pause.clone());
         let (stored, enrolled) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            tokio::join!(backend.store("shared", "new secret"), async {
+            let value = SecretValue::from("new secret");
+            tokio::join!(backend.store("shared", &value), async {
                 pause.reached.notified().await;
                 host.delete_file(&established).await.unwrap();
                 let enrolled = backend
@@ -4944,7 +5056,10 @@ mod tests {
 
         stored.unwrap();
         enrolled.unwrap();
-        assert_eq!(backend.retrieve("shared").await.unwrap(), "new secret");
+        assert_eq!(
+            backend.retrieve("shared").await.unwrap().as_bytes(),
+            b"new secret"
+        );
         backend.get_public_key("shared").await.unwrap();
     }
 
@@ -4968,7 +5083,7 @@ mod tests {
         let legacy = signing.join("6c6567616379.enc");
         host.write_file(
             &legacy,
-            encrypt_gcm(key.as_ref(), "legacy", "value")
+            encrypt_gcm(key.as_ref(), "legacy", b"value")
                 .unwrap()
                 .as_bytes(),
             0o600,
@@ -4978,9 +5093,15 @@ mod tests {
 
         assert!(backend.exists("legacy").await.unwrap());
         assert_eq!(backend.list().await.unwrap(), ["legacy"]);
-        assert_eq!(backend.retrieve("legacy").await.unwrap(), "value");
-        backend.store("legacy", "updated").await.unwrap();
-        assert_eq!(backend.retrieve("legacy").await.unwrap(), "updated");
+        assert_eq!(
+            backend.retrieve("legacy").await.unwrap().as_bytes(),
+            b"value"
+        );
+        backend.store("legacy", &"updated".into()).await.unwrap();
+        assert_eq!(
+            backend.retrieve("legacy").await.unwrap().as_bytes(),
+            b"updated"
+        );
         assert!(
             !host
                 .file_exists(&legacy.with_extension("sec"))
@@ -5021,8 +5142,11 @@ mod tests {
             backend.delete("shared").await.unwrap_err(),
             VaultError::SecretNotFound { .. }
         ));
-        backend.store("shared", "secret").await.unwrap();
-        assert_eq!(backend.retrieve("shared").await.unwrap(), "secret");
+        backend.store("shared", &"secret".into()).await.unwrap();
+        assert_eq!(
+            backend.retrieve("shared").await.unwrap().as_bytes(),
+            b"secret"
+        );
         backend.delete("shared").await.unwrap();
         assert_eq!(host.read_file(&detached_entry).await.unwrap(), envelope);
 
@@ -5079,8 +5203,11 @@ mod tests {
             backend.delete("shared").await.unwrap_err(),
             VaultError::SecretNotFound { .. }
         ));
-        backend.store("shared", "secret").await.unwrap();
-        assert_eq!(backend.retrieve("shared").await.unwrap(), "secret");
+        backend.store("shared", &"secret".into()).await.unwrap();
+        assert_eq!(
+            backend.retrieve("shared").await.unwrap().as_bytes(),
+            b"secret"
+        );
         assert_eq!(backend.list().await.unwrap(), ["shared"]);
         backend.delete("shared").await.unwrap();
         assert_eq!(host.read_file(&detached_entry).await.unwrap(), envelope);
@@ -5115,8 +5242,8 @@ mod tests {
             .generate_signing_key("identity", SigningAlgorithm::MlDsa87)
             .await
             .unwrap();
-        backend.store("alpha", "a").await.unwrap();
-        backend.store("beta", "b").await.unwrap();
+        backend.store("alpha", &"a".into()).await.unwrap();
+        backend.store("beta", &"b".into()).await.unwrap();
         host.deny_read
             .lock()
             .unwrap()
@@ -5139,7 +5266,7 @@ mod tests {
         let backend = FileBackend::new(host.clone());
         // An unrelated secret proves that `.key` may coexist with signing
         // ciphertext and therefore cannot establish per-entry ownership.
-        backend.store("ordinary", "value").await.unwrap();
+        backend.store("ordinary", &"value".into()).await.unwrap();
         seed_legacy_signing_identity(&backend, host.as_ref(), "shared").await;
         let signing_entry = host.config_dir.join("signing/736861726564.enc");
         let detached_entry = host.config_dir.join("file/736861726564.enc");
@@ -5157,11 +5284,17 @@ mod tests {
             backend.delete("shared").await.unwrap_err(),
             VaultError::SecretNotFound { .. }
         ));
-        backend.store("shared", "secret").await.unwrap();
-        assert_eq!(backend.retrieve("shared").await.unwrap(), "secret");
+        backend.store("shared", &"secret".into()).await.unwrap();
+        assert_eq!(
+            backend.retrieve("shared").await.unwrap().as_bytes(),
+            b"secret"
+        );
         backend.delete("shared").await.unwrap();
         assert_eq!(host.read_file(&detached_entry).await.unwrap(), envelope);
-        assert_eq!(backend.retrieve("ordinary").await.unwrap(), "value");
+        assert_eq!(
+            backend.retrieve("ordinary").await.unwrap().as_bytes(),
+            b"value"
+        );
     }
 
     /// An unreadable legacy entry is indeterminate once signing wrapping
@@ -5171,7 +5304,7 @@ mod tests {
     async fn implicit_default_preserves_an_unreadable_ambiguous_envelope() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
-        backend.store("ordinary", "value").await.unwrap();
+        backend.store("ordinary", &"value".into()).await.unwrap();
         seed_legacy_signing_identity(&backend, host.as_ref(), "shared").await;
         let signing_entry = host.config_dir.join("signing/736861726564.enc");
         let detached_entry = host.config_dir.join("file/736861726564.enc");
@@ -5185,7 +5318,10 @@ mod tests {
             .insert(detached_entry.clone());
 
         assert!(matches!(
-            backend.store("shared", "replacement").await.unwrap_err(),
+            backend
+                .store("shared", &"replacement".into())
+                .await
+                .unwrap_err(),
             VaultError::Filesystem { .. }
         ));
         assert!(matches!(
@@ -5205,7 +5341,7 @@ mod tests {
     async fn implicit_default_preserves_an_envelope_with_candidate_only_wrap_state() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
-        backend.store("ordinary", "value").await.unwrap();
+        backend.store("ordinary", &"value".into()).await.unwrap();
         seed_legacy_signing_identity(&backend, host.as_ref(), "shared").await;
         let wrap_path = host.config_dir.join(".keys.wrap");
         let candidate_path = host.config_dir.join(".keys.wrap.r");
@@ -5215,9 +5351,15 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(backend.retrieve("ordinary").await.unwrap(), "value");
-        backend.store("ordinary", "updated").await.unwrap();
-        assert_eq!(backend.retrieve("ordinary").await.unwrap(), "updated");
+        assert_eq!(
+            backend.retrieve("ordinary").await.unwrap().as_bytes(),
+            b"value"
+        );
+        backend.store("ordinary", &"updated".into()).await.unwrap();
+        assert_eq!(
+            backend.retrieve("ordinary").await.unwrap().as_bytes(),
+            b"updated"
+        );
         backend.delete("ordinary").await.unwrap();
         assert!(!backend.exists("ordinary").await.unwrap());
 
@@ -5233,7 +5375,7 @@ mod tests {
             backend.delete("shared").await.unwrap_err(),
             VaultError::SecretNotFound { .. }
         ));
-        backend.store("shared", "secret").await.unwrap();
+        backend.store("shared", &"secret".into()).await.unwrap();
         backend.delete("shared").await.unwrap();
         assert_eq!(host.read_file(&detached_entry).await.unwrap(), envelope);
 
@@ -5254,13 +5396,13 @@ mod tests {
         let mut config = default_backend_entries();
         config[0].path = Some(storage.display().to_string());
         let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
-        backend.store("shared", "original").await.unwrap();
+        backend.store("shared", &"original".into()).await.unwrap();
 
         let established = storage.join("736861726564.enc");
         let wrong_key = Zeroizing::new([42; GCM_KEY_BYTES]);
         host.write_file(
             &established,
-            encrypt_gcm(wrong_key.as_ref(), "test-id", "stale")
+            encrypt_gcm(wrong_key.as_ref(), "test-id", b"stale")
                 .unwrap()
                 .as_bytes(),
             0o600,
@@ -5272,12 +5414,18 @@ mod tests {
             .await
             .unwrap();
 
-        backend.store("shared", "replacement").await.unwrap();
+        backend
+            .store("shared", &"replacement".into())
+            .await
+            .unwrap();
         let isolated = storage.join("736861726564.sec");
         assert!(host.file_exists(&isolated).await.unwrap());
 
         assert!(backend.delete("shared").await.is_err());
-        assert_eq!(backend.retrieve("shared").await.unwrap(), "replacement");
+        assert_eq!(
+            backend.retrieve("shared").await.unwrap().as_bytes(),
+            b"replacement"
+        );
         assert!(host.file_exists(&isolated).await.unwrap());
 
         host.delete_file(&candidate).await.unwrap();
@@ -5298,7 +5446,7 @@ mod tests {
         let mut config = default_backend_entries();
         config[0].path = Some(storage.display().to_string());
         let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
-        backend.store("kept", "value").await.unwrap();
+        backend.store("kept", &"value".into()).await.unwrap();
         // A secret-only entry needs no ownership decision and stays listed.
         host.rename_file(&storage.join("6b657074.enc"), &storage.join("6b657074.sec"))
             .await
@@ -5308,7 +5456,7 @@ mod tests {
         let wrong_key = Zeroizing::new([42; GCM_KEY_BYTES]);
         host.write_file(
             &foreign,
-            encrypt_gcm(wrong_key.as_ref(), "test-id", "unknown")
+            encrypt_gcm(wrong_key.as_ref(), "test-id", b"unknown")
                 .unwrap()
                 .as_bytes(),
             0o600,
@@ -5322,7 +5470,7 @@ mod tests {
         host.deny_read.lock().unwrap().insert(wrap);
 
         assert_eq!(backend.list().await.unwrap(), ["kept"]);
-        assert!(backend.store("foreign", "value").await.is_err());
+        assert!(backend.store("foreign", &"value".into()).await.is_err());
         assert!(backend.delete("foreign").await.is_err());
         assert!(host.file_exists(&foreign).await.unwrap());
     }
@@ -5334,7 +5482,7 @@ mod tests {
     async fn implicit_default_without_alias_resolution_preserves_signing_envelopes() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
-        backend.store("ordinary", "value").await.unwrap();
+        backend.store("ordinary", &"value".into()).await.unwrap();
         seed_legacy_signing_identity(&backend, host.as_ref(), "shared").await;
         let signing_entry = host.config_dir.join("signing/736861726564.enc");
         let detached_entry = host.config_dir.join("file/736861726564.enc");
@@ -5349,7 +5497,7 @@ mod tests {
             backend.delete("shared").await.unwrap_err(),
             VaultError::SecretNotFound { .. }
         ));
-        backend.store("shared", "secret").await.unwrap();
+        backend.store("shared", &"secret".into()).await.unwrap();
         backend.delete("shared").await.unwrap();
         assert_eq!(host.read_file(&detached_entry).await.unwrap(), envelope);
     }
@@ -5360,12 +5508,12 @@ mod tests {
     async fn corrupt_legacy_secret_stays_repairable_when_signing_is_unresolvable() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
-        backend.store("legacy", "initial").await.unwrap();
+        backend.store("legacy", &"initial".into()).await.unwrap();
         let entry = host.config_dir.join("file/6c6567616379.enc");
         let wrong_key = Zeroizing::new([42; GCM_KEY_BYTES]);
         host.write_file(
             &entry,
-            encrypt_gcm(wrong_key.as_ref(), "test-id", "corruption")
+            encrypt_gcm(wrong_key.as_ref(), "test-id", b"corruption")
                 .unwrap()
                 .as_bytes(),
             0o600,
@@ -5383,8 +5531,14 @@ mod tests {
         ));
         assert!(backend.exists("legacy").await.unwrap());
         assert_eq!(backend.list().await.unwrap(), ["legacy"]);
-        backend.store("legacy", "replacement").await.unwrap();
-        assert_eq!(backend.retrieve("legacy").await.unwrap(), "replacement");
+        backend
+            .store("legacy", &"replacement".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.retrieve("legacy").await.unwrap().as_bytes(),
+            b"replacement"
+        );
         backend.delete("legacy").await.unwrap();
         host.deny_canonicalize.lock().unwrap().clear();
         assert!(!backend.exists("legacy").await.unwrap());
@@ -5396,7 +5550,7 @@ mod tests {
     async fn malformed_legacy_secret_does_not_depend_on_the_wrapping_key() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
-        backend.store("legacy", "initial").await.unwrap();
+        backend.store("legacy", &"initial".into()).await.unwrap();
         let entry = host.config_dir.join("file/6c6567616379.enc");
         host.write_file(&entry, b"x:y:z", 0o600).await.unwrap();
         let wrap_key = host.config_dir.join(".keys.wrap");
@@ -5428,11 +5582,11 @@ mod tests {
                 config[0].path = Some(storage.display().to_string());
             }
             let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
-            backend.store("healthy", "value").await.unwrap();
-            backend.store("damaged", "value").await.unwrap();
+            backend.store("healthy", &"value".into()).await.unwrap();
+            backend.store("damaged", &"value".into()).await.unwrap();
             let damaged = storage.join(format!("{}.enc", hex_encode(b"damaged")));
             let other_key = [7u8; GCM_KEY_BYTES];
-            let foreign = encrypt_gcm(&other_key, "test-id", "x").unwrap();
+            let foreign = encrypt_gcm(&other_key, "test-id", b"x").unwrap();
             host.write_file(&damaged, foreign.as_bytes(), 0o600)
                 .await
                 .unwrap();
@@ -5442,11 +5596,17 @@ mod tests {
                 .unwrap();
             host.deny_read.lock().unwrap().insert(wrap_key);
 
-            assert_eq!(backend.retrieve("healthy").await.unwrap(), "value");
+            assert_eq!(
+                backend.retrieve("healthy").await.unwrap().as_bytes(),
+                b"value"
+            );
             assert!(backend.exists("healthy").await.unwrap());
             assert_eq!(backend.list().await.unwrap(), ["healthy"]);
-            backend.store("healthy", "updated").await.unwrap();
-            assert_eq!(backend.retrieve("healthy").await.unwrap(), "updated");
+            backend.store("healthy", &"updated".into()).await.unwrap();
+            assert_eq!(
+                backend.retrieve("healthy").await.unwrap().as_bytes(),
+                b"updated"
+            );
             backend.delete("healthy").await.unwrap();
             assert!(!backend.exists("healthy").await.unwrap());
             // An entry the secret key cannot authenticate stays undecided.

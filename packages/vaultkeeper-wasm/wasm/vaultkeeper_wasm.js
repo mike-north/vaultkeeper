@@ -455,11 +455,8 @@ function __testJsSecretBackendRetrieve(host, id) {
 exports.__testJsSecretBackendRetrieve = __testJsSecretBackendRetrieve;
 
 /**
- * Diagnostic-only export exercising `JsSecretBackend::store`. `secret` is a
- * UTF-8 string on this side of the boundary — the core `SecretBackend`
- * trait's `store`/`retrieve` are `&str`/`String`-based — but crosses to the
- * JS mock as a `Uint8Array`, exactly as a real `JsSecretBackend::store` call
- * would.
+ * Diagnostic-only export exercising `JsSecretBackend::store`. Its text input
+ * reaches the host via the same `Uint8Array` contract as other custody values.
  * @param {any} host
  * @param {string} id
  * @param {string} secret

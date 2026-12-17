@@ -2291,6 +2291,7 @@ fn write_lock_file_contents(
 mod tests {
     use super::*;
     use std::fs;
+    use vaultkeeper_core::SecretValue;
 
     #[test]
     fn same_dir_matches_alternate_spellings_of_one_directory() {
@@ -2793,7 +2794,7 @@ mod tests {
         // 3. A native writer opens the key and seals a record.
         let writer = {
             let backend = open();
-            tokio::spawn(async move { backend.store("secret", "value").await })
+            tokio::spawn(async move { backend.store("secret", &"value".into()).await })
         };
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         // 4. The rename installs K_R and releases `.vkl`.
@@ -2803,7 +2804,10 @@ mod tests {
 
         writer.await.unwrap().unwrap();
         assert_eq!(fs::read(&key).unwrap(), [2u8; 32]);
-        assert_eq!(open().retrieve("secret").await.unwrap(), "value");
+        assert_eq!(
+            open().retrieve("secret").await.unwrap().as_bytes(),
+            b"value"
+        );
     }
 
     /// The native fallback refuses to replace an existing destination.
@@ -3935,7 +3939,7 @@ mod tests {
             .unwrap()
         };
         let shallow = dir.path().join("s");
-        open(&shallow).store("b", "other").await.unwrap();
+        open(&shallow).store("b", &"other".into()).await.unwrap();
         let parent = deep_dir(dir.path(), PATH_MAX - 1 - "/s/61.enc".len());
         let custom = parent.join("s");
         fs::rename(&shallow, &custom).unwrap();
@@ -3950,11 +3954,17 @@ mod tests {
         );
 
         let backend = open(&custom);
-        backend.store("a", "first").await.unwrap();
-        backend.store("a", "second").await.unwrap();
+        backend.store("a", &"first".into()).await.unwrap();
+        backend.store("a", &"second".into()).await.unwrap();
         assert!(entry.exists());
-        assert_eq!(open(&custom).retrieve("a").await.unwrap(), "second");
-        assert_eq!(open(&custom).retrieve("b").await.unwrap(), "other");
+        assert_eq!(
+            open(&custom).retrieve("a").await.unwrap().as_bytes(),
+            b"second"
+        );
+        assert_eq!(
+            open(&custom).retrieve("b").await.unwrap().as_bytes(),
+            b"other"
+        );
         backend.delete("a").await.unwrap();
         assert!(!open(&custom).exists("a").await.unwrap());
 
@@ -4025,14 +4035,14 @@ mod tests {
         };
         let id = "i".repeat(125);
         let backend = open();
-        backend.store(&id, "value").await.unwrap();
+        backend.store(&id, &"value".into()).await.unwrap();
         let longest = fs::read_dir(&custom)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().len())
             .max()
             .unwrap();
         assert_eq!(longest, 254);
-        assert_eq!(open().retrieve(&id).await.unwrap(), "value");
+        assert_eq!(open().retrieve(&id).await.unwrap().as_bytes(), b"value");
         backend.delete(&id).await.unwrap();
         assert!(!open().exists(&id).await.unwrap());
     }
@@ -4067,7 +4077,8 @@ mod tests {
                     let (barrier, backend) = (Arc::clone(&barrier), open());
                     tokio::spawn(async move {
                         barrier.wait().await;
-                        backend.store(&format!("s{i}"), &format!("v{i}")).await
+                        let value = SecretValue::from(format!("v{i}").into_bytes());
+                        backend.store(&format!("s{i}"), &value).await
                     })
                 })
                 .collect();
@@ -4078,8 +4089,12 @@ mod tests {
             let reopened = open();
             for i in 0..4 {
                 assert_eq!(
-                    reopened.retrieve(&format!("s{i}")).await.unwrap(),
-                    format!("v{i}"),
+                    reopened
+                        .retrieve(&format!("s{i}"))
+                        .await
+                        .unwrap()
+                        .as_bytes(),
+                    format!("v{i}").as_bytes(),
                     "round {round}"
                 );
             }
@@ -4205,8 +4220,8 @@ mod tests {
         fs::write(storage.join(".key"), [0]).unwrap();
 
         let backend = FileBackend::new(Arc::new(NativeHostPlatform::new(root)));
-        backend.store("a", "secret").await.unwrap();
-        assert_eq!(backend.retrieve("a").await.unwrap(), "secret");
+        backend.store("a", &"secret".into()).await.unwrap();
+        assert_eq!(backend.retrieve("a").await.unwrap().as_bytes(), b"secret");
     }
 
     /// A configured file store is writable by whoever controls that
@@ -4252,7 +4267,10 @@ mod tests {
         symlink(&wrap, &enc).unwrap();
 
         for (id, link) in [("victim", &sec), ("other", &enc)] {
-            let error = backend.store(id, "attacker-chosen").await.unwrap_err();
+            let error = backend
+                .store(id, &"attacker-chosen".into())
+                .await
+                .unwrap_err();
             assert!(
                 matches!(&error, VaultError::Filesystem { code: Some(code), .. } if code == "ELOOP"),
                 "store through {} must be refused, got {error:?}",
@@ -4292,7 +4310,7 @@ mod tests {
         let backend = FileBackend::from_config(host, &config).unwrap();
         for result in [
             backend.retrieve("victim").await.map(drop),
-            backend.store("victim", "value").await,
+            backend.store("victim", &"value".into()).await,
         ] {
             assert!(
                 matches!(result, Err(VaultError::Filesystem { code: Some(code), .. }) if code == "EMLINK")
@@ -4301,8 +4319,11 @@ mod tests {
         assert_eq!(fs::read(&outside).unwrap(), b"not a secret envelope");
         assert_eq!(fs::read(&entry).unwrap(), b"not a secret envelope");
         fs::remove_file(&entry).unwrap();
-        backend.store("victim", "value").await.unwrap();
-        assert_eq!(backend.retrieve("victim").await.unwrap(), "value");
+        backend.store("victim", &"value".into()).await.unwrap();
+        assert_eq!(
+            backend.retrieve("victim").await.unwrap().as_bytes(),
+            b"value"
+        );
     }
 
     /// Mutation must inspect links even when ownership follows from the name
@@ -4319,7 +4340,7 @@ mod tests {
                 let config = dir.path().join("config");
                 let storage = config.join("file");
                 let backend = FileBackend::new(Arc::new(NativeHostPlatform::new(config)));
-                backend.store("victim", "original").await.unwrap();
+                backend.store("victim", &"original".into()).await.unwrap();
                 let established = storage.join("76696374696d.enc");
                 let entry = established.with_extension(suffix);
                 if entry != established {
@@ -4330,7 +4351,7 @@ mod tests {
                 fs::hard_link(&entry, &outside).unwrap();
                 let mutate = || async {
                     if operation == "store" {
-                        backend.store("victim", "new").await
+                        backend.store("victim", &"new".into()).await
                     } else {
                         backend.delete("victim").await
                     }
@@ -4383,7 +4404,7 @@ mod tests {
             let mut host = NativeHostPlatform::new(config);
             host.legacy_file_store_dir = Some(legacy.clone());
             let backend = FileBackend::new(Arc::new(host));
-            backend.store("victim", "original").await.unwrap();
+            backend.store("victim", &"original".into()).await.unwrap();
             let established = storage.join("76696374696d.enc");
             let current = established.with_extension("sec");
             let old = if fallback {
@@ -4423,7 +4444,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let host = Arc::new(NativeHostPlatform::new(dir.path().to_path_buf()));
         let backend = Arc::new(FileBackend::new(host));
-        backend.store("victim", "original").await.unwrap();
+        backend.store("victim", &"original".into()).await.unwrap();
         let storage = dir.path().join("file");
         let lock =
             PublicationLock::acquire(&storage, |err| VaultError::Other(err.to_string())).unwrap();
@@ -4432,7 +4453,7 @@ mod tests {
         fs::hard_link(&stage, &entry).unwrap();
         let updating = {
             let backend = Arc::clone(&backend);
-            tokio::spawn(async move { backend.store("victim", "new").await })
+            tokio::spawn(async move { backend.store("victim", &"new".into()).await })
         };
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         let finished_early = updating.is_finished();
@@ -4440,7 +4461,7 @@ mod tests {
         drop(lock);
         assert!(!finished_early);
         updating.await.unwrap().unwrap();
-        assert_eq!(backend.retrieve("victim").await.unwrap(), "new");
+        assert_eq!(backend.retrieve("victim").await.unwrap().as_bytes(), b"new");
     }
 
     /// Non-Unix (Windows) sanity check: `create_dir_all_secure` still
@@ -5110,7 +5131,10 @@ mod tests {
             &ProfileDefaults { ttl_seconds: 60, trust_tier: TrustTier::Dev },
         ).unwrap();
         let backend = InMemoryBackend::new();
-        backend.store("shared", "profile-value").await.unwrap();
+        backend
+            .store("shared", &"profile-value".into())
+            .await
+            .unwrap();
         writer.revoke_key(&host).await.unwrap();
         let mut options = ResolveOptions {
             backend: &backend,
@@ -6049,9 +6073,12 @@ mod tests {
             assert!(!backend.exists(id).await.unwrap());
 
             let value = "s3cret-value \t\r\n";
-            backend.store(id, value).await.unwrap();
+            backend.store(id, &value.into()).await.unwrap();
             assert!(backend.exists(id).await.unwrap());
-            assert_eq!(backend.retrieve(id).await.unwrap(), value);
+            assert_eq!(
+                backend.retrieve(id).await.unwrap().as_bytes(),
+                value.as_bytes()
+            );
 
             backend.delete(id).await.unwrap();
             assert!(!backend.exists(id).await.unwrap());
@@ -6100,13 +6127,13 @@ mod tests {
             symlink(&target, &record).unwrap();
 
             YubikeyBackend::new(host.clone(), false)
-                .store("z", "value")
+                .store("z", &"value".into())
                 .await
                 .unwrap();
 
             let reopened = YubikeyBackend::new(host, false);
             assert_eq!(reopened.list().await.unwrap(), ["z"]);
-            assert_eq!(reopened.retrieve("z").await.unwrap(), "value");
+            assert_eq!(reopened.retrieve("z").await.unwrap().as_bytes(), b"value");
             assert!(fs::symlink_metadata(record).unwrap().is_file());
             assert_eq!(fs::read(target).unwrap(), b"keep this file");
         }
@@ -6122,7 +6149,7 @@ mod tests {
             let record = storage.join("7a.enc");
             let target = storage.join("legacy-target");
             YubikeyBackend::new(host.clone(), false)
-                .store("z", "value")
+                .store("z", &"value".into())
                 .await
                 .unwrap();
             fs::rename(&record, &target).unwrap();
@@ -6140,7 +6167,7 @@ mod tests {
                     .any(|name| name == "7a.enc")
             );
             let reopened = YubikeyBackend::new(host, false);
-            assert_eq!(reopened.retrieve("z").await.unwrap(), "value");
+            assert_eq!(reopened.retrieve("z").await.unwrap().as_bytes(), b"value");
             assert_eq!(reopened.list().await.unwrap(), ["z"]);
             reopened.delete("z").await.unwrap();
             assert!(reopened.list().await.unwrap().is_empty());
@@ -6155,7 +6182,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let host = Arc::new(NativeHostPlatform::new(dir.path().to_path_buf()));
             let backend = YubikeyBackend::new(host.clone(), false);
-            backend.store("z", "old value").await.unwrap();
+            backend.store("z", &"old value".into()).await.unwrap();
             let storage = dir.path().join("yubikey");
             let canonical = storage.join("7a.enc");
             let uppercase = storage.join("7A.ENC");
@@ -6167,14 +6194,20 @@ mod tests {
             if case_sensitive {
                 assert!(reopened.list().await.unwrap().is_empty());
             } else {
-                assert_eq!(reopened.retrieve("z").await.unwrap(), "old value");
+                assert_eq!(
+                    reopened.retrieve("z").await.unwrap().as_bytes(),
+                    b"old value"
+                );
                 assert_eq!(reopened.list().await.unwrap(), ["z"]);
             }
-            backend.store("z", "new value").await.unwrap();
+            backend.store("z", &"new value".into()).await.unwrap();
 
             let reopened = YubikeyBackend::new(host, false);
             assert_eq!(reopened.list().await.unwrap(), ["z"]);
-            assert_eq!(reopened.retrieve("z").await.unwrap(), "new value");
+            assert_eq!(
+                reopened.retrieve("z").await.unwrap().as_bytes(),
+                b"new value"
+            );
             reopened.delete("z").await.unwrap();
             assert!(reopened.list().await.unwrap().is_empty());
             if case_sensitive {
@@ -6191,9 +6224,9 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let host = Arc::new(NativeHostPlatform::new(dir.path().to_path_buf()));
             let backend = YubikeyBackend::new(host.clone(), false);
-            backend.store("z", "first").await.unwrap();
-            backend.store("z", "second").await.unwrap();
-            backend.store("\u{fffd}", "third").await.unwrap();
+            backend.store("z", &"first".into()).await.unwrap();
+            backend.store("z", &"second".into()).await.unwrap();
+            backend.store("\u{fffd}", &"third".into()).await.unwrap();
 
             let storage = dir.path().join("yubikey");
             let mut names: Vec<_> = fs::read_dir(&storage)
@@ -6213,7 +6246,7 @@ mod tests {
                 serde_json::from_slice(&fs::read(storage.join("metadata.json")).unwrap()).unwrap();
             assert!(index["entries"]["z"].is_string());
             assert!(index["entries"]["\u{fffd}"].is_string());
-            assert_eq!(backend.retrieve("z").await.unwrap(), "second");
+            assert_eq!(backend.retrieve("z").await.unwrap().as_bytes(), b"second");
         }
 
         /// Ordinary inventory is independent of an index link whose target cannot be resolved.
@@ -6224,8 +6257,8 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let host = Arc::new(NativeHostPlatform::new(dir.path().to_path_buf()));
             let backend = YubikeyBackend::new(host.clone(), false);
-            backend.store("alpha", "first value").await.unwrap();
-            backend.store("beta", "second value").await.unwrap();
+            backend.store("alpha", &"first value".into()).await.unwrap();
+            backend.store("beta", &"second value".into()).await.unwrap();
             let storage = dir.path().join("yubikey");
             let overlong_target = "a".repeat(300);
             let index = storage.join("metadata.json");
@@ -6240,8 +6273,14 @@ mod tests {
             symlink(overlong_target, storage.join("ff.enc")).unwrap();
 
             let reopened = YubikeyBackend::new(host, false);
-            assert_eq!(reopened.retrieve("alpha").await.unwrap(), "first value");
-            assert_eq!(reopened.retrieve("beta").await.unwrap(), "second value");
+            assert_eq!(
+                reopened.retrieve("alpha").await.unwrap().as_bytes(),
+                b"first value"
+            );
+            assert_eq!(
+                reopened.retrieve("beta").await.unwrap().as_bytes(),
+                b"second value"
+            );
             assert_eq!(reopened.list().await.unwrap(), ["alpha", "beta"]);
 
             // An unreadable record is reported without hiding the others.
@@ -6263,8 +6302,8 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let host = Arc::new(NativeHostPlatform::new(dir.path().to_path_buf()));
             let backend = YubikeyBackend::new(host.clone(), false);
-            backend.store("alpha", "first value").await.unwrap();
-            backend.store("beta", "second value").await.unwrap();
+            backend.store("alpha", &"first value".into()).await.unwrap();
+            backend.store("beta", &"second value".into()).await.unwrap();
             let storage = dir.path().join("yubikey");
             let beta = storage.join("62657461.enc");
             fs::write(
@@ -6313,9 +6352,15 @@ mod tests {
             symlink("a".repeat(300), &unrelated).unwrap();
             let reopened = YubikeyBackend::new(host, false);
             assert!(reopened.exists(id).await.unwrap());
-            assert_eq!(reopened.retrieve(id).await.unwrap(), "legacy value");
-            reopened.store(id, "new value").await.unwrap();
-            assert_eq!(reopened.retrieve(id).await.unwrap(), "new value");
+            assert_eq!(
+                reopened.retrieve(id).await.unwrap().as_bytes(),
+                b"legacy value"
+            );
+            reopened.store(id, &"new value".into()).await.unwrap();
+            assert_eq!(
+                reopened.retrieve(id).await.unwrap().as_bytes(),
+                b"new value"
+            );
             reopened.delete(id).await.unwrap();
             assert!(!reopened.exists(id).await.unwrap());
             assert!(matches!(
@@ -6334,7 +6379,7 @@ mod tests {
             let host = Arc::new(NativeHostPlatform::new(dir.path().to_path_buf()));
             let id = "a\u{fffd}b";
             YubikeyBackend::new(host.clone(), false)
-                .store(id, "value")
+                .store(id, &"value".into())
                 .await
                 .unwrap();
             let record = dir.path().join("yubikey/61efbfbd62.vk3");
@@ -6370,14 +6415,20 @@ mod tests {
             let host = Arc::new(NativeHostPlatform::new(config));
             let backend = YubikeyBackend::new(host.clone(), false);
             let id = "\u{fffd}";
-            backend.store("alpha", "first value").await.unwrap();
-            backend.store(id, "replacement").await.unwrap();
+            backend.store("alpha", &"first value".into()).await.unwrap();
+            backend.store(id, &"replacement".into()).await.unwrap();
 
             let reopened = YubikeyBackend::new(host, false);
             assert_eq!(reopened.list().await.unwrap(), ["alpha", id]);
             assert!(reopened.exists(id).await.unwrap());
-            assert_eq!(reopened.retrieve("alpha").await.unwrap(), "first value");
-            assert_eq!(reopened.retrieve(id).await.unwrap(), "replacement");
+            assert_eq!(
+                reopened.retrieve("alpha").await.unwrap().as_bytes(),
+                b"first value"
+            );
+            assert_eq!(
+                reopened.retrieve(id).await.unwrap().as_bytes(),
+                b"replacement"
+            );
             reopened.delete(id).await.unwrap();
             assert!(!reopened.exists(id).await.unwrap());
             assert_eq!(reopened.list().await.unwrap(), ["alpha"]);
@@ -6414,16 +6465,22 @@ mod tests {
             let id = "\u{fffd}";
             assert_eq!(backend.list().await.unwrap(), [id]);
             assert!(backend.exists(id).await.unwrap());
-            backend.store(id, "new value").await.unwrap();
+            backend.store(id, &"new value".into()).await.unwrap();
 
             let reopened = YubikeyBackend::new(host, false);
             assert_eq!(reopened.list().await.unwrap(), [id]);
-            assert_eq!(reopened.retrieve(id).await.unwrap(), "new value");
+            assert_eq!(
+                reopened.retrieve(id).await.unwrap().as_bytes(),
+                b"new value"
+            );
             reopened.delete(id).await.unwrap();
             assert!(reopened.list().await.unwrap().is_empty());
-            reopened.store(id, "new credential").await.unwrap();
+            reopened.store(id, &"new credential".into()).await.unwrap();
             assert_eq!(reopened.list().await.unwrap(), [id]);
-            assert_eq!(reopened.retrieve(id).await.unwrap(), "new credential");
+            assert_eq!(
+                reopened.retrieve(id).await.unwrap().as_bytes(),
+                b"new credential"
+            );
         }
 
         /// A legacy credential is addressable when the exact filename would exceed PATH_MAX.
@@ -6488,12 +6545,12 @@ mod tests {
 
             let host = Arc::new(NativeHostPlatform::new(config));
             YubikeyBackend::new(host.clone(), false)
-                .store("z", "value")
+                .store("z", &"value".into())
                 .await
                 .unwrap();
             let reopened = YubikeyBackend::new(host, false);
             assert_eq!(reopened.list().await.unwrap(), ["z"]);
-            assert_eq!(reopened.retrieve("z").await.unwrap(), "value");
+            assert_eq!(reopened.retrieve("z").await.unwrap().as_bytes(), b"value");
         }
     }
 
@@ -6855,7 +6912,7 @@ mod tests {
             &config,
         )
         .unwrap();
-        backend.store("kept", "value").await.unwrap();
+        backend.store("kept", &"value".into()).await.unwrap();
         // `<hex("a")>.sec`; kept short for the socket path length limit.
         let _listener = std::os::unix::net::UnixListener::bind(store.join("61.sec")).unwrap();
 
@@ -6958,8 +7015,14 @@ mod tests {
         };
         let native = || Arc::new(NativeHostPlatform::new(config_dir.clone()));
         let (victim, other) = (dir.path().join("victim"), dir.path().join("other"));
-        open(&victim, native()).store("a", "victim").await.unwrap();
-        open(&other, native()).store("a", "other").await.unwrap();
+        open(&victim, native())
+            .store("a", &"victim".into())
+            .await
+            .unwrap();
+        open(&other, native())
+            .store("a", &"other".into())
+            .await
+            .unwrap();
         // `<hex("a")>` is `61`; a store apart from signing uses the `.enc` name.
         let entry = |store: &Path| store.join("61.enc");
         assert!(entry(&victim).is_file() && entry(&other).is_file());
@@ -6994,7 +7057,14 @@ mod tests {
             "a linked entry must be refused, got {error:?}"
         );
         assert_eq!(swapped().list().await.unwrap(), Vec::<String>::new());
-        assert_eq!(open(&other, native()).retrieve("a").await.unwrap(), "other");
+        assert_eq!(
+            open(&other, native())
+                .retrieve("a")
+                .await
+                .unwrap()
+                .as_bytes(),
+            b"other"
+        );
     }
 
     /// Issues #467/#471: a FIFO planted at an entry name makes `retrieve`
@@ -7028,7 +7098,9 @@ mod tests {
                 .unwrap()
         };
         let (setup, store) = backend();
-        runtime().block_on(setup.store("kept", "value")).unwrap();
+        runtime()
+            .block_on(setup.store("kept", &"value".into()))
+            .unwrap();
         // `<hex("a")>.sec` and `<hex("b")>.enc`.
         mkfifo(&store.join("61.sec"));
         mkfifo(&store.join("62.enc"));

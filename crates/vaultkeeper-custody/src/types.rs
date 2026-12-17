@@ -1,7 +1,62 @@
-//! Configuration and public key types exchanged with custody backends.
+//! Values, configuration and public key types exchanged with custody backends.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use zeroize::Zeroizing;
+
+/// Secret bytes owned by their caller and erased when the value is dropped.
+///
+/// Debug output is redacted and this type deliberately has no text formatting
+/// or serialization implementation. Callers must choose an explicit boundary
+/// when exposing the bytes.
+///
+/// ```compile_fail
+/// use vaultkeeper_custody::SecretValue;
+/// let value = SecretValue::from("credential");
+/// let _ = format!("{value}");
+/// ```
+///
+/// ```compile_fail
+/// use vaultkeeper_custody::SecretValue;
+/// let value = SecretValue::from("credential");
+/// let _ = serde_json::to_string(&value);
+/// ```
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretValue(Zeroizing<Vec<u8>>);
+
+impl SecretValue {
+    /// Borrow the material without creating another owned copy.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl From<Vec<u8>> for SecretValue {
+    /// Take ownership of the existing byte allocation and erase it on drop.
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+}
+
+impl From<Zeroizing<Vec<u8>>> for SecretValue {
+    /// Transfer a buffer whose contents already require erasure, without copying it.
+    fn from(bytes: Zeroizing<Vec<u8>>) -> Self {
+        Self(bytes)
+    }
+}
+
+impl From<&str> for SecretValue {
+    /// Copy existing UTF-8 text into a byte value. The caller still owns the original text.
+    fn from(text: &str) -> Self {
+        Self::from(text.as_bytes().to_vec())
+    }
+}
+
+impl std::fmt::Debug for SecretValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretValue([REDACTED])")
+    }
+}
 
 /// A signing suite, identified by its fully-specified JOSE `alg` value.
 ///

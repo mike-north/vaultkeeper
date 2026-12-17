@@ -19,7 +19,7 @@ use vaultkeeper_core::errors::{
 use vaultkeeper_core::jwe::validate_claims;
 use vaultkeeper_core::vault::{SetupOptions, VaultKeeperOptions};
 use vaultkeeper_core::{
-    ClaimsKind, ExecutableTrustRequiredReason, VaultClaims, VaultConfig, VaultError,
+    ClaimsKind, ExecutableTrustRequiredReason, SecretValue, VaultClaims, VaultConfig, VaultError,
 };
 
 // The intrinsic typed-array brand getter works across realms and cannot be
@@ -1360,29 +1360,8 @@ impl JsSecretBackend {
     }
 }
 
-// ─── Zeroization boundary ────────────────────────────────────────
-//
-// `store`/`retrieve` copy secret material across the wasm/JS boundary as a
-// `Uint8Array`. The Rust-side intermediate buffers created for that crossing
-// (the owned `Vec<u8>` copy handed to JS in `store`, and the owned `Vec<u8>`
-// read back from JS in `retrieve`) are wrapped in `zeroize::Zeroizing` so
-// they are scrubbed on drop — in `store` that's forced explicitly right
-// after the copy is handed off (see the `drop` call below), rather than left
-// to happen whenever the intermediate would otherwise go out of scope. This
-// follows the same secret-hygiene goal as `keys/storage.rs`'s explicit
-// `.zeroize()` calls on key material — the project-wide principle of
-// scrubbing secret-bearing buffers after use (CLAUDE.md security rules),
-// applied here to a Rust `Vec<u8>` rather than the Node `Buffer` those rules
-// name directly.
-//
-// This does **not** extend past the boundary: once bytes are copied into a
-// JS-owned `Uint8Array` (in `store`) or handed to us by the host (in
-// `retrieve`), Rust has no reliable way to scrub that JS-side memory — it may
-// already have been copied, retained, or garbage-collected on its own
-// schedule. Scrubbing JS-side copies is out of scope here, consistent with
-// the "dishonest host" trust limit documented on `JsHostPlatform` above: a
-// malicious or buggy host can always retain what it's handed, so the
-// achievable goal is limited to zeroing the Rust-side intermediates.
+// The host receives its own Uint8Array. Rust manages the lifetime of its
+// SecretValue allocations, and the host manages any JS-side copies it owns.
 #[async_trait::async_trait(?Send)]
 impl SecretBackend for JsSecretBackend {
     fn backend_type(&self) -> &str {
@@ -1407,20 +1386,13 @@ impl SecretBackend for JsSecretBackend {
             .unwrap_or(false)
     }
 
-    async fn store(&self, id: &str, secret: &str) -> Result<(), VaultError> {
+    async fn store(&self, id: &str, secret: &SecretValue) -> Result<(), VaultError> {
         let store_fn = get_method(&self.host, "store").map_err(|e| js_err(&format!("{e:?}")))?;
 
         let js_id = JsValue::from_str(id);
-        // Owned copy of the secret bytes, scrubbed on drop (see the
-        // "Zeroization boundary" note above `impl SecretBackend`).
-        let secret_bytes: Zeroizing<Vec<u8>> = Zeroizing::new(secret.as_bytes().to_vec());
+        let secret_bytes = secret.as_bytes();
         let js_secret = Uint8Array::new_with_length(secret_bytes.len() as u32);
-        js_secret.copy_from(&secret_bytes);
-        // Scrub the Rust-side copy eagerly now that it's been copied into the
-        // JS-owned `Uint8Array`, rather than waiting for it to go out of
-        // scope at the end of the function (which would leave it live across
-        // the `.await` below).
-        drop(secret_bytes);
+        js_secret.copy_from(secret_bytes);
 
         let promise = store_fn
             .call2(&self.host, &js_id, &js_secret.into())
@@ -1433,7 +1405,7 @@ impl SecretBackend for JsSecretBackend {
         Ok(())
     }
 
-    async fn retrieve(&self, id: &str) -> Result<String, VaultError> {
+    async fn retrieve(&self, id: &str) -> Result<SecretValue, VaultError> {
         let retrieve_fn =
             get_method(&self.host, "retrieve").map_err(|e| js_err(&format!("{e:?}")))?;
 
@@ -1451,26 +1423,12 @@ impl SecretBackend for JsSecretBackend {
         // coerces it into misleading bytes or throws inside the JS
         // constructor — a host contract violation should fail loudly with a
         // typed VaultError, not corrupt data or crash.
-        //
-        // The read-back copy is wrapped in `Zeroizing` (see the
-        // "Zeroization boundary" note above `impl SecretBackend`) so it is
-        // scrubbed once this function returns. UTF-8 validation is done via
-        // `str::from_utf8` (borrowing) rather than `String::from_utf8`
-        // (consuming) specifically so `bytes` stays owned by the `Zeroizing`
-        // wrapper — and therefore still gets scrubbed on drop — instead of
-        // being moved into the returned `String` or a `FromUtf8Error`. The
-        // returned `String` itself is the vault secret, not an intermediate;
-        // per CLAUDE.md it is expected to flow onward and is the caller's
-        // responsibility to keep short-lived.
-        let bytes: Zeroizing<Vec<u8>> = Zeroizing::new(
+        Ok(SecretValue::from(
             result
                 .dyn_ref::<Uint8Array>()
                 .ok_or_else(|| js_err("retrieve() did not resolve to a Uint8Array"))?
                 .to_vec(),
-        );
-        std::str::from_utf8(&bytes)
-            .map(str::to_string)
-            .map_err(|e| VaultError::Other(format!("retrieve() returned non-UTF-8 bytes: {e}")))
+        ))
     }
 
     async fn delete(&self, id: &str) -> Result<(), VaultError> {
@@ -1582,11 +1540,19 @@ pub async fn __test_js_secret_backend_is_available(host: JsValue) -> Result<bool
     Ok(backend.is_available().await)
 }
 
-/// Diagnostic-only export exercising `JsSecretBackend::store`. `secret` is a
-/// UTF-8 string on this side of the boundary — the core `SecretBackend`
-/// trait's `store`/`retrieve` are `&str`/`String`-based — but crosses to the
-/// JS mock as a `Uint8Array`, exactly as a real `JsSecretBackend::store` call
-/// would.
+/// Copy custody bytes to the existing text-based WASM result only at export.
+fn secret_text_for_export(secret: SecretValue) -> Result<String, VaultError> {
+    std::str::from_utf8(secret.as_bytes())
+        .map(str::to_owned)
+        .map_err(|_| VaultError::InvalidSecretEncoding {
+            message: "Cannot return secret as text because this WASM API requires UTF-8. \
+                      Use a UTF-8 secret or retrieve binary secrets through Rust custody."
+                .to_owned(),
+        })
+}
+
+/// Diagnostic-only export exercising `JsSecretBackend::store`. Its text input
+/// reaches the host via the same `Uint8Array` contract as other custody values.
 #[wasm_bindgen(js_name = "__testJsSecretBackendStore")]
 pub async fn __test_js_secret_backend_store(
     host: JsValue,
@@ -1595,7 +1561,7 @@ pub async fn __test_js_secret_backend_store(
 ) -> Result<(), JsValue> {
     let backend = JsSecretBackend::new(host)?;
     backend
-        .store(id, secret)
+        .store(id, &SecretValue::from(secret))
         .await
         .map_err(|e| vault_error_to_js(&e))
 }
@@ -1607,6 +1573,7 @@ pub async fn __test_js_secret_backend_retrieve(host: JsValue, id: &str) -> Resul
     backend
         .retrieve(id)
         .await
+        .and_then(secret_text_for_export)
         .map_err(|e| vault_error_to_js(&e))
 }
 
@@ -2128,7 +2095,7 @@ impl WasmVaultKeeper {
         let backend = FileBackend::from_config(self.host.clone(), &self.config)
             .map_err(|e| vault_error_to_js(&e))?;
         backend
-            .store(id, secret)
+            .store(id, &SecretValue::from(secret))
             .await
             .map_err(|e| vault_error_to_js(&e))
     }
@@ -2140,6 +2107,7 @@ impl WasmVaultKeeper {
         backend
             .retrieve(id)
             .await
+            .and_then(secret_text_for_export)
             .map_err(|e| vault_error_to_js(&e))
     }
 

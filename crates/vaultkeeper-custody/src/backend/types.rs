@@ -525,7 +525,7 @@ pub trait HostPlatform: Send + Sync {
     }
 }
 
-/// Abstraction interface for all secret storage backends.
+/// Secret custody operations over caller-owned, zeroizing byte values.
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 pub trait SecretBackend: Send + Sync {
@@ -538,11 +538,12 @@ pub trait SecretBackend: Send + Sync {
     /// Check whether this backend is available on the current system.
     async fn is_available(&self) -> bool;
 
-    /// Store a secret under the given id.
-    async fn store(&self, id: &str, secret: &str) -> Result<(), VaultError>;
+    /// Store the bytes under `id`. A backend with a text-only transport must
+    /// reject unsupported values before making a write.
+    async fn store(&self, id: &str, secret: &crate::SecretValue) -> Result<(), VaultError>;
 
-    /// Retrieve a secret by id.
-    async fn retrieve(&self, id: &str) -> Result<String, VaultError>;
+    /// Retrieve the stored bytes by id. The returned value erases its allocation on drop.
+    async fn retrieve(&self, id: &str) -> Result<crate::SecretValue, VaultError>;
 
     /// Delete a secret by id.
     async fn delete(&self, id: &str) -> Result<(), VaultError>;

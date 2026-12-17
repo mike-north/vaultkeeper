@@ -12,9 +12,11 @@
 //! Service daemon (GNOME Keyring, KWallet's Secret Service plugin, etc.) owns
 //! storage; this is purely a [`HostPlatform::exec`] orchestration layer.
 
+use crate::SecretValue;
 use crate::backend::types::{ExecOptions, HostPlatform, ListableBackend, Platform, SecretBackend};
 use crate::errors::VaultError;
 use std::sync::Arc;
+use zeroize::Zeroizing;
 
 /// Attribute key used to tag every vaultkeeper-managed Secret Service entry.
 /// Must match the TS backend's `ATTRIBUTE_KEY` exactly.
@@ -23,6 +25,10 @@ const ATTRIBUTE_KEY: &str = "vaultkeeper-id";
 /// Label prefix applied to entries created via `store`. Must match the TS
 /// backend's `LABEL_PREFIX` exactly.
 const LABEL_PREFIX: &str = "vaultkeeper: ";
+
+/// The helper reads at most this many stdin bytes and can store just that
+/// prefix when given more. Reject oversized input before starting the helper.
+const MAX_STDIN_BYTES: usize = 8192;
 
 /// Linux Secret Service (`secret-tool`) backend.
 ///
@@ -41,14 +47,21 @@ impl SecretToolBackend {
     }
 
     /// Parse `attribute.vaultkeeper-id = <id>` lines out of `secret-tool
-    /// search` output — the same line-oriented parse the TS backend performs
-    /// via its `attribute\.vaultkeeper-id = (.+)` regex.
-    fn parse_search_ids(stdout: &str) -> Vec<String> {
+    /// search` output. Decode only matching lines because search also prints
+    /// stored passwords alongside the attributes.
+    fn parse_search_ids(stdout: &[u8]) -> Vec<String> {
         let prefix = format!("attribute.{ATTRIBUTE_KEY} = ");
         stdout
-            .lines()
-            .filter_map(|line| line.strip_prefix(prefix.as_str()))
-            .map(|id| id.to_string())
+            .split_inclusive(|byte| *byte == b'\n')
+            .map(|line| {
+                if let Some(line) = line.strip_suffix(b"\n") {
+                    line.strip_suffix(b"\r").unwrap_or(line)
+                } else {
+                    line
+                }
+            })
+            .filter_map(|line| line.strip_prefix(prefix.as_bytes()))
+            .map(|id| String::from_utf8_lossy(id).into_owned())
             .collect()
     }
 }
@@ -78,7 +91,24 @@ impl SecretBackend for SecretToolBackend {
         }
     }
 
-    async fn store(&self, id: &str, secret: &str) -> Result<(), VaultError> {
+    async fn store(&self, id: &str, secret: &SecretValue) -> Result<(), VaultError> {
+        // The helper stores a text/plain password. Keeping that format lets
+        // existing clients read the same value without decoding a new envelope.
+        let bytes = secret.as_bytes();
+        std::str::from_utf8(bytes).map_err(|_| VaultError::InvalidSecretEncoding {
+            message: "Cannot store secret with secret-tool because it requires UTF-8 text. \
+                      Use a backend that supports binary secrets or supply UTF-8 text."
+                .to_owned(),
+        })?;
+        if bytes.len() > MAX_STDIN_BYTES {
+            return Err(VaultError::Exec {
+                message: format!(
+                    "Cannot store secret with secret-tool because it reads at most {MAX_STDIN_BYTES} bytes. \
+                     Use a backend that supports larger secrets or supply a shorter value."
+                ),
+                command: "secret-tool".to_owned(),
+            });
+        }
         let label = format!("{LABEL_PREFIX}{id}");
         // The `--` separator stops secret-tool's own GOption argv parser
         // from treating a hostile id (e.g. `--label`, `--foo`, or any
@@ -94,7 +124,7 @@ impl SecretBackend for SecretToolBackend {
                 "secret-tool",
                 &args,
                 ExecOptions {
-                    stdin: Some(secret.as_bytes()),
+                    stdin: Some(bytes),
                     ..Default::default()
                 },
             )
@@ -112,7 +142,7 @@ impl SecretBackend for SecretToolBackend {
         Ok(())
     }
 
-    async fn retrieve(&self, id: &str) -> Result<String, VaultError> {
+    async fn retrieve(&self, id: &str) -> Result<SecretValue, VaultError> {
         let output = self
             .host
             .exec(
@@ -121,6 +151,7 @@ impl SecretBackend for SecretToolBackend {
                 ExecOptions::default(),
             )
             .await?;
+        let value = SecretValue::from(output.stdout);
         // Exit status distinguishes a missing item from a stored empty value.
         if output.exit_code != 0 {
             return Err(VaultError::SecretNotFound {
@@ -129,9 +160,12 @@ impl SecretBackend for SecretToolBackend {
         }
         // secret-tool adds a display newline only on a TTY. Captured stdout
         // consists entirely of the stored value, including any final newline.
-        String::from_utf8(output.stdout).map_err(|e| {
-            VaultError::Other(format!("secret-tool lookup returned non-UTF-8 output: {e}"))
-        })
+        std::str::from_utf8(value.as_bytes()).map_err(|_| VaultError::InvalidSecretEncoding {
+            message: "Cannot retrieve secret with secret-tool because its password output is not UTF-8. \
+                      Use the original credential manager to recover the value and store it in a backend that supports binary secrets."
+                .to_owned(),
+        })?;
+        Ok(value)
     }
 
     async fn delete(&self, id: &str) -> Result<(), VaultError> {
@@ -160,6 +194,8 @@ impl SecretBackend for SecretToolBackend {
                 ExecOptions::default(),
             )
             .await?;
+        // A successful lookup returns the password even for an existence check.
+        let _password = SecretValue::from(output.stdout);
         Ok(output.exit_code == 0)
     }
 }
@@ -176,10 +212,10 @@ impl ListableBackend for SecretToolBackend {
                 ExecOptions::default(),
             )
             .await?;
+        let stdout = Zeroizing::new(output.stdout);
         if output.exit_code != 0 {
             return Ok(Vec::new());
         }
-        let stdout = String::from_utf8_lossy(&output.stdout);
         Ok(Self::parse_search_ids(&stdout))
     }
 }
@@ -401,7 +437,10 @@ mod tests {
     async fn store_uses_attribute_key_and_label_prefix_in_argv() {
         let host = TestHost::new();
         let backend = SecretToolBackend::new(host.clone());
-        backend.store("my-secret", "secret-value").await.unwrap();
+        backend
+            .store("my-secret", &"secret-value".into())
+            .await
+            .unwrap();
 
         let calls = host.calls.lock().unwrap();
         let store_call = calls.iter().find(|c| c.cmd == "secret-tool").unwrap();
@@ -425,7 +464,10 @@ mod tests {
         let host = TestHost::new();
         let backend = SecretToolBackend::new(host.clone());
         const SENTINEL: &str = "argv-sentinel-should-never-appear-in-args";
-        backend.store("sentinel-id", SENTINEL).await.unwrap();
+        backend
+            .store("sentinel-id", &SENTINEL.into())
+            .await
+            .unwrap();
 
         let calls = host.calls.lock().unwrap();
         assert_eq!(calls.len(), 1, "store should issue exactly one exec call");
@@ -450,9 +492,9 @@ mod tests {
         let backend = SecretToolBackend::new(host.clone());
         const SENTINEL: &str = "super-secret-value-42";
 
-        backend.store("rt-id", SENTINEL).await.unwrap();
+        backend.store("rt-id", &SENTINEL.into()).await.unwrap();
         let retrieved = backend.retrieve("rt-id").await.unwrap();
-        assert_eq!(retrieved, SENTINEL);
+        assert_eq!(retrieved.as_bytes(), SENTINEL.as_bytes());
         backend.delete("rt-id").await.unwrap();
 
         let calls = host.calls.lock().unwrap();
@@ -473,9 +515,12 @@ mod tests {
         let backend = SecretToolBackend::new(host.clone());
         // Every byte written to the lookup pipe belongs to the stored value.
         let secret = "hello \"world\" 'quoted'\nmiddle line\nend \t\r\n";
-        backend.store("spaces-quotes-id", secret).await.unwrap();
+        backend
+            .store("spaces-quotes-id", &secret.into())
+            .await
+            .unwrap();
         let retrieved = backend.retrieve("spaces-quotes-id").await.unwrap();
-        assert_eq!(retrieved, secret);
+        assert_eq!(retrieved.as_bytes(), secret.as_bytes());
     }
 
     #[tokio::test]
@@ -483,9 +528,9 @@ mod tests {
         let host = TestHost::new();
         let backend = SecretToolBackend::new(host.clone());
         let secret = "pässwörd-日本語-emoji-🔐-Ñoño";
-        backend.store("non-ascii-id", secret).await.unwrap();
+        backend.store("non-ascii-id", &secret.into()).await.unwrap();
         let retrieved = backend.retrieve("non-ascii-id").await.unwrap();
-        assert_eq!(retrieved, secret);
+        assert_eq!(retrieved.as_bytes(), secret.as_bytes());
     }
 
     // ── issue #297 AC1: hostile ids cannot be interpreted as flags ────────
@@ -503,12 +548,12 @@ mod tests {
         const HOSTILE_ID: &str = "--label";
 
         backend
-            .store(HOSTILE_ID, "hostile-id-secret")
+            .store(HOSTILE_ID, &"hostile-id-secret".into())
             .await
             .unwrap();
         assert!(backend.exists(HOSTILE_ID).await.unwrap());
         let retrieved = backend.retrieve(HOSTILE_ID).await.unwrap();
-        assert_eq!(retrieved, "hostile-id-secret");
+        assert_eq!(retrieved.as_bytes(), b"hostile-id-secret");
         backend.delete(HOSTILE_ID).await.unwrap();
         assert!(!backend.exists(HOSTILE_ID).await.unwrap());
     }
@@ -519,9 +564,9 @@ mod tests {
         let backend = SecretToolBackend::new(host.clone());
         const HOSTILE_ID: &str = "--foo";
 
-        backend.store(HOSTILE_ID, "value").await.unwrap();
+        backend.store(HOSTILE_ID, &"value".into()).await.unwrap();
         let retrieved = backend.retrieve(HOSTILE_ID).await.unwrap();
-        assert_eq!(retrieved, "value");
+        assert_eq!(retrieved.as_bytes(), b"value");
     }
 
     #[tokio::test]
@@ -530,9 +575,9 @@ mod tests {
         let backend = SecretToolBackend::new(host.clone());
         const HOSTILE_ID: &str = "-x";
 
-        backend.store(HOSTILE_ID, "value").await.unwrap();
+        backend.store(HOSTILE_ID, &"value".into()).await.unwrap();
         let retrieved = backend.retrieve(HOSTILE_ID).await.unwrap();
-        assert_eq!(retrieved, "value");
+        assert_eq!(retrieved.as_bytes(), b"value");
     }
 
     #[tokio::test]
@@ -542,7 +587,7 @@ mod tests {
         // ATTRIBUTE_KEY/id in every verb that takes positional arguments.
         let host = TestHost::new();
         let backend = SecretToolBackend::new(host.clone());
-        backend.store("--label", "v").await.unwrap();
+        backend.store("--label", &"v".into()).await.unwrap();
         backend.retrieve("--label").await.unwrap();
         backend.delete("--label").await.unwrap();
 
@@ -562,12 +607,12 @@ mod tests {
     async fn retrieve_returns_empty_string_for_a_legitimately_empty_stored_value() {
         let host = TestHost::new();
         let backend = SecretToolBackend::new(host.clone());
-        backend.store("empty-secret-id", "").await.unwrap();
+        backend.store("empty-secret-id", &"".into()).await.unwrap();
 
         // Found (not SecretNotFound), and the value is the empty string —
         // distinct from "no such entry" even though both trim to "".
         let retrieved = backend.retrieve("empty-secret-id").await.unwrap();
-        assert_eq!(retrieved, "");
+        assert_eq!(retrieved.as_bytes(), b"");
         assert!(backend.exists("empty-secret-id").await.unwrap());
     }
 
@@ -576,11 +621,15 @@ mod tests {
         let host = TestHost::new();
         let backend = SecretToolBackend::new(host.clone());
         let secret = "   \t  ";
-        backend.store("whitespace-secret-id", secret).await.unwrap();
+        backend
+            .store("whitespace-secret-id", &secret.into())
+            .await
+            .unwrap();
 
         let retrieved = backend.retrieve("whitespace-secret-id").await.unwrap();
         assert_eq!(
-            retrieved, secret,
+            retrieved.as_bytes(),
+            secret.as_bytes(),
             "a whitespace-only secret must round-trip byte-for-byte, not be trimmed to ''"
         );
         assert!(backend.exists("whitespace-secret-id").await.unwrap());
@@ -626,19 +675,58 @@ mod tests {
         let host = TestHost::new();
         let backend = SecretToolBackend::new(host);
         assert!(!backend.exists("nonexistent").await.unwrap());
-        backend.store("present-id", "value").await.unwrap();
+        backend.store("present-id", &"value".into()).await.unwrap();
         assert!(backend.exists("present-id").await.unwrap());
     }
 
     // ── Additional coverage: store/list/is_available/display ──────────────
 
     #[tokio::test]
+    async fn store_refuses_non_utf8_before_running_secret_tool() {
+        let host = TestHost::new();
+        let backend = SecretToolBackend::new(host.clone());
+        let err = backend
+            .store("binary", &SecretValue::from(b"\0\xff".to_vec()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, VaultError::InvalidSecretEncoding { .. }));
+        let message = err.to_string();
+        assert!(message.contains("Cannot store"));
+        assert!(message.contains("requires UTF-8"));
+        assert!(message.contains("Use a backend that supports binary secrets"));
+        assert!(host.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn store_refuses_values_the_helper_would_truncate() {
+        let host = TestHost::new();
+        let backend = SecretToolBackend::new(host.clone());
+        let err = backend
+            .store("oversize", &SecretValue::from(vec![b'x'; 8193]))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, VaultError::Exec { .. }));
+        let message = err.to_string();
+        assert!(message.contains("Cannot store"));
+        assert!(message.contains("8192"));
+        assert!(message.contains("Use a backend that supports larger secrets"));
+        assert!(host.calls.lock().unwrap().is_empty());
+
+        let max = vec![b'x'; 8192];
+        backend
+            .store("largest", &SecretValue::from(max.clone()))
+            .await
+            .unwrap();
+        assert_eq!(backend.retrieve("largest").await.unwrap().as_bytes(), max);
+    }
+
+    #[tokio::test]
     async fn store_and_retrieve_round_trip() {
         let host = TestHost::new();
         let backend = SecretToolBackend::new(host);
-        backend.store("my-key", "my-secret").await.unwrap();
+        backend.store("my-key", &"my-secret".into()).await.unwrap();
         let retrieved = backend.retrieve("my-key").await.unwrap();
-        assert_eq!(retrieved, "my-secret");
+        assert_eq!(retrieved.as_bytes(), b"my-secret");
     }
 
     #[tokio::test]
@@ -699,7 +787,7 @@ mod tests {
             inner: TestHost::new(),
         });
         let err = SecretToolBackend::new(host)
-            .store("id", "secret")
+            .store("id", &"secret".into())
             .await
             .unwrap_err();
         assert!(
@@ -712,8 +800,8 @@ mod tests {
     async fn list_parses_attribute_lines_from_search_output() {
         let host = TestHost::new();
         let backend = SecretToolBackend::new(host);
-        backend.store("alpha", "val-a").await.unwrap();
-        backend.store("beta", "val-b").await.unwrap();
+        backend.store("alpha", &"val-a".into()).await.unwrap();
+        backend.store("beta", &"val-b".into()).await.unwrap();
         let mut ids = backend.list().await.unwrap();
         ids.sort();
         assert_eq!(ids, vec!["alpha", "beta"]);
@@ -739,7 +827,7 @@ mod tests {
         ]
         .join("\n");
 
-        let ids = SecretToolBackend::parse_search_ids(&stdout);
+        let ids = SecretToolBackend::parse_search_ids(stdout.as_bytes());
         assert_eq!(ids, vec!["my-secret", "another-secret"]);
     }
 
