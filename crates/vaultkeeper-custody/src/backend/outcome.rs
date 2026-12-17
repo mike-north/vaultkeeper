@@ -1,7 +1,13 @@
 //! Operation results and first-hand presence observations from custody backends.
 
 /// The result of one successful custody operation, with context for that call.
+/// Construct this through [`CustodyOutcome::new`] so fields can be added later.
+/// ```compile_fail
+/// use vaultkeeper_custody::CustodyOutcome;
+/// let _ = CustodyOutcome { value: (), version: None, evidence: None };
+/// ```
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct CustodyOutcome<T> {
     /// The revealed secret, signature bytes, or `()` for a write or removal.
     pub value: T,
@@ -13,8 +19,8 @@ pub struct CustodyOutcome<T> {
 }
 
 impl<T> CustodyOutcome<T> {
-    /// Adapt an operation that supplies only its value.
-    pub(crate) fn unobserved(value: T) -> Self {
+    /// Create an outcome without an asset version or presence observation.
+    pub fn new(value: T) -> Self {
         Self {
             value,
             version: None,
@@ -28,7 +34,13 @@ impl<T> CustodyOutcome<T> {
 /// capability report, unlocked state, or previously authorized action cannot
 /// establish this evidence. This value says whether a person acted and carries
 /// no information about the person's identity.
+/// Construct this through [`PresenceEvidence::new`] so fields can be added later.
+/// ```compile_fail
+/// use vaultkeeper_custody::{PresenceEvidence, VouchingParty};
+/// let _ = PresenceEvidence { mechanism: "touch".into(), at: 1, vouched_by: VouchingParty::Vaultkeeper };
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PresenceEvidence {
     /// Open mechanism name, for example `hardware-touch`.
     pub mechanism: String,
@@ -40,6 +52,16 @@ pub struct PresenceEvidence {
 }
 
 impl PresenceEvidence {
+    /// Record a fresh action observed by a backend and vouched for by Vaultkeeper.
+    /// `at` is the observation time in Unix seconds, not a signed device time.
+    pub fn new(mechanism: String, at: u64) -> Self {
+        Self {
+            mechanism,
+            at,
+            vouched_by: VouchingParty::Vaultkeeper,
+        }
+    }
+
     /// Whether this approval required its own fresh action (`perApprovalAction`
     /// in spec 002). Absence of evidence is expressed by the enclosing outcome.
     pub fn per_approval_action(&self) -> bool {
@@ -50,14 +72,20 @@ impl PresenceEvidence {
 /// Closed vocabulary for the party vouching for presence (spec 002).
 /// Naming a party other than Vaultkeeper requires evidence callers can
 /// independently re-check with that party's verification material.
+/// ```compile_fail
+/// use vaultkeeper_custody::VouchingParty;
+/// let _ = VouchingParty::Yubico;
+/// ```
+/// ```compile_fail
+/// use vaultkeeper_custody::VouchingParty;
+/// let _ = VouchingParty::OnePassword;
+/// ```
+/// ```compile_fail
+/// use vaultkeeper_custody::VouchingParty;
+/// let _ = VouchingParty::Apple;
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VouchingParty {
     /// Vaultkeeper stands behind what its backend observed.
     Vaultkeeper,
-    /// Yubico stands behind the evidence through verifiable device attestation.
-    Yubico,
-    /// 1Password stands behind the evidence through its own verifiable format.
-    OnePassword,
-    /// Apple stands behind the evidence through its own verifiable format.
-    Apple,
 }

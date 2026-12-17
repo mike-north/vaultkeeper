@@ -154,10 +154,7 @@ pub fn vaultkeeper_custody::PresenceOperation::as_str(self) -> &'static str
 impl core::fmt::Display for vaultkeeper_custody::PresenceOperation
 pub fn vaultkeeper_custody::PresenceOperation::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub enum vaultkeeper_custody::backend::VouchingParty
-pub vaultkeeper_custody::backend::VouchingParty::Apple
-pub vaultkeeper_custody::backend::VouchingParty::OnePassword
 pub vaultkeeper_custody::backend::VouchingParty::Vaultkeeper
-pub vaultkeeper_custody::backend::VouchingParty::Yubico
 pub struct vaultkeeper_custody::backend::ApprovalContext<'a>
 pub vaultkeeper_custody::backend::ApprovalContext::action: &'a str
 pub vaultkeeper_custody::backend::ApprovalContext::detail: &'a str
@@ -175,10 +172,12 @@ pub fn vaultkeeper_custody::backend::BackendRegistry::new() -> Self
 pub fn vaultkeeper_custody::backend::BackendRegistry::register<F>(&self, &str, F) where F: core::ops::function::Fn(core::option::Option<&vaultkeeper_custody::types::BackendConfig>) -> alloc::boxed::Box<dyn vaultkeeper_custody::backend::SecretBackend> + core::marker::Send + core::marker::Sync + 'static
 impl core::default::Default for vaultkeeper_custody::backend::BackendRegistry
 pub fn vaultkeeper_custody::backend::BackendRegistry::default() -> Self
-pub struct vaultkeeper_custody::backend::CustodyOutcome<T>
+#[non_exhaustive] pub struct vaultkeeper_custody::backend::CustodyOutcome<T>
 pub vaultkeeper_custody::backend::CustodyOutcome::evidence: core::option::Option<vaultkeeper_custody::PresenceEvidence>
 pub vaultkeeper_custody::backend::CustodyOutcome::value: T
 pub vaultkeeper_custody::backend::CustodyOutcome::version: core::option::Option<alloc::string::String>
+impl<T> vaultkeeper_custody::CustodyOutcome<T>
+pub fn vaultkeeper_custody::CustodyOutcome<T>::new(T) -> Self
 pub struct vaultkeeper_custody::backend::DpapiBackend
 impl vaultkeeper_custody::backend::dpapi::DpapiBackend
 pub fn vaultkeeper_custody::backend::dpapi::DpapiBackend::new(alloc::sync::Arc<dyn vaultkeeper_custody::backend::HostPlatform>, core::option::Option<std::path::PathBuf>) -> Self
@@ -302,11 +301,12 @@ pub fn vaultkeeper_custody::backend::keychain::KeychainBackend::retrieve<'life0,
 pub fn vaultkeeper_custody::backend::keychain::KeychainBackend::retrieve_with_outcome<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<vaultkeeper_custody::CustodyOutcome<vaultkeeper_custody::types::SecretValue>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn vaultkeeper_custody::backend::keychain::KeychainBackend::store<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 vaultkeeper_custody::types::SecretValue) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
 pub fn vaultkeeper_custody::backend::keychain::KeychainBackend::store_with_outcome<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 vaultkeeper_custody::types::SecretValue) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<vaultkeeper_custody::CustodyOutcome<()>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
-pub struct vaultkeeper_custody::backend::PresenceEvidence
+#[non_exhaustive] pub struct vaultkeeper_custody::backend::PresenceEvidence
 pub vaultkeeper_custody::backend::PresenceEvidence::at: u64
 pub vaultkeeper_custody::backend::PresenceEvidence::mechanism: alloc::string::String
 pub vaultkeeper_custody::backend::PresenceEvidence::vouched_by: vaultkeeper_custody::VouchingParty
 impl vaultkeeper_custody::PresenceEvidence
+pub fn vaultkeeper_custody::PresenceEvidence::new(alloc::string::String, u64) -> Self
 pub fn vaultkeeper_custody::PresenceEvidence::per_approval_action(&self) -> bool
 pub struct vaultkeeper_custody::backend::SecretToolBackend
 impl vaultkeeper_custody::backend::secret_tool::SecretToolBackend
@@ -800,10 +800,7 @@ pub vaultkeeper_custody::VaultError::UsageLimitExceeded::message: alloc::string:
 impl vaultkeeper_custody::errors::VaultError
 pub fn vaultkeeper_custody::errors::VaultError::with_config_file_path(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub enum vaultkeeper_custody::VouchingParty
-pub vaultkeeper_custody::VouchingParty::Apple
-pub vaultkeeper_custody::VouchingParty::OnePassword
 pub vaultkeeper_custody::VouchingParty::Vaultkeeper
-pub vaultkeeper_custody::VouchingParty::Yubico
 pub struct vaultkeeper_custody::BackendCapabilities
 pub vaultkeeper_custody::BackendCapabilities::presence_enforced_operations: core::option::Option<alloc::vec::Vec<vaultkeeper_custody::PresenceOperation>>
 pub vaultkeeper_custody::BackendCapabilities::presence_per_use: bool
@@ -816,10 +813,12 @@ pub vaultkeeper_custody::BackendConfig::enabled: bool
 pub vaultkeeper_custody::BackendConfig::options: core::option::Option<std::collections::hash::map::HashMap<alloc::string::String, alloc::string::String>>
 pub vaultkeeper_custody::BackendConfig::path: core::option::Option<alloc::string::String>
 pub vaultkeeper_custody::BackendConfig::plugin: core::option::Option<bool>
-pub struct vaultkeeper_custody::CustodyOutcome<T>
+#[non_exhaustive] pub struct vaultkeeper_custody::CustodyOutcome<T>
 pub vaultkeeper_custody::CustodyOutcome::evidence: core::option::Option<vaultkeeper_custody::PresenceEvidence>
 pub vaultkeeper_custody::CustodyOutcome::value: T
 pub vaultkeeper_custody::CustodyOutcome::version: core::option::Option<alloc::string::String>
+impl<T> vaultkeeper_custody::CustodyOutcome<T>
+pub fn vaultkeeper_custody::CustodyOutcome<T>::new(T) -> Self
 pub struct vaultkeeper_custody::InMemoryBackend
 impl vaultkeeper_custody::backend::in_memory::InMemoryBackend
 pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::clear(&self)
@@ -849,11 +848,12 @@ pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::get_public_key<
 pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::sign_with_key<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 [u8]) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<u8>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
 pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::sign_with_outcome<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 [u8]) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<vaultkeeper_custody::CustodyOutcome<alloc::vec::Vec<u8>>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: core::marker::Sync + 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
 pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::signing_suites<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<vaultkeeper_custody::types::SigningAlgorithm>, vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
-pub struct vaultkeeper_custody::PresenceEvidence
+#[non_exhaustive] pub struct vaultkeeper_custody::PresenceEvidence
 pub vaultkeeper_custody::PresenceEvidence::at: u64
 pub vaultkeeper_custody::PresenceEvidence::mechanism: alloc::string::String
 pub vaultkeeper_custody::PresenceEvidence::vouched_by: vaultkeeper_custody::VouchingParty
 impl vaultkeeper_custody::PresenceEvidence
+pub fn vaultkeeper_custody::PresenceEvidence::new(alloc::string::String, u64) -> Self
 pub fn vaultkeeper_custody::PresenceEvidence::per_approval_action(&self) -> bool
 pub struct vaultkeeper_custody::SecretValue(_)
 impl vaultkeeper_custody::types::SecretValue

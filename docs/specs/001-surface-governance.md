@@ -257,7 +257,9 @@ persisted keys before issuing the lease, using the same clock as `setup`.
   asset version and presence evidence. The default methods forward to the existing operations and leave
   both fields empty. Existing capability checks continue to describe what an instance can enforce before
   the call. `PresenceEvidence` records the mechanism, Unix seconds of observation, and `vouched_by`, a
-  `VouchingParty` from spec 002. Its `per_approval_action()` is true by construction. Custody supplies
+  `VouchingParty` from spec 002. The exhaustive custody enum currently permits only Vaultkeeper; other parties
+  require a re-checkable evidence payload. `PresenceEvidence` and `CustodyOutcome<T>` are non-exhaustive and
+  provide constructors for downstream backends. `PresenceEvidence::per_approval_action()` is true by construction. Custody supplies
   evidence only when the successful operation established that it required its own fresh human action.
   The YubiKey read and store paths report `hardware-touch` vouched for by Vaultkeeper when the successful
   challenge-response reported waiting for a touch and `HostPlatform::unix_time_secs` supplied an observation

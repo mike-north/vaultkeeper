@@ -560,27 +560,33 @@ pub trait SecretBackend: Send + Sync {
 
     /// Store a secret and return any version or fresh presence established by that write.
     /// The default delegates to [`Self::store`] without claiming either fact.
+    /// A wrapping backend must forward this method to preserve the inner outcome;
+    /// delegating only `store` loses its evidence and version.
     async fn store_with_outcome(
         &self,
         id: &str,
         secret: &crate::SecretValue,
     ) -> Result<CustodyOutcome<()>, VaultError> {
-        self.store(id, secret).await.map(CustodyOutcome::unobserved)
+        self.store(id, secret).await.map(CustodyOutcome::new)
     }
 
     /// Retrieve a secret and return any version or fresh presence established by that read.
     /// The default delegates to [`Self::retrieve`] without claiming either fact.
+    /// A wrapping backend must forward this method to preserve the inner outcome;
+    /// delegating only `retrieve` loses its evidence and version.
     async fn retrieve_with_outcome(
         &self,
         id: &str,
     ) -> Result<CustodyOutcome<crate::SecretValue>, VaultError> {
-        self.retrieve(id).await.map(CustodyOutcome::unobserved)
+        self.retrieve(id).await.map(CustodyOutcome::new)
     }
 
     /// Delete a secret and return any version or fresh presence established by that removal.
     /// The default delegates to [`Self::delete`] without claiming either fact.
+    /// A wrapping backend must forward this method to preserve the inner outcome;
+    /// delegating only `delete` loses its evidence and version.
     async fn delete_with_outcome(&self, id: &str) -> Result<CustodyOutcome<()>, VaultError> {
-        self.delete(id).await.map(CustodyOutcome::unobserved)
+        self.delete(id).await.map(CustodyOutcome::new)
     }
 
     /// Returns this backend's presence-capability view when it implements
@@ -857,14 +863,14 @@ pub trait SigningBackend: SecretBackend {
 
     /// Sign and return any key version or fresh presence established by that signature.
     /// The default delegates to [`Self::sign_with_key`] without claiming either fact.
+    /// A wrapping backend must forward this method to preserve the inner outcome;
+    /// delegating only `sign_with_key` loses its evidence and version.
     async fn sign_with_outcome(
         &self,
         id: &str,
         data: &[u8],
     ) -> Result<CustodyOutcome<Vec<u8>>, VaultError> {
-        self.sign_with_key(id, data)
-            .await
-            .map(CustodyOutcome::unobserved)
+        self.sign_with_key(id, data).await.map(CustodyOutcome::new)
     }
 }
 
