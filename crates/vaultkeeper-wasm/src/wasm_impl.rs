@@ -563,6 +563,11 @@ impl Drop for JsTrustLock {
 
 #[async_trait::async_trait(?Send)]
 impl HostPlatform for JsHostPlatform {
+    fn unix_time_secs(&self) -> Option<u64> {
+        let milliseconds = js_sys::Date::now();
+        (milliseconds.is_finite() && milliseconds >= 0.0).then(|| (milliseconds / 1000.0) as u64)
+    }
+
     async fn exec(
         &self,
         cmd: &str,

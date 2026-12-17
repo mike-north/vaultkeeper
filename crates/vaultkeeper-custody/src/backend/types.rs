@@ -1,5 +1,6 @@
 //! Backend trait definitions and host platform abstraction.
 
+use super::outcome::CustodyOutcome;
 use crate::errors::VaultError;
 use crate::types::{SigningAlgorithm, SigningPublicKey};
 pub use crate::util::key_unlock::KeyUnlock;
@@ -549,6 +550,12 @@ pub trait HostPlatform: Send + Sync {
     /// Get platform type.
     fn platform(&self) -> Platform;
 
+    /// Current host wall time as Unix seconds, for dating observations of presence.
+    /// With no clock, custody can still return an operation's result without evidence.
+    fn unix_time_secs(&self) -> Option<u64> {
+        None
+    }
+
     /// Get config directory.
     fn config_dir(&self) -> &Path;
 
@@ -600,6 +607,37 @@ pub trait SecretBackend: Send + Sync {
 
     /// Check whether a secret exists for the given id.
     async fn exists(&self, id: &str) -> Result<bool, VaultError>;
+
+    /// Store a secret and return any version or fresh presence established by that write.
+    /// The default delegates to [`Self::store`] without claiming either fact.
+    /// A wrapping backend must forward this method to preserve the inner outcome;
+    /// delegating only `store` loses its evidence and version.
+    async fn store_with_outcome(
+        &self,
+        id: &str,
+        secret: &crate::SecretValue,
+    ) -> Result<CustodyOutcome<()>, VaultError> {
+        self.store(id, secret).await.map(CustodyOutcome::new)
+    }
+
+    /// Retrieve a secret and return any version or fresh presence established by that read.
+    /// The default delegates to [`Self::retrieve`] without claiming either fact.
+    /// A wrapping backend must forward this method to preserve the inner outcome;
+    /// delegating only `retrieve` loses its evidence and version.
+    async fn retrieve_with_outcome(
+        &self,
+        id: &str,
+    ) -> Result<CustodyOutcome<crate::SecretValue>, VaultError> {
+        self.retrieve(id).await.map(CustodyOutcome::new)
+    }
+
+    /// Delete a secret and return any version or fresh presence established by that removal.
+    /// The default delegates to [`Self::delete`] without claiming either fact.
+    /// A wrapping backend must forward this method to preserve the inner outcome;
+    /// delegating only `delete` loses its evidence and version.
+    async fn delete_with_outcome(&self, id: &str) -> Result<CustodyOutcome<()>, VaultError> {
+        self.delete(id).await.map(CustodyOutcome::new)
+    }
 
     /// Returns this backend's presence-capability view when it implements
     /// [`PresenceCapableBackend`], or `None` otherwise.
@@ -700,9 +738,7 @@ pub struct BackendCapabilities {
 
     /// The keyed operations for which this instance actually forces a fresh
     /// per-use human action. When `None`, a `presence_per_use: true` instance
-    /// is taken to force presence for **all** keyed operations — the default
-    /// for a touch device (e.g. a YubiKey whose challenge-response touch fires
-    /// on every `store`/`retrieve`/`delete`).
+    /// is taken to force presence for **all** keyed operations.
     ///
     /// A backend that can force presence for only *some* operations must list
     /// exactly those, so a presence-per-use request for an **uncovered**
@@ -762,7 +798,9 @@ impl BackendCapabilities {
 /// [`PresenceCapableBackend::get_capabilities`] must reflect the **current
 /// configured/live state** of the instance (configuration, or a live
 /// device/session probe) rather than a hardcoded per-type answer, and must
-/// not itself trigger a human-presence prompt.
+/// not itself trigger a human-presence prompt. A capability report describes
+/// what the backend can enforce. Evidence for an individual action comes from
+/// the outcome of the operation that forced it.
 ///
 /// # Capability self-report trust limit (issue #242 AC5)
 ///
@@ -872,6 +910,18 @@ pub trait SigningBackend: SecretBackend {
     /// Returns [`VaultError::SigningKeyNotFound`] if no signing key exists
     /// under `id`.
     async fn sign_with_key(&self, id: &str, data: &[u8]) -> Result<Vec<u8>, VaultError>;
+
+    /// Sign and return any key version or fresh presence established by that signature.
+    /// The default delegates to [`Self::sign_with_key`] without claiming either fact.
+    /// A wrapping backend must forward this method to preserve the inner outcome;
+    /// delegating only `sign_with_key` loses its evidence and version.
+    async fn sign_with_outcome(
+        &self,
+        id: &str,
+        data: &[u8],
+    ) -> Result<CustodyOutcome<Vec<u8>>, VaultError> {
+        self.sign_with_key(id, data).await.map(CustodyOutcome::new)
+    }
 }
 
 /// Refuse an unadvertised suite before generating or persisting key material.

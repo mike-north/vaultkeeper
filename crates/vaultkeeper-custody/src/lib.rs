@@ -19,8 +19,8 @@ mod util;
 pub use util::persistent_key;
 
 pub use backend::{
-    BackendCapabilities, InMemoryBackend, PresenceCapableBackend, PresenceOperation,
-    get_backend_capabilities, is_presence_capable_backend,
+    BackendCapabilities, CustodyOutcome, InMemoryBackend, PresenceCapableBackend, PresenceEvidence,
+    PresenceOperation, VouchingParty, get_backend_capabilities, is_presence_capable_backend,
 };
 pub use errors::VaultError;
 pub use types::{BackendConfig, SecretValue, SigningAlgorithm, SigningPublicKey};
