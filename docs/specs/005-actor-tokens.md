@@ -1,0 +1,209 @@
+# Architecture Spec — Actor tokens and the owner key
+
+Some callers only need a secret put to use. Others need to **operate vaultkeeper itself**: answer an approval,
+revoke something, set up a vault somewhere else. This spec says who such a caller is, where its authority comes
+from, and what it can never do.
+
+An **actor** is anything that holds a key and acts through vaultkeeper: a person, an agent, a pod, a daemon. An
+**actor token** is a signed statement of which operations the holder of one key may perform, on which targets.
+All authority starts at an **owner key**.
+
+This spec states a target design. It changes no committed surface artifact. It builds on
+[spec 003](003-layer-split.md) (custody, keeper, delivery, the use flow) and
+[spec 004](004-change-set-signing.md) (signing key roles, revocation statements).
+
+## §0 Status of each part
+
+**Stated by the owner** (2026-12-16).
+
+| Direction                                                                                                          | Where |
+| ------------------------------------------------------------------------------------------------------------------ | ----- |
+| An actor token lets its holder perform operations through vaultkeeper. It is not a credential placeholder.         | §2    |
+| People, agents, pods and daemons are actors under one model. The only thing that separates them is who supervises. | §1    |
+| An agent can be in a supervisory role over other actors. What limits an actor is the scope it was given.           | §1    |
+| Authority starts at an owner key, which is a different key from the store key.                                     | §3    |
+| The owner's private key stays in a system made to hold it. vaultkeeper asks for a signature and never handles it.  | §3    |
+| Human presence is supported and configurable, and never required.                                                  | §3    |
+| Sharing limited access with another person works like a remote vault whose daemon holds authority over that vault. | §6    |
+
+**Proposed by this spec, not ratified.** Everything else. In particular: the first set of scopes (§4.1),
+narrowing (§4.2), the enrollment rule (§4.3), a second owner key (§3.3), post-quantum as the default here
+(§3.4), and every term in §8. Merging this spec accepts them as the design to build against. It does not add
+glossary rows to spec 001 §3.3.
+
+**Open.** §9.
+
+## §1 What the design guarantees (NORMATIVE, proposed)
+
+- **AT1. All authority traces to the owner.** Every operation a keeper performs for an actor is backed by an
+  unbroken chain of signatures that ends at an owner key the keeper pins.
+- **AT2. Authority only narrows.** No token, enrollment or combination of them gives a holder an operation or a
+  target that its issuer did not hold.
+- **AT3. One model for every actor.** The keeper has no notion of "human" or "agent". It reads keys, scopes and
+  the chain. An agent may supervise other actors, including people, when its scope says so.
+- **AT4. Supervision is the chain.** An actor's **supervisor** is whoever signed its token. A supervisor can
+  end what it issued, and ending a token ends everything signed under it.
+- **AT5. vaultkeeper never holds an owner private key.** Neither a keeper nor a client can read it.
+- **AT6. No operation requires a person.** Presence is a setting of a key (spec 004 CS8).
+- **AT7. Lost state never restores authority.** A restart, a deleted file or a stale copy can remove authority
+  and cannot bring back a token that was ended.
+
+## §2 Actor tokens and credential placeholders
+
+|                              | Credential placeholder or lease        | Actor token                                         |
+| ---------------------------- | -------------------------------------- | --------------------------------------------------- |
+| Lets the holder              | Have one secret put to use             | Perform an operation on vaultkeeper                 |
+| Decided by                   | Policy over the attempt (spec 003 §5)  | The token chain, then policy                        |
+| Bound to                     | A record in one keeper                 | The holder's public key                             |
+| Verified                     | By lookup in the keeper that issued it | By signature, by any keeper that pins the owner key |
+| Can give authority to others | No                                     | Only by enrollment (§4.3)                           |
+
+Holding an actor token releases no secret. An actor that needs a secret used goes through the use flow like
+any other caller.
+
+## §3 The owner key
+
+### 3.1 What it is for
+
+The owner key is a **signing key**. It signs actor tokens, and it decrypts nothing. It is used rarely: to
+issue a token, to start a daemon's authority, and to change what an actor may do.
+
+It is not the **store key** (spec 001, store key unlock), which only encrypts the file store at rest. So a
+stolen owner key does not open a store, and an open store gives nobody authority.
+
+### 3.2 Custody
+
+- The private half lives in a backend that signs without releasing it: the Secure Enclave, a YubiKey,
+  1Password, or the login keychain with a non-extractable key. vaultkeeper passes the bytes to be signed and
+  gets a signature back (spec 003 CU3).
+- These backends differ in strength, and vaultkeeper reports which one signed rather than treating them as
+  equal. A hardware key cannot be copied. A key in 1Password can be exported by someone who controls the
+  1Password account. A login keychain key is protected only as well as the user's session.
+- Every owner signature covers a statement that names its own type, so a signature made for one purpose cannot
+  be replayed as another.
+
+**Starting a daemon.** A keeper that runs as a daemon starts with no authority. It makes its own key pair, and
+the owner signs a token for that public key. The daemon holds only what the token says, and the owner private
+key never reaches it. Unlocking the daemon's store is a separate step.
+
+### 3.3 More than one owner key (proposed)
+
+A keeper pins a list of owner public keys. Losing the only owner key would leave no way to issue or change
+authority, so a deployment should pin a second key, held in a different device, or set up a recovery path
+before it needs one.
+
+Whoever can edit a keeper's pinned list controls that keeper. Where the keeper and its actors run as the same
+user, that protection is only as strong as the account. A keeper under its own user or in its own container
+protects the list from its actors.
+
+### 3.4 Signing suite
+
+The default suite is ML-DSA, following spec 003 §7 and spec 004. A classical suite is used only when the person
+creating the key names it. This matters here because not every place that can hold a non-exportable key can
+hold an ML-DSA one: as of 2026-12-16 the 1Password SSH agent documents only Ed25519 and RSA. Which backends can
+offer ML-DSA is a backend capability, to be checked when the work starts.
+
+## §4 The token
+
+A token is a signed statement (a compact JWS) with: a version, an id, the issuer's key id, the holder's public
+key and suite, the scopes, an expiry, and the id of the token it was issued under, if any.
+
+It is **not a bearer credential**. Every request is signed by the holder's key over the operation, its target
+and a fresh value from the keeper, so a copied token is useless without the private key.
+
+A keeper allows an operation only when all of these hold: the chain verifies to a pinned owner key, every link
+is unexpired and not ended, the scope names this operation and this target, the request is signed by the holder,
+and policy does not deny it. Anything unknown or unverifiable is a deny (spec 003 KP3).
+
+### 4.1 Scopes (proposed)
+
+A scope is an operation **and the targets it applies to**. There is no scope over every target.
+
+| Scope         | Lets the holder                                          | Target                          |
+| ------------- | -------------------------------------------------------- | ------------------------------- |
+| `approve`     | Answer approval requests and approve change sets         | Named approval keys or profiles |
+| `revoke`      | End leases and tokens, and ask for revocation statements | Named keys or issuers           |
+| `vault-setup` | Set up a remote vault and put entries in it              | One named pod or vault          |
+
+These are the first set. A scope never changes what a signing key may sign: an `approve` key and a `revoke`
+key keep their single roles (spec 004 CS7). Creating or removing a pod is not a vaultkeeper operation and no
+scope covers it.
+
+### 4.2 Narrowing (proposed)
+
+A token may be issued with any subset of the issuer's operations, targets and lifetime, and nothing more
+(AT2). The keeper checks this at every link when it verifies, not only when the token is made.
+
+Only an owner key issues tokens.
+
+### 4.3 Enrolling a key (proposed, after the first set)
+
+`enroll` lets an actor add another key under itself. It is how an agent comes to supervise others. It is held
+back from the first set because a key that can add keys could otherwise give itself approval power. It is safe
+under this rule:
+
+1. The new key gets only scopes and targets the enrolling actor already holds.
+2. It never gets `enroll`, so it cannot add further keys.
+3. It never gets the power to issue tokens.
+4. It expires no later than the enrolling actor's token, and ends when that token ends.
+
+An enrollment therefore never raises anyone's authority. Giving a key more than its enroller holds stays an
+owner action. Supervision is one level deep below a token the owner issued. Whether that is enough is open
+(§9).
+
+## §5 Ending a token
+
+The owner, or the token's supervisor, or a holder of `revoke` over its issuer, ends a token by id. A keeper
+keeps ended ids on disk, signed, until the token would have expired, and does not start if it cannot read and
+verify that record (AT7).
+
+A keeper that cannot be reached does not learn of an ending. Its exposure is bounded by the token's expiry, so
+tokens for remote keepers are short-lived and renewed.
+
+## §6 Shared and remote vaults
+
+Giving a co-developer on the same machine limited access is not a permission inside the main vault. It is a
+**second vault** holding only what they should have, served by a keeper that holds a token over that vault and
+no other. Their actor token names their key and that vault. The main vault's store key is never given to that
+keeper, so no error in scope checking can reach the main vault.
+
+A pod is the same shape: a keeper elsewhere, a vault of its own, and a token that covers only that.
+
+## §7 What this does not protect against
+
+- Someone who can rewrite a keeper's pinned owner keys, or root on its host.
+- A holder using its authority badly within its scope. Scope, expiry and policy limit the damage.
+- A compromised machine asking the owner to sign something other than what it shows. A signing device with no
+  display cannot prevent this (spec 004 §4.3).
+
+## §8 Vocabulary (proposed)
+
+| Term            | Meaning                                                                                       |
+| --------------- | --------------------------------------------------------------------------------------------- |
+| **actor**       | Anything that holds a key and acts through vaultkeeper.                                       |
+| **actor token** | The signed statement of what one actor may do. Distinct from the lease **token** of spec 001. |
+| **owner key**   | A pinned signing key that all authority traces to.                                            |
+| **scope**       | One operation and the targets it applies to.                                                  |
+| **supervisor**  | The actor that signed another actor's token or enrollment.                                    |
+| **enroll**      | Add a key under an actor, with no more than that actor holds.                                 |
+
+This spec uses "issue" and does not use "grant" or "mint", which spec 001 §3.3 bans.
+
+## §9 Open questions (owner)
+
+| #   | Question                                                                                                                                                           | Recommendation                                                       |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------- |
+| 1   | Are `approve`, `revoke` and `vault-setup` the right first set, with `enroll` after them?                                                                           | Yes.                                                                 |
+| 2   | Is one level of supervision below an owner-issued token enough? A lead agent that runs workers which run their own helpers needs more.                             | Start with one. Add depth with a limit written into the token.       |
+| 3   | May either owner key remove the other? If so, one stolen key can lock out the real owner.                                                                          | Removing an owner key needs a second owner key or the recovery path. |
+| 4   | Second owner key or recovery path?                                                                                                                                 | A second hardware key, kept elsewhere.                               |
+| 5   | Is a classical suite acceptable for an owner key where no ML-DSA holder exists yet?                                                                                | Yes, when named at creation, as spec 004 allows for approval keys.   |
+| 6   | Should signing a daemon's token also unlock its store, so starting it is one act?                                                                                  | No. Keep authority and unlock apart.                                 |
+| 7   | How long may a token for a remote keeper live before renewal?                                                                                                      | Hours to days, set per token.                                        |
+| 8   | A signed policy document for a pod (spec 003 §5.5.3) says what secrets may be used, and an actor token says what may be done. Is one owner key the signer of both? | Yes, as two statement types.                                         |
+
+## §10 Verification
+
+Before implementation, a TLA+ model checks AT1, AT2, AT4 and AT7 across issuing, enrolling, ending, restarting
+and losing an owner key. Each rule in §4.2, §4.3 and §5 gets a configuration that breaks it on purpose and
+fails.
