@@ -48,6 +48,11 @@ glossary rows to spec 001 §3.3.
 - **AT7. Lost state never restores authority.** A restart, a deleted file or a stale copy can remove authority
   and cannot bring back a token that was ended.
 
+**Supervision is a role, not a kind of actor (principle, stated by the owner).** An agent with high initiative
+and high agency is expected to supervise. Whether it may is a question of what scope it was given, never of
+whether it is an agent. In this design an actor comes to supervise by enrolling others (§4.3), so until
+`enroll` is in the set, only an owner supervises. §9 question 1 is whether that wait is acceptable.
+
 ## §2 Actor tokens and credential placeholders
 
 |                              | Credential placeholder or lease        | Actor token                                         |
@@ -191,16 +196,16 @@ This spec uses "issue" and does not use "grant" or "mint", which spec 001 §3.3 
 
 ## §9 Open questions (owner)
 
-| #   | Question                                                                                                                                                           | Recommendation                                                       |
-| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------- |
-| 1   | Are `approve`, `revoke` and `vault-setup` the right first set, with `enroll` after them?                                                                           | Yes.                                                                 |
-| 2   | Is one level of supervision below an owner-issued token enough? A lead agent that runs workers which run their own helpers needs more.                             | Start with one. Add depth with a limit written into the token.       |
-| 3   | May either owner key remove the other? If so, one stolen key can lock out the real owner.                                                                          | Removing an owner key needs a second owner key or the recovery path. |
-| 4   | Second owner key or recovery path?                                                                                                                                 | A second hardware key, kept elsewhere.                               |
-| 5   | Is a classical suite acceptable for an owner key where no ML-DSA holder exists yet?                                                                                | Yes, when named at creation, as spec 004 allows for approval keys.   |
-| 6   | Should signing a daemon's token also unlock its store, so starting it is one act?                                                                                  | No. Keep authority and unlock apart.                                 |
-| 7   | How long may a token for a remote keeper live before renewal?                                                                                                      | Hours to days, set per token.                                        |
-| 8   | A signed policy document for a pod (spec 003 §5.5.3) says what secrets may be used, and an actor token says what may be done. Is one owner key the signer of both? | Yes, as two statement types.                                         |
+| #   | Question                                                                                                                                                           | Recommendation                                                                                               |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------ |
+| 1   | Are `approve`, `revoke` and `vault-setup` the right first set, with `enroll` after them?                                                                           | Yes, if agents supervising others can wait one step. Otherwise `enroll` moves into the first set under §4.3. |
+| 2   | Is one level of supervision below an owner-issued token enough? A lead agent that runs workers which run their own helpers needs more.                             | Start with one. Add depth with a limit written into the token.                                               |
+| 3   | May either owner key remove the other? If so, one stolen key can lock out the real owner.                                                                          | Removing an owner key needs a second owner key or the recovery path.                                         |
+| 4   | Second owner key or recovery path?                                                                                                                                 | A second hardware key, kept elsewhere.                                                                       |
+| 5   | Is a classical suite acceptable for an owner key where no ML-DSA holder exists yet?                                                                                | Yes, when named at creation, as spec 004 allows for approval keys.                                           |
+| 6   | Should signing a daemon's token also unlock its store, so starting it is one act?                                                                                  | No. Keep authority and unlock apart.                                                                         |
+| 7   | How long may a token for a remote keeper live before renewal?                                                                                                      | Hours to days, set per token.                                                                                |
+| 8   | A signed policy document for a pod (spec 003 §5.5.3) says what secrets may be used, and an actor token says what may be done. Is one owner key the signer of both? | Yes, as two statement types.                                                                                 |
 
 ## §10 Verification
 
