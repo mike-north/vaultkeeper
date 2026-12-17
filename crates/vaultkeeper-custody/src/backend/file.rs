@@ -2291,10 +2291,15 @@ mod tests {
                 pause.reached.notify_one();
                 pause.resume.notified().await;
             }
-            let data = self.read_file(from).await?;
-            self.write_file(to, &data, 0o600).await?;
-            self.delete_file(from).await?;
+            let mut files = self.files.lock().unwrap();
+            let data = files
+                .remove(from)
+                .ok_or_else(|| VaultError::Other(format!("Not found: {}", from.display())))?;
+            files.insert(to.to_path_buf(), data);
             Ok(())
+        }
+        fn supports_atomic_rename(&self) -> bool {
+            true
         }
         async fn list_dir(&self, path: &Path) -> Result<Vec<String>, VaultError> {
             if self.deny_list.lock().unwrap().contains(path) {

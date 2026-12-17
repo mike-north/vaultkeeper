@@ -834,6 +834,17 @@ mod tests {
             self.files.lock().unwrap().remove(path);
             Ok(())
         }
+        async fn rename_file(&self, from: &Path, to: &Path) -> Result<(), VaultError> {
+            let mut files = self.files.lock().unwrap();
+            let data = files
+                .remove(from)
+                .ok_or_else(|| VaultError::Other(format!("Not found: {}", from.display())))?;
+            files.insert(to.to_path_buf(), data);
+            Ok(())
+        }
+        fn supports_atomic_rename(&self) -> bool {
+            true
+        }
         async fn write_file_if_absent(
             &self,
             path: &Path,
