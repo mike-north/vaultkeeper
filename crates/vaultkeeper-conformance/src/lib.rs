@@ -65,13 +65,13 @@ pub struct ConformanceCase {
     /// init` — see #98 / #235).
     #[serde(default)]
     pub expected_config_file: Option<OutputMatcher>,
-    /// Additional files to write under the isolated config dir before
-    /// running, as `(path relative to the config dir, content)` pairs.
+    /// Additional files to install in order under the isolated config dir,
+    /// as `(path relative to the config dir, fixture)` pairs.
     /// Parent directories are created as needed. Used for cases that need a
     /// real on-disk fixture beyond `config.json` — e.g. a `run`/`profile`
     /// case that needs a loadable `profiles/<name>.json` (issue #279).
     #[serde(default)]
-    pub extra_files: Vec<(String, String)>,
+    pub extra_files: Vec<(String, ExtraFile)>,
     /// StubTool axes (issue #313): world-mutation, state-conditional-response,
     /// and shape-assertion, exercised directly against a `StubTool`-driven
     /// fake CLI rather than the file-backend `vaultkeeper` binary this
@@ -83,6 +83,26 @@ pub struct ConformanceCase {
     /// `packages/cli-tests`' stub-tool axis test) drives this field.
     #[serde(default)]
     pub stub_scenario: Option<StubScenario>,
+}
+
+/// A filesystem fixture with bytes or another name for a previously created file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ExtraFile {
+    /// File contents written verbatim.
+    Content(String),
+    /// A hard link to an existing path inside the isolated config directory.
+    HardLink {
+        /// Source of the hard link, relative to the config directory.
+        #[serde(rename = "hardLinkTo")]
+        target: String,
+    },
+}
+
+impl From<&str> for ExtraFile {
+    fn from(content: &str) -> Self {
+        Self::Content(content.to_owned())
+    }
 }
 
 /// A world-mutation/state-conditional/shape-assertion scenario (issue #313):
@@ -948,7 +968,7 @@ const KEY_STATE_NULL_PREVIOUS: &str = "BQUFBQUFBQUFBQUF:xKDtpHaqR/V7JD3n+wvf0g==
 /// Recovery guidance every unusable `keys.enc` error carries.
 const UNUSABLE_KEY_STATE_GUIDANCE: &str = "exists but cannot be authenticated or parsed with .keys.wrap, so vaultkeeper will not replace it";
 
-fn key_state_files(envelope: &str) -> Vec<(String, String)> {
+fn key_state_files(envelope: &str) -> Vec<(String, ExtraFile)> {
     vec![
         (".keys.wrap".into(), KEY_STATE_WRAP.into()),
         ("keys.enc".into(), envelope.into()),
@@ -957,7 +977,7 @@ fn key_state_files(envelope: &str) -> Vec<(String, String)> {
 
 fn unusable_key_state_case(
     name: &str,
-    extra_files: Vec<(String, String)>,
+    extra_files: Vec<(String, ExtraFile)>,
     stderr_regex: &str,
 ) -> ConformanceCase {
     ConformanceCase {
@@ -1004,18 +1024,32 @@ fn unusable_key_state_cases() -> Vec<ConformanceCase> {
         unusable_key_state_case(
             "a directory at keys.enc is reported with recovery steps",
             // A file inside it makes the runner create `keys.enc` as a directory.
-            vec![("keys.enc/placeholder".into(), String::new())],
+            vec![("keys.enc/placeholder".into(), "".into())],
             r"keys\.enc is not a regular file, so vaultkeeper will not read or replace it\. Move it aside and restore keys\.enc and \.keys\.wrap",
         ),
         unusable_key_state_case(
             "a directory at .keys.wrap is reported with recovery steps",
             vec![
-                (".keys.wrap/placeholder".into(), String::new()),
+                (".keys.wrap/placeholder".into(), "".into()),
                 ("keys.enc".into(), KEY_STATE_FRACTIONAL_GRACE.into()),
             ],
             &format!(
                 r"Refusing to use wrapping key file at \S*\.keys\.wrap: it is not a regular file, so vaultkeeper will not read or replace it\.(.|\n)*keys\.enc {guidance}"
             ),
+        ),
+        unusable_key_state_case(
+            "a hard-linked wrapping key is refused with recovery steps",
+            {
+                let mut files = key_state_files(KEY_STATE_FRACTIONAL_GRACE);
+                files.push((
+                    "wrapping-key-alias".into(),
+                    ExtraFile::HardLink {
+                        target: ".keys.wrap".into(),
+                    },
+                ));
+                files
+            },
+            r"\.keys\.wrap because it has more than one hard link\..*outside the store.*(?:-samefile|fsutil hardlink list).*remove the extra link",
         ),
         ConformanceCase {
             name: "a fractional grace expiry written by older TypeScript is accepted".into(),

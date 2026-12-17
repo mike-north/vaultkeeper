@@ -12,6 +12,7 @@ import * as crypto from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 
 const decryptGcmSpy = vi.hoisted(() => vi.fn())
 /** Every wrapping-key buffer handed to the backend, to check it is zeroed. */
@@ -49,6 +50,7 @@ vi.mock('../../../src/util/at-rest.js', async (importOriginal) => {
 import { FileBackend } from '../../../src/backend/file-backend.js'
 import { decryptGcm, encryptGcm } from '../../../src/util/at-rest.js'
 import { encodeKeyFile } from '../../../src/util/key-unlock.js'
+import { withPublicationLock } from '../../../src/util/publication-lock.js'
 import { DecryptionError, FilesystemError, SecretNotFoundError } from '../../../src/errors.js'
 
 describe('FileBackend ownership probes', () => {
@@ -942,18 +944,81 @@ describe.skipIf(process.platform === 'win32')('FileBackend refuses linked entrie
     }
   })
 
-  it('replaces a hard-linked entry instead of writing through it', async () => {
+  it.each(['store', 'delete'])(
+    'refuses to %s a hard-linked .sec record in an already-keyed store',
+    async (operation) => {
+      const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-hardlinked-sec-'))
+      try {
+        const storageDir = path.join(configDir, 'store')
+        const backend = new FileBackend(storageDir, configDir)
+        await backend.store('victim', 'original')
+        const entry = path.join(storageDir, `${hexId('victim')}.sec`)
+        const outside = path.join(configDir, 'outside.enc')
+        await fs.rename(path.join(storageDir, `${hexId('victim')}.enc`), entry)
+        const ciphertext = await fs.readFile(entry)
+        await fs.link(entry, outside)
+        const mutate = () =>
+          operation === 'store' ? backend.store('victim', 'replacement') : backend.delete('victim')
+
+        const result: unknown = await mutate().catch((error: unknown) => error)
+        expect(result).toBeInstanceOf(FilesystemError)
+        expect(result).toMatchObject({ code: 'EMLINK', path: entry })
+        expect(result instanceof Error ? result.message : '').toContain('outside the store')
+        expect(await fs.readFile(entry)).toEqual(ciphertext)
+        expect(await fs.readFile(outside)).toEqual(ciphertext)
+        await fs.unlink(outside)
+        await expect(mutate()).resolves.toBeUndefined()
+      } finally {
+        await fs.rm(configDir, { recursive: true, force: true })
+      }
+    },
+  )
+
+  it('waits for stage cleanup before updating a .sec record', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-live-sec-'))
+    try {
+      const backend = new FileBackend(dir)
+      await backend.store('victim', 'original')
+      const stage = path.join(dir, `${hexId('victim')}.enc`)
+      const entry = path.join(dir, `${hexId('victim')}.sec`)
+      const { writing, observed } = await withPublicationLock(dir, async () => {
+        await fs.link(stage, entry)
+        const writing = backend.store('victim', 'replacement')
+        const observed = await Promise.race([
+          writing.then(
+            () => 'returned',
+            () => 'refused',
+          ),
+          sleep(100, 'waiting'),
+        ])
+        await fs.unlink(stage)
+        return { writing, observed }
+      })
+      await writing
+      expect(observed).toBe('waiting')
+      await expect(backend.retrieve('victim')).resolves.toBe('replacement')
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses to read or overwrite a hard-linked established entry', async () => {
     const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-hardlinked-'))
     const storageDir = path.join(configDir, 'custom')
     await fs.mkdir(storageDir, { recursive: true })
     const outside = path.join(configDir, 'victim-target')
     await fs.writeFile(outside, 'not a secret envelope')
-    await fs.link(outside, path.join(storageDir, `${hexId('victim')}.enc`))
+    const entry = path.join(storageDir, `${hexId('victim')}.enc`)
+    await fs.link(outside, entry)
     const backend = new FileBackend(storageDir, configDir)
 
     try {
-      await backend.store('victim', 'value')
+      await expect(backend.retrieve('victim')).rejects.toMatchObject({ code: 'EMLINK' })
+      await expect(backend.store('victim', 'value')).rejects.toMatchObject({ code: 'EMLINK' })
+      await expect(fs.stat(entry)).resolves.toMatchObject({ nlink: 2 })
       await expect(fs.readFile(outside, 'utf8')).resolves.toBe('not a secret envelope')
+      await fs.unlink(entry)
+      await backend.store('victim', 'value')
       await expect(backend.retrieve('victim')).resolves.toBe('value')
     } finally {
       await fs.rm(configDir, { recursive: true, force: true })

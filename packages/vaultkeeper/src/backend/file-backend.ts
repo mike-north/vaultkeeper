@@ -46,12 +46,14 @@ import {
   isGcmEnvelope,
   mayDecryptAsGcmEnvelope,
   openWrapKeyUnlessSealed,
+  hardLinkedFile,
+  readFileThroughHandle,
   readRegularFile,
   readWrapKey,
   replaceFile,
 } from '../util/at-rest.js'
 import { decodeKeyFileForProof } from '../util/key-unlock.js'
-import { makeOwnerOnlyDir, publishKeyFile } from '../util/publish-file.js'
+import { afterPublicationSettles, makeOwnerOnlyDir, publishKeyFile } from '../util/publish-file.js'
 import { getDefaultConfigDir, getPlatformDefaultConfigDir } from '../config.js'
 import type { ListableBackend, SigningBackend } from './types.js'
 import type { SigningAlgorithm, SigningPublicKey } from '../types.js'
@@ -284,15 +286,30 @@ function linkedEntryDeleteError(err: FilesystemError): FilesystemError {
  * as a native signing identity or wrapping key in the config directory.
  */
 async function regularEntryExists(entryPath: string, resource: string): Promise<boolean> {
-  let stats: Awaited<ReturnType<typeof fs.lstat>>
-  try {
-    stats = await fs.lstat(entryPath)
-  } catch (err) {
-    if (isMissing(err)) return false
-    throw toFilesystemError(err, resource, entryPath, 'read')
-  }
+  const stats = await checkedEntryMetadata(entryPath, resource)
+  if (stats === undefined) return false
   if (!stats.isFile()) throw notRegularFileError(entryPath, resource)
   return true
+}
+
+/** Inspect the leaf without opening its payload. A temporary publisher alias
+ * must be gone before this entry can authorize a replacement or removal. */
+async function checkedEntryMetadata(entryPath: string, resource: string) {
+  const inspect = async () => {
+    try {
+      return await fs.lstat(entryPath)
+    } catch (err) {
+      if (isMissing(err)) return undefined
+      throw toFilesystemError(err, resource, entryPath, 'read')
+    }
+  }
+  const initial = await inspect()
+  if (!(initial?.isFile() && initial.nlink > 1)) return initial
+  return afterPublicationSettles(entryPath, async () => {
+    const settled = await inspect()
+    if (settled?.isFile() && settled.nlink > 1) throw hardLinkedFile(entryPath, resource)
+    return settled
+  })
 }
 
 /**
@@ -308,6 +325,7 @@ async function readRegularEntry(entryPath: string, resource: string): Promise<Bu
 
 /** Remove a directory entry, reporting whether this call removed it. */
 async function unlinkIfPresent(entryPath: string, resource = 'secret file'): Promise<boolean> {
+  await checkedEntryMetadata(entryPath, resource)
   try {
     await fs.unlink(entryPath)
     return true
@@ -509,9 +527,11 @@ export class FileBackend implements ListableBackend, SigningBackend {
     } finally {
       key.fill(0)
     }
-    // Rename replaces a link planted at the entry name instead of writing
-    // through it.
-    await replaceFile(entryPath, encrypted, 'secret file')
+    // Confirm the actual destination before replacement, including a .sec
+    // selected because the older namespace was reserved.
+    await replaceFile(entryPath, encrypted, 'secret file', async () => {
+      await checkedEntryMetadata(entryPath, 'secret file')
+    })
   }
 
   /**
@@ -1043,21 +1063,18 @@ export class FileBackend implements ListableBackend, SigningBackend {
     encoded: string,
     mode?: 'active' | 'repair',
   ): Promise<boolean> {
-    let wrapKey: Buffer
-    try {
-      wrapKey = await fs.readFile(wrapPath)
-    } catch (err) {
-      if (err instanceof Error && 'code' in err && err.code === 'ENOENT') {
-        if (mode === 'active')
-          throw toFilesystemError(err, 'signing wrapping key', wrapPath, 'read')
-        return false
-      }
-      throw toFilesystemError(err, 'signing wrapping key', wrapPath, 'read')
+    const read = await readFileThroughHandle(wrapPath, 'signing wrapping key', { follow: true })
+    if (read.kind === 'absent' && mode !== 'active') return false
+    if (read.kind !== 'file') {
+      const reason = read.kind === 'absent' ? 'is missing' : 'is not a regular file'
+      throw new FilesystemError(
+        `Could not read signing wrapping key at ${wrapPath} because it ${reason}. Restore the original key from a trusted backup.`,
+        wrapPath,
+        'read',
+        Object.assign(new Error(reason), { code: read.kind === 'absent' ? 'ENOENT' : 'ELOOP' }),
+      )
     }
-
-    if (!Buffer.isBuffer(wrapKey)) {
-      return false
-    }
+    const wrapKey = read.data
 
     let rawWrapKey: Buffer | undefined
     try {
@@ -1099,21 +1116,18 @@ export class FileBackend implements ListableBackend, SigningBackend {
    */
   async #loadSigningKeyPem(id: string): Promise<string> {
     const keyPath = this.#signingKeyPath(id)
-    let encoded: string
-    try {
-      encoded = await fs.readFile(keyPath, 'utf8')
-    } catch (err) {
-      if (err instanceof Error && 'code' in err && err.code === 'ENOENT') {
-        throw new SigningKeyNotFoundError(
-          `Signing key not found: ${displayKeyName(id)}`,
-          displayKeyName(id),
-        )
-      }
-      throw toFilesystemError(err, 'signing key', keyPath, 'read')
+    // Existing SDK signing paths may use symlinks. Check the inode they resolve to.
+    const read = await readFileThroughHandle(keyPath, 'signing key', { follow: true })
+    if (read.kind === 'absent') {
+      throw new SigningKeyNotFoundError(
+        `Signing key not found: ${displayKeyName(id)}`,
+        displayKeyName(id),
+      )
     }
+    if (read.kind !== 'file') throw notRegularFileError(keyPath, 'signing key')
     const wrapKey = await readStoreKey(this.#storageDir)
     try {
-      return decryptGcm(wrapKey, encoded)
+      return decryptGcm(wrapKey, read.data.toString('utf8'))
     } catch (err) {
       throw new DecryptionError(
         `Failed to decrypt signing key: ${err instanceof Error ? err.message : String(err)}`,

@@ -282,12 +282,14 @@ fn read_error_code(path: &Path, error: &std::io::Error) -> Option<String> {
     io_error_code(error)
 }
 
-/// What [`read_regular_file_no_follow`] found at a path.
+/// What [`read_regular_file_once`] found at a path.
 enum RegularRead {
     /// A regular file within the size cap, read through the checked handle.
     File(Vec<u8>),
     /// A link, directory, FIFO, socket, device or other non-regular file.
     NotRegular,
+    /// A second name for the opened inode can expose it outside the vault.
+    HardLinked,
     /// A regular file larger than the size cap.
     TooLarge,
     /// The file system reports no identity that could pin the inspected
@@ -307,33 +309,57 @@ enum NoFollowOpen {
     Unpinnable,
 }
 
-/// Open `path` once without following a link at its final component and
-/// without blocking, then read it through that handle only if the handle is a
-/// regular file of at most `max_len` bytes.
+/// Open `path` without blocking, following a final symlink only for legacy
+/// key paths that permit it. Read through the opened handle only if it is a
+/// regular file with at most one name and at most `max_len` bytes.
 ///
 /// The type and size are checked on the opened handle (`fstat`), and the read
 /// takes at most `max_len + 1` bytes, so a file that grows past the cap after
 /// the check is refused without being buffered whole. Bytes already read are
 /// zeroed when the read fails or the file is refused.
-fn read_regular_file_no_follow(path: &Path, max_len: u64) -> std::io::Result<RegularRead> {
+fn read_regular_file_once(path: &Path, max_len: u64, follow: bool) -> std::io::Result<RegularRead> {
     use std::io::Read;
     use zeroize::Zeroize;
 
-    let file = match open_no_follow(path)? {
-        NoFollowOpen::File(file) => file,
-        NoFollowOpen::NotRegular => return Ok(RegularRead::NotRegular),
-        NoFollowOpen::Unpinnable => return Ok(RegularRead::Unpinnable),
+    if max_len == 0 && !follow {
+        return probe_regular_metadata(path);
+    }
+
+    let file = if follow {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+        }
+        options.open(path)?
+    } else {
+        match open_no_follow(path)? {
+            NoFollowOpen::File(file) => file,
+            NoFollowOpen::NotRegular => return Ok(RegularRead::NotRegular),
+            NoFollowOpen::Unpinnable => return Ok(RegularRead::Unpinnable),
+        }
     };
     let metadata = file.metadata()?;
+    if follow && metadata.is_dir() {
+        return Err(std::io::ErrorKind::IsADirectory.into());
+    }
     if !metadata.is_file() {
         return Ok(RegularRead::NotRegular);
+    }
+    if has_multiple_links(&file, &metadata)? {
+        return Ok(RegularRead::HardLinked);
     }
     if metadata.len() > max_len {
         return Ok(RegularRead::TooLarge);
     }
     // `metadata.len() <= max_len` here, so the hint never exceeds the cap.
     let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
-    if let Err(error) = file.take(max_len.saturating_add(1)).read_to_end(&mut bytes) {
+    if let Err(error) = (&file)
+        .take(max_len.saturating_add(1))
+        .read_to_end(&mut bytes)
+    {
         bytes.zeroize();
         return Err(error);
     }
@@ -341,7 +367,79 @@ fn read_regular_file_no_follow(path: &Path, max_len: u64) -> std::io::Result<Reg
         bytes.zeroize();
         return Ok(RegularRead::TooLarge);
     }
-    Ok(RegularRead::File(bytes))
+    match file
+        .metadata()
+        .and_then(|current| has_multiple_links(&file, &current))
+    {
+        Ok(false) => Ok(RegularRead::File(bytes)),
+        result => {
+            bytes.zeroize();
+            result.map(|_| RegularRead::HardLinked)
+        }
+    }
+}
+
+/// A zero-cap probe can supply a mutation check without access to read ciphertext.
+#[cfg(unix)]
+fn probe_regular_metadata(path: &Path) -> std::io::Result<RegularRead> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(path)?;
+    Ok(regular_metadata_result(
+        metadata.is_file(),
+        metadata.nlink() > 1,
+        metadata.len(),
+    ))
+}
+
+/// Read only attributes from the leaf itself, even when data access is denied.
+#[cfg(windows)]
+fn probe_regular_metadata(path: &Path) -> std::io::Result<RegularRead> {
+    let inspected = open_leaf_attributes(path)?;
+    let metadata = inspected.metadata()?;
+    let regular = metadata.is_file() && windows::is_plain_or_data_reparse_point(&inspected)?;
+    let has_alias = regular && windows::number_of_links(&inspected)? > 1;
+    Ok(regular_metadata_result(regular, has_alias, metadata.len()))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn probe_regular_metadata(_path: &Path) -> std::io::Result<RegularRead> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// Link refusal takes precedence over the size cap so an occupied name with
+/// multiple links cannot be mistaken for a verified regular record by a probe.
+#[cfg(any(unix, windows))]
+fn regular_metadata_result(regular: bool, has_alias: bool, size: u64) -> RegularRead {
+    if !regular {
+        RegularRead::NotRegular
+    } else if has_alias {
+        RegularRead::HardLinked
+    } else if size > 0 {
+        RegularRead::TooLarge
+    } else {
+        RegularRead::File(Vec::new())
+    }
+}
+
+/// Link count belongs to the handle being read. A rename over an open file can
+/// leave zero names, which does not create an alias.
+fn has_multiple_links(file: &std::fs::File, metadata: &std::fs::Metadata) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = file;
+        Ok(metadata.nlink() > 1)
+    }
+    #[cfg(windows)]
+    {
+        let _ = metadata;
+        windows::number_of_links(file).map(|count| count > 1)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, metadata);
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
 }
 
 /// Open `path` for reading without following a link at its final component
@@ -401,18 +499,7 @@ fn open_no_follow(path: &Path) -> std::io::Result<NoFollowOpen> {
 /// than as a link.
 #[cfg(windows)]
 fn open_no_follow(path: &Path) -> std::io::Result<NoFollowOpen> {
-    use std::os::windows::fs::OpenOptionsExt;
-    /// `FILE_READ_ATTRIBUTES` from `winnt.h`.
-    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
-    /// `FILE_FLAG_OPEN_REPARSE_POINT` from `winbase.h`.
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    /// `FILE_FLAG_BACKUP_SEMANTICS` from `winbase.h`: lets a directory open.
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-
-    let inspected = std::fs::OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)?;
+    let inspected = open_leaf_attributes(path)?;
     // `is_file` is false for a symbolic link or junction (std reports a
     // name-surrogate reparse point as a symlink) and for a directory.
     if !inspected.metadata()?.is_file() || !windows::is_plain_or_data_reparse_point(&inspected)? {
@@ -434,6 +521,23 @@ fn open_no_follow(path: &Path) -> std::io::Result<NoFollowOpen> {
     } else {
         NoFollowOpen::NotRegular
     })
+}
+
+/// Open a leaf for metadata without following a reparse point or requesting data access.
+#[cfg(windows)]
+fn open_leaf_attributes(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    /// `FILE_READ_ATTRIBUTES` from `winnt.h`.
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    /// `FILE_FLAG_OPEN_REPARSE_POINT` from `winbase.h`.
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    /// `FILE_FLAG_BACKUP_SEMANTICS` from `winbase.h`: lets a directory open.
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+    std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -611,13 +715,7 @@ mod windows {
                 id: id_info.file_id,
             }));
         }
-        let mut information = ByHandleFileInformation::default();
-        // SAFETY: the handle is owned by `file`, which outlives the call, and
-        // `information` is a writable `BY_HANDLE_FILE_INFORMATION`.
-        let ok = unsafe { get_file_information_by_handle(file.as_raw_handle(), &mut information) };
-        if ok == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
+        let information = handle_information(file)?;
         let index =
             (u64::from(information.file_index_high) << 32) | u64::from(information.file_index_low);
         Ok((index != 0).then_some(FileIdentity::Index {
@@ -626,9 +724,26 @@ mod windows {
         }))
     }
 
+    /// Windows link count from the same handle as the bytes.
+    pub(super) fn number_of_links(file: &std::fs::File) -> std::io::Result<u32> {
+        Ok(handle_information(file)?.number_of_links)
+    }
+
+    /// Read the legacy identity and link-count information without reopening the path.
+    fn handle_information(file: &std::fs::File) -> std::io::Result<ByHandleFileInformation> {
+        let mut information = ByHandleFileInformation::default();
+        // SAFETY: the handle is owned by `file`, which outlives the call, and
+        // `information` is a writable `BY_HANDLE_FILE_INFORMATION`.
+        let ok = unsafe { get_file_information_by_handle(file.as_raw_handle(), &mut information) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(information)
+    }
+
     /// Query identity and attributes on the same metadata-only handle. On
     /// ReFS the 128-bit identity is needed to distinguish two publications.
-    pub(super) fn file_fingerprint(path: &Path) -> std::io::Result<FileFingerprint> {
+    pub(super) fn file_fingerprint(path: &Path) -> std::io::Result<(FileFingerprint, bool)> {
         use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
         // FILE_READ_ATTRIBUTES and FILE_FLAG_BACKUP_SEMANTICS allow a metadata
         // inquiry even if the current path points to a directory.
@@ -649,27 +764,29 @@ mod windows {
         let metadata = file.metadata()?;
         // FILETIME is in 100 ns units since 1601-01-01.
         let modified_ns = (i128::from(metadata.last_write_time()) - 116_444_736_000_000_000) * 100;
-        Ok(FileFingerprint {
+        let fingerprint = FileFingerprint {
             device,
             inode,
             size: metadata.len(),
             modified_ns,
-        })
+        };
+        Ok((fingerprint, number_of_links(&file)? > 1))
     }
 }
 
 /// The stat follows links to match the settled token-key reader's target.
 #[cfg(unix)]
-fn file_fingerprint(path: &Path) -> std::io::Result<FileFingerprint> {
+fn file_fingerprint(path: &Path) -> std::io::Result<(FileFingerprint, bool)> {
     use std::os::unix::fs::MetadataExt;
     let metadata = std::fs::metadata(path)?;
-    Ok(FileFingerprint {
+    let fingerprint = FileFingerprint {
         device: metadata.dev(),
         inode: u128::from(metadata.ino()),
         size: metadata.len(),
         modified_ns: i128::from(metadata.mtime()) * 1_000_000_000
             + i128::from(metadata.mtime_nsec()),
-    })
+    };
+    Ok((fingerprint, metadata.nlink() > 1))
 }
 
 /// An open failed with `error`: report a path that `lstat` shows is not a
@@ -745,52 +862,8 @@ fn macos_publication_stage_dir_name(ticket: u64) -> String {
     name
 }
 
-/// Whether `path` is still the file this writer linked from `stage`. On Unix
-/// the inode decides; elsewhere (no stable file identity in std) the bytes do.
-/// A destination that is gone is not this writer's: a peer that adopted the
-/// linked file may already have consumed and removed it (a repair candidate),
-/// and the caller's adopt path handles the missing file.
-fn still_holds_stage(path: &Path, stage: &Path, content: &[u8]) -> std::io::Result<bool> {
-    let gone = |err: std::io::Error| match err.kind() {
-        std::io::ErrorKind::NotFound => Ok(false),
-        _ => Err(err),
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let current = match std::fs::symlink_metadata(path) {
-            Ok(current) => current,
-            Err(err) => return gone(err),
-        };
-        let own = std::fs::symlink_metadata(stage)?;
-        if own.ino() != 0 {
-            return Ok(current.dev() == own.dev() && current.ino() == own.ino());
-        }
-    }
-    let _ = stage;
-    let current = match std::fs::read(path) {
-        Ok(bytes) => zeroize::Zeroizing::new(bytes),
-        Err(err) => return gone(err),
-    };
-    Ok(current.as_slice() == content)
-}
-
-/// Decide a link outcome once no rename-fallback writer can still change it.
-///
-/// A linker takes no lock, but a writer that cannot link may have found the
-/// destination absent under `.vkl` before it appeared and then rename over it,
-/// possibly releasing the lock again before this check runs. So neither a
-/// successful link nor `AlreadyExists` decides the outcome by itself: a linker
-/// must still find its own file at the destination (otherwise the caller
-/// re-reads the renamer's file), and an adopter must not read a file that is
-/// about to be replaced.
-///
-/// Both are final once `.vkl` has been seen free after the link attempt. A
-/// renamer that checked before the destination appeared held `.vkl` until it
-/// renamed, and a renamer that checks later finds the destination present.
-/// While `.vkl` is held (only a directory can be a lock; an entry that cannot
-/// be inspected is treated as one), wait for it and decide inside.
-fn after_rename_fallback_settles<T>(
+/// Decide a checked read once the owner has removed its stage or completed its rename.
+fn after_publication_settles<T>(
     parent: &Path,
     error: impl Fn(std::io::Error) -> VaultError + Copy,
     decide: impl FnOnce() -> Result<T, VaultError>,
@@ -808,11 +881,11 @@ fn after_rename_fallback_settles<T>(
 }
 
 /// Key files, repair candidates and initial token state whose reads settle a
-/// pending rename-fallback publication. Matches the WASM Node host's
+/// pending publication even when the initial read saw a single link. Matches the WASM Node host's
 /// `SETTLED_KEY_FILES`.
 const SETTLED_KEY_FILES: [&str; 5] = [".key", ".k.r", ".keys.wrap", ".keys.wrap.r", "keys.enc"];
 
-/// Whether reads of `path` must settle a pending rename-fallback
+/// Whether reads of `path` must settle a pending
 /// publication first: key material, by file name (see [`SETTLED_KEY_FILES`]).
 fn is_settled_key_file(path: &Path) -> bool {
     path.file_name()
@@ -835,54 +908,100 @@ fn settle_lock_error(key: &Path, lock: &Path, e: std::io::Error) -> VaultError {
     }
 }
 
-/// Run a key-file `read` of `path`, settling any pending rename-fallback
-/// publication first (issue #469). Every host read method that can return the
-/// bytes of a key file must go through this helper; for any other path it
-/// runs `read` once and returns its result.
-///
-/// The core opens an existing key for a write with a plain read. A linker's
-/// file can appear after a rename-fallback writer (another runtime's, or one
-/// on a platform or filesystem without a no-replace rename) found it absent
-/// under `.vkl`; that writer then renames over it. Handing back the linker's
-/// bytes would let a record be sealed under a key that is about to be
-/// replaced, and so become undecryptable. While `.vkl` is held, wait for it
-/// and read again inside it; a lock that stays held past the wait budget
-/// fails with its typed lock error (naming `.vkl`) rather than returning the
-/// provisional key.
-///
-/// The first read is always discarded (and zeroed): a renamer may have
-/// replaced the file and released `.vkl` between it and the lock check, so
-/// only a read made after `.vkl` is seen free (or inside it) is returned. Only
-/// key files wait: a `.vkl` that cannot be reclaimed must not stall every
-/// other read.
+/// Discard a provisional read of a key or staging alias before retrying
+/// after the publication lock settles. Stable entry reads need no lock.
 fn settle_key_read(
     path: &Path,
     read: impl Fn() -> Result<Vec<u8>, VaultError>,
 ) -> Result<Vec<u8>, VaultError> {
-    let first = read()?;
-    if !is_settled_key_file(path) {
-        return Ok(first);
+    match read() {
+        Ok(first) if !is_settled_key_file(path) => return Ok(first),
+        Ok(first) => drop(zeroize::Zeroizing::new(first)),
+        Err(VaultError::Filesystem {
+            code: Some(code), ..
+        }) if code == "EMLINK" => {}
+        Err(error) => return Err(error),
     }
-    drop(zeroize::Zeroizing::new(first));
-    let parent = path
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent = publication_parent(path);
     let lock = parent.join(".vkl");
-    after_rename_fallback_settles(parent, |e| settle_lock_error(path, &lock, e), read)
+    after_publication_settles(parent, |e| settle_lock_error(path, &lock, e), read)
+}
+
+/// The directory whose publisher owns the final component, including relative paths.
+fn publication_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
 }
 
 /// Read a file through [`settle_key_read`], so key material is never
 /// returned while a pending rename-fallback publication can still replace it.
 fn read_settled_file(path: &Path) -> Result<Vec<u8>, VaultError> {
-    settle_key_read(path, || {
-        std::fs::read(path).map_err(|e| VaultError::Filesystem {
+    if is_settled_key_file(path) {
+        return settle_key_read(path, || checked_file_read(path, u64::MAX, true));
+    }
+    std::fs::read(path).map_err(|e| VaultError::Filesystem {
+        message: format!("Failed to read {}: {e}", path.display()),
+        path: path.display().to_string(),
+        permission: "read".to_string(),
+        code: read_error_code(path, &e),
+    })
+}
+
+/// Translate the outcome of a checked handle read for the core.
+fn checked_file_read(path: &Path, max_len: u64, follow: bool) -> Result<Vec<u8>, VaultError> {
+    match read_regular_file_once(path, max_len, follow) {
+        Ok(RegularRead::HardLinked) => Err(hard_linked_file_error(path)),
+        Ok(RegularRead::File(bytes)) => Ok(bytes),
+        Ok(RegularRead::NotRegular) => Err(not_regular_file_error(path)),
+        Ok(RegularRead::Unpinnable) => Err(VaultError::Filesystem {
+            message: format!(
+                "Refusing to read {}: cannot pin file identity on this file system \
+                 (it reports no file ID), so the file cannot be read without the risk \
+                 of following a link",
+                path.display()
+            ),
+            path: path.display().to_string(),
+            permission: "read".to_string(),
+            code: Some("ENOTSUP".to_string()),
+        }),
+        Ok(RegularRead::TooLarge) => Err(VaultError::Filesystem {
+            message: format!(
+                "Refusing to read {}: it is larger than {max_len} bytes",
+                path.display()
+            ),
+            path: path.display().to_string(),
+            permission: "read".to_string(),
+            code: Some("EFBIG".to_string()),
+        }),
+        Err(e) => Err(VaultError::Filesystem {
             message: format!("Failed to read {}: {e}", path.display()),
             path: path.display().to_string(),
             permission: "read".to_string(),
             code: read_error_code(path, &e),
-        })
-    })
+        }),
+    }
+}
+
+/// An extra name can expose the same inode outside the vault, including after a crash.
+fn hard_linked_file_error(path: &Path) -> VaultError {
+    let locate = if cfg!(windows) {
+        "run `fsutil hardlink list \"<file>\"` using the resolved file path."
+    } else {
+        "run `find \"<mount-point>\" -xdev -samefile \"<file>\" -print` using the filesystem mount point and the resolved file path."
+    };
+    VaultError::Filesystem {
+        message: format!(
+            "Refusing to read {} because it has more than one hard link. \
+             A second name can expose secret material or let the file be changed from outside the store. \
+             Stop vaultkeeper writers. To find the other name, {locate} \
+             Then remove the extra link if it is a verified staging file. Otherwise restore the original file from a trusted backup as an independent copy.",
+            path.display()
+        ),
+        path: path.display().to_string(),
+        permission: "read".to_string(),
+        code: Some("EMLINK".to_string()),
+    }
 }
 
 /// Rename `from` to `to` unless `to` exists, reporting `false` when it does.
@@ -1041,29 +1160,35 @@ fn publish_local_file(
 
     let mut stage_consumed = false;
     let published = written.map_err(error).and_then(|()| {
-        // A hard link is an atomic create-if-absent on its own, so it needs no lock.
+        // Hold the lock until the stage name is gone so checked readers can
+        // distinguish an active publication from a persistent alias.
+        let _lock = PublicationLock::acquire(parent, error)?;
         match std::fs::hard_link(&stage, path) {
             Ok(()) => {
-                return after_rename_fallback_settles(parent, error, || {
-                    still_holds_stage(path, &stage, content).map_err(error)
-                });
+                std::fs::remove_file(&stage).map_err(|_| VaultError::Filesystem {
+                    message: format!(
+                        "Could not finish publishing {} because its staging hard link at {} could not be removed. Stop vaultkeeper writers, remove the extra staging link, and retry.",
+                        path.display(),
+                        stage.display()
+                    ),
+                    path: path.display().to_string(),
+                    permission: "write".to_string(),
+                    code: None,
+                })?;
+                stage_consumed = true;
+                return Ok(true);
             }
-            // The caller reads the existing file next; let a pending rename land first.
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                return after_rename_fallback_settles(parent, error, || Ok(false));
-            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => return Ok(false),
             Err(err) if hard_link_unavailable(&err) => {
                 if !allow_rename {
                     return Err(VaultError::LockingNotSupported {
-                        message: format!("Cannot atomically publish {}: {err}", path.display()),
+                        message: format!("Cannot atomically publish {} because the filesystem refused hard links. Move the vault to a filesystem that supports hard links.", path.display()),
                     });
                 }
             }
             Err(err) => return Err(unpublished_error(err)),
         }
 
-        // Without hard links, check-then-rename is only safe under the lock.
-        let _lock = PublicationLock::acquire(parent, error)?;
         match std::fs::symlink_metadata(path) {
             Ok(_) => Ok(false),
             Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -1577,38 +1702,7 @@ impl HostPlatform for NativeHostPlatform {
     }
 
     async fn read_regular_file(&self, path: &Path, max_len: u64) -> Result<Vec<u8>, VaultError> {
-        // Key files settle a pending `.vkl` rename first, as `read_file`
-        // does (issue #469).
-        settle_key_read(path, || match read_regular_file_no_follow(path, max_len) {
-            Ok(RegularRead::File(bytes)) => Ok(bytes),
-            Ok(RegularRead::NotRegular) => Err(not_regular_file_error(path)),
-            Ok(RegularRead::Unpinnable) => Err(VaultError::Filesystem {
-                message: format!(
-                    "Refusing to read {}: cannot pin file identity on this file system \
-                     (it reports no file ID), so the file cannot be read without the risk \
-                     of following a link",
-                    path.display()
-                ),
-                path: path.display().to_string(),
-                permission: "read".to_string(),
-                code: Some("ENOTSUP".to_string()),
-            }),
-            Ok(RegularRead::TooLarge) => Err(VaultError::Filesystem {
-                message: format!(
-                    "Refusing to read {}: it is larger than {max_len} bytes",
-                    path.display()
-                ),
-                path: path.display().to_string(),
-                permission: "read".to_string(),
-                code: Some("EFBIG".to_string()),
-            }),
-            Err(e) => Err(VaultError::Filesystem {
-                message: format!("Failed to read {}: {e}", path.display()),
-                path: path.display().to_string(),
-                permission: "read".to_string(),
-                code: io_error_code(&e),
-            }),
-        })
+        settle_key_read(path, || checked_file_read(path, max_len, false))
     }
 
     async fn publish_file_if_absent(
@@ -1871,17 +1965,40 @@ impl HostPlatform for NativeHostPlatform {
 
     /// Query the published target without opening it for data reads.
     async fn file_fingerprint(&self, path: &Path) -> Result<FileFingerprintStatus, VaultError> {
-        #[cfg(windows)]
-        let result = windows::file_fingerprint(path);
-        #[cfg(unix)]
-        let result = file_fingerprint(path);
-        #[cfg(not(any(unix, windows)))]
-        let result = Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "file identity is not supported on this platform",
-        ));
+        // Hard links leave the cached identity unchanged. Inspect the count
+        // with the fingerprint before allowing the core to reuse cached keys.
+        let sample = || {
+            #[cfg(windows)]
+            {
+                windows::file_fingerprint(path)
+            }
+            #[cfg(unix)]
+            {
+                file_fingerprint(path)
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "file identity is not supported on this platform",
+                ))
+            }
+        };
+        let result = match sample() {
+            Ok((_, true)) => {
+                let parent = publication_parent(path);
+                let lock = parent.join(".vkl");
+                after_publication_settles(
+                    parent,
+                    |e| settle_lock_error(path, &lock, e),
+                    || Ok(sample()),
+                )?
+            }
+            result => result,
+        };
         match result {
-            Ok(metadata) => Ok(FileFingerprintStatus::Present(metadata)),
+            Ok((_, true)) => Err(hard_linked_file_error(path)),
+            Ok((metadata, false)) => Ok(FileFingerprintStatus::Present(metadata)),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 Ok(FileFingerprintStatus::Absent)
             }
@@ -2385,125 +2502,38 @@ mod tests {
         }
     }
 
-    /// A hard link is an atomic create-if-absent, so publication by link must
-    /// never wait on the `.vkl` lock that serializes only the rename fallback.
-    /// A stuck lock entry therefore cannot block a filesystem with hard links.
-    #[tokio::test]
-    async fn hard_link_publication_ignores_a_stuck_publication_lock() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join(".vkl"), b"planted").unwrap();
-        let host = NativeHostPlatform::new(dir.path().to_path_buf());
-        let started = std::time::Instant::now();
-        let key = dir.path().join(".key");
-        assert!(host.publish_file_if_absent(&key, b"first").await.unwrap());
-        assert!(!host.publish_file_if_absent(&key, b"second").await.unwrap());
-        let wrap = dir.path().join(".keys.wrap");
-        assert!(
-            host.write_file_if_absent(&wrap, b"wrap", 0o600)
-                .await
-                .unwrap()
-        );
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
-        assert_eq!(fs::read(&key).unwrap(), b"first");
-    }
-
-    /// A renamer that found the destination absent under `.vkl` will still
-    /// rename over a file a lock-free linker publishes meanwhile (another
-    /// runtime's renamer may lack a no-replace rename). The linker must wait for
-    /// the lock and then defer to whatever the destination finally holds.
+    /// Link and fallback publishers use the same lock. A link cannot expose
+    /// a second name while an earlier fallback writer is still committing.
     #[test]
-    fn a_linker_that_races_a_renamer_inside_the_lock_adopts_the_renamer() {
+    fn a_linker_waits_for_a_renamer_before_creating_the_destination() {
         let dir = tempfile::tempdir().unwrap();
         let key = dir.path().join(".key");
         let lock =
             PublicationLock::acquire(dir.path(), |err| VaultError::Other(err.to_string())).unwrap();
-        assert!(!key.exists());
         let linker = {
             let key = key.clone();
             std::thread::spawn(move || publish_local_file(&key, b"linker", 0o600, false, false))
         };
+        // A lock stage is evidence that the linker has reached acquisition.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !key.exists() {
-            assert!(std::time::Instant::now() < deadline, "linker never linked");
+        while !fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().starts_with(".vkt-"))
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "linker did not reach publication"
+            );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        assert!(
-            !linker.is_finished(),
-            "linker must wait for the renamer's lock"
-        );
+        assert!(!key.exists());
         fs::write(dir.path().join("renamed"), b"renamer").unwrap();
         fs::rename(dir.path().join("renamed"), &key).unwrap();
         drop(lock);
 
         assert!(!linker.join().unwrap().unwrap());
         assert_eq!(fs::read(&key).unwrap(), b"renamer");
-    }
-
-    /// The renamer can also finish and release `.vkl` inside the linker's
-    /// link-to-check gap (another runtime's renamer, or this one's plain-rename
-    /// fallback, replaces the destination). The linker must still notice it
-    /// was displaced rather than report a second win.
-    #[test]
-    fn a_linker_displaced_by_a_renamer_that_already_released_does_not_also_win() {
-        let dir = tempfile::tempdir().unwrap();
-        let (stage, key) = (dir.path().join(".v00"), dir.path().join(".key"));
-        let error = |err: std::io::Error| VaultError::Other(err.to_string());
-        // Unix compares inodes, so even identical bytes from a renamer lose.
-        let renamed: &[u8] = if cfg!(unix) { b"linker" } else { b"renamer" };
-        fs::write(&stage, b"linker").unwrap();
-        {
-            let _lock = PublicationLock::acquire(dir.path(), error).unwrap();
-            assert!(!key.exists());
-            fs::hard_link(&stage, &key).unwrap();
-            fs::write(dir.path().join("renamed"), renamed).unwrap();
-            fs::rename(dir.path().join("renamed"), &key).unwrap();
-        }
-        assert!(!dir.path().join(".vkl").exists());
-        let confirm = || {
-            after_rename_fallback_settles(dir.path(), error, || {
-                still_holds_stage(&key, &stage, b"linker").map_err(error)
-            })
-        };
-        assert!(!confirm().unwrap());
-        assert_eq!(fs::read(&key).unwrap(), renamed);
-
-        // Undisturbed, the same check confirms the link.
-        fs::remove_file(&key).unwrap();
-        fs::hard_link(&stage, &key).unwrap();
-        assert!(confirm().unwrap());
-    }
-
-    /// A peer can adopt a linked repair candidate, install it, and delete the
-    /// candidate file before the linker confirms its link. The vanished
-    /// destination is not the linker's, and must not fail the publication:
-    /// the linker reports a loss and its caller's adopt path takes over.
-    #[test]
-    fn a_linker_whose_destination_a_peer_consumed_reports_a_loss() {
-        let dir = tempfile::tempdir().unwrap();
-        let repair = dir.path().join(".k.r");
-        let lock =
-            PublicationLock::acquire(dir.path(), |err| VaultError::Other(err.to_string())).unwrap();
-        let linker = {
-            let repair = repair.clone();
-            std::thread::spawn(move || publish_local_file(&repair, b"linker", 0o600, false, false))
-        };
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !repair.exists() {
-            assert!(std::time::Instant::now() < deadline, "linker never linked");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        // The peer adopted the candidate, installed it, and removed it.
-        fs::remove_file(&repair).unwrap();
-        drop(lock);
-
-        assert!(!linker.join().unwrap().unwrap());
-        assert!(!repair.exists());
-
-        // Without a lock to wait for, the direct check agrees.
-        let stage = dir.path().join(".v00");
-        fs::write(&stage, b"linker").unwrap();
-        assert!(!still_holds_stage(&repair, &stage, b"linker").unwrap());
     }
 
     /// A writer whose link finds the destination present adopts it; while a
@@ -2593,6 +2623,78 @@ mod tests {
         drop(lock);
 
         assert_eq!(reader.await.unwrap().unwrap(), b"renamer");
+    }
+
+    /// Both an active and an interrupted publisher can expose two names. Only
+    /// a file with one remaining name can pass a checked read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn checked_reads_wait_for_publication_cleanup_and_refuse_a_leftover_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join(".keys.wrap");
+        let stage = dir.path().join(".interrupted-stage");
+        let lock =
+            PublicationLock::acquire(dir.path(), |err| VaultError::Other(err.to_string())).unwrap();
+        fs::write(&stage, [7u8; 32]).unwrap();
+        fs::hard_link(&stage, &key).unwrap();
+        let reader = {
+            let host = NativeHostPlatform::new(dir.path().to_path_buf());
+            let key = key.clone();
+            tokio::spawn(async move { host.read_regular_file(&key, 32).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!reader.is_finished());
+        fs::remove_file(&stage).unwrap();
+        drop(lock);
+        assert_eq!(reader.await.unwrap().unwrap(), [7u8; 32]);
+
+        fs::hard_link(&key, &stage).unwrap();
+        let host = NativeHostPlatform::new(dir.path().to_path_buf());
+        for result in [
+            host.read_regular_file(&key, 32).await,
+            host.read_file(&key).await,
+        ] {
+            let Err(VaultError::Filesystem {
+                message,
+                path,
+                code,
+                ..
+            }) = result
+            else {
+                panic!("expected a hard-link refusal, got {result:?}");
+            };
+            assert_eq!(code.as_deref(), Some("EMLINK"));
+            assert_eq!(Path::new(&path), key);
+            assert!(message.contains("hard link"), "{message}");
+            assert!(message.contains("outside the store"), "{message}");
+            let locator = if cfg!(windows) {
+                "fsutil hardlink list"
+            } else {
+                "-samefile"
+            };
+            assert!(message.contains(locator), "{message}");
+            assert!(message.contains("remove the extra"), "{message}");
+        }
+        assert!(stage.exists());
+        fs::remove_file(&stage).unwrap();
+        assert_eq!(host.read_regular_file(&key, 32).await.unwrap(), [7u8; 32]);
+    }
+
+    #[tokio::test]
+    async fn token_state_fingerprint_refuses_a_second_name_for_the_cached_inode() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("keys.enc");
+        let extra = dir.path().join("keys.enc.alias");
+        fs::write(&state, b"key state").unwrap();
+        let host = NativeHostPlatform::new(dir.path().to_path_buf());
+        let previous = host.file_fingerprint(&state).await.unwrap();
+        fs::hard_link(&state, &extra).unwrap();
+        let result = host.file_fingerprint(&state).await;
+        assert!(
+            matches!(result, Err(VaultError::Filesystem { code: Some(code), message, .. })
+            if code == "EMLINK" && message.contains("remove the extra"))
+        );
+        fs::remove_file(&extra).unwrap();
+        assert_eq!(host.file_fingerprint(&state).await.unwrap(), previous);
     }
 
     /// Only key material waits for `.vkl`; other reads in the directory
@@ -4166,11 +4268,11 @@ mod tests {
         assert!(backend.get_public_key("ident").await.is_ok());
     }
 
-    /// Entry writes are published by rename, so a hard link planted at an
-    /// entry name is replaced rather than written through.
+    /// An established entry must be read before its ownership can be decided.
+    /// Neither retrieval nor store can trust a planted hard link for that read.
     #[cfg(unix)]
     #[tokio::test]
-    async fn configured_file_store_replaces_hard_linked_entries() {
+    async fn configured_file_store_refuses_hard_linked_entries() {
         use std::sync::Arc;
         use vaultkeeper_core::backend::{FileBackend, SecretBackend};
 
@@ -4188,10 +4290,157 @@ mod tests {
         let mut config = vaultkeeper_core::config::default_config();
         config.backends[0].path = Some(custom.display().to_string());
         let backend = FileBackend::from_config(host, &config).unwrap();
-        backend.store("victim", "value").await.unwrap();
-
+        for result in [
+            backend.retrieve("victim").await.map(drop),
+            backend.store("victim", "value").await,
+        ] {
+            assert!(
+                matches!(result, Err(VaultError::Filesystem { code: Some(code), .. }) if code == "EMLINK")
+            );
+        }
         assert_eq!(fs::read(&outside).unwrap(), b"not a secret envelope");
+        assert_eq!(fs::read(&entry).unwrap(), b"not a secret envelope");
+        fs::remove_file(&entry).unwrap();
+        backend.store("victim", "value").await.unwrap();
         assert_eq!(backend.retrieve("victim").await.unwrap(), "value");
+    }
+
+    /// Mutation must inspect links even when ownership follows from the name
+    /// and the store already has a wrapping key.
+    #[tokio::test]
+    async fn keyed_store_refuses_hard_linked_presence_only_mutations() {
+        use std::sync::Arc;
+        use vaultkeeper_core::backend::{FileBackend, SecretBackend};
+
+        let mut refusals = Vec::new();
+        for suffix in ["enc", "sec"] {
+            for operation in ["store", "delete"] {
+                let dir = tempfile::tempdir().unwrap();
+                let config = dir.path().join("config");
+                let storage = config.join("file");
+                let backend = FileBackend::new(Arc::new(NativeHostPlatform::new(config)));
+                backend.store("victim", "original").await.unwrap();
+                let established = storage.join("76696374696d.enc");
+                let entry = established.with_extension(suffix);
+                if entry != established {
+                    fs::rename(&established, &entry).unwrap();
+                }
+                let ciphertext = fs::read(&entry).unwrap();
+                let outside = dir.path().join("outside.enc");
+                fs::hard_link(&entry, &outside).unwrap();
+                let mutate = || async {
+                    if operation == "store" {
+                        backend.store("victim", "new").await
+                    } else {
+                        backend.delete("victim").await
+                    }
+                };
+                let result = mutate().await;
+                let expected = hard_linked_file_error(&entry);
+                if let Err(VaultError::Filesystem {
+                    code: Some(code),
+                    path,
+                    message,
+                    ..
+                }) = &result
+                    && code == "EMLINK"
+                    && Path::new(path) == entry
+                    && message == &expected.to_string()
+                {
+                    assert_eq!(fs::read(&entry).unwrap(), ciphertext);
+                    assert_eq!(fs::read(&outside).unwrap(), ciphertext);
+                    fs::remove_file(outside).unwrap();
+                    // An owner can still replace or unlink unreadable ciphertext.
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        fs::set_permissions(&entry, fs::Permissions::from_mode(0o000)).unwrap();
+                    }
+                    mutate().await.unwrap();
+                } else {
+                    refusals.push(format!("{operation} on .{suffix}: {result:?}"));
+                }
+            }
+        }
+        assert!(
+            refusals.is_empty(),
+            "expected hard-link refusals: {refusals:?}"
+        );
+    }
+
+    /// Retiring both a shadow .enc and a pre-#99 record must check the old
+    /// name even when the store can determine its ownership without a read.
+    #[tokio::test]
+    async fn retiring_older_records_refuses_a_persistent_hard_link() {
+        use std::sync::Arc;
+        use vaultkeeper_core::backend::{FileBackend, SecretBackend};
+
+        for fallback in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = dir.path().join("config");
+            let storage = config.join("file");
+            let legacy = dir.path().join("legacy");
+            let mut host = NativeHostPlatform::new(config);
+            host.legacy_file_store_dir = Some(legacy.clone());
+            let backend = FileBackend::new(Arc::new(host));
+            backend.store("victim", "original").await.unwrap();
+            let established = storage.join("76696374696d.enc");
+            let current = established.with_extension("sec");
+            let old = if fallback {
+                fs::create_dir(&legacy).unwrap();
+                let old = legacy.join(established.file_name().unwrap());
+                fs::rename(established, &old).unwrap();
+                old
+            } else {
+                fs::copy(&established, &current).unwrap();
+                established
+            };
+            let outside = dir.path().join("outside.enc");
+            fs::hard_link(&old, &outside).unwrap();
+            let original = fs::read(&old).unwrap();
+            let err = backend.delete("victim").await.unwrap_err();
+            assert!(
+                matches!(err, VaultError::Filesystem { code: Some(code), path, .. }
+                if code == "EMLINK" && Path::new(&path) == old)
+            );
+            assert_eq!(fs::read(&old).unwrap(), original);
+            assert_eq!(fs::read(&outside).unwrap(), original);
+            if !fallback {
+                assert_eq!(fs::read(&current).unwrap(), original);
+            }
+            fs::remove_file(outside).unwrap();
+            backend.delete("victim").await.unwrap();
+        }
+    }
+
+    /// A reader of record metadata can wait for the publisher's staging link,
+    /// then complete the mutation without reading the old ciphertext.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn record_mutation_waits_for_staging_link_cleanup() {
+        use std::sync::Arc;
+        use vaultkeeper_core::backend::{FileBackend, SecretBackend};
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(NativeHostPlatform::new(dir.path().to_path_buf()));
+        let backend = Arc::new(FileBackend::new(host));
+        backend.store("victim", "original").await.unwrap();
+        let storage = dir.path().join("file");
+        let lock =
+            PublicationLock::acquire(&storage, |err| VaultError::Other(err.to_string())).unwrap();
+        let stage = storage.join("76696374696d.enc");
+        let entry = storage.join("76696374696d.sec");
+        fs::hard_link(&stage, &entry).unwrap();
+        let updating = {
+            let backend = Arc::clone(&backend);
+            tokio::spawn(async move { backend.store("victim", "new").await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let finished_early = updating.is_finished();
+        fs::remove_file(&stage).unwrap();
+        drop(lock);
+        assert!(!finished_early);
+        updating.await.unwrap().unwrap();
+        assert_eq!(backend.retrieve("victim").await.unwrap(), "new");
     }
 
     /// Non-Unix (Windows) sanity check: `create_dir_all_secure` still

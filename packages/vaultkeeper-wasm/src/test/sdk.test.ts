@@ -15,10 +15,9 @@ import * as assert from 'node:assert/strict'
 import { createCipheriv, createHash, hkdfSync, randomBytes } from 'node:crypto'
 import { EventEmitter, once } from 'node:events'
 import { promises } from 'node:fs'
-import type { PathLike, StatOptions } from 'node:fs'
+import type { PathLike } from 'node:fs'
 import {
   chmod,
-  lstat,
   mkdir,
   mkdtemp,
   readdir,
@@ -451,18 +450,6 @@ describe('@vaultkeeper/wasm SDK', () => {
     },
   )
 
-  it('publishes by hard link without waiting on a stuck publication lock', async () => {
-    await withTempDir(async (dir) => {
-      await writeFile(join(dir, '.vkl'), 'planted')
-      const host = createNodeHost(dir)
-      const started = Date.now()
-      assert.equal(await host.publishFileIfAbsent?.(join(dir, '.key'), new Uint8Array([1])), true)
-      assert.equal(await host.publishFileIfAbsent?.(join(dir, '.key'), new Uint8Array([2])), false)
-      assert.ok(Date.now() - started < 5_000)
-      assert.deepEqual(await readFile(join(dir, '.key')), Buffer.from([1]))
-    })
-  })
-
   it('a linker that races a renamer inside the lock adopts the renamer as winner', async () => {
     await withTempDir(async (dir) => {
       const host = createNodeHost(dir)
@@ -475,13 +462,14 @@ describe('@vaultkeeper/wasm SDK', () => {
       const linkerStarted = new Promise<void>((resolve) => {
         proceed = resolve
       })
-      // A fallback writer found the destination absent under `.vkl` and will
-      // rename over whatever a lock-free linker publishes meanwhile.
+      // A fallback writer owns `.vkl`. The link writer cannot expose its stage
+      // at the destination until this writer finishes.
       const renamer = withPublicationLock(dir, async () => {
         assert.equal(await host.fileExists(destination), false)
         checkedAbsent()
         await linkerStarted
         await sleep(100)
+        assert.equal(await host.fileExists(destination), false)
         await writeFile(join(dir, 'renamed'), Buffer.from([2]))
         await rename(join(dir, 'renamed'), destination)
       })
@@ -519,53 +507,45 @@ describe('@vaultkeeper/wasm SDK', () => {
     })
   })
 
-  // The renamer can also finish and release `.vkl` inside the linker's
-  // link-to-check gap; the linker must still notice it was displaced.
-  it('a linker displaced by a renamer that already released the lock does not also win', async (t) => {
-    await withTempDir(async (dir) => {
-      const host = createNodeHost(dir)
-      const destination = join(dir, '.key')
-      const actualLink = promises.link
-      const link = t.mock.method(promises, 'link', async (stage: string, target: string) => {
-        await withPublicationLock(dir, async () => {
-          assert.equal(await host.fileExists(destination), false)
-          await actualLink(stage, target)
-          await writeFile(join(dir, 'renamed'), Buffer.from([2]))
-          await rename(join(dir, 'renamed'), destination)
-        })
-        assert.equal(await host.fileExists(join(dir, '.vkl')), false)
-      })
-      syncBuiltinESMExports()
-      try {
-        assert.equal(await host.writeFileIfAbsent?.(destination, new Uint8Array([1]), 0o600), false)
-        assert.equal(link.mock.callCount(), 1)
-        assert.deepEqual(await readFile(destination), Buffer.from([2]))
-      } finally {
-        link.mock.restore()
-        syncBuiltinESMExports()
-      }
-    })
-  })
-
-  // A peer can adopt a linked repair candidate, install it, and delete the
-  // candidate file before the linker confirms its link. The vanished
-  // destination is not the linker's and must not fail the publication: the
-  // linker reports a loss, and the core's adopt path takes over.
-  it('a linker whose destination a peer consumed reports a loss instead of failing', async (t) => {
+  it('keeps a repair candidate private from readers until its staging alias is gone', async (t) => {
     await withTempDir(async (dir) => {
       const host = createNodeHost(dir)
       const destination = join(dir, '.k.r')
       const actualLink = promises.link
+      let linked = (): void => undefined
+      let resume = (): void => undefined
+      const didLink = new Promise<void>((resolve) => {
+        linked = resolve
+      })
+      const canFinish = new Promise<void>((resolve) => {
+        resume = resolve
+      })
       const link = t.mock.method(promises, 'link', async (stage: string, target: string) => {
         await actualLink(stage, target)
-        await rm(target)
+        linked()
+        await canFinish
       })
       syncBuiltinESMExports()
+      const writing = host.writeFileIfAbsent?.(destination, new Uint8Array([1]), 0o600)
       try {
-        assert.equal(await host.writeFileIfAbsent?.(destination, new Uint8Array([1]), 0o600), false)
-        assert.equal(link.mock.callCount(), 1)
-        assert.equal(await host.fileExists(destination), false)
+        await Promise.race([didLink, writing])
+        assert.equal((await promises.stat(destination)).nlink, 2)
+        const reading = host.readFile(destination)
+        const beforeCleanup = await Promise.race([
+          reading.then(
+            () => 'returned',
+            () => 'refused',
+          ),
+          sleep(100, 'waiting'),
+        ])
+        resume()
+        assert.equal(await writing, true)
+        assert.deepEqual(Buffer.from(await reading), Buffer.from([1]))
+        assert.equal(beforeCleanup, 'waiting')
+        assert.equal((await promises.stat(destination)).nlink, 1)
       } finally {
+        resume()
+        await writing?.catch(() => undefined)
         link.mock.restore()
         syncBuiltinESMExports()
       }
@@ -1507,19 +1487,25 @@ describe('@vaultkeeper/wasm SDK', () => {
       const writeFileIfAbsent = host.writeFileIfAbsent?.bind(host)
       assert.ok(writeFileIfAbsent)
       const destination = join(dir, 'entry.enc')
-      const realLstat = lstat
-      // Fail the post-link check that the destination still holds this
-      // writer's stage, with a code the core would otherwise act on.
-      t.mock.method(promises, 'lstat', (path: PathLike, options?: StatOptions) =>
-        path === destination && options?.bigint === true
+      const actualLink = promises.link
+      const actualUnlink = promises.unlink
+      let stagePath: PathLike | undefined
+      t.mock.method(promises, 'link', async (stage: PathLike, target: PathLike) => {
+        await actualLink(stage, target)
+        if (target === destination) stagePath = stage
+      })
+      // A failed stage removal has already exposed the destination. The core
+      // must never retry under another filename based on the raw errno.
+      t.mock.method(promises, 'unlink', (path: PathLike) =>
+        path === stagePath
           ? Promise.reject(Object.assign(new Error('name too long'), { code: 'ENAMETOOLONG' }))
-          : realLstat(path, options),
+          : actualUnlink(path),
       )
       syncBuiltinESMExports()
       try {
         await assert.rejects(writeFileIfAbsent(destination, new Uint8Array([1]), 0o600), {
           code: undefined,
-          message: /name too long/,
+          message: /staging hard link.*could not be removed.*remove the extra staging link/,
         })
       } finally {
         t.mock.restoreAll()
@@ -1527,6 +1513,7 @@ describe('@vaultkeeper/wasm SDK', () => {
       }
       // The destination was published before the failure.
       assert.deepEqual(await readFile(destination), Buffer.from([1]))
+      assert.equal((await promises.stat(destination)).nlink, 2)
     })
   })
 
@@ -1548,6 +1535,74 @@ describe('@vaultkeeper/wasm SDK', () => {
       await vault.delete('isolated')
       await assert.rejects(() => vault.retrieve('isolated'), SecretNotFoundError)
       vault.dispose()
+    })
+  })
+
+  for (const suffix of ['enc', 'sec']) {
+    for (const operation of ['store', 'delete']) {
+      it(`refuses to ${operation} a hard-linked .${suffix} record in a keyed store`, async () => {
+        await withTempDir(async (dir) => {
+          const config = join(dir, 'config')
+          const vault = await VaultKeeper.create({ skipDoctor: true }, config)
+          try {
+            await vault.store('victim', 'original')
+            // This vault has a file-store key and no signing state. Removing
+            // the test's token wrap makes the default .enc namespace secret-only.
+            await unlink(join(config, '.keys.wrap'))
+            const established = join(config, 'file', '76696374696d.enc')
+            const entry = join(config, 'file', `76696374696d.${suffix}`)
+            if (entry !== established) await rename(established, entry)
+            const ciphertext = await readFile(entry)
+            const outside = join(dir, 'outside.enc')
+            await promises.link(entry, outside)
+            const mutate = () =>
+              operation === 'store' ? vault.store('victim', 'replacement') : vault.delete('victim')
+
+            await assert.rejects(mutate, {
+              name: 'FilesystemError',
+              code: 'EMLINK',
+              path: entry,
+              message: /hard link.*outside the store/,
+            })
+            assert.deepEqual(await readFile(entry), ciphertext)
+            assert.deepEqual(await readFile(outside), ciphertext)
+            await unlink(outside)
+            await mutate()
+          } finally {
+            vault.dispose()
+          }
+        })
+      })
+    }
+  }
+
+  it('waits for stage cleanup before deleting a .sec record', async () => {
+    await withTempDir(async (dir) => {
+      const vault = await VaultKeeper.create({ skipDoctor: true }, dir)
+      try {
+        await vault.store('victim', 'original')
+        const storage = join(dir, 'file')
+        const stage = join(storage, '76696374696d.enc')
+        const entry = join(storage, '76696374696d.sec')
+        const { deleting, observed } = await withPublicationLock(storage, async () => {
+          await promises.link(stage, entry)
+          const deleting = vault.delete('victim')
+          const observed = await Promise.race([
+            deleting.then(
+              () => 'returned',
+              () => 'refused',
+            ),
+            sleep(100, 'waiting'),
+          ])
+          await unlink(stage)
+          return { deleting, observed }
+        })
+        await deleting
+        assert.equal(observed, 'waiting')
+        await assert.rejects(vault.retrieve('victim'), SecretNotFoundError)
+      } finally {
+        vault.dispose()
+      }
     })
   })
 
@@ -2504,6 +2559,28 @@ describe('@vaultkeeper/wasm SDK', () => {
           reads.mock.calls.filter(({ arguments: [file] }) => file === join(dir, 'keys.enc')).length,
           before,
         )
+      } finally {
+        vault.free()
+      }
+    })
+  })
+
+  it('preserves the host recovery message when a running vault sees a hard-linked key state', async () => {
+    await withTempDir(async (dir) => {
+      const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
+      const host = createNodeHost(dir)
+      const vault = await createVaultKeeper(host, { skipDoctor: true })
+      try {
+        const state = join(dir, 'keys.enc')
+        await promises.link(state, join(dir, 'keys.enc.alias'))
+        const refusal: unknown = await host.fileFingerprint(state).catch((err: unknown) => err)
+        assert.ok(refusal instanceof Error)
+        await assert.rejects(() => vault.setup('shared', 'value', { skipTrust: true }), {
+          vaultErrorCode: 'filesystem',
+          code: 'EMLINK',
+          path: state,
+          message: refusal.message,
+        })
       } finally {
         vault.free()
       }

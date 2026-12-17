@@ -481,7 +481,6 @@ export interface WasmHostPlatform {
     platform(): string;
     promptApproval?(context: ApprovalContext): Promise<boolean>;
     publishFileIfAbsent?(path: string, content: Uint8Array): Promise<boolean>;
-    // (undocumented)
     readFile(path: string): Promise<Uint8Array>;
     readRegularFile?(path: string, maxBytes: number): Promise<Uint8Array>;
     renameFile(from: string, to: string): Promise<void>;

@@ -106,16 +106,19 @@ fn is_uint8_array(value: &JsValue) -> bool {
 /// # Regular-file reads (issues #467, #471)
 ///
 /// `HostPlatform::read_regular_file` forwards to the optional JS
-/// `readRegularFile(path, maxBytes)`, which must open `path` once without
+/// `readRegularFile(path, maxBytes)`, which must open `path` once per attempt without
 /// following a link at its final component and without blocking (`O_NOFOLLOW
 /// | O_NONBLOCK | O_NOCTTY`; on Windows, require the opened handle to be the
-/// file `lstat` inspected), check that the opened handle is a regular file of
-/// at most `maxBytes` bytes, and read it through that handle. It rejects with
+/// file `lstat` inspected), check that the opened handle is a regular file with
+/// at most one hard link and at most `maxBytes` bytes, and read through that handle. It rejects with
 /// `code: 'ENOENT'` for a missing path, `code: 'ELOOP'` for a link or any
-/// non-regular file, and `code: 'EFBIG'` for a file over `maxBytes`. The file store
+/// non-regular file, `code: 'EMLINK'` for multiple hard links after publication
+/// settles, and `code: 'EFBIG'` for a file over `maxBytes`. The file store
 /// reads every entry and its `.key` this way. A host without it gets a
 /// `FilesystemError` with code `ENOTSUP` from those reads rather than a read
 /// that follows links. `createNodeHost()` implements it.
+/// A zero cap checks only final-component metadata, so the type and link
+/// checks still work when a mutation can write the directory without reading the file.
 ///
 /// # No-reentrancy contract
 ///
@@ -328,8 +331,14 @@ fn publication_rejection_to_vault_error(e: &JsValue, path: &Path) -> VaultError 
 fn fs_rejection_to_vault_error(rejected: &JsValue, path: &Path, permission: &str) -> VaultError {
     let (code, message, bridge_path) = read_fs_rejection(rejected);
     let resolved_path = bridge_path.unwrap_or_else(|| path.display().to_string());
+    // The hard-link refusal already explains the read, the path and its recovery.
+    let message = if permission == "read" && code.as_deref() == Some("EMLINK") {
+        message
+    } else {
+        format!("Failed to {permission} {resolved_path}: {message}")
+    };
     VaultError::Filesystem {
-        message: format!("Failed to {permission} {resolved_path}: {message}"),
+        message,
         path: resolved_path,
         permission: permission.to_string(),
         code,
@@ -367,7 +376,11 @@ fn fingerprint_rejection(rejected: &JsValue, path: &Path) -> VaultError {
                     .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit()))
     }) {
         VaultError::Filesystem {
-            message: format!("Could not read file metadata: {message}"),
+            message: if code.as_deref() == Some("EMLINK") {
+                message
+            } else {
+                format!("Could not read file metadata: {message}")
+            },
             path,
             permission: "read".into(),
             code,

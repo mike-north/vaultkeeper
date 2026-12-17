@@ -80,6 +80,21 @@ afterEach(async () => {
 const ID = 'signing-key:approval'
 
 describe('FileBackend signing contract', () => {
+  it('refuses a signing identity while its encrypted private key has a second name', async () => {
+    await backend.generateSigningKey(ID, 'ML-DSA-87')
+    const publicKey = await backend.getPublicKey(ID)
+    const identity = signingKeyFile(storageDir, ID)
+    const alias = path.join(storageDir, 'identity-alias')
+    await fs.link(identity, alias)
+    await expect(backend.getPublicKey(ID)).rejects.toMatchObject({
+      name: FilesystemError.name,
+      path: identity,
+      code: 'EMLINK',
+    })
+    await fs.unlink(alias)
+    await expect(backend.getPublicKey(ID)).resolves.toEqual(publicKey)
+  })
+
   it('is recognized as a signing backend', () => {
     expect(isSigningBackend(backend)).toBe(true)
   })
