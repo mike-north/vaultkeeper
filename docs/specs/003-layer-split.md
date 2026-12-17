@@ -479,7 +479,8 @@ reference.
 | 2 | Is there a caller that needs a lease redeemed where no keeper is running? | None was found. If one exists, add an encrypted export to custody and do not call it a lease. | §6.5 |
 | 3 | Are sets of environment variables modelled as profiles of bindings, with backend-side collections as an optional capability? | Yes. | §8.2 step 5. Not specified here. |
 
-Not covered by this spec, and left to their own: approval of a change set with one signature, policy named
+Not covered by this spec, and left to their own: approval of a change set with one signature (now
+[spec 004](004-change-set-signing.md)), policy named
 by reference and looked up (§5.5.4), and remote approval.
 
 ## §11 Verification
