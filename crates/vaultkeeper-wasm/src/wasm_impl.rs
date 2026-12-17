@@ -1642,16 +1642,10 @@ pub fn init() {
 /// version this build does not know.
 #[wasm_bindgen(js_name = "migrateStoreVault")]
 pub fn migrate_store_vault(key: &[u8], vault_json: &str) -> Result<String, JsValue> {
-    let mut random_failed = false;
     let migrated = vaultkeeper_store_format::migrate(key, vault_json, &mut |buf: &mut [u8]| {
-        random_failed |= getrandom::fill(buf).is_err();
+        getrandom::fill(buf).is_ok()
     })
     .map_err(|e| vault_error_to_js(&VaultError::Other(format!("Migration failed: {e}"))))?;
-    if random_failed {
-        return Err(vault_error_to_js(&VaultError::Other(
-            "Migration failed: no random source".to_string(),
-        )));
-    }
     Ok(migrated)
 }
 

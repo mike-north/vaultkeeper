@@ -126,9 +126,16 @@ describe('encryptEntry / decryptEntry', () => {
     expect(() => decryptEntry(KEY, 'alpha', legacy)).toThrow(/Migrate the store/u)
   })
 
+  it('rejects a v2 envelope that is not exactly four strict parts', () => {
+    const encrypted = encryptEntry(KEY, 'alpha', 'x')
+    const [, , tag = '', ct = ''] = encrypted.split(':')
+    expect(() => decryptEntry(KEY, 'alpha', `v2:${tag}:${ct}`)).toThrow(DecryptionError)
+    expect(() => decryptEntry(KEY, 'alpha', `v2:AA==:${tag}:${ct}`)).toThrow(DecryptionError)
+  })
+
   it('derives the id from an entry path', () => {
     const hex = Buffer.from('alpha', 'utf8').toString('hex')
     expect(entryIdFromPath(`/store/${hex}.enc`)).toBe('alpha')
-    expect(entryIdFromPath('/store/.key')).toBe('')
+    expect(entryIdFromPath('/store/.key')).toBeUndefined()
   })
 })

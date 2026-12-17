@@ -87,4 +87,12 @@ if ! grep -Fq "vaultkeeper-core = { path = \"crates/vaultkeeper-core\", version 
   exit 1
 fi
 
+# 4c. Same for vaultkeeper-store-format, which vaultkeeper-core depends on.
+sed -i.bak "s/\(vaultkeeper-store-format = {.*version = \"\)[^\"]*/\1${VERSION}/" Cargo.toml && rm -f Cargo.toml.bak
+
+if ! grep -Fq "vaultkeeper-store-format = { path = \"crates/vaultkeeper-store-format\", version = \"${VERSION}\" }" Cargo.toml; then
+  echo "Error: failed to update vaultkeeper-store-format dep version in Cargo.toml"
+  exit 1
+fi
+
 echo "Version sync complete: npm @vaultkeeper/wasm + Cargo.toml → ${VERSION}"

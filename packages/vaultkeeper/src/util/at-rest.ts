@@ -132,15 +132,15 @@ export function decryptEntry(key: Buffer, id: string, encoded: string, path = ''
 
 /**
  * The entry id a file store entry path belongs to: the hex stem of its file
- * name, decoded. An unparseable name yields the empty id, which no stored
- * entry is bound to.
+ * name, decoded. An unparseable name yields `undefined`, so no id-bound entry
+ * is proven under it.
  *
  * @internal
  */
-export function entryIdFromPath(entryPath: string): string {
+export function entryIdFromPath(entryPath: string): string | undefined {
   const base = entryPath.split(/[\\/]/u).pop() ?? ''
   const stem = base.split('.')[0] ?? ''
-  if (stem.length === 0 || stem.length % 2 !== 0 || !/^[0-9a-f]+$/iu.test(stem)) return ''
+  if (stem.length === 0 || stem.length % 2 !== 0 || !/^[0-9a-f]+$/iu.test(stem)) return undefined
   return Buffer.from(stem, 'hex').toString('utf8')
 }
 
@@ -215,7 +215,13 @@ function mayDecryptAsGcmEnvelope(encoded: string): boolean {
 function decryptGcmBuffer(key: Buffer, encoded: string, path: string, entryId?: string): Buffer {
   const parts = encoded.split(':')
   let aad: Buffer | undefined
-  if (parts[0] === ENTRY_V2_PREFIX && parts.length === 4) {
+  if (parts[0] === ENTRY_V2_PREFIX) {
+    if (parts.length !== 4 || Buffer.from(parts[1] ?? '', 'base64').byteLength !== GCM_IV_BYTES) {
+      throw new DecryptionError(
+        'Invalid encrypted envelope: expected v2:iv:authTag:ciphertext',
+        path,
+      )
+    }
     if (entryId === undefined) {
       throw new DecryptionError('Entry envelope needs the entry id it is bound to', path)
     }

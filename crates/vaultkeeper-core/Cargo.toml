@@ -22,7 +22,7 @@ ml-dsa = { workspace = true }
 pkcs8 = { workspace = true }
 hkdf = { workspace = true }
 argon2 = { workspace = true }
-vaultkeeper-store-format = { path = "../vaultkeeper-store-format" }
+vaultkeeper-store-format = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = { workspace = true }

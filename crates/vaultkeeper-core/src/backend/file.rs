@@ -5,7 +5,8 @@
 //! by default. A protected 32-byte key in that directory encrypts the entries.
 //!
 //! Encrypted file format (all parts base64-encoded, colon-separated):
-//!   `<iv>:<authTag>:<ciphertext>`
+//!   `v2:<iv>:<authTag>:<ciphertext>`, with the entry id as associated data.
+//! The first format, `<iv>:<authTag>:<ciphertext>`, is read only by `migrate`.
 
 use crate::backend::signing_store;
 use crate::backend::types::{
@@ -109,10 +110,12 @@ pub struct MigrationReport {
     pub migrated: usize,
     /// Entries that were already in the current format.
     pub already_current: usize,
-    /// Where the pre-migration copies were kept, when anything was migrated.
-    /// Delete it once the migrated store has been confirmed.
-    pub backup_dir: Option<PathBuf>,
 }
+
+/// Written once a store has been migrated. Afterwards `migrate` refuses
+/// older entries instead of binding them to whatever name they sit under.
+const FORMAT_MARKER: &str = ".format";
+const FORMAT_MARKER_CONTENT: &[u8] = b"vaultkeeper-file-store:2\n";
 
 impl FileBackend {
     /// Upgrade every secret in the store to the current entry format.
@@ -120,11 +123,15 @@ impl FileBackend {
     /// The store key is read once (the host's [`KeyUnlock`](crate::backend::KeyUnlock)
     /// must be able to open it). The entries go through the pure, forward-only
     /// migrator in `vaultkeeper-store-format`; this method does the file IO:
-    /// it copies the old entries into a sibling `<store>.backup-v1` directory
-    /// first, replaces each entry atomically, then trial-decrypts every entry
-    /// from disk under its id and restores the backup if any fails. Entries
-    /// already in the current format are left untouched, so an interrupted
-    /// migration can simply be run again.
+    /// it copies the old entries into a `.backup-v1` directory inside the
+    /// store first, replaces each entry atomically (checking first that the
+    /// file still holds what was read), then trial-decrypts every entry from
+    /// disk under its id. Any failure restores the copies and keeps them;
+    /// success deletes them and writes a `.format` marker, after which older
+    /// entries are refused. Entries already in the current format are left
+    /// untouched, so an interrupted migration can simply be run again. Whole
+    /// directory replacement is not atomic: individual entries are, and the
+    /// store is not safe to write to while this runs.
     ///
     /// # Errors
     ///
@@ -156,21 +163,39 @@ impl FileBackend {
             return Ok(MigrationReport {
                 migrated: 0,
                 already_current: 0,
-                backup_dir: None,
             });
         };
-        let stale: Vec<usize> = entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| EncryptedEntry::parse(&e.envelope).is_ok_and(|p| p.version() < 2))
-            .map(|(i, _)| i)
-            .collect();
+        let mut stale = Vec::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let parsed =
+                EncryptedEntry::parse(&entry.envelope).map_err(|e| VaultError::Decryption {
+                    message: format!("Entry cannot be migrated: {e}"),
+                    path: originals
+                        .get(index)
+                        .map(|(p, _)| p.display().to_string())
+                        .unwrap_or_default(),
+                })?;
+            if parsed.version() < 2 {
+                stale.push(index);
+            }
+        }
         let already_current = entries.len() - stale.len();
+        let marker = layout.directory.join(FORMAT_MARKER);
         if stale.is_empty() {
+            self.host
+                .write_file(&marker, FORMAT_MARKER_CONTENT, 0o600)
+                .await?;
             return Ok(MigrationReport {
                 migrated: 0,
                 already_current,
-                backup_dir: None,
+            });
+        }
+        if self.host.file_exists(&marker).await.unwrap_or(false) {
+            return Err(VaultError::Decryption {
+                message: "This store was already migrated, so older entries are not trusted; \
+                          remove them or restore the entry from the current format"
+                    .to_string(),
+                path: layout.directory.display().to_string(),
             });
         }
 
@@ -180,16 +205,10 @@ impl FileBackend {
         };
         let vault_json = serde_json::to_string(&vault)
             .map_err(|e| VaultError::Other(format!("Failed to encode vault: {e}")))?;
-        let mut random_failed = false;
         let migrated_json = store_format::migrate(&key, &vault_json, &mut |buf: &mut [u8]| {
-            random_failed |= getrandom::fill(buf).is_err();
+            getrandom::fill(buf).is_ok()
         })
         .map_err(|e| VaultError::Other(format!("Migration failed: {e}")))?;
-        if random_failed {
-            return Err(VaultError::Other(
-                "Migration failed: no random source".to_string(),
-            ));
-        }
         store_format::verify_vault(&key, &migrated_json)
             .map_err(|e| VaultError::Other(format!("Migration verification failed: {e}")))?;
         let migrated: store_format::Vault = serde_json::from_str(&migrated_json)
@@ -205,9 +224,18 @@ impl FileBackend {
         }
         let mut written = Vec::new();
         let outcome: Result<(), VaultError> = async {
-            for (index, ((path, _), entry)) in originals.iter().zip(&migrated.entries).enumerate() {
+            for (index, ((path, original), entry)) in
+                originals.iter().zip(&migrated.entries).enumerate()
+            {
                 if !stale.contains(&index) {
                     continue;
+                }
+                // Another writer must not lose an update to this one.
+                if self.read_if_present(path).await?.as_deref() != Some(original.as_slice()) {
+                    return Err(VaultError::Decryption {
+                        message: "Entry changed during migration".to_string(),
+                        path: path.display().to_string(),
+                    });
                 }
                 self.publish_file(path, entry.envelope.as_bytes()).await?;
                 written.push(index);
@@ -233,18 +261,50 @@ impl FileBackend {
         }
         .await;
         if let Err(error) = outcome {
-            for index in written {
-                if let Some((path, bytes)) = originals.get(index) {
-                    let _ = self.publish_file(path, bytes).await;
-                }
-            }
-            return Err(error);
+            return Err(self
+                .restore_entries(&originals, &written, &backup_dir, error)
+                .await);
         }
+        // The new entries read back: the old copies must not linger.
+        for (path, _) in &originals {
+            let name = path.file_name().unwrap_or_default();
+            let _ = self.host.delete_file(&backup_dir.join(name)).await;
+        }
+        self.host
+            .write_file(&marker, FORMAT_MARKER_CONTENT, 0o600)
+            .await?;
         Ok(MigrationReport {
             migrated: stale.len(),
             already_current,
-            backup_dir: Some(backup_dir),
         })
+    }
+
+    /// Put back the entries a failed migration had already replaced. The
+    /// error returned says where the originals are if any could not be put back.
+    async fn restore_entries(
+        &self,
+        originals: &[(PathBuf, Vec<u8>)],
+        written: &[usize],
+        backup_dir: &Path,
+        error: VaultError,
+    ) -> VaultError {
+        let mut unrestored = 0usize;
+        for index in written {
+            if let Some((path, bytes)) = originals.get(*index)
+                && self.publish_file(path, bytes).await.is_err()
+            {
+                unrestored += 1;
+            }
+        }
+        if unrestored == 0 {
+            error
+        } else {
+            VaultError::Other(format!(
+                "Migration failed ({error}) and {unrestored} entries could not be restored; \
+                 the originals are in {}",
+                backup_dir.display()
+            ))
+        }
     }
 
     /// Check that every secret in the store decrypts under its id, returning
@@ -277,11 +337,9 @@ impl FileBackend {
     }
 }
 
-/// The sibling directory that keeps pre-migration entries.
+/// The directory, inside the store, that keeps pre-migration entries.
 fn backup_directory(directory: &Path) -> PathBuf {
-    let mut name = directory.file_name().unwrap_or_default().to_os_string();
-    name.push(".backup-v1");
-    directory.with_file_name(name)
+    directory.join(".backup-v1")
 }
 
 impl FileBackend {
@@ -677,7 +735,10 @@ impl FileBackend {
         let Some(key) = read_proving_key(self.host.as_ref(), &key_path).await? else {
             return Ok(false);
         };
-        let id = entry_id_from_path(path).unwrap_or_default();
+        // An entry bound to an id cannot be proven under a name that carries none.
+        let Some(id) = entry_id_from_path(path) else {
+            return Ok(entry.version() < 2 && entry.decrypt(&key, "").is_ok());
+        };
         Ok(entry.decrypt(&key, &id).is_ok())
     }
 
@@ -1138,7 +1199,10 @@ pub(crate) async fn authenticates_secret_envelope(
     if key.len() != GCM_KEY_BYTES {
         return Ok(false);
     }
-    let id = entry_id_from_path(path).unwrap_or_default();
+    // An entry bound to an id cannot be proven under a name that carries none.
+    let Some(id) = entry_id_from_path(path) else {
+        return Ok(entry.version() < 2 && entry.decrypt(&key, "").is_ok());
+    };
     Ok(entry.decrypt(&key, &id).is_ok())
 }
 
@@ -2168,7 +2232,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrate_upgrades_legacy_entries_and_keeps_a_backup() {
+    async fn migrate_upgrades_legacy_entries_and_marks_the_store() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
         backend.store("alpha", "one").await.unwrap();
@@ -2176,26 +2240,25 @@ mod tests {
         backend.store("gamma", "three").await.unwrap();
         downgrade_to_legacy(&host, &backend, "alpha", "one").await;
         downgrade_to_legacy(&host, &backend, "beta", "two").await;
+        assert!(backend.verify_all().await.is_err());
 
         let report = backend.migrate().await.unwrap();
         assert_eq!(report.migrated, 2);
         assert_eq!(report.already_current, 1);
-        let backup = report.backup_dir.unwrap();
-        assert!(
-            host.file_exists(&backup.join(hex_encode(b"alpha")))
-                .await
-                .unwrap_or(false)
-                || host
-                    .files
-                    .lock()
-                    .unwrap()
-                    .keys()
-                    .any(|p| p.starts_with(&backup))
-        );
         assert_eq!(backend.retrieve("alpha").await.unwrap(), "one");
         assert_eq!(backend.retrieve("beta").await.unwrap(), "two");
         assert_eq!(backend.retrieve("gamma").await.unwrap(), "three");
         assert_eq!(backend.verify_all().await.unwrap(), 3);
+        // The old copies do not outlive a verified migration.
+        let backup = backup_directory(&backend.storage_dir());
+        assert!(
+            !host
+                .files
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|p| p.starts_with(&backup))
+        );
 
         let again = backend.migrate().await.unwrap();
         assert_eq!(again.migrated, 0);
@@ -2203,23 +2266,63 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrate_restores_originals_when_verification_fails() {
+    async fn migrate_refuses_older_entries_once_the_store_is_marked() {
+        let host = make_test_host();
+        let backend = FileBackend::new(host.clone());
+        backend.store("alpha", "one").await.unwrap();
+        backend.migrate().await.unwrap();
+        // An older envelope turning up afterwards is not rebound to its name.
+        downgrade_to_legacy(&host, &backend, "alpha", "one").await;
+        let err = backend.migrate().await.unwrap_err();
+        assert!(err.to_string().contains("already migrated"), "{err}");
+        assert!(backend.retrieve("alpha").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn migrate_leaves_originals_when_an_entry_does_not_authenticate() {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
         backend.store("alpha", "one").await.unwrap();
         downgrade_to_legacy(&host, &backend, "alpha", "one").await;
         let path = backend.entry_path("alpha").await.unwrap();
         let before = host.files.lock().unwrap().get(&path).unwrap().clone();
-        // A current-format entry that does not authenticate aborts the run.
         backend.store("beta", "two").await.unwrap();
         let beta = backend.entry_path("beta").await.unwrap();
-        host.files
-            .lock()
-            .unwrap()
-            .insert(beta, b"v2:AAAA:AAAA:AAAA".to_vec());
+        let key = host
+            .read_file(&backend.storage_dir().join(KEY_FILE))
+            .await
+            .unwrap();
+        let other = encrypt_gcm(&key, "other", "two").unwrap();
+        host.files.lock().unwrap().insert(beta, other.into_bytes());
 
         assert!(backend.migrate().await.is_err());
         assert_eq!(host.files.lock().unwrap().get(&path).unwrap(), &before);
+    }
+
+    #[tokio::test]
+    async fn restore_puts_replaced_entries_back() {
+        let host = make_test_host();
+        let backend = FileBackend::new(host.clone());
+        backend.store("alpha", "one").await.unwrap();
+        downgrade_to_legacy(&host, &backend, "alpha", "one").await;
+        let path = backend.entry_path("alpha").await.unwrap();
+        let bytes = host.files.lock().unwrap().get(&path).unwrap().clone();
+        // The entry was replaced by a damaged migrated copy.
+        host.files
+            .lock()
+            .unwrap()
+            .insert(path.clone(), b"damaged".to_vec());
+
+        let error = backend
+            .restore_entries(
+                &[(path.clone(), bytes.clone())],
+                &[0],
+                &backup_directory(&backend.storage_dir()),
+                VaultError::Other("verification failed".to_string()),
+            )
+            .await;
+        assert!(error.to_string().contains("verification failed"));
+        assert_eq!(host.files.lock().unwrap().get(&path).unwrap(), &bytes);
     }
 
     #[tokio::test]

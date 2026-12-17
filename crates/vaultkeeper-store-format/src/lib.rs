@@ -22,7 +22,8 @@
 //!
 //! Versions are integers and each step upgrades exactly one version (`N` to
 //! `N + 1`). Steps that re-encrypt (1 to 2 does) take the store key from the
-//! host and a random source; key and plaintext are zeroized.
+//! host and a random source; plaintext is zeroized, and the key stays the
+//! caller's to clear.
 
 #![no_std]
 
@@ -61,6 +62,8 @@ pub enum FormatError {
     UnsupportedVersion(u32),
     /// The vault JSON could not be read or written.
     Vault(String),
+    /// The random source failed, so no fresh IV could be drawn.
+    Random,
 }
 
 impl fmt::Display for FormatError {
@@ -73,6 +76,7 @@ impl fmt::Display for FormatError {
             }
             Self::UnsupportedVersion(v) => write!(f, "unsupported store format version {v}"),
             Self::Vault(why) => write!(f, "vault: {why}"),
+            Self::Random => f.write_str("no random source"),
         }
     }
 }
@@ -204,9 +208,16 @@ pub fn encrypt_entry(
 ///
 /// # Errors
 ///
-/// Any [`FormatError`] from parsing or authentication.
+/// Any [`FormatError`] from parsing or authentication, or an entry that is
+/// not in the current format.
 pub fn verify_entry(key: &[u8], id: &str, envelope: &str) -> Result<(), FormatError> {
-    Envelope::parse(envelope)?.decrypt(key, id).map(drop)
+    let parsed = Envelope::parse(envelope)?;
+    if parsed.version() != CURRENT_VERSION {
+        return Err(FormatError::Malformed(
+            "entry is not in the current format".to_string(),
+        ));
+    }
+    parsed.decrypt(key, id).map(drop)
 }
 
 /// One stored secret: its id and its still-encrypted envelope.
@@ -253,8 +264,8 @@ pub fn verify_vault(key: &[u8], vault_json: &str) -> Result<(), FormatError> {
 
 /// Upgrade `vault_json` to [`CURRENT_VERSION`], one version at a time.
 ///
-/// `key` is the store key; `random` fills a buffer with fresh random bytes
-/// (the crate has no randomness of its own). Every step re-encrypts only after
+/// `key` is the store key; `random` fills a buffer with fresh random bytes and
+/// returns whether it could (the crate has no randomness of its own). Every step re-encrypts only after
 /// the old entry authenticated, so a wrong key fails before anything changes.
 ///
 /// # Errors
@@ -264,12 +275,21 @@ pub fn verify_vault(key: &[u8], vault_json: &str) -> Result<(), FormatError> {
 pub fn migrate(
     key: &[u8],
     vault_json: &str,
-    random: &mut dyn FnMut(&mut [u8]),
+    random: &mut dyn FnMut(&mut [u8]) -> bool,
 ) -> Result<String, FormatError> {
     let mut vault: Vault =
         serde_json::from_str(vault_json).map_err(|e| FormatError::Vault(e.to_string()))?;
     if vault.version == 0 || vault.version > CURRENT_VERSION {
         return Err(FormatError::UnsupportedVersion(vault.version));
+    }
+    if vault.version == CURRENT_VERSION {
+        // Nothing to upgrade, but never report success for entries that do
+        // not authenticate.
+        for entry in &vault.entries {
+            Envelope::parse(&entry.envelope)?
+                .decrypt(key, &entry.id)
+                .map(drop)?;
+        }
     }
     while vault.version < CURRENT_VERSION {
         vault = match vault.version {
@@ -284,7 +304,7 @@ pub fn migrate(
 fn step_1_to_2(
     key: &[u8],
     vault: Vault,
-    random: &mut dyn FnMut(&mut [u8]),
+    random: &mut dyn FnMut(&mut [u8]) -> bool,
 ) -> Result<Vault, FormatError> {
     let mut entries = Vec::with_capacity(vault.entries.len());
     for entry in vault.entries {
@@ -292,7 +312,9 @@ fn step_1_to_2(
         let envelope = if envelope.version() == 1 {
             let plaintext = envelope.decrypt(key, &entry.id)?;
             let mut iv = [0u8; IV_BYTES];
-            random(&mut iv);
+            if !random(&mut iv) {
+                return Err(FormatError::Random);
+            }
             encrypt_entry(key, &entry.id, &plaintext, iv)?
         } else {
             // Already current (an interrupted earlier run): prove it, keep it.
@@ -333,11 +355,12 @@ mod tests {
         )
     }
 
-    fn counter() -> impl FnMut(&mut [u8]) {
+    fn counter() -> impl FnMut(&mut [u8]) -> bool {
         let mut n = 0u8;
         move |buf: &mut [u8]| {
             n = n.wrapping_add(1);
             buf.fill(n);
+            true
         }
     }
 
@@ -444,5 +467,44 @@ mod tests {
             }],
         };
         assert!(verify_vault(&KEY, &serde_json::to_string(&old).unwrap()).is_err());
+    }
+
+    #[test]
+    fn verify_entry_refuses_the_older_format() {
+        let envelope = v1("x", "legacy", [2; 12]);
+        assert!(verify_entry(&KEY, "x", &envelope).is_err());
+    }
+
+    #[test]
+    fn a_current_vault_is_still_authenticated_by_migrate() {
+        let good = encrypt_entry(&KEY, "a", b"one", [1; 12]).unwrap();
+        let vault = Vault {
+            version: 2,
+            entries: vec![VaultEntry {
+                id: "b".into(),
+                envelope: good,
+            }],
+        };
+        let json = serde_json::to_string(&vault).unwrap();
+        assert_eq!(
+            migrate(&KEY, &json, &mut counter()),
+            Err(FormatError::Authentication)
+        );
+    }
+
+    #[test]
+    fn a_failing_random_source_stops_the_migration() {
+        let vault = Vault {
+            version: 1,
+            entries: vec![VaultEntry {
+                id: "a".into(),
+                envelope: v1("a", "one", [3; 12]),
+            }],
+        };
+        let json = serde_json::to_string(&vault).unwrap();
+        assert_eq!(
+            migrate(&KEY, &json, &mut |_: &mut [u8]| false),
+            Err(FormatError::Random)
+        );
     }
 }
