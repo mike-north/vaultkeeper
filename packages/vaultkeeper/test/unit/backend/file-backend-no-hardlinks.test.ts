@@ -24,10 +24,14 @@ beforeEach(() => {
 })
 
 /** Reproduce the cross-runtime owner scope encoded in publication markers. */
-async function localPublicationScope(): Promise<string> {
+async function localPublicationScope(bootOverride?: string): Promise<string> {
   if (process.platform === 'linux') {
     const namespace = await fs.readlink('/proc/self/ns/pid')
     const boot = await fs.readFile('/proc/sys/kernel/random/boot_id', 'utf8')
+    if (bootOverride !== undefined) {
+      const machine = (await fs.readFile('/etc/machine-id', 'utf8')).trim().toLowerCase()
+      return `linux|${machine}|${namespace}|${bootOverride}`
+    }
     return `linux:${namespace}:${boot.trim()}`
   }
   const { stdout } = await promisify(execFile)('/usr/sbin/ioreg', [
@@ -37,6 +41,7 @@ async function localPublicationScope(): Promise<string> {
   ])
   const machine = /"IOPlatformUUID"\s*=\s*"([0-9A-Fa-f-]+)"/.exec(stdout)?.[1]
   if (machine === undefined) throw new TypeError('The fixture requires a local machine ID')
+  if (bootOverride !== undefined) return `darwin:${machine.toLowerCase()}:${bootOverride}`
   const { stdout: session } = await promisify(execFile)('/usr/sbin/sysctl', [
     '-n',
     'kern.bootsessionuuid',
@@ -140,19 +145,17 @@ describe('file backend without hard links', () => {
     },
   )
 
-  it.skipIf(process.platform !== 'linux')(
+  it.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')(
     'never reclaims a live owner recorded with another boot ID, and names the stuck lock',
     async () => {
       const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-other-boot-publisher-'))
       const lock = path.join(dir, '.vkl')
       // Skip the wait budget: every clock read is a further 4 seconds on.
-      let now = Date.now()
-      const clock = vi.spyOn(Date, 'now').mockImplementation(() => (now += 4_000))
+      let now = performance.now()
+      const clock = vi.spyOn(performance, 'now').mockImplementation(() => (now += 4_000))
       try {
         // A shared machine ID (cloned VM, baked image) does not prove the owner's boot ended.
-        const machine = (await fs.readFile('/etc/machine-id', 'utf8')).trim()
-        const namespace = await fs.readlink('/proc/self/ns/pid')
-        const scope = `linux|${machine}|${namespace}|another-boot`
+        const scope = await localPublicationScope('another-boot')
         await fs.mkdir(lock)
         await fs.writeFile(
           path.join(lock, 'priorOwnerMarker'),

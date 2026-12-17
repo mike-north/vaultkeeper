@@ -1822,7 +1822,8 @@ impl HostPlatform for NativeHostPlatform {
                 message: format!("Failed to resolve {}: {e}", path.display()),
                 path: path.display().to_string(),
                 permission: "read".to_string(),
-                code: None,
+                // Recovery uses the name limit to verify absence in the parent inventory.
+                code: io_error_code(&e),
             }),
         }
     }
@@ -3988,6 +3989,25 @@ mod tests {
         }
         assert_eq!(dir.as_os_str().len(), len);
         dir
+    }
+
+    /// Recovery must distinguish an impossible backup path from other resolution failures.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn canonicalize_reports_overlong_paths_without_hiding_other_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = NativeHostPlatform::new(dir.path().to_path_buf());
+        let overlong = dir.path().join("x".repeat(300));
+        assert!(matches!(
+            host.canonicalize_path(&overlong).await,
+            Err(VaultError::Filesystem { code: Some(code), .. }) if code == "ENAMETOOLONG"
+        ));
+        let cycle = dir.path().join("cycle");
+        std::os::unix::fs::symlink(&cycle, &cycle).unwrap();
+        assert!(matches!(
+            host.canonicalize_path(&cycle).await,
+            Err(VaultError::Filesystem { .. })
+        ));
     }
 
     /// A store whose directory leaves room only for its shortest entry name

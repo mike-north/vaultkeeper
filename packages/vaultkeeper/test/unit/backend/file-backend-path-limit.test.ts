@@ -9,6 +9,7 @@ import { publishKeyFile } from '../../../src/util/publish-file.js'
 
 // Simulate another writer owning the first usable staging path.
 const collision = vi.hoisted(() => ({ pending: false, occupiedPath: '' }))
+const backupProbe = vi.hoisted(() => ({ code: '' }))
 
 /** On other hosts, model the macOS limit while keeping filesystem operations real. */
 function checkPathLimit(...paths: fs.PathLike[]): void {
@@ -24,6 +25,12 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>()
   return {
     ...actual,
+    lstat: async (...args: Parameters<typeof actual.lstat>): Promise<fs.Stats> => {
+      if (backupProbe.code && path.basename(String(args[0])) === '.backup-v1') {
+        throw Object.assign(new Error('backup probe failed'), { code: backupProbe.code })
+      }
+      return actual.lstat(...args)
+    },
     open: async (...args: Parameters<typeof actual.open>): Promise<fs.FileHandle> => {
       const [file, flags] = args
       checkPathLimit(file)
@@ -63,6 +70,30 @@ function directoryAtByteLength(base: string, targetLength: number): string {
 }
 
 describe('ordinary file stores at the macOS path limit', () => {
+  it('uses parent inventory to distinguish an overlong absent backup from an unsafe probe', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-backup-probe-'))
+    try {
+      const config = { type: 'file', path: root }
+      const backend = BackendRegistry.create('file', config)
+      await backend.store('a', 'original')
+      backupProbe.code = 'ENAMETOOLONG'
+      await backend.store('a', 'updated')
+      expect(await backend.retrieve('a')).toBe('updated')
+      await backend.delete('a')
+      expect(await backend.exists('a')).toBe(false)
+      await backend.store('a', 'preserved')
+      await fs.mkdir(path.join(root, '.backup-v1'))
+      await expect(backend.delete('a')).rejects.toMatchObject({ code: 'ENAMETOOLONG' })
+      await fs.rmdir(path.join(root, '.backup-v1'))
+      backupProbe.code = 'EACCES'
+      await expect(backend.delete('a')).rejects.toMatchObject({ code: 'EACCES' })
+      expect(await backend.retrieve('a')).toBe('preserved')
+    } finally {
+      backupProbe.code = ''
+      await fs.rm(root, { recursive: true, force: true })
+    }
+  })
+
   it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
     'publishes within a writable store even when its long-path ancestor is read-only',
     async () => {
