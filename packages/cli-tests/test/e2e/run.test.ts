@@ -54,16 +54,36 @@ afterEach(async () => {
 
 /** Store `value` under `name` and mint a real, redeemable JWE for it,
  * pointed at the same config dir the CLI subprocess reads. */
-async function mintToken(configDir: string, name: string, value: string): Promise<string> {
+async function mintToken(
+  configDir: string,
+  name: string,
+  value: string,
+  useLimit?: number,
+): Promise<string> {
   if (env === undefined) throw new Error('env not initialized')
   const stored = await env.runWithStdin(['store', '--name', name], `${value}\n`)
   expect(stored.exitCode).toBe(0)
 
   const vault = await VaultKeeper.init({ configDir, skipDoctor: true })
-  return vault.setup(name, { skipTrust: true })
+  return vault.setup(name, { skipTrust: true, useLimit })
 }
 
 describe('run --token', () => {
+  it('refuses a single-use token in each of two independent CLI processes', async () => {
+    if (env === undefined) throw new Error('env not initialized')
+    const token = await mintToken(env.configDir, SECRET_NAME, SECRET_VALUE, 1)
+    const args = ['run', '--token', token, '--', 'sh', '-c', 'printf "%s" "$VAULTKEEPER_SECRET"']
+    const first = await env.run(args)
+    const second = await env.run(args)
+    for (const result of [first, second]) {
+      expect(result.exitCode).toBe(1)
+      expect(result.stdout).toBe('')
+      expect(result.stderr).toContain('FiniteUseTokenError:')
+      expect(result.stderr).toContain('cannot count token uses across processes')
+      expect(result.stderr).toContain('native CLI')
+      expect(result.stderr).toContain('without a use limit')
+    }
+  })
   // AC1: run --token matches exec --token behavior — byte-exact on the
   // child's observable environment/stdout.
   it('injects the redeemed secret as VAULTKEEPER_SECRET by default', async () => {

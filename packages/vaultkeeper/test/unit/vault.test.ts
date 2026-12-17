@@ -13,6 +13,7 @@ import {
   SigningNotSupportedError,
   InvalidKeyMaterialError,
   VaultError,
+  FiniteUseTokenError,
 } from '../../src/errors.js'
 import * as jweTokenModule from '../../src/jwe/token.js'
 import * as delegatedFetchModule from '../../src/access/delegated-fetch.js'
@@ -421,6 +422,22 @@ describe('VaultKeeper', () => {
   })
 
   describe('setup + authorize lifecycle', () => {
+    it('requires unlimited use without consuming a finite token', async () => {
+      const vault = await initVault()
+      const finite = await vault.setup('my-secret', { skipTrust: true, useLimit: 1 })
+      const error = await vault
+        .authorize(finite, { requireUnlimitedUse: true })
+        .catch((e: unknown) => e)
+      expect(error).toBeInstanceOf(FiniteUseTokenError)
+      expect(error).toBeInstanceOf(VaultError)
+      if (!(error instanceof Error)) throw new Error('expected an error')
+      expect(error.message).toContain('requires a token without a use limit')
+      expect(error.message).toContain('Issue a token without a use limit')
+      await expect(vault.authorize(finite)).resolves.toBeDefined()
+      await expect(vault.authorize(finite)).rejects.toThrow(UsageLimitExceededError)
+      const unlimited = await vault.setup('my-secret', { skipTrust: true })
+      await expect(vault.authorize(unlimited, { requireUnlimitedUse: true })).resolves.toBeDefined()
+    })
     it('should create a JWE and authorize it', async () => {
       const vault = await initVault()
       const jwe = await vault.setup('my-secret', { skipTrust: true })
@@ -905,6 +922,21 @@ describe('VaultKeeper', () => {
   })
 
   describe('rotateKey', () => {
+    it('refuses a finite previous-key token without refreshing or consuming it', async () => {
+      const vault = await initVault()
+      const jwe = await vault.setup('my-secret', { skipTrust: true, useLimit: 1 })
+      await vault.rotateKey()
+      const refresh = vi.spyOn(jweTokenModule, 'createToken')
+      await expect(vault.authorize(jwe, { requireUnlimitedUse: true })).rejects.toThrow(
+        FiniteUseTokenError,
+      )
+      expect(refresh).not.toHaveBeenCalled()
+      await expect(vault.authorize(jwe)).resolves.toMatchObject({
+        vaultResponse: { keyStatus: 'previous' },
+      })
+      await expect(vault.authorize(jwe)).rejects.toThrow(UsageLimitExceededError)
+    })
+
     it('preserves the remaining use when refreshing a previous-key JWE fails', async () => {
       const vault = await initVault()
       const jwe = await vault.setup('my-secret', { skipTrust: true, useLimit: 1 })

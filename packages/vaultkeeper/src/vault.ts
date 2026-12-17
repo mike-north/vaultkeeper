@@ -60,6 +60,7 @@ import { runDoctor } from './doctor/runner.js'
 import type { RunDoctorOptions } from './doctor/runner.js'
 import {
   AuthorizationDeniedError,
+  FiniteUseTokenError,
   IdentityMismatchError,
   ExecutableTrustRequiredError,
   BackendUnavailableError,
@@ -90,6 +91,15 @@ import {
  * @public
  */
 export type SecretTokenMap = Record<string, CapabilityToken>
+
+/** Policy restrictions applied while authorizing a secret token.
+ *
+ * @public
+ */
+export interface AuthorizeOptions {
+  /** Refuse tokens with a use limit without consuming a use. Defaults to false. */
+  requireUnlimitedUse?: boolean | undefined
+}
 
 /**
  * Builds a minimal built-in config used when {@link VaultKeeperOptions.backend}
@@ -771,6 +781,7 @@ export class VaultKeeper {
    * accepting a token. An unreadable store causes authorization to fail.
    *
    * @param jwe - Compact JWE string from setup()
+   * @param options - Optional restrictions on the accepted token.
    * @returns Object containing an opaque {@link CapabilityToken} for use with
    *   this vault instance's fetch/exec/getSecret, and a {@link VaultResponse}
    *   describing key status.
@@ -778,11 +789,20 @@ export class VaultKeeper {
    *   `vaultResponse.rotatedJwt` contains a re-encrypted JWE for the current key.
    * @throws {@link AuthorizationDeniedError} If a new finite-use budget cannot
    *   be tracked because all accounting entries are still live.
+   * @throws {@link FiniteUseTokenError} If unlimited use is required and the token has a use limit.
    */
-  async authorize(jwe: string): Promise<{ token: CapabilityToken; vaultResponse: VaultResponse }> {
+  async authorize(
+    jwe: string,
+    options: AuthorizeOptions = {},
+  ): Promise<{ token: CapabilityToken; vaultResponse: VaultResponse }> {
     const kid = extractKid(jwe)
     const { claims, vaultResponse } = await this.#withFreshTokenKeys(async () => {
       const { claims, keyStatus } = await this.#decryptWithKeyResolution(jwe, kid)
+      // Callers that cannot enforce a shared budget must reject before accounting
+      // or returning any capability, including when a previous key needs refresh.
+      if (options.requireUnlimitedUse === true && claims.use !== null) {
+        throw new FiniteUseTokenError()
+      }
       const vaultResponse: VaultResponse = { keyStatus }
       if (keyStatus === 'previous') {
         // Refresh can fail without returning a capability, so charge only after it succeeds.

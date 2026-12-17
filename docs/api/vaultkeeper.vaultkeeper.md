@@ -96,7 +96,7 @@ The operation is idempotent: approving the same, unchanged executable more than 
 </td></tr>
 <tr><td>
 
-[authorize(jwe)](./vaultkeeper.vaultkeeper.authorize.md)
+[authorize(jwe, options)](./vaultkeeper.vaultkeeper.authorize.md)
 
 
 </td><td>

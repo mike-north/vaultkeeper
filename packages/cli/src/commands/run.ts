@@ -160,7 +160,7 @@ export async function runCommand(
 
     const vault = await VaultKeeper.init({ configDir, skipDoctor, ...vaultOptions })
 
-    const { token: capabilityToken } = await vault.authorize(token)
+    const { token: capabilityToken } = await vault.authorize(token, { requireUnlimitedUse: true })
     const accessor = vault.getSecret(capabilityToken)
     let secretValue: string | undefined
     accessor.read((buf) => {

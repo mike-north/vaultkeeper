@@ -10,6 +10,7 @@ import {
   ConfigParseError,
   ConfigValidationError,
   FilesystemError,
+  FiniteUseTokenError,
   getPlatformDefaultConfigDir,
 } from 'vaultkeeper'
 import type { PreflightCheckError } from 'vaultkeeper'
@@ -438,6 +439,9 @@ export function secretNotFoundMessage(
  * @internal
  */
 export function formatError(err: unknown, configDir: string): string {
+  if (err instanceof FiniteUseTokenError) {
+    return `${err.name}: This token has a use limit, but the TypeScript CLI cannot count token uses across processes. Use the native CLI or issue a token without a use limit.`
+  }
   if (err instanceof ConfigParseError || err instanceof ConfigValidationError) {
     return formatConfigError(err, configDir)
   }

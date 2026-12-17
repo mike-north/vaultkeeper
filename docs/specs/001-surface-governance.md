@@ -608,6 +608,10 @@ whether membership is intentional.
   JWE redemption, reclamation, and capability use share an expiry clock that honors fractional
   seconds and advances with elapsed time when the wall clock is set back. Expired tokens stay
   expired, and newly issued tokens continue to age. Separate processes maintain independent budgets.
+  TypeScript `authorize` accepts `requireUnlimitedUse` to refuse a token carrying a use limit
+  with `FiniteUseTokenError` before charging a use or issuing a capability. The TypeScript CLI
+  requires this policy for token redemption because its process-local accounting cannot enforce
+  a shared budget. The default library behavior is unchanged.
   The Rust core uses the same elapsed-time rule per vault for whole-second JWE claims and handles.
   A JWE minted during clock correction carries the issuing instance's absolute timestamps. Other
   processes evaluate those timestamps against their own clocks, so clock skew can change the
