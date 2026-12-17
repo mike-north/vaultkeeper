@@ -7,6 +7,7 @@ import { authenticatesUnderKeyFile } from '../../src/util/at-rest.js'
 import { BackendLockedError, DecryptionError } from '../../src/errors.js'
 import {
   decodeKeyFile,
+  clearKeyCache,
   encodeKeyFile,
   isWrappedKeyFile,
   type KeyUnlock,
@@ -26,6 +27,31 @@ describe('wrapped key file', () => {
     expect(isWrappedKeyFile(file)).toBe(true)
     expect(file.includes(key)).toBe(false)
     expect(decodeKeyFile(file, 'k', cheap('correct horse')).equals(key)).toBe(true)
+  })
+
+  it('never answers a cached key for another passphrase or an altered file', () => {
+    const file = encodeKeyFile(Buffer.alloc(32, 1), 'k', cheap('right'))
+    expect(decodeKeyFile(file, 'k', cheap('right')).equals(Buffer.alloc(32, 1))).toBe(true)
+    expect(() => decodeKeyFile(file, 'k', cheap('wrong'))).toThrow(BackendLockedError)
+    const altered = Buffer.from(file)
+    const at = altered.byteLength - 6
+    altered[at] = altered[at] === 0x41 ? 0x42 : 0x41
+    expect(() => decodeKeyFile(altered, 'k', cheap('right'))).toThrow()
+  })
+
+  it('derives once for repeated reads of the same file', () => {
+    const heavy: KeyUnlock = { ...cheap('p'), memoryKib: 65536, iterations: 3 }
+    const file = encodeKeyFile(Buffer.alloc(32, 2), 'k', heavy)
+    clearKeyCache()
+    const time = (): number => {
+      const start = process.hrtime.bigint()
+      decodeKeyFile(file, 'k', heavy)
+      return Number(process.hrtime.bigint() - start) / 1e6
+    }
+    const first = time()
+    const rest = time() + time() + time()
+    // A derivation at this cost takes far longer than three cache hits.
+    expect(rest).toBeLessThan(first / 4)
   })
 
   it('treats a wrong or missing passphrase as locked, not malformed', () => {

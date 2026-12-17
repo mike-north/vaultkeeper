@@ -20,6 +20,8 @@ use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64ct::{Base64, Encoding};
+use sha2::{Digest, Sha256};
+use std::sync::Mutex;
 use zeroize::Zeroizing;
 
 use crate::errors::VaultError;
@@ -39,6 +41,42 @@ const MAX_LANES: u32 = 4;
 /// Default Argon2id cost: 19 MiB, two passes, one lane (OWASP minimum profile).
 const DEFAULT_MEMORY_KIB: u32 = 19 * 1024;
 const DEFAULT_ITERATIONS: u32 = 2;
+
+/// Unwrapped keys already derived by this process, so one command that reads a
+/// key file many times (listing a store) runs Argon2id once. An entry is keyed
+/// by a digest of the exact file bytes and the passphrase, so a changed file
+/// or a different passphrase never hits. Holds a few keys, oldest dropped
+/// first, and zeroes them when evicted. They live until evicted or the
+/// process ends, so a long-lived host holds up to eight unwrapped keys.
+type CachedKey = ([u8; 32], Zeroizing<Vec<u8>>);
+static KEY_CACHE: Mutex<Vec<CachedKey>> = Mutex::new(Vec::new());
+const KEY_CACHE_ENTRIES: usize = 8;
+
+fn cache_id(file: &[u8], passphrase: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update((file.len() as u64).to_be_bytes());
+    hasher.update(file);
+    hasher.update(passphrase.as_bytes());
+    hasher.finalize().into()
+}
+
+fn cache_get(id: &[u8; 32]) -> Option<Zeroizing<Vec<u8>>> {
+    let cache = KEY_CACHE.lock().ok()?;
+    cache
+        .iter()
+        .find(|(cached, _)| cached == id)
+        .map(|(_, key)| key.clone())
+}
+
+fn cache_put(id: [u8; 32], key: &[u8]) {
+    if let Ok(mut cache) = KEY_CACHE.lock() {
+        cache.retain(|(cached, _)| *cached != id);
+        if cache.len() >= KEY_CACHE_ENTRIES {
+            cache.remove(0);
+        }
+        cache.push((id, Zeroizing::new(key.to_vec())));
+    }
+}
 
 /// How the host opens a store key: an optional passphrase and whether a plain
 /// key file may be used.
@@ -253,6 +291,10 @@ pub(crate) fn decode_key(
             "The store key at {path} is passphrase-protected. Set VAULTKEEPER_PASSPHRASE to unlock it"
         )));
     };
+    let id = cache_id(bytes, passphrase);
+    if let Some(key) = cache_get(&id) {
+        return Ok(key);
+    }
     let header_len =
         PREFIX.len() + fields[2..5].iter().map(|f| f.len() + 1).sum::<usize>() + fields[5].len();
     let header = &text[..header_len];
@@ -269,6 +311,7 @@ pub(crate) fn decode_key(
             },
         )
         .map_err(|_| locked_error(format!("Wrong passphrase for the store key at {path}")))?;
+    cache_put(id, &key);
     Ok(Zeroizing::new(key))
 }
 
@@ -288,6 +331,20 @@ mod tests {
         assert!(!file.windows(32).any(|w| w == key));
         let out = decode_key(&cheap("correct horse"), &file, "k").unwrap();
         assert_eq!(out.as_slice(), key);
+    }
+
+    #[test]
+    fn a_cached_key_never_answers_for_another_passphrase_or_file() {
+        let file = encode_key(&cheap("right"), &[1u8; 32], "k").unwrap();
+        assert!(decode_key(&cheap("right"), &file, "k").is_ok());
+        assert!(matches!(
+            decode_key(&cheap("wrong"), &file, "k"),
+            Err(VaultError::BackendLocked { .. })
+        ));
+        let mut changed = file.to_vec();
+        let last = changed.len() - 6;
+        changed[last] = if changed[last] == b'A' { b'B' } else { b'A' };
+        assert!(decode_key(&cheap("right"), &changed, "k").is_err());
     }
 
     #[test]
