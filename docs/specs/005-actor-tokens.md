@@ -188,9 +188,10 @@ and, later, money. An owner can say "up to 1,000,000 tokens, and come back for m
 - **A separate keeper gets a share.** A pod's keeper cannot charge its parent's counter while it runs alone. So
   the issuer sets the share aside from its own budget when it issues the pod's token, and the shares plus what
   the issuer spends never exceed its limit.
-- **Spending survives a restart.** Tokens outlive a keeper's process, so what was spent is recorded as durably
-  as ended ids (§5), with the same limit on what that record protects against. If the record is unreadable the
-  keeper does not spend.
+- **Spending survives a restart.** Tokens outlive a keeper's process, so the keeper writes durably **before**
+  it acts: a reservation before the call leaves, a share debit before the remote token can be used, and a
+  settlement before it releases any balance. After a restart an unresolved reservation stays fully charged. A
+  missing or unreadable record stops spending. An older copy put back is not detected, as for ended ids (§5).
 - **Metered units need proxied delivery**, where the keeper makes the call to the provider itself and reads the
   usage the provider reports, including at the end of a streamed response. A caller that holds the secret, or
   calls the provider directly, cannot be metered, so a metered budget refuses every other sink.
@@ -202,8 +203,10 @@ and, later, money. An owner can say "up to 1,000,000 tokens, and come back for m
   lowers the request's output cap (`max_tokens` or the provider's equivalent) to what remains. Afterwards it
   charges the reported usage and returns the rest. A call with no usage report is charged its whole
   reservation.
-- **Overshoot is bounded, not zero.** The output cap does not limit input. Each call in flight can exceed the
-  budget by as much as its input was underestimated.
+- **Overshoot is bounded, not zero.** The output cap does not limit input. Spending can exceed a limit by at
+  most the largest input underestimate, times the calls that can be in flight at once plus the dispatched calls
+  that never reported. It does not fall back when those calls end. A strict ceiling needs the worst-case input
+  reserved before the call, or a provider that enforces an input bound.
 - **Running out is a refusal** with its own reason code. The holder asks its supervisor for more, and the
   supervisor asks its own supervisor or the owner when it has no more to pass on. A top-up is a new token or
   enrollment, checked like any other, so it cannot give more than the issuer has.
@@ -263,6 +266,7 @@ This spec uses "issue" and does not use "grant" or "mint", which spec 001 §3.3 
 | 8   | A signed policy document for a pod (spec 003 §5.5.3) says what secrets may be used, and an actor token says what may be done. Is one owner key the signer of both? | Yes, as two statement types.                                         |
 | 9   | Must a keeper detect that its record of ended tokens was deleted or rolled back?                                                                                   | Not in the first build. Keep expiry short.                           |
 | 10  | Which units come first? Money needs a price table that goes stale.                                                                                                 | Uses and model tokens.                                               |
+| 11  | When a remote keeper's token ends, can its unspent share be issued again? It can keep spending until it expires.                                                   | Not until expiry, and only from a report it signed.                  |
 
 ## §10 Verification
 
@@ -270,4 +274,5 @@ A TLA+ model in [`005-formal/`](005-formal/README.md) checks that authority only
 tokens and enrollments, however signed, gets a key an operation, target, policy or number of uses beyond what
 the owner issued. Each rule in §4.3 and §4.4 has a configuration that breaks it on purpose and fails. The model
 checks bounded sizes; its README gives the argument for longer chains. Restart and loss of an owner key (AT7,
-§3.3) are not modeled yet, and neither is a provider's usage report being wrong.
+§3.3) are not modeled yet, and neither is a provider's usage report being wrong. A second model in the same folder checks the accounting
+of §4.5: reserving, settling, set-aside shares, restart and the overshoot bound.
