@@ -9,7 +9,7 @@ Decrypt a JWE, validate claims, verify executable identity, and return an opaque
 **Signature:**
 
 ```typescript
-authorize(jwe: string): Promise<{
+authorize(jwe: string, options?: AuthorizeOptions): Promise<{
         token: CapabilityToken;
         vaultResponse: VaultResponse;
     }>;
@@ -49,6 +49,22 @@ Compact JWE string from setup()
 
 
 </td></tr>
+<tr><td>
+
+options
+
+
+</td><td>
+
+[AuthorizeOptions](./vaultkeeper.authorizeoptions.md)
+
+
+</td><td>
+
+_(Optional)_ Optional restrictions on the accepted token.
+
+
+</td></tr>
 </tbody></table>
 
 **Returns:**
@@ -60,6 +76,8 @@ Object containing an opaque [CapabilityToken](./vaultkeeper.capabilitytoken.md) 
 ## Exceptions
 
 [AuthorizationDeniedError](./vaultkeeper.authorizationdeniederror.md) If a new finite-use budget cannot be tracked because all accounting entries are still live.
+
+[FiniteUseTokenError](./vaultkeeper.finiteusetokenerror.md) If unlimited use is required and the token has a use limit.
 
 ## Remarks
 

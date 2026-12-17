@@ -568,8 +568,8 @@ async function reclaimLock(files: LockFilesystem, lock: string, scope: string): 
 /**
  * Install a complete nonempty directory, which a competing rename cannot replace.
  *
- * Only the rename fallback for filesystems without hard links needs this lock;
- * a hard link is already an atomic create-if-absent and is never serialized.
+ * Publishers use it until the private stage no longer names the destination.
+ * A checked reader that observes a second name can wait for publication to settle.
  *
  * @internal
  */

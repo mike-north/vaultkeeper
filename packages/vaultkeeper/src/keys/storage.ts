@@ -26,12 +26,14 @@ import {
   entryIdFromPath,
   encryptGcm,
   decryptGcm,
+  hardLinkedFile,
   openWrapKeyUnlessSealed,
   readFileThroughHandle,
   readRegularFile,
   readWrapKey,
 } from '../util/at-rest.js'
 import {
+  afterPublicationSettles,
   hasErrorCode,
   makeOwnerOnlyDir,
   publishKeyFile,
@@ -65,14 +67,25 @@ export interface KeyStateFingerprint {
  */
 export async function statKeyState(configDir: string): Promise<KeyStateFingerprint | undefined> {
   const statePath = path.join(configDir, KEY_STATE_FILE)
-  let fingerprint: KeyStateFingerprint
-  try {
-    const { dev, ino, size, mtimeNs } = await fs.stat(statePath, { bigint: true })
-    fingerprint = { dev, ino, size, mtimeNs }
-  } catch (err) {
-    if (hasErrorCode(err, 'ENOENT')) return undefined
-    throw keyStateReadFailure(statePath, 'check', err)
+  // Linking does not change the stored fingerprint. Check the count in the
+  // same stat before allowing the vault to reuse cached state for that inode.
+  const sample = async (): Promise<KeyStateFingerprint> => {
+    const { nlink, dev, ino, size, mtimeNs } = await fs.stat(statePath, { bigint: true })
+    if (nlink > 1n) throw hardLinkedFile(statePath, 'key state file')
+    return { dev, ino, size, mtimeNs }
   }
+  const fingerprint = await sample()
+    .catch((err: unknown) => {
+      if (err instanceof FilesystemError && err.code === 'EMLINK') {
+        return afterPublicationSettles(statePath, sample)
+      }
+      throw err
+    })
+    .catch((err: unknown) => {
+      if (hasErrorCode(err, 'ENOENT')) return undefined
+      throw keyStateReadFailure(statePath, 'check', err)
+    })
+  if (fingerprint === undefined) return undefined
   if (fingerprint.ino === 0n) {
     throw new FilesystemError(
       `Cannot check token keys at ${statePath}: the filesystem did not report a file identity. ` +
@@ -105,9 +118,11 @@ function keyStateReadFailure(
   action: 'check' | 'reload',
   cause?: unknown,
 ): FilesystemError {
+  // A hard-link refusal already names the affected inode's path and how to recover it.
+  if (cause instanceof FilesystemError && cause.code === 'EMLINK') return cause
   const detail = cause instanceof Error ? cause.message : 'the key state file is missing'
   return new FilesystemError(
-    `Cannot ${action} token keys at ${statePath}: ${detail}. ` +
+    `Cannot ${action} token keys at ${statePath}: ${detail.replace(/\.+$/, '')}. ` +
       'Restore access to keys.enc and .keys.wrap, or restore both from the same backup, then retry.',
     statePath,
     'read',
@@ -227,10 +242,14 @@ const MAX_STATE_FILE_BYTES = 16 * 1024 * 1024
  * @returns The envelope, or `undefined` when nothing exists at the path (or
  *   a link there names a missing file).
  */
-async function readStateFile(statePath: string): Promise<string | undefined> {
+async function readStateFile(
+  statePath: string,
+  settleHardLinks = true,
+): Promise<string | undefined> {
   const result = await readFileThroughHandle(statePath, 'key state file', {
     follow: true,
     maxBytes: MAX_STATE_FILE_BYTES,
+    settleHardLinks,
   })
   switch (result.kind) {
     case 'absent':
@@ -306,7 +325,7 @@ async function readKeyState(configDir: string): Promise<LoadedKeyState | undefin
     statePath,
     envelope,
     async () => {
-      const reread = await readStateFile(statePath)
+      const reread = await readStateFile(statePath, false)
       if (reread === undefined) {
         throw new FilesystemError(
           `Failed to read key state file at ${statePath}: it disappeared while being read`,
@@ -477,8 +496,9 @@ async function persistKeyState(
   const wrapKey = stateExists
     ? await readWrapKey(wrapPath)
     : // `.keys.wrap` seals `keys.enc` and, for the Rust core sharing this
-      // config directory, every enrolled `signing/*.enc` and `signing/*.sig`
-      // identity. A configured file store can share that directory; a secret
+      // config directory, legacy `signing/*.enc` identities and every current
+      // identity published at `signing/*.sig`. A configured file store can
+      // share that directory; a secret
       // it sealed at an `.enc` name under its own `.key` does not count.
       await openWrapKeyUnlessSealed(
         wrapPath,

@@ -502,8 +502,10 @@ impl FileBackend {
     }
 
     /// Attempt one unlink and distinguish a genuine absence from a failure.
-    /// Unlinking never follows a link at the final component.
+    /// Unlinking never follows a symbolic link at the final component. A
+    /// regular record with another name cannot be retired by unlinking only this one.
     async fn delete_entry_if_present(&self, entry_path: &Path) -> Result<bool, VaultError> {
+        self.check_record_links(entry_path).await?;
         match self.host.delete_file(entry_path).await {
             Ok(()) => Ok(true),
             Err(delete_error) => match self.host.file_exists(entry_path).await {
@@ -580,7 +582,9 @@ impl FileBackend {
         entry_path: &Path,
     ) -> Result<(), VaultError> {
         let legacy = layout.entry_path(id, SECRET_SUFFIX);
-        if entry_path != legacy {
+        if entry_path != legacy && layout.signing == SigningOverlap::Shared {
+            self.delete_replaced_shared_entry(&legacy).await?;
+        } else if entry_path != legacy {
             match self.legacy_entry(&legacy, layout).await? {
                 LegacyEntry::Secret => {
                     // A write under the previous layout could leave two versions.
@@ -589,14 +593,6 @@ impl FileBackend {
                     self.delete_entry_if_present(&legacy).await?;
                 }
                 LegacyEntry::Reserved => {
-                    // In the live shared directory, the established name is
-                    // reserved for signing by layout, even when its damaged
-                    // contents cannot authenticate. It cannot become a stale
-                    // secret while that namespace relationship holds.
-                    if layout.signing == SigningOverlap::Shared {
-                        self.delete_entry_if_present(entry_path).await?;
-                        return Ok(());
-                    }
                     let envelope = self
                         .read_if_present(&legacy)
                         .await?
@@ -623,6 +619,54 @@ impl FileBackend {
             }
         }
         self.delete_entry_if_present(entry_path).await?;
+        Ok(())
+    }
+
+    /// Retire the established entry beside a `.sec` in the live signing
+    /// directory. A positive secret proof permits removal; ambiguous envelopes
+    /// require usable signing key state before ownership can be ruled out.
+    async fn delete_replaced_shared_entry(&self, legacy: &Path) -> Result<(), VaultError> {
+        self.ensure_unaliased(legacy).await?;
+        if let Some(data) = self.read_if_present(legacy).await? {
+            let envelope = std::str::from_utf8(&data).ok();
+            let signing = if let Some(envelope) =
+                envelope.filter(|value| EncryptedEntry::parse(value).is_ok())
+            {
+                if authenticates_secret_envelope(self.host.as_ref(), legacy, envelope)
+                    .await
+                    .unwrap_or(false)
+                {
+                    false
+                } else {
+                    signing_store::authenticates_for_delete(self.host.as_ref(), envelope).await?
+                }
+            } else {
+                false
+            };
+            if signing {
+                return Ok(());
+            }
+            self.delete_entry_if_present(legacy)
+                .await
+                .map_err(|error| {
+                    if is_hard_link_refusal(&error) {
+                        return error;
+                    }
+                    let code = match &error {
+                        VaultError::Filesystem { code, .. } => code.clone(),
+                        _ => None,
+                    };
+                    VaultError::Filesystem {
+                        message: format!(
+                            "Failed to delete older secret file at {}: {error}. Check the file and directory permissions and retry deletion.",
+                            legacy.display()
+                        ),
+                        path: legacy.display().to_string(),
+                        permission: "write".to_string(),
+                        code,
+                    }
+                })?;
+        }
         Ok(())
     }
 
@@ -970,12 +1014,41 @@ impl FileBackend {
         stage_path: &Path,
         target_path: &Path,
     ) -> Result<(), VaultError> {
-        match self.host.rename_file(stage_path, target_path).await {
+        let check = if target_path
+            .extension()
+            .is_some_and(|ext| ext == "enc" || ext == "sec")
+        {
+            self.check_record_links(target_path).await
+        } else {
+            // Sentinels and suppression markers carry no secret data.
+            Ok(())
+        };
+        let renamed = match check {
+            Ok(()) => self.host.rename_file(stage_path, target_path).await,
+            Err(error) => Err(error),
+        };
+        match renamed {
             Ok(()) => Ok(()),
             Err(error) => {
                 let _ = self.host.delete_file(stage_path).await;
                 Err(error)
             }
+        }
+    }
+
+    /// Inspect record links without reading ciphertext or following a symlink.
+    /// Non-regular leaves retain the caller's existing selection and cleanup policy.
+    async fn check_record_links(&self, path: &Path) -> Result<(), VaultError> {
+        match self.host.read_regular_file(path, 0).await {
+            Ok(_) => Ok(()),
+            Err(VaultError::Filesystem {
+                code: Some(code), ..
+            }) if matches!(code.as_str(), "ENOENT" | "EFBIG" | "ELOOP") => Ok(()),
+            Err(error) if is_hard_link_refusal(&error) => Err(error),
+            Err(error) => match self.host.file_exists(path).await {
+                Ok(false) => Ok(()),
+                _ => Err(error),
+            },
         }
     }
 
@@ -1087,7 +1160,12 @@ fn same_location(host: &dyn HostPlatform, a: &Path, b: &Path) -> bool {
     fold(a).eq_ignore_ascii_case(&fold(b))
 }
 
-/// Whether `error` is the link refusal for one of `id`'s current entries.
+/// A multi-name inode refusal is distinct from a symlink refusal.
+/// The host has positively observed multiple names for this inode.
+fn is_hard_link_refusal(error: &VaultError) -> bool {
+    matches!(error, VaultError::Filesystem { code: Some(code), .. } if code == "EMLINK")
+}
+/// Whether `error` is the symlink refusal for one of `id`'s current entries.
 fn is_linked_entry_refusal(error: &VaultError, layout: &StorageLayout, id: &str) -> bool {
     let VaultError::Filesystem {
         path,
@@ -1167,17 +1245,23 @@ impl ForeignRecords for StoreOwnership<'_> {
         else {
             return false;
         };
-        let Ok(envelope) = std::str::from_utf8(&data) else {
-            return false;
-        };
-        matches!(
-            signing_store::authenticates_envelope(host, envelope).await,
-            Ok(true)
-        ) || matches!(
-            signing_store::authenticates_repair_envelope(host, envelope).await,
-            Ok(true)
-        )
+        is_proven_signing_envelope(host, &data).await
     }
+}
+
+/// Look for positive signing ownership under either wrapping key without
+/// repairing state. A failure to read one key does not rule out the other.
+async fn is_proven_signing_envelope(host: &dyn HostPlatform, data: &[u8]) -> bool {
+    let Ok(envelope) = std::str::from_utf8(data) else {
+        return false;
+    };
+    matches!(
+        signing_store::authenticates_envelope(host, envelope).await,
+        Ok(true)
+    ) || matches!(
+        signing_store::authenticates_repair_envelope(host, envelope).await,
+        Ok(true)
+    )
 }
 
 /// Determine whether an ambiguous established-name envelope belongs to the
@@ -1357,6 +1441,7 @@ impl SecretBackend for FileBackend {
         self.ensure_storage_dir().await?;
         let layout = self.storage_layout().await?;
         let entry_path = self.select_entry(&layout, id).await?;
+        self.check_record_links(&entry_path).await?;
         let key = self.open_key_for_store(&layout, &entry_path).await?;
         let encrypted = encrypt_gcm(&key, id, secret)?;
         self.publish_file(&entry_path, encrypted.as_bytes()).await
@@ -1430,6 +1515,8 @@ impl SecretBackend for FileBackend {
                 };
             }
         };
+        // Refuse the selected record before retiring a shadow or fallback copy.
+        self.check_record_links(&entry_path).await?;
         let legacy_paths = match legacy_paths {
             Some(paths) => paths,
             None => {
@@ -1545,9 +1632,9 @@ impl SigningBackend for FileBackend {
 
 impl FileBackend {
     /// Whether a secret-only entry names a secret. An entry that is gone, a
-    /// link (dangling or not) and a special file such as a FIFO or socket
-    /// are omitted, as the TypeScript backend omits them; the entry is read
-    /// without following a link or blocking (see
+    /// symbolic link, multiply linked file or special file such as a FIFO
+    /// is omitted, as in the TypeScript backend. Inspect the leaf
+    /// without opening its ciphertext (see
     /// [`HostPlatform::read_regular_file`]). One that exists but cannot be
     /// read (for example, permission denied, or larger than the entry cap)
     /// is still listed, as the TypeScript backend lists it, so its retrieval
@@ -1555,11 +1642,11 @@ impl FileBackend {
     /// links (`ENOTSUP`) fails the listing, as does a failure to probe the
     /// entry's existence.
     ///
-    /// Only presence matters here, so the read is capped at zero bytes: a
-    /// conforming host opens the entry without following a link, checks the
-    /// opened handle with `fstat`, and refuses any non-empty regular file
-    /// with `EFBIG` before reading it. `EFBIG` therefore means a regular file
-    /// is present, and listing never reads an entry's contents.
+    /// Only presence matters here. With a zero-byte cap the host checks
+    /// the leaf's type and link count before its size. `EFBIG` therefore
+    /// establishes that a non-empty regular file passed the metadata
+    /// checks. The host can make that decision without opening the file
+    /// for reading.
     async fn secret_only_entry_present(&self, path: &Path) -> Result<bool, VaultError> {
         match self.host.read_regular_file(path, 0).await {
             Ok(_) => Ok(true),
@@ -1568,7 +1655,7 @@ impl FileBackend {
             }) if code == "EFBIG" => Ok(true),
             Err(VaultError::Filesystem {
                 code: Some(code), ..
-            }) if code == "ENOENT" || code == "ELOOP" => Ok(false),
+            }) if code == "ENOENT" || code == "ELOOP" || code == "EMLINK" => Ok(false),
             Err(err) if is_unsupported_read(&err) => Err(err),
             Err(_) => self.host.file_exists(path).await,
         }
@@ -1728,6 +1815,24 @@ mod tests {
     use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;
 
+    /// One-shot synchronization point for a deterministic filesystem race.
+    /// The operation announces that it reached the selected gap, then waits
+    /// until the test has completed the concurrent operation for that gap.
+    struct OperationPause {
+        reached: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+
+    impl OperationPause {
+        /// Create an unreached, unreleased operation pause.
+        fn new() -> Self {
+            Self {
+                reached: tokio::sync::Notify::new(),
+                resume: tokio::sync::Notify::new(),
+            }
+        }
+    }
+
     /// Test double for `HostPlatform` that can simulate permission failures
     /// distinct from "file does not exist": paths added to `deny_read` /
     /// `deny_delete` still exist (so `file_exists` returns `true`) but their
@@ -1739,6 +1844,8 @@ mod tests {
         files: Mutex<HashMap<PathBuf, Vec<u8>>>,
         first_use: Option<tokio::sync::Barrier>,
         config_dir: PathBuf,
+        /// Unlock policy used by probes and key operations in this host.
+        unlock: Mutex<crate::backend::KeyUnlock>,
         legacy_file_store_dir: Option<PathBuf>,
         supports_canonicalize: Mutex<bool>,
         deny_read: Mutex<HashSet<PathBuf>>,
@@ -1761,6 +1868,13 @@ mod tests {
         /// answers: other clients' operations interleaved at that point.
         #[allow(clippy::type_complexity)]
         before_exists: Mutex<HashMap<PathBuf, Box<dyn FnOnce(&TestHost) + Send>>>,
+        /// One-shot pauses after a regular-file read has captured its bytes.
+        /// These expose the read-to-mutation gap without changing the bytes
+        /// returned to the operation being paused.
+        after_regular_read: Mutex<HashMap<PathBuf, Arc<OperationPause>>>,
+        /// One-shot pauses after a publication stage is ready but before its
+        /// rename replaces the selected destination.
+        before_rename: Mutex<HashMap<PathBuf, Arc<OperationPause>>>,
         /// Number of upcoming stage reservations that find another writer's
         /// stage already occupying the chosen name.
         stage_collisions: Mutex<usize>,
@@ -1818,7 +1932,7 @@ mod tests {
     #[async_trait::async_trait]
     impl HostPlatform for TestHost {
         fn key_unlock(&self) -> crate::backend::KeyUnlock {
-            crate::backend::KeyUnlock::development_plain_key()
+            self.unlock.lock().unwrap().clone()
         }
         async fn exec(
             &self,
@@ -1913,6 +2027,26 @@ mod tests {
                     code: Some("ELOOP".to_string()),
                 });
             }
+            if max_len == 0 {
+                // Metadata is available without reading the record, even when
+                // the test denies data access to that ciphertext.
+                let len = self.files.lock().unwrap().get(path).map(Vec::len);
+                return match len {
+                    Some(0) => Ok(Vec::new()),
+                    Some(_) => Err(VaultError::Filesystem {
+                        message: format!("Too large: {}", path.display()),
+                        path: path.display().to_string(),
+                        permission: "read".into(),
+                        code: Some("EFBIG".into()),
+                    }),
+                    None => Err(VaultError::Filesystem {
+                        message: format!("Not found: {}", path.display()),
+                        path: path.display().to_string(),
+                        permission: "read".into(),
+                        code: Some("ENOENT".into()),
+                    }),
+                };
+            }
             let bytes = self.read_file(path).await?;
             if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_len {
                 return Err(VaultError::Filesystem {
@@ -1921,6 +2055,11 @@ mod tests {
                     permission: "read".to_string(),
                     code: Some("EFBIG".to_string()),
                 });
+            }
+            let pause = self.after_regular_read.lock().unwrap().remove(path);
+            if let Some(pause) = pause {
+                pause.reached.notify_one();
+                pause.resume.notified().await;
             }
             Ok(bytes)
         }
@@ -2094,6 +2233,11 @@ mod tests {
         }
         async fn rename_file(&self, from: &Path, to: &Path) -> Result<(), VaultError> {
             *self.rename_count.lock().unwrap() += 1;
+            let pause = self.before_rename.lock().unwrap().remove(to);
+            if let Some(pause) = pause {
+                pause.reached.notify_one();
+                pause.resume.notified().await;
+            }
             let data = self.read_file(from).await?;
             self.write_file(to, &data, 0o600).await?;
             self.delete_file(from).await?;
@@ -2155,6 +2299,7 @@ mod tests {
             aliases: Mutex::new(HashMap::new()),
             files: Mutex::new(HashMap::new()),
             config_dir: PathBuf::from(config_dir),
+            unlock: Mutex::new(crate::backend::KeyUnlock::development_plain_key()),
             legacy_file_store_dir: None,
             supports_canonicalize: Mutex::new(true),
             deny_read: Mutex::new(HashSet::new()),
@@ -2169,6 +2314,8 @@ mod tests {
             insertion_after_delete: Mutex::new(HashMap::new()),
             insertion_after_exists: Mutex::new(HashMap::new()),
             before_exists: Mutex::new(HashMap::new()),
+            after_regular_read: Mutex::new(HashMap::new()),
+            before_rename: Mutex::new(HashMap::new()),
             stage_collisions: Mutex::new(0),
             exclusive_unsupported: Mutex::new(false),
             fail_stage_write: Mutex::new(false),
@@ -2328,6 +2475,28 @@ mod tests {
             .await;
         assert!(error.to_string().contains("verification failed"));
         assert_eq!(host.files.lock().unwrap().get(&path).unwrap(), &bytes);
+    }
+
+    /// Seed an identity at the legacy `.enc` name without making enrollment
+    /// write there. This keeps compatibility tests explicit about exercising
+    /// an identity created by an earlier release.
+    async fn seed_legacy_signing_identity(
+        backend: &FileBackend,
+        host: &TestHost,
+        id: &str,
+    ) -> SigningPublicKey {
+        backend
+            .generate_signing_key(id, SigningAlgorithm::MlDsa87)
+            .await
+            .unwrap();
+        let public = backend.get_public_key(id).await.unwrap();
+        let stem = hex_encode(id.as_bytes());
+        let current = host.config_dir.join("signing").join(format!("{stem}.sig"));
+        let legacy = host.config_dir.join("signing").join(format!("{stem}.enc"));
+        let envelope = host.read_file(&current).await.unwrap();
+        host.delete_file(&current).await.unwrap();
+        host.write_file(&legacy, &envelope, 0o600).await.unwrap();
+        public
     }
 
     #[tokio::test]
@@ -3849,23 +4018,350 @@ mod tests {
     #[tokio::test]
     async fn configured_signing_directory_preserves_enrolled_key() {
         let host = make_test_host();
+        let signing = host.config_dir.join("signing");
         let mut config = crate::config::default_config();
-        config.backends[0].path = Some(host.config_dir.join("signing").display().to_string());
-        let backend = FileBackend::from_config(host, &config).unwrap();
+        config.backends[0].path = Some(signing.display().to_string());
+        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
         backend
             .generate_signing_key("shared", SigningAlgorithm::MlDsa87)
             .await
             .unwrap();
         let before = backend.get_public_key("shared").await.unwrap();
+        let identity = signing.join("736861726564.sig");
+        let envelope = host.read_file(&identity).await.unwrap();
         assert!(!backend.exists("shared").await.unwrap());
         assert!(backend.list().await.unwrap().is_empty());
         backend.store("shared", "secret").await.unwrap();
         assert_eq!(backend.retrieve("shared").await.unwrap(), "secret");
         assert_eq!(backend.list().await.unwrap(), ["shared"]);
         backend.delete("shared").await.unwrap();
+        assert!(
+            !host
+                .file_exists(&signing.join("736861726564.sec"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(host.read_file(&identity).await.unwrap(), envelope);
         let after = backend.get_public_key("shared").await.unwrap();
         assert_eq!(before.public_key_pem, after.public_key_pem);
         backend.sign_with_key("shared", b"message").await.unwrap();
+    }
+
+    /// Missing or invalid wrapping state must not destroy an enrolled identity.
+    #[tokio::test]
+    async fn shared_store_delete_preserves_identity_with_missing_or_malformed_wrap() {
+        for replacement in [
+            None,
+            Some(b"invalid".as_slice()),
+            Some(b"vkkey1:argon2id:bad".as_slice()),
+            Some(b"vkkey1:argon2id:8:1:1:!!!:!:!".as_slice()),
+            Some(b"vkkey1:argon2id:8:1:1:AA==:AA==:AA==".as_slice()),
+        ] {
+            let host = make_test_host();
+            let signing = host.config_dir.join("signing");
+            let mut config = crate::config::default_config();
+            config.backends[0].path = Some(signing.display().to_string());
+            let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+            let before = seed_legacy_signing_identity(&backend, host.as_ref(), "shared").await;
+            backend.store("shared", "replacement").await.unwrap();
+            let wrap = host.config_dir.join(".keys.wrap");
+            let original = host.read_file(&wrap).await.unwrap();
+            let established = signing.join("736861726564.enc");
+            let identity = host.read_file(&established).await.unwrap();
+            match replacement {
+                Some(bytes) => host.write_file(&wrap, bytes, 0o600).await.unwrap(),
+                None => host.delete_file(&wrap).await.unwrap(),
+            }
+            let error = backend.delete("shared").await.unwrap_err();
+            assert!(matches!(error, VaultError::Filesystem { .. }));
+            assert!(error.to_string().contains("Restore .keys.wrap"));
+            assert_eq!(host.read_file(&established).await.unwrap(), identity);
+            assert_eq!(backend.retrieve("shared").await.unwrap(), "replacement");
+            host.write_file(&wrap, &original, 0o600).await.unwrap();
+            assert_eq!(
+                backend
+                    .get_public_key("shared")
+                    .await
+                    .unwrap()
+                    .public_key_pem,
+                before.public_key_pem
+            );
+            backend.sign_with_key("shared", b"message").await.unwrap();
+        }
+    }
+
+    /// An unreadable signing key leaves ownership uncertain and both entries intact.
+    #[tokio::test]
+    async fn shared_store_delete_refuses_unreadable_signing_key() {
+        let host = make_test_host();
+        let signing = host.config_dir.join("signing");
+        let mut config = crate::config::default_config();
+        config.backends[0].path = Some(signing.display().to_string());
+        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        backend.store("shared", "replacement").await.unwrap();
+        let established = signing.join("736861726564.enc");
+        let identity = encrypt_legacy_envelope(&[3; 32], "identity");
+        host.write_file(&established, identity.as_bytes(), 0o600)
+            .await
+            .unwrap();
+        let wrap = host.config_dir.join(".keys.wrap");
+        host.write_file(&wrap, &[9; 32], 0o600).await.unwrap();
+        host.deny_read.lock().unwrap().insert(wrap);
+        let error = backend.delete("shared").await.unwrap_err();
+        assert!(matches!(error, VaultError::Filesystem { .. }));
+        let message = error.to_string();
+        assert!(message.contains("Cannot classify"));
+        assert!(message.contains("signing"));
+        assert!(message.contains("retry"));
+        assert_eq!(backend.retrieve("shared").await.unwrap(), "replacement");
+        assert_eq!(
+            host.read_file(&established).await.unwrap(),
+            identity.as_bytes()
+        );
+    }
+
+    /// A known secret or bytes that cannot encode an envelope need no signing key.
+    #[tokio::test]
+    async fn shared_store_delete_unambiguous_entries_without_wrapping_key() {
+        for data in [
+            None,
+            Some(b"not an envelope".as_slice()),
+            Some(&[0xff, 0xfe][..]),
+        ] {
+            let host = make_test_host();
+            let signing = host.config_dir.join("signing");
+            let mut config = crate::config::default_config();
+            config.backends[0].path = Some(signing.display().to_string());
+            let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+            backend.store("shared", "replacement").await.unwrap();
+            let entry = signing.join("736861726564.enc");
+            let secret = encrypt_gcm(
+                &host.read_file(&signing.join(KEY_FILE)).await.unwrap(),
+                "shared",
+                "old",
+            )
+            .unwrap();
+            host.write_file(&entry, data.unwrap_or(secret.as_bytes()), 0o600)
+                .await
+                .unwrap();
+            host.deny_read
+                .lock()
+                .unwrap()
+                .insert(host.config_dir.join(".keys.wrap"));
+            backend.delete("shared").await.unwrap();
+            assert!(!host.file_exists(&entry).await.unwrap());
+            assert!(
+                !host
+                    .file_exists(&entry.with_extension("sec"))
+                    .await
+                    .unwrap()
+            );
+        }
+    }
+
+    /// A repair key that authenticates the identity can protect it on its own.
+    #[tokio::test]
+    async fn shared_store_delete_preserves_identity_proven_by_repair_key() {
+        let host = make_test_host();
+        let signing = host.config_dir.join("signing");
+        let mut config = crate::config::default_config();
+        config.backends[0].path = Some(signing.display().to_string());
+        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        seed_legacy_signing_identity(&backend, host.as_ref(), "shared").await;
+        backend.store("shared", "replacement").await.unwrap();
+        let active = host.config_dir.join(".keys.wrap");
+        let original = host.read_file(&active).await.unwrap();
+        host.write_file(&host.config_dir.join(".keys.wrap.r"), &original, 0o600)
+            .await
+            .unwrap();
+        host.delete_file(&active).await.unwrap();
+        backend.delete("shared").await.unwrap();
+        host.write_file(&active, &original, 0o600).await.unwrap();
+        backend.sign_with_key("shared", b"message").await.unwrap();
+        assert!(
+            !host
+                .file_exists(&signing.join("736861726564.sec"))
+                .await
+                .unwrap()
+        );
+    }
+
+    /// An invalid repair candidate is named when it prevents safe classification.
+    #[tokio::test]
+    async fn shared_store_delete_reports_invalid_repair_key() {
+        let host = make_test_host();
+        let signing = host.config_dir.join("signing");
+        let mut config = crate::config::default_config();
+        config.backends[0].path = Some(signing.display().to_string());
+        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        backend.store("shared", "replacement").await.unwrap();
+        let entry = signing.join("736861726564.enc");
+        let envelope = encrypt_legacy_envelope(&[3; 32], "unknown");
+        host.write_file(&entry, envelope.as_bytes(), 0o600)
+            .await
+            .unwrap();
+        host.write_file(&host.config_dir.join(".keys.wrap"), &[9; 32], 0o600)
+            .await
+            .unwrap();
+        host.write_file(&host.config_dir.join(".keys.wrap.r"), b"invalid", 0o600)
+            .await
+            .unwrap();
+        let error = backend.delete("shared").await.unwrap_err();
+        assert!(error.to_string().contains(".keys.wrap.r"));
+        assert!(error.to_string().contains("Restore .keys.wrap"));
+        assert_eq!(host.read_file(&entry).await.unwrap(), envelope.as_bytes());
+        assert_eq!(backend.retrieve("shared").await.unwrap(), "replacement");
+    }
+
+    /// A wrapped signing key must be unlocked before either file can be removed.
+    #[tokio::test]
+    async fn shared_store_delete_unlocks_wrapped_signing_key() {
+        let host = make_test_host();
+        let signing = host.config_dir.join("signing");
+        let mut config = crate::config::default_config();
+        config.backends[0].path = Some(signing.display().to_string());
+        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        let unlock =
+            crate::backend::KeyUnlock::with_passphrase("correct".to_string()).with_cost(8, 1);
+        *host.unlock.lock().unwrap() = unlock.clone();
+        seed_legacy_signing_identity(&backend, host.as_ref(), "shared").await;
+        backend.store("shared", "replacement").await.unwrap();
+        let established = signing.join("736861726564.enc");
+        let original = host.read_file(&established).await.unwrap();
+        *host.unlock.lock().unwrap() =
+            crate::backend::KeyUnlock::with_passphrase("wrong".to_string()).with_cost(8, 1);
+        let error = backend.delete("shared").await.unwrap_err();
+        assert!(matches!(error, VaultError::Filesystem { .. }));
+        assert!(error.to_string().contains("retry deletion"));
+        assert_eq!(host.read_file(&established).await.unwrap(), original);
+        assert!(
+            host.file_exists(&established.with_extension("sec"))
+                .await
+                .unwrap()
+        );
+        *host.unlock.lock().unwrap() = crate::backend::KeyUnlock::locked();
+        assert!(backend.delete("shared").await.is_err());
+        assert_eq!(host.read_file(&established).await.unwrap(), original);
+        *host.unlock.lock().unwrap() = unlock;
+        backend.delete("shared").await.unwrap();
+        assert_eq!(host.read_file(&established).await.unwrap(), original);
+        assert!(
+            !host
+                .file_exists(&established.with_extension("sec"))
+                .await
+                .unwrap()
+        );
+    }
+
+    /// A replacement with no older entry does not need the signing key.
+    #[tokio::test]
+    async fn shared_store_delete_without_older_entry_skips_signing_key() {
+        let host = make_test_host();
+        let signing = host.config_dir.join("signing");
+        let mut config = crate::config::default_config();
+        config.backends[0].path = Some(signing.display().to_string());
+        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        backend.store("shared", "replacement").await.unwrap();
+        let wrap = host.config_dir.join(".keys.wrap");
+        host.write_file(&wrap, &[9; 32], 0o600).await.unwrap();
+        host.deny_read.lock().unwrap().insert(wrap);
+        backend.delete("shared").await.unwrap();
+        assert!(
+            !host
+                .file_exists(&signing.join("736861726564.sec"))
+                .await
+                .unwrap()
+        );
+    }
+
+    /// Removing a replacement must retire a legacy value even when only the
+    /// earlier store key can authenticate it.
+    #[tokio::test]
+    async fn shared_store_delete_cannot_revive_legacy_secret_after_key_restore() {
+        let host = make_test_host();
+        let signing = host.config_dir.join("signing");
+        let mut config = crate::config::default_config();
+        config.backends[0].path = Some(signing.display().to_string());
+        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        let key_path = signing.join(KEY_FILE);
+        host.write_file(&host.config_dir.join(".keys.wrap"), &[9; 32], 0o600)
+            .await
+            .unwrap();
+        let established = signing.join("736861726564.enc");
+        let old_key = Zeroizing::new([42; GCM_KEY_BYTES]);
+        let current_key = Zeroizing::new([27; GCM_KEY_BYTES]);
+        host.write_file(&key_path, old_key.as_ref(), 0o600)
+            .await
+            .unwrap();
+        let stale = encrypt_gcm(old_key.as_ref(), "shared", "old value").unwrap();
+        host.write_file(&established, stale.as_bytes(), 0o600)
+            .await
+            .unwrap();
+        assert_eq!(backend.retrieve("shared").await.unwrap(), "old value");
+
+        host.write_file(&key_path, current_key.as_ref(), 0o600)
+            .await
+            .unwrap();
+        backend.store("shared", "replacement").await.unwrap();
+        assert_eq!(backend.retrieve("shared").await.unwrap(), "replacement");
+        assert_eq!(
+            host.read_file(&established).await.unwrap(),
+            stale.as_bytes()
+        );
+
+        backend.delete("shared").await.unwrap();
+        host.write_file(&key_path, old_key.as_ref(), 0o600)
+            .await
+            .unwrap();
+        assert!(matches!(
+            backend.retrieve("shared").await,
+            Err(VaultError::SecretNotFound { .. })
+        ));
+        assert!(!host.file_exists(&established).await.unwrap());
+        assert!(
+            !host
+                .file_exists(&established.with_extension("sec"))
+                .await
+                .unwrap()
+        );
+    }
+
+    /// A damaged same-name envelope cannot block revocation or authorize
+    /// removal of any other ID's established entry.
+    #[tokio::test]
+    async fn shared_store_delete_removes_only_the_matching_damaged_entry() {
+        let host = make_test_host();
+        let signing = host.config_dir.join("signing");
+        let mut config = crate::config::default_config();
+        config.backends[0].path = Some(signing.display().to_string());
+        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        backend.store("shared", "replacement").await.unwrap();
+        let established = signing.join("736861726564.enc");
+        let unrelated = signing.join("73686172656432.enc");
+        let damaged = b"damaged envelope";
+        host.write_file(&established, damaged, 0o600).await.unwrap();
+        host.write_file(&unrelated, damaged, 0o600).await.unwrap();
+
+        // If cleanup fails, the replacement stays readable and the caller can retry.
+        host.deny_delete.lock().unwrap().insert(established.clone());
+        let error = backend.delete("shared").await.unwrap_err();
+        assert!(matches!(error, VaultError::Filesystem { .. }));
+        let message = error.to_string();
+        assert!(message.contains("Failed to delete older secret file"));
+        assert!(message.contains("Permission denied"));
+        assert!(message.contains("Check the file and directory permissions and retry deletion."));
+        assert_eq!(backend.retrieve("shared").await.unwrap(), "replacement");
+        host.deny_delete.lock().unwrap().remove(&established);
+
+        backend.delete("shared").await.unwrap();
+        assert!(!host.file_exists(&established).await.unwrap());
+        assert!(
+            !host
+                .file_exists(&established.with_extension("sec"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(host.read_file(&unrelated).await.unwrap(), damaged);
     }
 
     /// The master key of a configured store lives in that directory, and
@@ -4280,6 +4776,118 @@ mod tests {
         );
     }
 
+    /// Issue #517: deleting a damaged established entry must not unlink a
+    /// signing identity whose enrollment succeeds after classification. The
+    /// second deletion models the client that removes the damaged bytes and
+    /// makes the name available while the first deletion is still paused.
+    #[tokio::test]
+    async fn issue_517_delete_race_preserves_successfully_enrolled_identity() {
+        let host = make_test_host();
+        let signing = host.config_dir.join("signing");
+        let mut config = crate::config::default_config();
+        config.backends[0].path = Some(signing.display().to_string());
+        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+
+        // Publish wrapping state before the race, as a real installation with
+        // existing signing identities would already have done.
+        backend
+            .generate_signing_key("existing", SigningAlgorithm::MlDsa87)
+            .await
+            .unwrap();
+        let secret_key = [42; GCM_KEY_BYTES];
+        host.write_file(&signing.join(KEY_FILE), &secret_key, 0o600)
+            .await
+            .unwrap();
+        let secret_only = signing.join("736861726564.sec");
+        host.write_file(
+            &secret_only,
+            encrypt_gcm(&secret_key, "shared", "secret")
+                .unwrap()
+                .as_bytes(),
+            0o600,
+        )
+        .await
+        .unwrap();
+        let established = signing.join("736861726564.enc");
+        host.write_file(&established, b"damaged", 0o600)
+            .await
+            .unwrap();
+
+        let pause = Arc::new(OperationPause::new());
+        host.after_regular_read
+            .lock()
+            .unwrap()
+            .insert(established.clone(), pause.clone());
+        let (deleted, enrolled) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(backend.delete("shared"), async {
+                pause.reached.notified().await;
+                host.delete_file(&established).await.unwrap();
+                let enrolled = backend
+                    .generate_signing_key("shared", SigningAlgorithm::MlDsa87)
+                    .await;
+                pause.resume.notify_one();
+                enrolled
+            })
+        })
+        .await
+        .expect("the issue #517 delete interleaving must finish");
+
+        deleted.unwrap();
+        enrolled.unwrap();
+        backend.get_public_key("shared").await.unwrap();
+        assert!(!host.file_exists(&secret_only).await.unwrap());
+    }
+
+    /// Issue #517: a store that selected an established secret must not
+    /// overwrite a signing identity enrolled after that selection and before
+    /// the store's publication rename.
+    #[tokio::test]
+    async fn issue_517_store_race_preserves_successfully_enrolled_identity() {
+        let host = make_test_host();
+        let signing = host.config_dir.join("signing");
+        let mut config = crate::config::default_config();
+        config.backends[0].path = Some(signing.display().to_string());
+        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        let secret_key = [42; GCM_KEY_BYTES];
+        host.write_file(&signing.join(KEY_FILE), &secret_key, 0o600)
+            .await
+            .unwrap();
+        let established = signing.join("736861726564.enc");
+        host.write_file(
+            &established,
+            encrypt_gcm(&secret_key, "shared", "old secret")
+                .unwrap()
+                .as_bytes(),
+            0o600,
+        )
+        .await
+        .unwrap();
+
+        let pause = Arc::new(OperationPause::new());
+        host.before_rename
+            .lock()
+            .unwrap()
+            .insert(established.clone(), pause.clone());
+        let (stored, enrolled) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(backend.store("shared", "new secret"), async {
+                pause.reached.notified().await;
+                host.delete_file(&established).await.unwrap();
+                let enrolled = backend
+                    .generate_signing_key("shared", SigningAlgorithm::MlDsa87)
+                    .await;
+                pause.resume.notify_one();
+                enrolled
+            })
+        })
+        .await
+        .expect("the issue #517 store interleaving must finish");
+
+        stored.unwrap();
+        enrolled.unwrap();
+        assert_eq!(backend.retrieve("shared").await.unwrap(), "new secret");
+        backend.get_public_key("shared").await.unwrap();
+    }
+
     /// Legacy `.enc` credentials and signing keys must remain distinguishable
     /// in a shared directory even though their envelope format is identical.
     #[tokio::test]
@@ -4332,11 +4940,7 @@ mod tests {
     async fn detached_signing_envelope_stays_outside_secret_namespace() {
         let host = make_test_host();
         let original = FileBackend::new(host.clone());
-        original
-            .generate_signing_key("shared", SigningAlgorithm::MlDsa87)
-            .await
-            .unwrap();
-        let public = original.get_public_key("shared").await.unwrap();
+        let public = seed_legacy_signing_identity(&original, host.as_ref(), "shared").await;
         let signing_entry = host.config_dir.join("signing/736861726564.enc");
         let storage = host.config_dir.join("isolated");
         let detached_entry = storage.join("736861726564.enc");
@@ -4476,10 +5080,7 @@ mod tests {
         // An unrelated secret proves that `.key` may coexist with signing
         // ciphertext and therefore cannot establish per-entry ownership.
         backend.store("ordinary", "value").await.unwrap();
-        backend
-            .generate_signing_key("shared", SigningAlgorithm::MlDsa87)
-            .await
-            .unwrap();
+        seed_legacy_signing_identity(&backend, host.as_ref(), "shared").await;
         let signing_entry = host.config_dir.join("signing/736861726564.enc");
         let detached_entry = host.config_dir.join("file/736861726564.enc");
         // Model `<config_dir>/signing` having resolved to the implicit
@@ -4511,10 +5112,7 @@ mod tests {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
         backend.store("ordinary", "value").await.unwrap();
-        backend
-            .generate_signing_key("shared", SigningAlgorithm::MlDsa87)
-            .await
-            .unwrap();
+        seed_legacy_signing_identity(&backend, host.as_ref(), "shared").await;
         let signing_entry = host.config_dir.join("signing/736861726564.enc");
         let detached_entry = host.config_dir.join("file/736861726564.enc");
         let envelope = host.read_file(&signing_entry).await.unwrap();
@@ -4548,10 +5146,7 @@ mod tests {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
         backend.store("ordinary", "value").await.unwrap();
-        backend
-            .generate_signing_key("shared", SigningAlgorithm::MlDsa87)
-            .await
-            .unwrap();
+        seed_legacy_signing_identity(&backend, host.as_ref(), "shared").await;
         let wrap_path = host.config_dir.join(".keys.wrap");
         let candidate_path = host.config_dir.join(".keys.wrap.r");
         let wrap_key = host.read_file(&wrap_path).await.unwrap();
@@ -4680,10 +5275,7 @@ mod tests {
         let host = make_test_host();
         let backend = FileBackend::new(host.clone());
         backend.store("ordinary", "value").await.unwrap();
-        backend
-            .generate_signing_key("shared", SigningAlgorithm::MlDsa87)
-            .await
-            .unwrap();
+        seed_legacy_signing_identity(&backend, host.as_ref(), "shared").await;
         let signing_entry = host.config_dir.join("signing/736861726564.enc");
         let detached_entry = host.config_dir.join("file/736861726564.enc");
         let envelope = host.read_file(&signing_entry).await.unwrap();

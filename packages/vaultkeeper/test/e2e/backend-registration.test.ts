@@ -12,6 +12,7 @@
 import { describe, it, expect, afterEach } from 'vitest'
 import { Project } from 'fixturify-project'
 import { execFile } from 'node:child_process'
+import { lstat } from 'node:fs/promises'
 import { promisify } from 'node:util'
 import { resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -49,13 +50,19 @@ describe('built-in backend registration (issue #21, external consumer)', () => {
       ].join('\n'),
     })
 
-    // Link local vaultkeeper build
-    const vaultkeeperRoot = resolve(__dirname, '..', '..')
-    project.linkDependency('vaultkeeper', { target: vaultkeeperRoot })
+    // Resolve from a workspace consumer so fixturify-project uses the package
+    // file list. A direct target hard-links the entire source tree.
+    project.linkDependency('vaultkeeper', { baseDir: resolve(__dirname, '..', '..', '..', 'cli') })
 
     await project.write()
+    // Source-only key fixtures do not belong in the packaged consumer.
+    await expect(
+      lstat(
+        resolve(project.baseDir, 'node_modules/vaultkeeper/test/fixtures/rust-written-keystate'),
+      ),
+    ).rejects.toMatchObject({ code: 'ENOENT' })
 
-    // Requires `pnpm build` to have run so that dist/ exists for the symlink
+    // Requires `pnpm build` so the published dist files exist.
     const { stdout } = await execFileAsync('node', ['check-backends.mjs'], {
       cwd: project.baseDir,
       timeout: 10_000,

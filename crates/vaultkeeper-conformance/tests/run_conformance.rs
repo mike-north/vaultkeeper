@@ -10,7 +10,7 @@ use std::fs;
 use std::io::Write;
 use std::process::Command;
 use tempfile::TempDir;
-use vaultkeeper_conformance::{ConformanceCase, all_cases, matches_output};
+use vaultkeeper_conformance::{ConformanceCase, ExtraFile, all_cases, matches_output};
 
 /// Find the vaultkeeper binary built by cargo.
 fn vaultkeeper_bin() -> std::path::PathBuf {
@@ -114,8 +114,15 @@ fn run_case(case: &ConformanceCase, bin: &std::path::Path) -> Result<(), String>
             fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create dir for extra file {rel_path}: {e}"))?;
         }
-        fs::write(&path, content)
-            .map_err(|e| format!("failed to write extra file {rel_path}: {e}"))?;
+        match content {
+            ExtraFile::Content(bytes) => fs::write(&path, bytes),
+            ExtraFile::HardLink { target } => {
+                validate_extra_file_path(target)
+                    .map_err(|e| format!("case '{}': {e}", case.name))?;
+                fs::hard_link(dir.path().join(target), &path)
+            }
+        }
+        .map_err(|e| format!("failed to install extra file {rel_path}: {e}"))?;
     }
 
     // Substitute __SELF_BINARY__ with the actual vaultkeeper binary path

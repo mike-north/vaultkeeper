@@ -87,7 +87,7 @@ Whether the directory entry exists, including a dangling symlink.
 
 </td><td>
 
-Sample the target's device, inode, byte length and nanosecond mtime in one metadata query, following links like [WasmHostPlatform.readFile()](./wasm.wasmhostplatform.readfile.md)<!-- -->. Resolve to undefined only when the target is absent. The result uses the same fields as a Node stat with bigint enabled. [createNodeHost()](./wasm.createnodehost.md) supplies this method for persisted token authorization and issuance.
+Sample the target's device, inode, byte length and nanosecond mtime in one metadata query, following links like [WasmHostPlatform.readFile()](./wasm.wasmhostplatform.readfile.md)<!-- -->. Reject with `EMLINK` if token state still has multiple hard links after publication settles so cached token keys cannot be reused for that inode. Resolve to undefined only when the target is absent. The result uses the same fields as a Node stat with bigint enabled. [createNodeHost()](./wasm.createnodehost.md) supplies this method for persisted token authorization and issuance.
 
 
 </td></tr>
@@ -203,6 +203,8 @@ _(Optional)_ Atomically publish complete owner-only file contents. Resolve to fa
 
 
 </td><td>
+
+Read bytes, following symbolic links. Persistent key reads must refuse `EMLINK` when the opened inode still has multiple names after publication settles.
 
 
 </td></tr>

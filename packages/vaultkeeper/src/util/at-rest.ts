@@ -22,7 +22,13 @@ import * as path from 'node:path'
 import { toFilesystemError, DecryptionError, FilesystemError } from '../errors.js'
 
 import { decodeKeyFile, encodeKeyFile } from './key-unlock.js'
-import { hasErrorCode, publishFile, publishKeyFile, settleExistingFile } from './publish-file.js'
+import {
+  afterPublicationSettles,
+  hasErrorCode,
+  publishFile,
+  publishKeyFile,
+  settleExistingFile,
+} from './publish-file.js'
 
 const GCM_IV_BYTES = 12
 const GCM_KEY_BYTES = 32
@@ -199,8 +205,10 @@ export function isGcmEnvelope(encoded: string): boolean {
  * padding) yields a non-empty IV and a 16-byte tag. Broader than
  * {@link isGcmEnvelope}, so a key-dependency scan never skips a record this
  * runtime can still decrypt.
+ *
+ * @internal
  */
-function mayDecryptAsGcmEnvelope(encoded: string): boolean {
+export function mayDecryptAsGcmEnvelope(encoded: string): boolean {
   const parts = encoded.split(':')
   if (parts.length === 4 && parts[0] === ENTRY_V2_PREFIX) parts.shift()
   if (parts.length !== 3) return false
@@ -300,6 +308,7 @@ export async function readWrapKey(keyPath: string, options: KeyReadOptions = {})
 async function readKeyIfPresent(
   keyPath: string,
   options: KeyReadOptions = {},
+  settleHardLinks = true,
 ): Promise<Buffer | undefined> {
   // One non-blocking open, checked with fstat, so a FIFO or device in place
   // of the key is neither read nor blocked on (issue #383); the size cap keeps
@@ -307,6 +316,7 @@ async function readKeyIfPresent(
   const result = await readFileThroughHandle(keyPath, 'wrapping key file', {
     follow: options.noFollow !== true,
     maxBytes: MAX_KEY_FILE_BYTES,
+    settleHardLinks,
   })
   switch (result.kind) {
     case 'absent':
@@ -342,7 +352,7 @@ async function readKeyForWrite(
   return settleExistingFile(
     keyPath,
     key,
-    () => readKeyIfPresent(keyPath, options),
+    () => readKeyIfPresent(keyPath, options, false),
     (stale) => stale?.fill(0),
   )
 }
@@ -497,14 +507,16 @@ export async function authenticatesUnderKeyFile(
  * @remarks
  * The rename replaces whatever directory entry `dest` names, including a
  * symbolic or hard link, instead of writing through it to another file.
+ * Callers can supply a destination check that runs once the stage is ready.
  * @internal
  */
 export async function replaceFile(
   dest: string,
   content: string | Buffer,
   resource: string,
+  beforeReplace?: () => Promise<void>,
 ): Promise<void> {
-  await publishFile(dest, content, resource, 'replace')
+  await publishFile(dest, content, resource, 'replace', undefined, beforeReplace)
 }
 
 /**
@@ -542,6 +554,8 @@ export interface HandleReadOptions {
   readonly follow?: boolean
   /** Refuse a file larger than this many bytes without reading all of it. */
   readonly maxBytes?: number
+  /** Skip waiting again when the caller has already settled publication. */
+  readonly settleHardLinks?: boolean
 }
 
 /**
@@ -599,6 +613,29 @@ export async function readFileThroughHandle(
   resource: string,
   options: HandleReadOptions = {},
 ): Promise<HandleReadResult> {
+  try {
+    return await readOnceThroughHandle(filePath, resource, options)
+  } catch (err) {
+    if (
+      !(err instanceof FilesystemError && err.code === 'EMLINK') ||
+      options.settleHardLinks === false
+    ) {
+      throw err
+    }
+    // Reopen after the publisher drops its staging name. A persistent alias
+    // still fails the same opened-handle check and is never removed by a reader.
+    return afterPublicationSettles(filePath, () =>
+      readOnceThroughHandle(filePath, resource, options),
+    )
+  }
+}
+
+/** Inspect and consume the same inode, independent of later pathname swaps. */
+async function readOnceThroughHandle(
+  filePath: string,
+  resource: string,
+  options: HandleReadOptions,
+): Promise<HandleReadResult> {
   const follow = options.follow === true
   let handle: Awaited<ReturnType<typeof fs.open>>
   // Windows cannot open without following a link, so the regular file that
@@ -628,16 +665,42 @@ export async function readFileThroughHandle(
     ) {
       return { kind: 'not-regular' }
     }
+    if (opened.nlink > 1n) throw hardLinkedFile(filePath, resource)
     const maxBytes = options.maxBytes
-    if (maxBytes === undefined) return { kind: 'file', data: await handle.readFile() }
-    if (opened.size > BigInt(maxBytes)) return { kind: 'too-large' }
-    const data = await readBounded(handle, maxBytes)
-    return data === undefined ? { kind: 'too-large' } : { kind: 'file', data }
+    if (maxBytes !== undefined && opened.size > BigInt(maxBytes)) return { kind: 'too-large' }
+    const data =
+      maxBytes === undefined ? await handle.readFile() : await readBounded(handle, maxBytes)
+    if (data === undefined) return { kind: 'too-large' }
+    try {
+      if ((await handle.stat({ bigint: true })).nlink > 1n) throw hardLinkedFile(filePath, resource)
+      return { kind: 'file', data }
+    } catch (err) {
+      data.fill(0)
+      throw err
+    }
   } catch (err) {
+    if (err instanceof FilesystemError) throw err
     throw toFilesystemError(err, resource, filePath, 'read')
   } finally {
     await handle.close().catch(() => undefined)
   }
+}
+
+/** An extra name can expose this inode outside the vault, including after an interrupted publication. @internal */
+export function hardLinkedFile(filePath: string, resource: string): FilesystemError {
+  const locate =
+    process.platform === 'win32'
+      ? 'run `fsutil hardlink list "<file>"` using the resolved file path.'
+      : 'run `find "<mount-point>" -xdev -samefile "<file>" -print` using the filesystem mount point and the resolved file path.'
+  return new FilesystemError(
+    `Refusing to read ${resource} at ${filePath} because it has more than one hard link. ` +
+      'A second name can expose secret material or let the file be changed from outside the store. ' +
+      `Stop vaultkeeper writers. To find the other name, ${locate} ` +
+      'Then remove the extra link if it is a verified staging file. Otherwise restore the original file from a trusted backup as an independent copy.',
+    filePath,
+    'read',
+    Object.assign(new Error('File has multiple hard links'), { code: 'EMLINK' }),
+  )
 }
 
 /**

@@ -194,6 +194,17 @@ Thrown when a filesystem operation fails. Common causes include a permission or 
 </td></tr>
 <tr><td>
 
+[FiniteUseTokenError](./vaultkeeper.finiteusetokenerror.md)
+
+
+</td><td>
+
+A token has a use limit that conflicts with the caller's unlimited-use policy. This refusal does not consume a use or create a capability.
+
+
+</td></tr>
+<tr><td>
+
 [IdentityMismatchError](./vaultkeeper.identitymismatcherror.md)
 
 
@@ -641,6 +652,17 @@ Description
 
 </th></tr></thead>
 <tbody><tr><td>
+
+[AuthorizeOptions](./vaultkeeper.authorizeoptions.md)
+
+
+</td><td>
+
+Policy restrictions applied while authorizing a secret token.
+
+
+</td></tr>
+<tr><td>
 
 [BackendCapabilities](./vaultkeeper.backendcapabilities.md)
 

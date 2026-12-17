@@ -1119,6 +1119,41 @@
     "stubScenario": null
   },
   {
+    "name": "a hard-linked wrapping key is refused with recovery steps",
+    "command": [
+      "revoke-key"
+    ],
+    "stdin": null,
+    "needsConfig": true,
+    "expectedExitCode": 1,
+    "expectedStdout": {
+      "type": "Exact",
+      "value": ""
+    },
+    "expectedStderr": {
+      "type": "Regex",
+      "value": "\\.keys\\.wrap because it has more than one hard link\\..*outside the store.*(?:-samefile|fsutil hardlink list).*remove the extra link"
+    },
+    "expectedConfigFile": null,
+    "extraFiles": [
+      [
+        ".keys.wrap",
+        "vaultkeeper-conformance-wrap-key"
+      ],
+      [
+        "keys.enc",
+        "BAQEBAQEBAQEBAQE:erhuJ82iyIeD0MBgYkY+Yw==:GjYDLl6uyA1zwOFQNKdEzSbrl/i5397eSauNGIdHJGbfwpyZY5sc1Zr2mZHAeY7cMsIZ1Uu5MzrqBP1ug5q9qTcPlrcQbnKwzoKGnenyg+pWihVOfhmIM4MtJ4LRqPuScZ8os480fSvc9zB/nyTTdcUscnifCp8yHcMVn/PhaFmEJGN7kiURFu+0rNPmobDDU8cbQ9pZ0eF6twfeu1m/wnHQuFQJ8Lp+tFeBLVj19+thPZVJ7IFj1HWcPhZF777l1Gq9sZCrLT/aHMjjXmAdAXCYrsrVRIvweiYVHBjCLEsmtgytuh6NS0Gkn5MI+a0QSgpN2cgrDTknwe4fPwndTwornMfaJ/vrVtMNREgFiA1rZ9cwPnyeuTRojA4UbcqDfnAt5RQUDOK9uIYx"
+      ],
+      [
+        "wrapping-key-alias",
+        {
+          "hardLinkTo": ".keys.wrap"
+        }
+      ]
+    ],
+    "stubScenario": null
+  },
+  {
     "name": "a fractional grace expiry written by older TypeScript is accepted",
     "command": [
       "revoke-key"

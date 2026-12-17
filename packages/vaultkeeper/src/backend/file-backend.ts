@@ -47,13 +47,16 @@ import {
   entryIdFromPath,
   authenticateGcm,
   isGcmEnvelope,
+  mayDecryptAsGcmEnvelope,
   openWrapKeyUnlessSealed,
+  hardLinkedFile,
+  readFileThroughHandle,
   readRegularFile,
   readWrapKey,
   replaceFile,
 } from '../util/at-rest.js'
 import { decodeKeyFileForProof } from '../util/key-unlock.js'
-import { makeOwnerOnlyDir, publishKeyFile } from '../util/publish-file.js'
+import { afterPublicationSettles, makeOwnerOnlyDir, publishKeyFile } from '../util/publish-file.js'
 import { getDefaultConfigDir, getPlatformDefaultConfigDir } from '../config.js'
 import type { ListableBackend, SigningBackend } from './types.js'
 import type { SigningAlgorithm, SigningPublicKey } from '../types.js'
@@ -286,15 +289,30 @@ function linkedEntryDeleteError(err: FilesystemError): FilesystemError {
  * as a native signing identity or wrapping key in the config directory.
  */
 async function regularEntryExists(entryPath: string, resource: string): Promise<boolean> {
-  let stats: Awaited<ReturnType<typeof fs.lstat>>
-  try {
-    stats = await fs.lstat(entryPath)
-  } catch (err) {
-    if (isMissing(err)) return false
-    throw toFilesystemError(err, resource, entryPath, 'read')
-  }
+  const stats = await checkedEntryMetadata(entryPath, resource)
+  if (stats === undefined) return false
   if (!stats.isFile()) throw notRegularFileError(entryPath, resource)
   return true
+}
+
+/** Inspect the leaf without opening its payload. A temporary publisher alias
+ * must be gone before this entry can authorize a replacement or removal. */
+async function checkedEntryMetadata(entryPath: string, resource: string) {
+  const inspect = async () => {
+    try {
+      return await fs.lstat(entryPath)
+    } catch (err) {
+      if (isMissing(err)) return undefined
+      throw toFilesystemError(err, resource, entryPath, 'read')
+    }
+  }
+  const initial = await inspect()
+  if (!(initial?.isFile() && initial.nlink > 1)) return initial
+  return afterPublicationSettles(entryPath, async () => {
+    const settled = await inspect()
+    if (settled?.isFile() && settled.nlink > 1) throw hardLinkedFile(entryPath, resource)
+    return settled
+  })
 }
 
 /**
@@ -309,13 +327,20 @@ async function readRegularEntry(entryPath: string, resource: string): Promise<Bu
 }
 
 /** Remove a directory entry, reporting whether this call removed it. */
-async function unlinkIfPresent(entryPath: string): Promise<boolean> {
+async function unlinkIfPresent(entryPath: string, resource = 'secret file'): Promise<boolean> {
+  await checkedEntryMetadata(entryPath, resource)
   try {
     await fs.unlink(entryPath)
     return true
   } catch (err) {
     if (isMissing(err)) return false
-    throw toFilesystemError(err, 'secret file', entryPath, 'delete')
+    const detail = err instanceof Error ? err.message : String(err)
+    throw new FilesystemError(
+      `Failed to delete ${resource} at ${entryPath}: ${detail}. Check the file and directory permissions and retry deletion.`,
+      entryPath,
+      'delete',
+      err,
+    )
   }
 }
 
@@ -505,9 +530,11 @@ export class FileBackend implements ListableBackend, SigningBackend {
     } finally {
       key.fill(0)
     }
-    // Rename replaces a link planted at the entry name instead of writing
-    // through it.
-    await replaceFile(entryPath, encrypted, 'secret file')
+    // Confirm the actual destination before replacement, including a .sec
+    // selected because the older namespace was reserved.
+    await replaceFile(entryPath, encrypted, 'secret file', async () => {
+      await checkedEntryMetadata(entryPath, 'secret file')
+    })
   }
 
   /**
@@ -690,20 +717,29 @@ export class FileBackend implements ListableBackend, SigningBackend {
     let deleted = false
     if (established !== undefined) {
       const encoded = established.toString('utf8')
-      if ((await this.#classifyEstablished(storageDir, encoded, establishedPath)) !== 'reserved') {
+      if (secretOnlyExists && (await this.#sharesSigningDirectory(storageDir))) {
+        // Unknown ciphertext could be revived by an older store key, but it
+        // may also belong to signing. Resolve ownership before either unlink.
+        const isEnvelope =
+          Buffer.from(encoded, 'utf8').equals(established) && mayDecryptAsGcmEnvelope(encoded)
+        const secret =
+          isEnvelope &&
+          (await this.#authenticateSecretEntry(storageDir, encoded, establishedPath).catch(
+            () => false,
+          ))
+        const signing = isEnvelope && !secret && (await this.#signingForDelete(encoded))
+        if (!signing) {
+          deleted = await unlinkIfPresent(establishedPath, 'older secret file')
+        }
+      } else if (
+        (await this.#classifyEstablished(storageDir, encoded, establishedPath)) !== 'reserved'
+      ) {
         // An authenticated secret, or a damaged one with no possible signing
         // owner. A write under the previous layout could leave two versions:
         // delete the older copy first so a failed delete preserves the current
         // value and a successful one cannot expose a stale value.
         deleted = await unlinkIfPresent(establishedPath)
-      } else if (
-        secretOnlyExists &&
-        // The shared layout already reserves `.enc` for signing, so check it
-        // first: there, an unreadable wrapping key must not block deleting
-        // the `.sec` secret.
-        !(await this.#sharesSigningDirectory(storageDir)) &&
-        !(await this.#isNativeSigningEnvelope(encoded))
-      ) {
+      } else if (secretOnlyExists && !(await this.#isNativeSigningEnvelope(encoded))) {
         // A pending `.keys.wrap.r` repair may own the older ciphertext, or it
         // may be a secret that becomes readable again once repair completes.
         // Preserve the current `.sec` value and fail closed rather than
@@ -974,6 +1010,30 @@ export class FileBackend implements ListableBackend, SigningBackend {
     return false
   }
 
+  /** An ambiguous deletion needs usable signing keys, unless either proves ownership. */
+  async #signingForDelete(encoded: string): Promise<boolean> {
+    let failure: FilesystemError | undefined
+    const candidates: { name: string; mode: 'active' | 'repair' }[] = [
+      { name: NATIVE_WRAP_FILE, mode: 'active' },
+      { name: NATIVE_WRAP_REPAIR_FILE, mode: 'repair' },
+    ]
+    for (const { name, mode } of candidates) {
+      const wrapPath = path.join(this.#configDir, name)
+      try {
+        if (await this.#authenticatesNativeSigning(wrapPath, encoded, mode)) return true
+      } catch (err) {
+        failure ??= new FilesystemError(
+          `Cannot classify older entry because signing wrapping key ${wrapPath} is missing, invalid, unreadable, or locked. Restore .keys.wrap if needed, restore or repair the named key, check access and the passphrase, then retry deletion.`,
+          wrapPath,
+          'read',
+          err,
+        )
+      }
+    }
+    if (failure !== undefined) throw failure
+    return false
+  }
+
   /**
    * Whether the established `.enc` entry at `entryPath`, read without
    * following a link, is proven to be a Rust-native signing identity: it
@@ -986,8 +1046,11 @@ export class FileBackend implements ListableBackend, SigningBackend {
   async #isProvenSigningEntry(entryPath: string): Promise<boolean> {
     if (!entryPath.endsWith(SECRET_SUFFIX)) return false
     const data = await readRegularEntry(entryPath, 'secret file')
-    if (data === undefined) return false
-    const encoded = data.toString('utf8')
+    return data !== undefined && (await this.#isProvenNativeSigningEnvelope(data.toString('utf8')))
+  }
+
+  /** Check for positive signing ownership even when one wrapping key is unreadable. */
+  async #isProvenNativeSigningEnvelope(encoded: string): Promise<boolean> {
     for (const name of [NATIVE_WRAP_FILE, NATIVE_WRAP_REPAIR_FILE]) {
       const proven = await this.#authenticatesNativeSigning(
         path.join(this.#configDir, name),
@@ -998,25 +1061,29 @@ export class FileBackend implements ListableBackend, SigningBackend {
     return false
   }
 
-  async #authenticatesNativeSigning(wrapPath: string, encoded: string): Promise<boolean> {
-    let wrapKey: Buffer
-    try {
-      wrapKey = await fs.readFile(wrapPath)
-    } catch (err) {
-      if (err instanceof Error && 'code' in err && err.code === 'ENOENT') {
-        return false
-      }
-      throw toFilesystemError(err, 'signing wrapping key', wrapPath, 'read')
+  async #authenticatesNativeSigning(
+    wrapPath: string,
+    encoded: string,
+    mode?: 'active' | 'repair',
+  ): Promise<boolean> {
+    const read = await readFileThroughHandle(wrapPath, 'signing wrapping key', { follow: true })
+    if (read.kind === 'absent' && mode !== 'active') return false
+    if (read.kind !== 'file') {
+      const reason = read.kind === 'absent' ? 'is missing' : 'is not a regular file'
+      throw new FilesystemError(
+        `Could not read signing wrapping key at ${wrapPath} because it ${reason}. Restore the original key from a trusted backup.`,
+        wrapPath,
+        'read',
+        Object.assign(new Error(reason), { code: read.kind === 'absent' ? 'ENOENT' : 'ELOOP' }),
+      )
     }
-
-    if (!Buffer.isBuffer(wrapKey)) {
-      return false
-    }
+    const wrapKey = read.data
 
     let rawWrapKey: Buffer | undefined
     try {
       rawWrapKey = decodeKeyFileForProof(wrapKey, wrapPath)
       if (rawWrapKey?.length !== 32) {
+        if (mode !== undefined) throw new DecryptionError('Invalid signing wrapping key.', wrapPath)
         return false
       }
       for (const { digest, info } of NATIVE_SIGNING_HKDF_DERIVATIONS) {
@@ -1052,21 +1119,18 @@ export class FileBackend implements ListableBackend, SigningBackend {
    */
   async #loadSigningKeyPem(id: string): Promise<string> {
     const keyPath = this.#signingKeyPath(id)
-    let encoded: string
-    try {
-      encoded = await fs.readFile(keyPath, 'utf8')
-    } catch (err) {
-      if (err instanceof Error && 'code' in err && err.code === 'ENOENT') {
-        throw new SigningKeyNotFoundError(
-          `Signing key not found: ${displayKeyName(id)}`,
-          displayKeyName(id),
-        )
-      }
-      throw toFilesystemError(err, 'signing key', keyPath, 'read')
+    // Existing SDK signing paths may use symlinks. Check the inode they resolve to.
+    const read = await readFileThroughHandle(keyPath, 'signing key', { follow: true })
+    if (read.kind === 'absent') {
+      throw new SigningKeyNotFoundError(
+        `Signing key not found: ${displayKeyName(id)}`,
+        displayKeyName(id),
+      )
     }
+    if (read.kind !== 'file') throw notRegularFileError(keyPath, 'signing key')
     const wrapKey = await readStoreKey(this.#storageDir)
     try {
-      return decryptGcm(wrapKey, encoded)
+      return decryptGcm(wrapKey, read.data.toString('utf8'))
     } catch (err) {
       throw new DecryptionError(
         `Failed to decrypt signing key: ${err instanceof Error ? err.message : String(err)}`,

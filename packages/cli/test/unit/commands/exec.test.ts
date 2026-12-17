@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { execCommand } from '../../../src/commands/exec.js'
 import { promptApproval } from '../../../src/approval.js'
 import { readCachedToken } from '../../../src/cache.js'
+import { FiniteUseTokenError } from 'vaultkeeper'
 
 const configDir = '/tmp/vaultkeeper-test-config-dir'
 
@@ -455,6 +456,25 @@ describe('execCommand', () => {
       'hello',
     ]
 
+    it('requires unlimited use again when recovering from a stale cached token', async () => {
+      const vault = pendingVaultMock()
+      vault.checkExecutableTrust.mockResolvedValue({ trusted: true })
+      vault.setup.mockResolvedValue('replacement')
+      vault.authorize
+        .mockRejectedValueOnce(new Error('stale'))
+        .mockRejectedValueOnce(new FiniteUseTokenError())
+      mockInit.mockResolvedValue(vault)
+      vi.mocked(readCachedToken).mockResolvedValueOnce('cached')
+
+      expect(await execCommand(['--cache', ...EXEC_ARGS], configDir)).toBe(1)
+      expect(vault.authorize).toHaveBeenNthCalledWith(1, 'cached', { requireUnlimitedUse: true })
+      expect(vault.authorize).toHaveBeenNthCalledWith(2, 'replacement', {
+        requireUnlimitedUse: true,
+      })
+      expect(vault.getSecret).not.toHaveBeenCalled()
+      expect(stderrOutput).toContain('cannot count token uses across processes')
+    })
+
     // Regression for review thread 3582165381: on a TOFU hash mismatch the CLI
     // must fail directly with an identity-mismatch error and re-approval
     // guidance, NOT prompt — setup() would reject the same hash conflict
@@ -567,7 +587,7 @@ describe('execCommand', () => {
       expect(code).toBe(0)
       expect(promptApproval).not.toHaveBeenCalled()
       expect(setup).not.toHaveBeenCalled()
-      expect(authorize).toHaveBeenCalledWith('cached.jwe.token')
+      expect(authorize).toHaveBeenCalledWith('cached.jwe.token', { requireUnlimitedUse: true })
       expect(stderrOutput).toContain('Trust: verified')
     })
 
@@ -683,7 +703,7 @@ describe('execCommand', () => {
       expect(readCachedToken).not.toHaveBeenCalled()
       // setup() ran, recording the approval, and its fresh token was authorized.
       expect(setup).toHaveBeenCalledWith('my-key', { executablePath: '/path/to/script.sh' })
-      expect(authorize).toHaveBeenCalledWith('fresh.jwe')
+      expect(authorize).toHaveBeenCalledWith('fresh.jwe', { requireUnlimitedUse: true })
       expect(authorize).not.toHaveBeenCalledWith('cached.jwe.token')
     })
 

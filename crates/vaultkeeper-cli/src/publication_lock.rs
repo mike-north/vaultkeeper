@@ -51,9 +51,8 @@ pub(crate) struct PublicationLock {
 }
 
 impl PublicationLock {
-    /// Take the lock that serializes the rename fallback used when the
-    /// filesystem has no hard links. A hard link is already an atomic
-    /// create-if-absent, so publication by link never takes this lock.
+    /// Coordinate publication through stage cleanup. Checked readers that
+    /// observe a staging link wait for the owner before retrying.
     pub(crate) fn acquire(
         path: &Path,
         map_io: impl Fn(io::Error) -> VaultError,

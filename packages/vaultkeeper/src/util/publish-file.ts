@@ -1,7 +1,6 @@
 /** Publish complete owner-only files from a private stage in the same directory. */
 import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import type { BigIntStats } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import { platform } from 'node:os'
 import * as path from 'node:path'
@@ -170,10 +169,10 @@ function hardLinksUnavailable(error: unknown): boolean {
 }
 
 /**
- * Whether a writer may be inside the `.vkl`-guarded rename fallback. Only a
+ * Whether a writer may be committing a staged file under `.vkl`. Only a
  * directory can be a lock; anything uninspectable is treated as one.
  */
-async function renameFallbackMayBeActive(dir: string): Promise<boolean> {
+async function publicationMayBeActive(dir: string): Promise<boolean> {
   try {
     return (await fs.lstat(entryIn(dir, '.vkl'))).isDirectory()
   } catch (error) {
@@ -182,70 +181,9 @@ async function renameFallbackMayBeActive(dir: string): Promise<boolean> {
 }
 
 /**
- * Whether `destination` is still the file this writer linked from `stage`. The
- * inode decides; a filesystem that reports no inode numbers compares bytes.
- * A destination that is gone is not this writer's: a peer that adopted the
- * linked file may already have consumed and removed it (a repair candidate),
- * and the caller's adopt path handles the missing file.
- */
-async function stillHoldsStage(
-  destination: string,
-  stage: string,
-  content: Buffer | string,
-): Promise<boolean> {
-  let current: BigIntStats
-  try {
-    current = await fs.lstat(destination, { bigint: true })
-  } catch (error) {
-    if (hasErrorCode(error, 'ENOENT')) return false
-    throw error
-  }
-  const own = await fs.lstat(stage, { bigint: true })
-  if (own.ino !== 0n) return current.dev === own.dev && current.ino === own.ino
-  let bytes: Buffer
-  try {
-    bytes = await fs.readFile(destination)
-  } catch (error) {
-    if (hasErrorCode(error, 'ENOENT')) return false
-    throw error
-  }
-  try {
-    return bytes.equals(typeof content === 'string' ? Buffer.from(content) : content)
-  } finally {
-    bytes.fill(0)
-  }
-}
-
-/**
- * Decide a link outcome once no rename-fallback writer can still change it.
- *
- * A linker takes no lock, but a writer on a volume without hard links (or one
- * that cannot link) may have checked the destination absent under `.vkl`
- * before the destination appeared and then rename over it, possibly releasing
- * the lock again before this check runs. So neither a successful link nor an
- * `EEXIST` decides the outcome by itself: a linker must still find its own
- * inode at the destination, and an adopter must not read a file that is about
- * to be replaced.
- *
- * Both are final once `.vkl` has been seen free after the link attempt. A
- * renamer that checked before the destination appeared held `.vkl`
- * continuously from its check to its release, so if `.vkl` is free now it has
- * already renamed; a renamer that checks later finds the destination present
- * and publishes nothing. While `.vkl` is held, wait for it and decide inside.
- */
-async function afterRenameFallbackSettles<T>(dir: string, decide: () => Promise<T>): Promise<T> {
-  if (!(await renameFallbackMayBeActive(dir))) return decide()
-  return withPublicationLock(dir, decide)
-}
-
-/**
- * Confirm a value read from a file that was found already present, outside
- * {@link publishFile}. A linker's file can appear after a rename-fallback
- * writer found the destination absent under `.vkl`; that writer then renames
- * over it. So while `.vkl` is held, `first` may describe a file that is about
- * to be replaced. It is always discarded: once `.vkl` is seen free the file
- * is read again, and while `.vkl` is held the read happens inside the lock
- * (see {@link afterRenameFallbackSettles}).
+ * Confirm an existing file after publication settles. A read may have seen
+ * a stage alias or bytes that a pending rename is about to replace. Discard
+ * the first result and read again once the lock is free or while holding it.
  *
  * @internal
  */
@@ -255,12 +193,20 @@ export async function settleExistingFile<T>(
   reread: () => Promise<T>,
   discard: (value: T) => void,
 ): Promise<T> {
-  const dir = path.dirname(destination)
   // `first` was read before `.vkl` was checked, so a renamer may have replaced
   // the file and released the lock in between. Only a read made after `.vkl`
   // is seen free (or inside it) is final.
   discard(first)
-  if (!(await renameFallbackMayBeActive(dir))) return reread()
+  return afterPublicationSettles(destination, reread)
+}
+
+/** Retry a read after a potentially active publisher releases its stage. @internal */
+export async function afterPublicationSettles<T>(
+  destination: string,
+  reread: () => Promise<T>,
+): Promise<T> {
+  const dir = path.dirname(destination)
+  if (!(await publicationMayBeActive(dir))) return reread()
   try {
     return await withPublicationLock(dir, reread)
   } catch (error) {
@@ -287,6 +233,7 @@ export function publishKeyFile(
 
 /**
  * Publish a complete file. Replacement is reserved for updates to existing state.
+ * A supplied destination check runs with the stage ready, before replacing its target.
  *
  * @internal
  */
@@ -296,6 +243,7 @@ export async function publishFile(
   description: string,
   mode: PublicationMode = 'atomic',
   keyPolicy?: KeyPublicationPolicy,
+  beforeReplace?: () => Promise<void>,
 ): Promise<boolean> {
   let stage: string | undefined
   let stageDir: string | undefined
@@ -335,40 +283,45 @@ export async function publishFile(
 
     const privatePath = stage
     const replace = async (): Promise<boolean> => {
+      if (beforeReplace !== undefined) await beforeReplace()
       await fs.rename(privatePath, destination)
       stage = undefined
       return true
     }
     if (mode === 'replace') return await replace()
 
-    // A hard link is an atomic create-if-absent on its own, so it needs no lock.
-    let linked = false
-    try {
-      await fs.link(privatePath, destination)
-      linked = true
-    } catch (error) {
-      if (hasErrorCode(error, 'EEXIST')) {
-        // The caller reads the existing file next; let a pending rename land first.
-        return await afterRenameFallbackSettles(path.dirname(destination), () =>
-          Promise.resolve(false),
+    return await withPublicationLock(path.dirname(destination), async () => {
+      // Readers can wait for this lock to see whether a second link is only
+      // the stage of an active publication. Release it after removing that name.
+      try {
+        await fs.link(privatePath, destination)
+      } catch (error) {
+        if (hasErrorCode(error, 'EEXIST')) return false
+        if (mode !== 'ordinary' || !hardLinksUnavailable(error)) throw error
+        // The lock also serializes the fallback on filesystems without links.
+        try {
+          await fs.lstat(destination)
+          return false
+        } catch (probeError) {
+          if (!hasErrorCode(probeError, 'ENOENT')) throw probeError
+        }
+        return replace()
+      }
+      try {
+        await fs.unlink(privatePath)
+      } catch (error) {
+        throw new FilesystemError(
+          `Could not finish publishing ${destination} because its staging hard link at ${privatePath} could not be removed. ` +
+            'Stop vaultkeeper writers, remove the extra staging link, and retry.',
+          destination,
+          'write',
+          Object.assign(new Error('Staging alias could not be removed', { cause: error }), {
+            code: 'EMLINK',
+          }),
         )
       }
-      if (mode !== 'ordinary' || !hardLinksUnavailable(error)) throw error
-    }
-    if (linked) {
-      return await afterRenameFallbackSettles(path.dirname(destination), () =>
-        stillHoldsStage(destination, privatePath, content),
-      )
-    }
-    // Without hard links, check-then-rename is only safe under the `.vkl` lock.
-    return await withPublicationLock(path.dirname(destination), async () => {
-      try {
-        await fs.lstat(destination)
-        return false
-      } catch (error) {
-        if (!hasErrorCode(error, 'ENOENT')) throw error
-      }
-      return replace()
+      stage = undefined
+      return true
     })
   } catch (error) {
     if (error instanceof PublicationLockTimeoutError) {

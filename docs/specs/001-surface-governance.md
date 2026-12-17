@@ -627,6 +627,10 @@ whether membership is intentional.
   JWE redemption, reclamation, and capability use share an expiry clock that honors fractional
   seconds and advances with elapsed time when the wall clock is set back. Expired tokens stay
   expired, and newly issued tokens continue to age. Separate processes maintain independent budgets.
+  TypeScript `authorize` accepts `requireUnlimitedUse` to refuse a token carrying a use limit
+  with `FiniteUseTokenError` before charging a use or issuing a capability. The TypeScript CLI
+  requires this policy for token redemption because its process-local accounting cannot enforce
+  a shared budget. The default library behavior is unchanged.
   The Rust core uses the same elapsed-time rule per vault for whole-second JWE claims and handles.
   A JWE minted during clock correction carries the issuing instance's absolute timestamps. Other
   processes evaluate those timestamps against their own clocks, so clock skew can change the
@@ -763,45 +767,55 @@ the existing duplicate-key error. Rust hosts provide this operation through
 error, so enrollment requires a host that implements atomic publication. The
 Node WASM host also provides this primitive through
 `WasmHostPlatform.writeFileIfAbsent` for shared wrapping-key initialization.
-Built-in hosts use same-directory hard links for no-replace publication. A hard
-link is already an atomic create-if-absent, so link publication takes no lock.
-On a filesystem without hard links, they publish ordinary storage and key state
-by renaming a private sibling after checking the destination while holding the
-`.vkl` publication lock; only this rename fallback takes the lock. The native
-CLI's rename refuses to replace an existing destination where the platform
-offers it (`renameat2(RENAME_NOREPLACE)` on Linux, `renamex_np(RENAME_EXCL)` on
-macOS). Because a renamer in another runtime, or on a platform without that
-primitive, can still rename over a file linked after its check (and may
-release `.vkl` again before the linker looks), neither a successful link nor
-an "already exists" result decides the outcome by itself. After the link
-attempt, the writer checks `.vkl`; if it is free, it decides at once, and if
-it is held, it waits for the lock and decides inside it. A linker reports
-success only if the destination is still its own file (same device and inode;
-compared by bytes where the filesystem or platform exposes no inode identity),
-and otherwise (including when a peer has already consumed and removed it)
-adopts the file in place; a writer that found the
-destination present returns only after any such pending rename has landed, so
-it never reads a file that is about to be replaced. In the TS library and the
-WASM Node host, a writer that reads an existing key before sealing a record
-under it likewise reads that key again after `.vkl` is seen free, or inside
-it while held, and never keeps a read made before that check. The Rust core's
-read-first path (`open_key_for_write`) relies on `HostPlatform::read_file` for
-this (issue #469): the native CLI host and the WASM Node host do it for every
-read of the key and repair-candidate files `.key`, `.k.r`, `.keys.wrap` and
-`.keys.wrap.r`, and of `keys.enc`, including reads for retrieval; other reads
-never wait. A custom host whose publication can rename over an existing file
-must do the same, in every host method it uses to read those files. Because
-key reads wait on `.vkl`, a lock that is never released and cannot be
-reclaimed makes key reads (retrieval, signing, token-state loads) fail after
-the wait budget with the typed lock error naming `.vkl`, not only writes; the
-recovery is the same as for writes: once no writer is active, delete the
-`.vkl` lock directory.
-Seeing `.vkl` free after the link attempt makes this final: a renamer that checked before the
-destination appeared held `.vkl` until it renamed, and a renamer that checks
-later finds the destination present. A writer that times out waiting for a
-stuck `.vkl` reports the lock error even though its link may already be in
-place; after the abandoned lock is deleted, a retry adopts whichever file is
-there. The lock is published as a complete directory containing its
+Built-in hosts stage complete bytes before taking the shared directory lock
+`.vkl`. While holding it they link the stage into the vacant destination
+and remove the staging name before releasing the lock. On a filesystem
+without hard links, ordinary storage and key state may use a guarded
+check-then-rename under the same lock. The native CLI uses an exclusive rename
+where the platform offers it (`renameat2(RENAME_NOREPLACE)` on Linux,
+`renamex_np(RENAME_EXCL)` on macOS). Signing enrollment continues to require
+atomic no-replace publication.
+
+File-store entries, signing identities, wrapping keys and persistent token state
+are checked for multiple hard links on the same open handle that supplies their
+bytes. A link count above one makes the inode accessible under a second name.
+A reader that sees this count retries only after any publication in progress has
+settled. A file that still has multiple links is refused with a filesystem error
+and code `EMLINK`, including while confirming a cached token-state fingerprint.
+The reader leaves both names in place. Key reads also settle a pending
+publication before adopting bytes that an older fallback writer might replace.
+The separate revocation-state lock marker is coordination metadata and can have
+a temporary staging name.
+
+Replacing or deleting a file-store record also checks for multiple hard links,
+including when the filename alone establishes secret ownership. This probe
+needs metadata access and does not read the ciphertext. Legacy retirement
+checks each record before unlinking it. Mutations that encounter a transient
+staging link wait for the publisher to finish before checking again.
+
+Vaultkeeper refuses to read, replace, or delete a trusted file if the hard-link
+check finds another name for it. The check is separate from any write, rename,
+or unlink that follows. A hard link added in that interval by a process running
+as the store owner or with administrator rights can escape the check. Such a
+process can generally read the files directly even in an owner-only store
+directory.
+
+When an interrupted publication leaves two names, stop vaultkeeper writers
+for the storage directory. Compare the file identity (device and inode, or
+volume and file ID on Windows) of the reported path and suspect staging file.
+Resolve any symbolic links in the reported path before searching. On macOS or
+Linux, `find "<mount-point>" -xdev -samefile "<file>" -print` lists names on
+the same filesystem that the current user can discover. On Windows,
+`fsutil hardlink list "<file>"` lists names on the volume.
+If the second name is a verified staging alias of a trusted file, remove
+only that alias and retry. Otherwise restore the original from a trusted
+backup as an independent file. For key material, use the matching backup for
+the data it protects. Upgrade all writers using a shared store before resuming
+concurrent publication. An older publisher may expose a staging alias without
+holding `.vkl`, so the updated reader can temporarily refuse it until the older
+writer unlinks its stage.
+
+The lock is published as a complete directory containing its
 writer's unique marker, read without following symlinks or blocking on special
 files and capped at 256 bytes. After an interruption, a local writer can
 reclaim the marker of a process whose exit it can verify in the same boot and
@@ -842,7 +856,8 @@ create or repair its wrapping key. Repair of a malformed key during a write
 selects one complete candidate atomically. A write never repairs a malformed
 key, nor creates one in place of a missing key, while a record sealed under it
 exists (`file/*.enc` and `file/signing-keys/*.enc` for the file store's `.key`;
-`keys.enc` and `signing/*.enc` for `.keys.wrap`), or while a record location
+`keys.enc`, legacy `signing/*.enc` identities, and current `signing/*.sig`
+identities for `.keys.wrap`), or while a record location
 cannot be inspected; it fails with a typed decryption error instead, in every
 runtime. Opening existing sealed state
 never triggers repair. A later writer can finish an interrupted repair

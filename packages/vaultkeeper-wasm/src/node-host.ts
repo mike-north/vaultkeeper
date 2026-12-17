@@ -7,7 +7,6 @@
 
 import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import type { BigIntStats } from 'node:fs'
 import { constants, realpathSync } from 'node:fs'
 import {
   chmod,
@@ -188,15 +187,9 @@ function toHostFilesystemError(err: unknown, path: string): HostFilesystemError 
   return new HostFilesystemError(message, path, code)
 }
 
-/** The same failure with no errno code, for a failure after publication. */
-function withoutErrnoCode(err: HostFilesystemError): HostFilesystemError {
-  return new HostFilesystemError(err.message, err.path, undefined)
-}
-
 /**
- * Key and repair-candidate names the core publishes with `publishFileIfAbsent`
- * and then reads to seal records under, plus the initial token state. Only reads of these wait for a pending
- * rename fallback; every other read returns at once.
+ * Keys and token state whose initial publication may still be in progress
+ * even when the first read saw a file with one name.
  */
 const SETTLED_KEY_FILES: ReadonlySet<string> = new Set([
   '.key',
@@ -210,10 +203,10 @@ const SETTLED_KEY_FILES: ReadonlySet<string> = new Set([
 ])
 
 /**
- * Whether a writer may be inside the `.vkl`-guarded rename fallback. Only a
+ * Whether a writer may still be committing a stage under `.vkl`. Only a
  * directory can be a lock; anything uninspectable is treated as one.
  */
-async function renameFallbackMayBeActive(dir: string): Promise<boolean> {
+async function publicationMayBeActive(dir: string): Promise<boolean> {
   // Concatenate rather than join: `join` folds `hop/..` lexically and, when
   // `hop` is a symlink, would probe a different `.vkl` than the one
   // `withPublicationLock` takes in the kernel-resolved directory.
@@ -243,6 +236,22 @@ function notRegularFile(path: string): HostFilesystemError {
     `Refusing to read ${path}: it is not a regular file (a link, directory, FIFO, socket or device)`,
     path,
     'ELOOP',
+  )
+}
+
+/** A second name can expose or modify the same inode outside the vault. */
+function hardLinkedFile(path: string): HostFilesystemError {
+  const locate =
+    osPlatform() === 'win32'
+      ? 'run `fsutil hardlink list "<file>"` using the resolved file path.'
+      : 'run `find "<mount-point>" -xdev -samefile "<file>" -print` using the filesystem mount point and the resolved file path.'
+  return new HostFilesystemError(
+    `Refusing to read ${path} because it has more than one hard link. ` +
+      'A second name can expose secret material or let the file be changed from outside the store. ' +
+      `Stop vaultkeeper writers. To find the other name, ${locate} ` +
+      'Then remove the extra link if it is a verified staging file. Otherwise restore the original file from a trusted backup as an independent copy.',
+    path,
+    'EMLINK',
   )
 }
 
@@ -327,30 +336,53 @@ export async function readBounded(
 }
 
 /**
- * Open `path` once without following a link at its final component and
- * without blocking, check the opened handle with `fstat`, and read it through
- * that handle only when it is a regular file of at most `maxBytes` bytes.
+ * Open `path` without blocking, following a final symlink only for legacy
+ * key paths that permit it. Read through the opened handle only if it is a
+ * regular file with at most one name and within any applicable size cap.
  * Mirrors the TypeScript library's `readFileThroughHandle` and the native
  * host's `read_regular_file` (issues #467, #471).
  */
-async function readRegularFileOnce(path: string, maxBytes: number): Promise<Buffer> {
+async function readRegularFileOnce(
+  path: string,
+  maxBytes?: number,
+  follow = false,
+): Promise<Buffer> {
+  // A zero-byte probe decides from leaf metadata alone. Deleting or replacing
+  // ciphertext requires access to its directory, not access to read its payload.
+  if (maxBytes === 0 && !follow) {
+    const entry = await lstat(path, { bigint: true })
+    if (!entry.isFile()) throw notRegularFile(path)
+    if (entry.nlink > 1n) throw hardLinkedFile(path)
+    if (entry.size > 0n) throw fileTooLarge(path, 0)
+    return Buffer.alloc(0)
+  }
   // Windows cannot open without following a link, so the regular file that
   // `lstat` inspected is pinned by identity and the opened handle must match.
   let inspected: { readonly dev: bigint; readonly ino: bigint } | undefined
-  if (osPlatform() === 'win32') {
+  if (!follow && osPlatform() === 'win32') {
     const linkStat = await lstat(path, { bigint: true })
     if (!linkStat.isFile()) throw notRegularFile(path)
     inspected = { dev: linkStat.dev, ino: linkStat.ino }
   }
   let handle: FileHandle
   try {
-    handle = await open(path, NO_FOLLOW_READ_FLAGS)
+    handle = await open(
+      path,
+      follow ? NO_FOLLOW_READ_FLAGS & ~constants.O_NOFOLLOW : NO_FOLLOW_READ_FLAGS,
+    )
   } catch (err) {
-    if (await openFailedOnNonRegularFile(err, path)) throw notRegularFile(path)
+    if (!follow && (await openFailedOnNonRegularFile(err, path))) throw notRegularFile(path)
     throw err
   }
   try {
     const opened = await handle.stat({ bigint: true })
+    if (follow && opened.isDirectory()) {
+      throw new HostFilesystemError(
+        `Cannot read ${path} because it is a directory. Restore the original key file from a trusted backup.`,
+        path,
+        'EISDIR',
+      )
+    }
     if (!opened.isFile()) throw notRegularFile(path)
     // A link swapped in after `lstat` opens its target, which has another
     // identity. Without a file identity the swap cannot be ruled out: refuse.
@@ -362,11 +394,40 @@ async function readRegularFileOnce(path: string, maxBytes: number): Promise<Buff
     }
     // Refused from the handle's size before anything is read, so a planted
     // (for example sparse) oversized file is never buffered.
-    if (opened.size > BigInt(maxBytes)) throw fileTooLarge(path, maxBytes)
-    return await readBounded(handle, path, maxBytes, Number(opened.size))
+    if (opened.nlink > 1n) throw hardLinkedFile(path)
+    if (maxBytes !== undefined && opened.size > BigInt(maxBytes)) throw fileTooLarge(path, maxBytes)
+    const bytes =
+      maxBytes === undefined
+        ? await handle.readFile()
+        : await readBounded(handle, path, maxBytes, Number(opened.size))
+    try {
+      if ((await handle.stat({ bigint: true })).nlink > 1n) throw hardLinkedFile(path)
+      return bytes
+    } catch (err) {
+      bytes.fill(0)
+      throw err
+    }
   } finally {
     await handle.close().catch(() => undefined)
   }
+}
+
+/** Reopen a provisional key or staged alias after the publication lock settles. */
+async function readPublishedFile(path: string, read: () => Promise<Buffer>): Promise<Buffer> {
+  try {
+    const first = await read()
+    if (!SETTLED_KEY_FILES.has(basename(path))) return first
+    first.fill(0)
+  } catch (err) {
+    if (!(err instanceof HostFilesystemError && err.code === 'EMLINK')) throw err
+  }
+  return afterPublicationSettles(path, read)
+}
+
+/** Retry only once, without writing in a vault that has no active publisher. */
+async function afterPublicationSettles<T>(path: string, read: () => Promise<T>): Promise<T> {
+  const dir = dirname(path)
+  return (await publicationMayBeActive(dir)) ? withPublicationLock(dir, read) : read()
 }
 
 /**
@@ -471,37 +532,6 @@ async function syncStagedFile(file: FileHandle): Promise<void> {
     if (!isErrnoException(err) || err.code === undefined || !FSYNC_UNAVAILABLE.has(err.code)) {
       throw err
     }
-  }
-}
-
-/**
- * Whether `path` is still the file this writer linked from `stage`. The inode
- * decides; a filesystem that reports no inode numbers compares bytes. A
- * destination that is gone is not this writer's: a peer that adopted the
- * linked file may already have consumed and removed it (a repair candidate),
- * and the caller's adopt path handles the missing file.
- */
-async function stillHoldsStage(path: string, stage: string, content: Uint8Array): Promise<boolean> {
-  let current: BigIntStats
-  try {
-    current = await lstat(path, { bigint: true })
-  } catch (err) {
-    if (isErrnoException(err) && err.code === 'ENOENT') return false
-    throw err
-  }
-  const own = await lstat(stage, { bigint: true })
-  if (own.ino !== 0n) return current.dev === own.dev && current.ino === own.ino
-  let bytes: Buffer
-  try {
-    bytes = await readFile(path)
-  } catch (err) {
-    if (isErrnoException(err) && err.code === 'ENOENT') return false
-    throw err
-  }
-  try {
-    return bytes.equals(content)
-  } finally {
-    bytes.fill(0)
   }
 }
 
@@ -656,27 +686,6 @@ function legacyFileStoreDirFor(home: string): string | undefined {
 }
 
 /**
- * Decide a link outcome once no rename-fallback writer can still change it.
- *
- * A linker takes no lock, but a fallback writer may have checked the
- * destination absent under `.vkl` before the destination appeared and then
- * rename over it, possibly releasing the lock again before this check runs.
- * So neither a successful link nor an `EEXIST` decides the outcome by itself:
- * a linker must still find its own inode at the destination (otherwise the
- * caller re-reads the renamer's file), and an adopter must not read a file
- * that is about to be replaced.
- *
- * Both are final once `.vkl` has been seen free after the link attempt. A
- * renamer that checked before the destination appeared held `.vkl` until it
- * renamed, and a renamer that checks later finds the destination present.
- * While `.vkl` is held, wait for it and decide inside.
- */
-async function afterRenameFallbackSettles<T>(dir: string, decide: () => Promise<T>): Promise<T> {
-  if (!(await renameFallbackMayBeActive(dir))) return decide()
-  return withPublicationLock(dir, decide)
-}
-
-/**
  * Create a Node.js host platform for the WASM module.
  *
  * Uses the standard vaultkeeper config directory:
@@ -742,24 +751,12 @@ export function createNodeHost(
 
     async readFile(path: string): Promise<Uint8Array> {
       try {
-        const first = await readFile(path)
-        // The core opens an existing key for a write with a plain read. A
-        // linker's file can appear after a rename-fallback writer found it
-        // absent under `.vkl`; that writer then renames over it. While `.vkl`
-        // is held, wait for it and read again rather than hand back bytes
-        // (a key something is about to be sealed under) that will be replaced.
-        // Only key files wait: a `.vkl` that cannot be reclaimed must not
-        // stall every other read in the directory.
-        if (!SETTLED_KEY_FILES.has(basename(path))) return new Uint8Array(first)
-        // `first` was read before `.vkl` was checked; a renamer may have
-        // replaced the file and released the lock in between, so only a read
-        // made after `.vkl` is seen free (or inside it) is returned.
-        first.fill(0)
-        const dir = dirname(path)
-        if (!(await renameFallbackMayBeActive(dir))) {
-          return new Uint8Array(await readFile(path))
-        }
-        return new Uint8Array(await withPublicationLock(dir, () => readFile(path)))
+        if (!SETTLED_KEY_FILES.has(basename(path))) return new Uint8Array(await readFile(path))
+        const bytes = await readPublishedFile(path, () =>
+          readRegularFileOnce(path, undefined, true),
+        )
+        // Preserve readFile's plain Uint8Array return type without another copy.
+        return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
       } catch (err) {
         throw toHostFilesystemError(err, path)
       }
@@ -769,16 +766,7 @@ export function createNodeHost(
       try {
         // A Buffer is a Uint8Array: returned as is, so no second, unzeroed
         // copy of key bytes is left behind.
-        const first = await readRegularFileOnce(path, maxBytes)
-        // As in `readFile`: a key file is returned only from a read made
-        // after a pending rename fallback (`.vkl`) is seen free, or inside it.
-        if (!SETTLED_KEY_FILES.has(basename(path))) return first
-        first.fill(0)
-        const dir = dirname(path)
-        if (!(await renameFallbackMayBeActive(dir))) {
-          return await readRegularFileOnce(path, maxBytes)
-        }
-        return await withPublicationLock(dir, () => readRegularFileOnce(path, maxBytes))
+        return await readPublishedFile(path, () => readRegularFileOnce(path, maxBytes))
       } catch (err) {
         throw toHostFilesystemError(err, path)
       }
@@ -819,49 +807,50 @@ export function createNodeHost(
       } catch (err) {
         throw toHostFilesystemError(err, path)
       }
+      let stageConsumed = false
       try {
         await writePublicationStage(stage, content, mode)
-        // A hard link is an atomic create-if-absent on its own, so it needs no lock.
-        try {
-          await link(stage.path, path)
-        } catch (err) {
-          if (isErrnoException(err)) {
-            // The caller reads the existing file next; let a pending rename land first.
-            if (err.code === 'EEXIST') {
-              return await afterRenameFallbackSettles(dir, () => Promise.resolve(false))
+        return await withPublicationLock(dir, async () => {
+          // Checked reads can wait for this lock until the staging alias is gone.
+          try {
+            await link(stage.path, path)
+          } catch (err) {
+            if (isErrnoException(err)) {
+              if (err.code === 'EEXIST') return false
+              // libuv can report a Windows exFAT link failure as EISDIR.
+              if (
+                err.code === 'ENOTSUP' ||
+                err.code === 'EOPNOTSUPP' ||
+                err.code === 'ENOSYS' ||
+                err.code === 'EPERM' ||
+                (process.platform === 'win32' && err.code === 'EISDIR')
+              ) {
+                throw new LockingNotSupportedError(
+                  `Cannot atomically publish ${path} because the filesystem refused hard links. Move the vault to a filesystem that supports hard links.`,
+                )
+              }
             }
-            // libuv can report a Windows exFAT link failure as EISDIR.
-            if (
-              err.code === 'ENOTSUP' ||
-              err.code === 'EOPNOTSUPP' ||
-              err.code === 'ENOSYS' ||
-              err.code === 'EPERM' ||
-              (process.platform === 'win32' && err.code === 'EISDIR')
-            ) {
-              throw new LockingNotSupportedError(
-                `Cannot atomically publish ${path}: ${err.message}`,
-              )
-            }
+            throw err
           }
-          throw err
-        }
-        try {
-          return await afterRenameFallbackSettles(dir, () =>
-            stillHoldsStage(path, stage.path, content),
-          )
-        } catch (err) {
-          // `path` is linked now. Only failures that left nothing there carry
-          // their errno code, so the core never answers one of these (for
-          // example `ENAMETOOLONG`) by retrying under another name and
-          // leaving this published file behind. Mirrors the native CLI's
-          // `publish_local_file`.
-          throw withoutErrnoCode(toHostFilesystemError(err, path))
-        }
+          try {
+            await unlink(stage.path)
+            stageConsumed = true
+          } catch {
+            // A failure here leaves the destination published, so it must not
+            // invite an errno-based retry under another filename.
+            throw new HostFilesystemError(
+              `Could not finish publishing ${path} because its staging hard link at ${stage.path} could not be removed. Stop vaultkeeper writers, remove the extra staging link, and retry.`,
+              path,
+              undefined,
+            )
+          }
+          return true
+        })
       } catch (err) {
         if (err instanceof LockingNotSupportedError) throw err
         throw toHostFilesystemError(err, path)
       } finally {
-        await discardPublicationStage(stage)
+        await discardPublicationStage(stage, stageConsumed)
       }
     },
 
@@ -961,11 +950,20 @@ export function createNodeHost(
     },
 
     async fileFingerprint(path: string): Promise<FileFingerprint | undefined> {
-      try {
+      const sample = async (): Promise<FileFingerprint> => {
         // This follows links just as the settled key-state read does. Keep
         // inode and nanosecond time exact across the JS/WASM boundary.
-        const { dev, ino, size, mtimeNs } = await stat(path, { bigint: true })
+        const { nlink, dev, ino, size, mtimeNs } = await stat(path, { bigint: true })
+        if (nlink > 1n) throw hardLinkedFile(path)
         return { dev, ino, size, mtimeNs }
+      }
+      try {
+        return await sample().catch((err: unknown) => {
+          if (err instanceof HostFilesystemError && err.code === 'EMLINK') {
+            return afterPublicationSettles(path, sample)
+          }
+          throw err
+        })
       } catch (err) {
         if (isErrnoException(err) && err.code === 'ENOENT') return undefined
         throw toHostFilesystemError(err, path)

@@ -71,6 +71,21 @@ export class AuthorizationDeniedError extends VaultError {
 }
 
 /**
+ * A token has a use limit that conflicts with the caller's unlimited-use policy.
+ * This refusal does not consume a use or create a capability.
+ *
+ * @public
+ */
+export class FiniteUseTokenError extends VaultError {
+  constructor() {
+    super(
+      'Authorization requires a token without a use limit, but this token has one. Issue a token without a use limit or use a client that can enforce the limit.',
+    )
+    this.name = 'FiniteUseTokenError'
+  }
+}
+
+/**
  * Thrown when an operation requires a backend capability (e.g.
  * presence-per-use) that the active backend cannot provide.
  *

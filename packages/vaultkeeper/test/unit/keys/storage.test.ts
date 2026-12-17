@@ -20,7 +20,9 @@ import {
   initializeKeyState,
   loadKeyState,
   mutateKeyManager,
+  reloadKeyState,
   saveKeyState,
+  statKeyState,
 } from '../../../src/keys/storage.js'
 import { KeyManager } from '../../../src/keys/manager.js'
 import { encryptGcm } from '../../../src/util/at-rest.js'
@@ -141,6 +143,37 @@ afterEach(async () => {
   stageFault.path = ''
   pathLimit.enabled = false
   await fs.rm(dir, { recursive: true, force: true })
+})
+
+it('refuses to reuse a fingerprint once another name points to the token state inode', async () => {
+  const state = path.join(dir, 'keys.enc')
+  const alias = path.join(dir, 'keys.enc.alias')
+  await fs.writeFile(state, 'key state')
+  const fingerprint = await statKeyState(dir)
+  await fs.link(state, alias)
+  const error: unknown = await statKeyState(dir).catch((err: unknown) => err)
+  expect(error).toBeInstanceOf(FilesystemError)
+  expect(error).toMatchObject({ code: 'EMLINK' })
+  const message = error instanceof Error ? error.message : ''
+  expect(message).toMatch(/keys\.enc.*hard link.*outside the store.*remove the extra/)
+  expect(message).toContain(process.platform === 'win32' ? 'fsutil hardlink list' : '-samefile')
+  expect(message).not.toContain('..')
+  expect(message).not.toContain('Restore access to keys.enc')
+  await fs.unlink(alias)
+  await expect(statKeyState(dir)).resolves.toEqual(fingerprint)
+})
+
+it('preserves the wrapping key path and its single recovery instruction when reloading state', async () => {
+  await saveKeyState(dir, { current: makeKey('current', 1) })
+  const wrap = path.join(dir, '.keys.wrap')
+  await fs.link(wrap, path.join(dir, 'wrap.alias'))
+  const original: unknown = await loadKeyState(dir).catch((err: unknown) => err)
+  const reloaded: unknown = await reloadKeyState(dir).catch((err: unknown) => err)
+  expect(reloaded).toBeInstanceOf(FilesystemError)
+  expect(reloaded).toMatchObject({ code: 'EMLINK', path: wrap })
+  expect(reloaded instanceof Error ? reloaded.message : '').toBe(
+    original instanceof Error ? original.message : '',
+  )
 })
 
 describe('saveKeyState / loadKeyState round-trip', () => {
@@ -611,16 +644,17 @@ describe.skipIf(process.platform === 'win32')('first run over a non-regular .key
   })
 })
 
-// `.keys.wrap` seals keys.enc and the Rust core's `signing/*.enc` identities in
-// the same config directory. Initialization must never replace or recreate it
-// underneath them (parity with the Rust core's open_key_for_write_unless_sealed).
+// `.keys.wrap` seals keys.enc, the Rust core's legacy `signing/*.enc`
+// identities, and its current `signing/*.sig` identities in the same config
+// directory. Initialization must never replace or recreate it underneath them
+// (parity with the Rust core's open_key_for_write_unless_sealed).
 describe('initializeKeyState never replaces a wrapping key under sealed records', () => {
   it.each([
     { wrap: 'malformed', record: 'keys.enc' },
     { wrap: 'malformed', record: path.join('signing', 'enrolled.enc') },
     { wrap: 'missing', record: 'keys.enc' },
     { wrap: 'missing', record: path.join('signing', 'enrolled.enc') },
-    // Native identities enrolled beside a same-id secret take `.sig`.
+    // Every current native enrollment uses `.sig`.
     { wrap: 'missing', record: path.join('signing', 'enrolled.sig') },
   ])('refuses a $wrap wrapping key while $record exists', async ({ wrap, record }) => {
     const wrapPath = path.join(dir, '.keys.wrap')

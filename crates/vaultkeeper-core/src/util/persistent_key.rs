@@ -81,17 +81,25 @@ pub(crate) async fn read_if_present_with(
         Err(err) if matches!(&err, VaultError::Filesystem { code: Some(code), .. } if code != "ENOENT") => {
             Err(err)
         }
-        Err(original) => match host.file_exists(path).await {
-            Ok(false) => Ok(None),
-            // A concurrent publisher can fill the path between the failed
-            // read and the existence check.
-            Ok(true) => links
-                .read(host, path, max_len)
-                .await
-                .map(Some)
-                .map_err(|_| original),
-            Err(_) => Err(original),
-        },
+        Err(original) => {
+            match host.file_exists(path).await {
+                Ok(false) => Ok(None),
+                // A concurrent publisher can fill the path between the failed
+                // read and the existence check.
+                Ok(true) => links
+                    .read(host, path, max_len)
+                    .await
+                    .map(Some)
+                    .map_err(|retry| match &retry {
+                        // The path appeared during the probe but proved unsafe to read.
+                        VaultError::Filesystem {
+                            code: Some(code), ..
+                        } if code == "EMLINK" => retry,
+                        _ => original,
+                    }),
+                Err(_) => Err(original),
+            }
+        }
     }
 }
 
@@ -500,6 +508,10 @@ mod tests {
         config_dir: PathBuf,
         /// The code the sealed record's read fails with.
         record_code: &'static str,
+        /// Code returned once the key appears after the first read.
+        key_code: &'static str,
+        /// Whether the existence probe sees the raced key.
+        key_present: bool,
     }
 
     fn fs_error(path: &Path, code: &str) -> VaultError {
@@ -541,14 +553,14 @@ mod tests {
             *reads += 1;
             Err(fs_error(
                 path,
-                if *reads == 1 { "ENOENT" } else { "EACCES" },
+                if *reads == 1 { "ENOENT" } else { self.key_code },
             ))
         }
         async fn write_file(&self, _: &Path, _: &[u8], _: u32) -> Result<(), VaultError> {
             unreachable!()
         }
-        async fn file_exists(&self, _path: &Path) -> Result<bool, VaultError> {
-            Ok(false)
+        async fn file_exists(&self, path: &Path) -> Result<bool, VaultError> {
+            Ok(self.key_present && path.file_name().is_some_and(|name| name == ".key"))
         }
         async fn delete_file(&self, _path: &Path) -> Result<(), VaultError> {
             unreachable!()
@@ -573,6 +585,8 @@ mod tests {
             reads: Mutex::new(0),
             config_dir: PathBuf::from("/vault"),
             record_code: "EACCES",
+            key_code: "EACCES",
+            key_present: false,
         };
         let dir = Path::new("/vault/file");
         let err = open_key_for_write_unless_sealed(
@@ -608,6 +622,8 @@ mod tests {
             reads: Mutex::new(0),
             config_dir: PathBuf::from("/vault"),
             record_code: "ENOTSUP",
+            key_code: "EACCES",
+            key_present: false,
         };
         let dir = Path::new("/vault/file");
         let err = open_key_for_write_unless_sealed(
@@ -633,6 +649,21 @@ mod tests {
         );
         // The key is read once; no confirming re-read follows the scan.
         assert_eq!(*host.reads.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_raced_key_with_an_extra_link_is_refused_instead_of_reported_missing() {
+        let host = UnreadableOnRecheck {
+            reads: Mutex::new(0),
+            config_dir: PathBuf::from("/vault"),
+            record_code: "EACCES",
+            key_code: "EMLINK",
+            key_present: true,
+        };
+        let result = read_key_with(&host, Path::new("/vault/file/.key"), Links::Refuse).await;
+        assert!(
+            matches!(result, Err(VaultError::Filesystem { code: Some(code), .. }) if code == "EMLINK")
+        );
     }
 
     /// The replacement stage must fit anywhere `.key`, the shortest active
