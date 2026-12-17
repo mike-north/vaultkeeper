@@ -26,3 +26,17 @@ pub use types::{
     get_backend_capabilities, is_presence_capable_backend,
 };
 pub use yubikey::YubikeyBackend;
+
+/// Decode a helper's Base64 plaintext into a buffer that is erased even if
+/// the decoder has already written some secret bytes when it rejects the input.
+fn decode_secret_base64(encoded: &[u8]) -> Result<crate::SecretValue, base64ct::Error> {
+    use base64ct::{Base64, Encoding};
+    use zeroize::Zeroizing;
+
+    let encoded = std::str::from_utf8(encoded).map_err(|_| base64ct::Error::InvalidEncoding)?;
+    let encoded = encoded.trim();
+    let mut bytes = Zeroizing::new(vec![0; encoded.len()]);
+    let len = Base64::decode(encoded, &mut bytes)?.len();
+    bytes.truncate(len);
+    Ok(crate::SecretValue::from(bytes))
+}

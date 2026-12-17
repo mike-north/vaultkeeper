@@ -21,4 +21,4 @@ pub use backend::{
     get_backend_capabilities, is_presence_capable_backend,
 };
 pub use errors::VaultError;
-pub use types::{BackendConfig, SigningAlgorithm, SigningPublicKey};
+pub use types::{BackendConfig, SecretValue, SigningAlgorithm, SigningPublicKey};

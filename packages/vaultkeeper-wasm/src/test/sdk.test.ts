@@ -140,7 +140,7 @@ async function createTestVault(dir: string): Promise<VaultKeeper> {
 }
 
 /** Encode a fixture using the common AES-GCM file envelope. */
-function fileEnvelope(key: Buffer, value: string, entryId?: string): string {
+function fileEnvelope(key: Buffer, value: string | Buffer, entryId?: string): string {
   const iv = randomBytes(12)
   const cipher = createCipheriv('aes-256-gcm', key, iv)
   if (entryId !== undefined) {
@@ -3079,6 +3079,32 @@ describe('@vaultkeeper/wasm security parity (issue #66)', () => {
         (err: unknown) => err instanceof DecryptionError && err instanceof VaultError,
       )
       vault.dispose()
+    })
+  })
+
+  it('refuses authenticated binary plaintext at the SDK text boundary', async () => {
+    await withTempDir(async (dir) => {
+      const vault = await createTestVault(dir)
+      const key = randomBytes(32)
+      try {
+        const storage = join(dir, 'file')
+        await mkdir(storage, { recursive: true, mode: 0o700 })
+        await writeFile(join(storage, '.key'), key, { mode: 0o600 })
+        await writeFile(
+          join(storage, '62696e617279.enc'),
+          fileEnvelope(key, Buffer.from([0x00, 0xff]), 'binary'),
+          { mode: 0o600 },
+        )
+        await assert.rejects(
+          () => vault.retrieve('binary'),
+          (err: unknown) =>
+            err instanceof VaultError &&
+            /Cannot return secret as text.*requires UTF-8.*Use a UTF-8 secret/.test(err.message),
+        )
+      } finally {
+        key.fill(0)
+        vault.dispose()
+      }
     })
   })
 

@@ -191,17 +191,21 @@ async fn resolve_entry(
             )
             .await?;
 
-            // The retrieved plaintext is held in a Zeroizing wrapper so it is
-            // scrubbed when this branch exits — success or error — matching
-            // the module's stated zeroization discipline. The `Secret` arm
-            // must hand ownership out (the resolved env IS the value), so it
-            // unwraps the protection at the last moment; the `Lease` arm's
-            // plaintext never leaves this scope.
-            let mut value = Zeroizing::new(opts.backend.retrieve(secret_name).await?);
+            // Environment values and JWE claims both require text. Borrow it
+            // from the custody value until creating the existing output.
+            let secret = opts.backend.retrieve(secret_name).await?;
+            let value = std::str::from_utf8(secret.as_bytes()).map_err(|_| {
+                VaultError::InvalidSecretEncoding {
+                    message: format!(
+                        "Cannot materialize profile entry {name} because this operation requires UTF-8 text. \
+                         Use a UTF-8 secret or store the binary value encoded as text."
+                    ),
+                }
+            })?;
             match entry.materialize {
-                MaterializeMode::Secret => Ok(std::mem::take(&mut *value)),
+                MaterializeMode::Secret => Ok(value.to_owned()),
                 MaterializeMode::Lease => {
-                    mint_secret_lease(secret_name, &value, executable_hash, entry, opts).await
+                    mint_secret_lease(secret_name, value, executable_hash, entry, opts).await
                 }
             }
         }
@@ -331,6 +335,7 @@ async fn mint_secret_lease(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SecretValue;
     use crate::backend::InMemoryBackend;
     use crate::jwe::decrypt_token;
     use crate::keys::KeyManager;
@@ -364,10 +369,39 @@ mod tests {
 
     async fn seeded_backend(entries: &[(&str, &str)]) -> InMemoryBackend {
         let backend = InMemoryBackend::new();
-        for (id, value) in entries {
-            backend.store(id, value).await.unwrap();
+        for &(id, value) in entries {
+            backend.store(id, &value.into()).await.unwrap();
         }
         backend
+    }
+
+    #[tokio::test]
+    async fn refuses_binary_secrets_at_the_environment_and_lease_text_boundaries() {
+        let backend = InMemoryBackend::new();
+        backend
+            .store("binary", &SecretValue::from(vec![0xff]))
+            .await
+            .unwrap();
+        let host = TokenTestHost::new(false);
+        let mut vault = in_memory_vault(&host).await;
+        let mut opts = ResolveOptions {
+            backend: &backend,
+            vault: &mut vault,
+            host: &host,
+            executable_identity: None,
+        };
+        for mode in ["secret", "lease"] {
+            let json = format!(
+                r#"{{"version":1,"name":"binary","entries":{{"CREDENTIAL":{{"secret":"binary","materialize":"{mode}"}}}}}}"#
+            );
+            let profile = load_profile_from_str(&json, &defaults()).unwrap();
+            let err = resolve_profile(&profile, &mut opts).await.unwrap_err();
+            assert!(matches!(err, VaultError::InvalidSecretEncoding { .. }));
+            let message = err.to_string();
+            assert!(message.contains("Cannot materialize profile entry CREDENTIAL"));
+            assert!(message.contains("requires UTF-8"));
+            assert!(message.contains("Use a UTF-8 secret"));
+        }
     }
 
     // --- AC1: mixed-rung profile resolves both a real secret and a
@@ -493,11 +527,11 @@ mod tests {
             self.inner.is_available().await
         }
 
-        async fn store(&self, id: &str, secret: &str) -> Result<(), VaultError> {
+        async fn store(&self, id: &str, secret: &SecretValue) -> Result<(), VaultError> {
             self.inner.store(id, secret).await
         }
 
-        async fn retrieve(&self, id: &str) -> Result<String, VaultError> {
+        async fn retrieve(&self, id: &str) -> Result<SecretValue, VaultError> {
             self.retrieve_calls
                 .lock()
                 .expect("lock poisoned")
@@ -559,7 +593,7 @@ mod tests {
             retrieval_gate: Some((Notify::new(), Notify::new())),
             ..SpyBackend::new_presence_capable()
         };
-        backend.store("shared", "value").await.unwrap();
+        backend.store("shared", &"value".into()).await.unwrap();
         let profile = load_profile_from_str(
             r#"{"version":1,"name":"lease","entries":{"LEASE":{"secret":"shared","materialize":"lease","requirePresencePerUse":true}}}"#,
             &defaults(),
@@ -605,9 +639,9 @@ mod tests {
         // "missing" is deliberately never stored, so entry THREE fails to
         // resolve while ONE, TWO, and FOUR would all succeed if attempted.
         let backend = SpyBackend::new();
-        backend.store("one", "value-one").await.unwrap();
-        backend.store("two", "value-two").await.unwrap();
-        backend.store("four", "value-four").await.unwrap();
+        backend.store("one", &"value-one".into()).await.unwrap();
+        backend.store("two", &"value-two".into()).await.unwrap();
+        backend.store("four", &"value-four".into()).await.unwrap();
         let host = TokenTestHost::new(false);
         let mut vault = in_memory_vault(&host).await;
         let mut opts = ResolveOptions {
@@ -834,7 +868,7 @@ mod tests {
         }"#;
         let profile = load_profile_from_str(json, &defaults()).unwrap();
         let backend = SpyBackend::new();
-        backend.store("s", "v").await.unwrap();
+        backend.store("s", &"v".into()).await.unwrap();
         let host = TokenTestHost::new(false);
         let mut vault = in_memory_vault(&host).await;
         let mut opts = ResolveOptions {
@@ -864,7 +898,7 @@ mod tests {
         }"#;
         let profile = load_profile_from_str(json, &defaults()).unwrap();
         let backend = SpyBackend::new_presence_capable();
-        backend.store("s", "v").await.unwrap();
+        backend.store("s", &"v".into()).await.unwrap();
         let host = TokenTestHost::new(false);
         let mut vault = in_memory_vault(&host).await;
         let mut opts = ResolveOptions {
@@ -886,7 +920,7 @@ mod tests {
         let raw = r#"{"version":1,"name":"p","entries":{"K":{"secret":"s","materialize":"secret","minTrust":"sigstore"}}}"#;
         let lease = r#"{"version":1,"name":"p","entries":{"K":{"secret":"s","materialize":"lease","minTrust":"sigstore"}}}"#;
         let backend = SpyBackend::new();
-        backend.store("s", "v").await.unwrap();
+        backend.store("s", &"v".into()).await.unwrap();
         let host = TokenTestHost::new(false);
         let mut vault = in_memory_vault(&host).await;
         for (tier, verified, hash) in [
@@ -933,7 +967,7 @@ mod tests {
         }"#;
         let profile = load_profile_from_str(json, &defaults()).unwrap();
         let backend = SpyBackend::new();
-        backend.store("s", "v").await.unwrap();
+        backend.store("s", &"v".into()).await.unwrap();
         let host = TokenTestHost::new(false);
         let mut vault = in_memory_vault(&host).await;
         let mut opts = ResolveOptions {

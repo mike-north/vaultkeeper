@@ -26,6 +26,7 @@
 //! credential whitespace and UTF-8 bytes survive retrieval. The stdout
 //! encoding is independent of the shared on-disk format.
 
+use crate::SecretValue;
 use crate::backend::types::{ExecOptions, HostPlatform, ListableBackend, Platform, SecretBackend};
 use crate::errors::VaultError;
 use base64ct::{Base64, Encoding};
@@ -157,7 +158,7 @@ impl SecretBackend for DpapiBackend {
         }
     }
 
-    async fn store(&self, id: &str, secret: &str) -> Result<(), VaultError> {
+    async fn store(&self, id: &str, secret: &SecretValue) -> Result<(), VaultError> {
         self.ensure_storage_dir().await?;
         let entry_path = self.entry_path(id);
         let entry_literal = Self::ps_string_literal(&entry_path)?;
@@ -210,7 +211,7 @@ impl SecretBackend for DpapiBackend {
         Ok(())
     }
 
-    async fn retrieve(&self, id: &str) -> Result<String, VaultError> {
+    async fn retrieve(&self, id: &str) -> Result<SecretValue, VaultError> {
         let entry_path = self.entry_path(id);
 
         match self.host.file_exists(&entry_path).await {
@@ -246,6 +247,7 @@ impl SecretBackend for DpapiBackend {
             )
             .await?;
 
+        let stdout = Zeroizing::new(output.stdout);
         // Never fall through to returning partial/garbage stdout as a
         // secret. A non-zero exit is classified by stderr: .NET's Unprotect
         // failure surfaces as a CryptographicException (the canonical
@@ -274,13 +276,8 @@ impl SecretBackend for DpapiBackend {
             });
         }
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let decoded = Base64::decode_vec(stdout.trim()).map_err(|e| VaultError::Decryption {
+        super::decode_secret_base64(&stdout).map_err(|e| VaultError::Decryption {
             message: format!("DPAPI decrypt output was not valid base64: {e}"),
-            path: entry_path.display().to_string(),
-        })?;
-        String::from_utf8(decoded).map_err(|e| VaultError::Decryption {
-            message: format!("Decrypted DPAPI entry is not valid UTF-8: {e}"),
             path: entry_path.display().to_string(),
         })
     }
@@ -600,7 +597,10 @@ mod tests {
         let host = TestHost::new();
         let backend = new_backend(host.clone());
         const SENTINEL: &str = "argv-sentinel-should-never-appear-in-args";
-        backend.store("sentinel-id", SENTINEL).await.unwrap();
+        backend
+            .store("sentinel-id", &SENTINEL.into())
+            .await
+            .unwrap();
 
         let calls = host.calls.lock().unwrap();
         // ensure_storage_dir doesn't shell out, so the only exec call here
@@ -640,9 +640,9 @@ mod tests {
         let backend = new_backend(host.clone());
         const SENTINEL: &str = "super-secret-value-42";
 
-        backend.store("rt-id", SENTINEL).await.unwrap();
+        backend.store("rt-id", &SENTINEL.into()).await.unwrap();
         let retrieved = backend.retrieve("rt-id").await.unwrap();
-        assert_eq!(retrieved, SENTINEL);
+        assert_eq!(retrieved.as_bytes(), SENTINEL.as_bytes());
         backend.delete("rt-id").await.unwrap();
 
         let calls = host.calls.lock().unwrap();
@@ -662,9 +662,12 @@ mod tests {
         let host = TestHost::new();
         let backend = new_backend(host);
         let secret = "hello \"world\" 'quoted'\nmiddle line\r\nend";
-        backend.store("spaces-quotes-id", secret).await.unwrap();
+        backend
+            .store("spaces-quotes-id", &secret.into())
+            .await
+            .unwrap();
         let retrieved = backend.retrieve("spaces-quotes-id").await.unwrap();
-        assert_eq!(retrieved, secret);
+        assert_eq!(retrieved.as_bytes(), secret.as_bytes());
     }
 
     #[tokio::test]
@@ -672,9 +675,9 @@ mod tests {
         let host = TestHost::new();
         let backend = new_backend(host);
         let secret = "pässwörd-日本語-emoji-🔐-Ñoño";
-        backend.store("non-ascii-id", secret).await.unwrap();
+        backend.store("non-ascii-id", &secret.into()).await.unwrap();
         let retrieved = backend.retrieve("non-ascii-id").await.unwrap();
-        assert_eq!(retrieved, secret);
+        assert_eq!(retrieved.as_bytes(), secret.as_bytes());
     }
 
     #[tokio::test]
@@ -685,9 +688,12 @@ mod tests {
         let host = TestHost::new();
         let backend = new_backend(host);
         let secret = "  leading and trailing spaces  \n";
-        backend.store("whitespace-id", secret).await.unwrap();
+        backend
+            .store("whitespace-id", &secret.into())
+            .await
+            .unwrap();
         let retrieved = backend.retrieve("whitespace-id").await.unwrap();
-        assert_eq!(retrieved, secret);
+        assert_eq!(retrieved.as_bytes(), secret.as_bytes());
     }
 
     // ── AC3: entry-path scheme matches the TS backend byte-for-byte ───────
@@ -779,7 +785,10 @@ mod tests {
         let host = TestHost::new();
         let backend = new_backend(host.clone());
         // Store a real entry, then truncate it to simulate a partial write.
-        backend.store("trunc-id", "some-secret").await.unwrap();
+        backend
+            .store("trunc-id", &"some-secret".into())
+            .await
+            .unwrap();
         let entry_path = backend.entry_path("trunc-id");
         {
             let mut files = host.files.lock().unwrap();
@@ -863,7 +872,7 @@ mod tests {
             inner: TestHost::new(),
         });
         let backend = DpapiBackend::new(host, None);
-        let err = backend.store("id", "secret").await.unwrap_err();
+        let err = backend.store("id", &"secret".into()).await.unwrap_err();
         assert!(
             matches!(err, VaultError::Exec { ref command, .. } if command == "powershell"),
             "expected VaultError::Exec carrying the failing command, got {err:?}"
@@ -876,9 +885,20 @@ mod tests {
     async fn store_and_retrieve_round_trip() {
         let host = TestHost::new();
         let backend = new_backend(host);
-        backend.store("my-key", "my-secret").await.unwrap();
+        backend.store("my-key", &"my-secret".into()).await.unwrap();
         let retrieved = backend.retrieve("my-key").await.unwrap();
-        assert_eq!(retrieved, "my-secret");
+        assert_eq!(retrieved.as_bytes(), b"my-secret");
+    }
+
+    #[tokio::test]
+    async fn base64_helper_transport_preserves_binary_plaintext() {
+        let backend = new_backend(TestHost::new());
+        let bytes = b"\0\xff\r\n";
+        backend
+            .store("binary", &SecretValue::from(bytes.to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(backend.retrieve("binary").await.unwrap().as_bytes(), bytes);
     }
 
     #[tokio::test]
@@ -886,7 +906,7 @@ mod tests {
         let host = TestHost::new();
         let backend = new_backend(host);
         assert!(!backend.exists("nonexistent").await.unwrap());
-        backend.store("present-id", "value").await.unwrap();
+        backend.store("present-id", &"value".into()).await.unwrap();
         assert!(backend.exists("present-id").await.unwrap());
     }
 
@@ -894,8 +914,8 @@ mod tests {
     async fn list_returns_decoded_ids_for_stored_entries() {
         let host = TestHost::new();
         let backend = new_backend(host);
-        backend.store("alpha", "val-a").await.unwrap();
-        backend.store("beta", "val-b").await.unwrap();
+        backend.store("alpha", &"val-a".into()).await.unwrap();
+        backend.store("beta", &"val-b".into()).await.unwrap();
         let mut ids = backend.list().await.unwrap();
         ids.sort();
         assert_eq!(ids, vec!["alpha", "beta"]);
@@ -1031,10 +1051,10 @@ mod tests {
         let hostile_id = "he\"llo`$(rm -rf /); 'oops'\ninjected\r\nid";
         let secret = "hostile-id-secret-value";
 
-        backend.store(hostile_id, secret).await.unwrap();
+        backend.store(hostile_id, &secret.into()).await.unwrap();
         assert!(backend.exists(hostile_id).await.unwrap());
         let retrieved = backend.retrieve(hostile_id).await.unwrap();
-        assert_eq!(retrieved, secret);
+        assert_eq!(retrieved.as_bytes(), secret.as_bytes());
         backend.delete(hostile_id).await.unwrap();
         assert!(!backend.exists(hostile_id).await.unwrap());
 

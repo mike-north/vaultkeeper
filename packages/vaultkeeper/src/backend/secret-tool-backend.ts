@@ -51,7 +51,9 @@ export class SecretToolBackend implements ListableBackend {
   }
 
   async retrieve(id: string): Promise<string> {
-    const result = await execCommandFull('secret-tool', ['lookup', '--', ATTRIBUTE_KEY, id])
+    const result = await execCommandFull('secret-tool', ['lookup', '--', ATTRIBUTE_KEY, id], {
+      strictStdout: true,
+    })
     // Exit status distinguishes a missing item from a stored empty value.
     if (result.exitCode !== 0) {
       throw new SecretNotFoundError(`Secret not found in Secret Service: ${id}`)

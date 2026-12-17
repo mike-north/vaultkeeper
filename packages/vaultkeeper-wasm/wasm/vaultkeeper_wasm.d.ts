@@ -223,11 +223,8 @@ export function __testJsSecretBackendMeta(host: any): any;
 export function __testJsSecretBackendRetrieve(host: any, id: string): Promise<string>;
 
 /**
- * Diagnostic-only export exercising `JsSecretBackend::store`. `secret` is a
- * UTF-8 string on this side of the boundary — the core `SecretBackend`
- * trait's `store`/`retrieve` are `&str`/`String`-based — but crosses to the
- * JS mock as a `Uint8Array`, exactly as a real `JsSecretBackend::store` call
- * would.
+ * Diagnostic-only export exercising `JsSecretBackend::store`. Its text input
+ * reaches the host via the same `Uint8Array` contract as other custody values.
  */
 export function __testJsSecretBackendStore(host: any, id: string, secret: string): Promise<void>;
 

@@ -18,17 +18,17 @@ use super::types::{
 };
 use crate::errors::VaultError;
 use crate::signing::ml_dsa::{self, SigningKey};
-use crate::types::{SigningAlgorithm, SigningPublicKey};
+use crate::types::{SecretValue, SigningAlgorithm, SigningPublicKey};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
 /// A fully in-memory `SecretBackend` for testing.
 ///
-/// This backend stores secrets in a plain `HashMap` and has no external
+/// This backend stores zeroizing values in a `HashMap` and has no external
 /// dependencies. It implements [`SecretBackend`], [`ListableBackend`],
 /// [`SigningBackend`], and [`PresenceCapableBackend`].
 pub struct InMemoryBackend {
-    store: Mutex<HashMap<String, String>>,
+    store: Mutex<HashMap<String, SecretValue>>,
     signing_keys: Mutex<HashMap<String, SigningKey>>,
 }
 
@@ -77,15 +77,15 @@ impl SecretBackend for InMemoryBackend {
         true
     }
 
-    async fn store(&self, id: &str, secret: &str) -> Result<(), VaultError> {
+    async fn store(&self, id: &str, secret: &SecretValue) -> Result<(), VaultError> {
         self.store
             .lock()
             .expect("store lock poisoned")
-            .insert(id.to_string(), secret.to_string());
+            .insert(id.to_string(), secret.clone());
         Ok(())
     }
 
-    async fn retrieve(&self, id: &str) -> Result<String, VaultError> {
+    async fn retrieve(&self, id: &str) -> Result<SecretValue, VaultError> {
         self.store
             .lock()
             .expect("store lock poisoned")
@@ -240,9 +240,9 @@ mod tests {
     #[tokio::test]
     async fn store_and_retrieve() {
         let backend = InMemoryBackend::new();
-        backend.store("key1", "secret1").await.unwrap();
+        backend.store("key1", &"secret1".into()).await.unwrap();
         let val = backend.retrieve("key1").await.unwrap();
-        assert_eq!(val, "secret1");
+        assert_eq!(val.as_bytes(), b"secret1");
     }
 
     #[tokio::test]
@@ -255,7 +255,7 @@ mod tests {
     #[tokio::test]
     async fn delete_removes_secret() {
         let backend = InMemoryBackend::new();
-        backend.store("key1", "secret1").await.unwrap();
+        backend.store("key1", &"secret1".into()).await.unwrap();
         assert!(backend.exists("key1").await.unwrap());
 
         backend.delete("key1").await.unwrap();
@@ -271,9 +271,9 @@ mod tests {
     #[tokio::test]
     async fn list_returns_all_keys() {
         let backend = InMemoryBackend::new();
-        backend.store("a", "1").await.unwrap();
-        backend.store("b", "2").await.unwrap();
-        backend.store("c", "3").await.unwrap();
+        backend.store("a", &"1".into()).await.unwrap();
+        backend.store("b", &"2".into()).await.unwrap();
+        backend.store("c", &"3".into()).await.unwrap();
 
         let mut keys = backend.list().await.unwrap();
         keys.sort();
@@ -283,7 +283,7 @@ mod tests {
     #[tokio::test]
     async fn clear_removes_everything() {
         let backend = InMemoryBackend::new();
-        backend.store("x", "y").await.unwrap();
+        backend.store("x", &"y".into()).await.unwrap();
         assert_eq!(backend.size(), 1);
 
         backend.clear();
@@ -300,9 +300,9 @@ mod tests {
     #[tokio::test]
     async fn overwrite_existing_secret() {
         let backend = InMemoryBackend::new();
-        backend.store("key", "v1").await.unwrap();
-        backend.store("key", "v2").await.unwrap();
-        assert_eq!(backend.retrieve("key").await.unwrap(), "v2");
+        backend.store("key", &"v1".into()).await.unwrap();
+        backend.store("key", &"v2".into()).await.unwrap();
+        assert_eq!(backend.retrieve("key").await.unwrap().as_bytes(), b"v2");
         assert_eq!(backend.size(), 1);
     }
 
@@ -443,7 +443,7 @@ mod tests {
     async fn signing_key_and_secret_with_the_same_name_coexist_without_collision() {
         let backend = InMemoryBackend::new();
         backend
-            .store("shared-name", "the-secret-value")
+            .store("shared-name", &"the-secret-value".into())
             .await
             .unwrap();
         backend
@@ -452,7 +452,7 @@ mod tests {
             .unwrap();
 
         let secret = backend.retrieve("shared-name").await.unwrap();
-        assert_eq!(secret, "the-secret-value");
+        assert_eq!(secret.as_bytes(), b"the-secret-value");
 
         let signature = backend.sign_with_key("shared-name", b"msg").await.unwrap();
         let public_key = backend.get_public_key("shared-name").await.unwrap();

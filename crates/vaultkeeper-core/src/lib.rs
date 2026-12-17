@@ -5,6 +5,7 @@
 //! can supply a host for both layers.
 
 pub mod access;
+pub use vaultkeeper_custody::SecretValue;
 pub use vaultkeeper_custody::backend;
 pub mod config;
 pub mod doctor;

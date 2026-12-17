@@ -27,6 +27,7 @@ import * as path from 'node:path'
 import * as os from 'node:os'
 import * as crypto from 'node:crypto'
 import { execCommandFull } from '../util/exec.js'
+import { decodeSecret } from '../util/decode-secret.js'
 import { replaceFile } from '../util/at-rest.js'
 import {
   SecretNotFoundError,
@@ -562,8 +563,7 @@ function decryptGcm(
       )
     }
 
-    const plaintext = decrypted.toString('utf8')
-    return plaintext
+    return decodeSecret(decrypted, path)
   } finally {
     // Zero all secret material regardless of success or failure.
     key.fill(0)

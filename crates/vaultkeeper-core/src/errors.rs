@@ -67,10 +67,8 @@ pub const ALL_ERROR_CODES: &[&str] = &[
 /// Stable machine-readable code for a [`VaultError`], used by the TypeScript
 /// bridge to reconstruct a typed error instance from the thrown value.
 ///
-/// Typed variants map one-to-one to a code from [`ALL_ERROR_CODES`].
-/// `VaultError::Other(..)` — used for the remaining malformed/validation
-/// failures that don't yet have a dedicated variant — maps to the generic
-/// `vault-error`.
+/// Custody encoding refusals use the existing generic `vault-error` code,
+/// so clients can keep their current error classes at text-only boundaries.
 #[must_use]
 pub fn vault_error_code(e: &VaultError) -> &'static str {
     match e {
@@ -109,7 +107,7 @@ pub fn vault_error_code(e: &VaultError) -> &'static str {
         VaultError::MaterializeModeUnsupported { .. } => "materialize-mode-unsupported",
         VaultError::LockingNotSupported { .. } => "locking-not-supported",
         VaultError::InventoryIncomplete { .. } => "inventory-incomplete",
-        VaultError::Other(_) => "vault-error",
+        VaultError::InvalidSecretEncoding { .. } | VaultError::Other(_) => "vault-error",
     }
 }
 
@@ -285,8 +283,7 @@ pub fn vault_error_fields(e: &VaultError) -> serde_json::Map<String, serde_json:
     fields
 }
 
-/// One instance of every [`VaultError`] variant, populated with fixed,
-/// distinguishable dummy field values — not real error conditions.
+/// One example per WASM error code, populated with fixed dummy field values.
 ///
 /// Exists purely to drive the cross-language error-taxonomy parity test:
 /// `crates/vaultkeeper-core/tests/error_taxonomy.rs` uses it directly, and

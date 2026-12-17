@@ -3,7 +3,7 @@
  */
 
 import { spawn, type ChildProcess } from 'node:child_process'
-import { PluginNotFoundError, ExecError } from '../errors.js'
+import { PluginNotFoundError, ExecError, VaultError } from '../errors.js'
 import { collectUtf8 } from './collect-utf8.js'
 
 /**
@@ -16,6 +16,8 @@ export interface ExecCommandOptions {
   stdin?: string | undefined
   /** Timeout in milliseconds */
   timeoutMs?: number | undefined
+  /** Reject non-UTF-8 stdout from successful commands. */
+  strictStdout?: boolean | undefined
 }
 
 /**
@@ -76,7 +78,7 @@ export function execCommandFull(
       reject(new ExecError(`Failed to spawn '${command}'`, command))
       return
     }
-    const stdout = collectUtf8(proc.stdout)
+    const stdout = collectUtf8(proc.stdout, options?.strictStdout)
     const stderr = collectUtf8(proc.stderr)
     // A child can close the pipe before the write completes, even on exit zero.
     let stdinFailed = false
@@ -118,11 +120,17 @@ export function execCommandFull(
         reject(new ExecError(`Failed to write stdin for '${command}'`, command))
         return
       }
-      resolve({
-        stdout: stdout.finish(),
-        stderr: stderr.finish(),
-        exitCode: code ?? 1,
-      })
+      try {
+        if (code !== 0 && options?.strictStdout) stdout.discard()
+        resolve({
+          stdout: stdout.finish(),
+          stderr: stderr.finish(),
+          exitCode: code ?? 1,
+        })
+      } catch (err) {
+        stderr.discard()
+        reject(err instanceof Error ? err : new VaultError('Could not decode command output.'))
+      }
     })
 
     proc.on('error', (error) => {

@@ -1783,10 +1783,10 @@ mod mint_signing_lease_tests {
         async fn is_available(&self) -> bool {
             true
         }
-        async fn store(&self, _id: &str, _secret: &str) -> Result<(), VaultError> {
+        async fn store(&self, _id: &str, _secret: &crate::SecretValue) -> Result<(), VaultError> {
             Ok(())
         }
-        async fn retrieve(&self, _id: &str) -> Result<String, VaultError> {
+        async fn retrieve(&self, _id: &str) -> Result<crate::SecretValue, VaultError> {
             Err(VaultError::Other("not supported".to_string()))
         }
         async fn delete(&self, _id: &str) -> Result<(), VaultError> {
