@@ -123,7 +123,7 @@ It is **not a bearer credential**. Every request is signed by the holder's key o
 the token id, the operation, its target and a fresh value from that keeper, so a copied token is useless without the private key.
 
 A keeper allows an operation only when all of these hold: the chain verifies to a pinned owner key, the owner
-token at the root names this keeper (or a share names this keeper's instance, §4.5), every link
+token at the root names this keeper, every link
 is unexpired and not ended, the scope names this operation and this target, the request is signed by the holder,
 and policy does not deny it. Anything unknown or unverifiable is a deny (spec 003 KP3).
 
@@ -203,6 +203,8 @@ and, later, money. An owner can say "up to 1,000,000 tokens, and come back for m
   holder cannot ask, so it cannot lock away a supervisor's budget. The pod's keeper accepts shares only from a keeper key that the **owner** signed into the pod
   keeper's token (§3.2). `vault-setup` cannot add one, so every budget a keeper honors traces to the owner. A signature by a holder alone moves no budget,
   so without a share the pod's keeper refuses a limited chain that names another instance.
+  - A share stands in for a parent's counts and instance id, never for being named: the owner token at the root
+    still names the pod's keeper (§4), and a keeper signs no share for one it does not name.
   - Under a share, the pod's keeper checks the signature, scope, expiry, ending and policy of every link above,
     and counts against the share instead of those links' limits. It counts each share once.
   - A share outlives a restart of the keeper that signed it, until the statement expires or is ended. Its amount
