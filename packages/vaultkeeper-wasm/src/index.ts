@@ -250,7 +250,9 @@ export class HostCustody {
         try {
           await invoke(() => this.backend.store(originalId(authorizedId), bytes))
         } finally {
-          bytes.fill(0)
+          // Transfer removes this view's access to its buffer; the backend now
+          // owns those bytes and there is nothing left for this view to erase.
+          if (bytes.byteLength !== 0) bytes.fill(0)
         }
       },
       delete: (authorizedId: string) => invoke(() => this.backend.delete(originalId(authorizedId))),

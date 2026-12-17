@@ -16,6 +16,7 @@ import {
   TokenExpiredError,
   AccessorConsumedError,
   KeyRevokedError,
+  HostCustody,
 } from '@vaultkeeper/wasm'
 import { createVaultKeeper } from '../../wasm/vaultkeeper_wasm.js'
 
@@ -25,6 +26,27 @@ async function auditFixture(t: TestContext) {
   t.after(() => rm(dir, { recursive: true, force: true }))
   return { dir, path: join(dir, 'keeper-audit-node.jsonl') }
 }
+
+await test('a backend may transfer the custody bytes after committing a write', async (t) => {
+  const { dir } = await auditFixture(t)
+  let stored: Uint8Array | undefined
+  const custody = new HostCustody(
+    {
+      type: 'test',
+      displayName: 'Test',
+      store: (_id, value) => {
+        assert.ok(value.buffer instanceof ArrayBuffer)
+        stored = structuredClone(value, { transfer: [value.buffer] })
+        return Promise.resolve()
+      },
+      delete: () => Promise.resolve(),
+      exists: () => Promise.resolve(false),
+    },
+    dir,
+  )
+  await custody.store('secret', new Uint8Array([1, 2, 3]))
+  assert.deepEqual(stored, new Uint8Array([1, 2, 3]))
+})
 
 /** Each test owns its vault so both the audit file and the admission ledger are isolated. */
 async function fixture(t: TestContext) {
