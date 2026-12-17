@@ -47,7 +47,7 @@ vi.mock('../../../src/util/at-rest.js', async (importOriginal) => {
 })
 
 import { FileBackend } from '../../../src/backend/file-backend.js'
-import { encryptGcm } from '../../../src/util/at-rest.js'
+import { decryptGcm, encryptGcm } from '../../../src/util/at-rest.js'
 import { encodeKeyFile } from '../../../src/util/key-unlock.js'
 import { DecryptionError, FilesystemError, SecretNotFoundError } from '../../../src/errors.js'
 
@@ -164,6 +164,7 @@ describe('FileBackend ownership mirrors the Rust layout rules', () => {
     // The store key exists: with it missing, an unproven entry would block
     // creating it (see the sealed-record tests below).
     await backend.store('bootstrap', 'value')
+    await fs.writeFile(path.join(configDir, '.keys.wrap'), crypto.randomBytes(32))
     // A damaged or wrap-less established entry may still be a signing identity.
     const unknown = path.join(signingDir, `${hexId('damaged')}.enc`)
     const unknownEnvelope = encryptGcm(crypto.randomBytes(32), 'unknown-owner')
@@ -216,6 +217,77 @@ describe('FileBackend ownership mirrors the Rust layout rules', () => {
       await fs.rm(configDir, { recursive: true, force: true })
     }
   })
+
+  it.each([
+    undefined,
+    Buffer.from('invalid'),
+    Buffer.from('vkkey1:argon2id:bad'),
+    Buffer.from('vkkey1:argon2id:8:1:1:!!!:!:!'),
+    Buffer.from('vkkey1:argon2id:8:1:1:AA==:AA==:AA=='),
+  ])(
+    'preserves a usable signing identity when the wrapping key is missing or malformed (%s)',
+    async (replacement) => {
+      const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-missing-signing-wrap-'))
+      const signingDir = path.join(configDir, 'signing')
+      const wrapPath = path.join(configDir, '.keys.wrap')
+      const prefix = path.join(signingDir, hexId('shared'))
+      const key = crypto.randomBytes(32)
+      const seal = Buffer.from(
+        crypto.hkdfSync(
+          'sha384',
+          key,
+          Buffer.alloc(0),
+          'vaultkeeper-core/backend/file/signing-key/v2',
+          32,
+        ),
+      )
+      const pair = crypto.generateKeyPairSync('ml-dsa-87')
+      const pem = pair.privateKey.export({ format: 'pem', type: 'pkcs8' })
+      const envelope = encryptGcm(seal, pem)
+      const backend = new FileBackend(signingDir, configDir)
+      try {
+        await fs.mkdir(signingDir)
+        await fs.writeFile(wrapPath, key)
+        await fs.writeFile(`${prefix}.enc`, envelope)
+        await backend.store('shared', 'replacement')
+        if (replacement === undefined) await fs.unlink(wrapPath)
+        else await fs.writeFile(wrapPath, replacement)
+        const error: unknown = await backend.delete('shared').then(
+          () => undefined,
+          (caught: unknown) => caught,
+        )
+        expect(error).toBeInstanceOf(FilesystemError)
+        if (error instanceof FilesystemError)
+          expect(error.message).toMatch(/restore.*\.keys\.wrap/i)
+        await expect(fs.readFile(`${prefix}.enc`, 'utf8')).resolves.toBe(envelope)
+        await expect(backend.retrieve('shared')).resolves.toBe('replacement')
+        await fs.writeFile(wrapPath, key)
+        const restored = await fs.readFile(wrapPath)
+        const restoredSeal = Buffer.from(
+          crypto.hkdfSync(
+            'sha384',
+            restored,
+            Buffer.alloc(0),
+            'vaultkeeper-core/backend/file/signing-key/v2',
+            32,
+          ),
+        )
+        const recovered = decryptGcm(restoredSeal, await fs.readFile(`${prefix}.enc`, 'utf8'))
+        restored.fill(0)
+        restoredSeal.fill(0)
+        const signature = crypto.sign(
+          null,
+          Buffer.from('message'),
+          crypto.createPrivateKey(recovered),
+        )
+        expect(crypto.verify(null, Buffer.from('message'), pair.publicKey, signature)).toBe(true)
+      } finally {
+        key.fill(0)
+        seal.fill(0)
+        await fs.rm(configDir, { recursive: true, force: true })
+      }
+    },
+  )
 
   it('requires the correct passphrase to preserve a wrapped signing identity during delete', async () => {
     const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-wrapped-delete-'))
@@ -284,6 +356,104 @@ describe('FileBackend ownership mirrors the Rust layout rules', () => {
     }
   })
 
+  it.each(['secret', 'malformed', 'non-utf8'])(
+    'deletes %s without a wrapping key',
+    async (kind) => {
+      const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-unambiguous-delete-'))
+      const signingDir = path.join(configDir, 'signing')
+      const prefix = path.join(signingDir, hexId('shared'))
+      const backend = new FileBackend(signingDir, configDir)
+      try {
+        await backend.store('shared', 'replacement')
+        const key = await fs.readFile(path.join(signingDir, '.key'))
+        const old =
+          kind === 'secret'
+            ? Buffer.from(encryptGcm(key, 'old'))
+            : kind === 'malformed'
+              ? Buffer.from('not an envelope')
+              : Buffer.from([0xff, 0xfe])
+        key.fill(0)
+        await fs.writeFile(`${prefix}.enc`, old)
+        await fs.mkdir(path.join(configDir, '.keys.wrap'))
+        await backend.delete('shared')
+        await expect(fs.access(`${prefix}.enc`)).rejects.toMatchObject({ code: 'ENOENT' })
+        await expect(fs.access(`${prefix}.sec`)).rejects.toMatchObject({ code: 'ENOENT' })
+      } finally {
+        await fs.rm(configDir, { recursive: true, force: true })
+      }
+    },
+  )
+
+  it('preserves an identity proven by a repair key while the active key is absent', async () => {
+    const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-repair-proof-'))
+    const signingDir = path.join(configDir, 'signing')
+    const prefix = path.join(signingDir, hexId('shared'))
+    const key = crypto.randomBytes(32)
+    const seal = Buffer.from(
+      crypto.hkdfSync(
+        'sha384',
+        key,
+        Buffer.alloc(0),
+        'vaultkeeper-core/backend/file/signing-key/v2',
+        32,
+      ),
+    )
+    const envelope = encryptGcm(seal, 'identity')
+    const backend = new FileBackend(signingDir, configDir)
+    try {
+      await fs.mkdir(signingDir)
+      await backend.store('bootstrap', 'value')
+      await fs.writeFile(`${prefix}.enc`, envelope)
+      await backend.store('shared', 'replacement')
+      await fs.writeFile(path.join(configDir, '.keys.wrap.r'), key)
+      await backend.delete('shared')
+      await expect(fs.readFile(`${prefix}.enc`, 'utf8')).resolves.toBe(envelope)
+      await expect(fs.access(`${prefix}.sec`)).rejects.toMatchObject({ code: 'ENOENT' })
+    } finally {
+      key.fill(0)
+      seal.fill(0)
+      await fs.rm(configDir, { recursive: true, force: true })
+    }
+  })
+
+  it('retains a leniently encoded envelope when the signing key is unavailable', async () => {
+    const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-lenient-envelope-'))
+    const signingDir = path.join(configDir, 'signing')
+    const prefix = path.join(signingDir, hexId('shared'))
+    const backend = new FileBackend(signingDir, configDir)
+    try {
+      await backend.store('shared', 'replacement')
+      const envelope = `${encryptGcm(crypto.randomBytes(32), 'identity')}\n`
+      await fs.writeFile(`${prefix}.enc`, envelope)
+      await expect(backend.delete('shared')).rejects.toThrow(/Restore \.keys\.wrap/)
+      await expect(fs.readFile(`${prefix}.enc`, 'utf8')).resolves.toBe(envelope)
+      await expect(backend.retrieve('shared')).resolves.toBe('replacement')
+    } finally {
+      await fs.rm(configDir, { recursive: true, force: true })
+    }
+  })
+
+  it('names an invalid repair key and preserves an ambiguous entry', async () => {
+    const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-invalid-repair-'))
+    const signingDir = path.join(configDir, 'signing')
+    const prefix = path.join(signingDir, hexId('shared'))
+    const backend = new FileBackend(signingDir, configDir)
+    try {
+      await backend.store('shared', 'replacement')
+      const envelope = encryptGcm(crypto.randomBytes(32), 'unknown')
+      await fs.writeFile(`${prefix}.enc`, envelope)
+      await fs.writeFile(path.join(configDir, '.keys.wrap'), crypto.randomBytes(32))
+      await fs.writeFile(path.join(configDir, '.keys.wrap.r'), 'invalid')
+      await expect(backend.delete('shared')).rejects.toThrow(
+        /\.keys\.wrap\.r.*Restore \.keys\.wrap/,
+      )
+      await expect(fs.readFile(`${prefix}.enc`, 'utf8')).resolves.toBe(envelope)
+      await expect(backend.retrieve('shared')).resolves.toBe('replacement')
+    } finally {
+      await fs.rm(configDir, { recursive: true, force: true })
+    }
+  })
+
   // An earlier store key must not make a deleted legacy value readable again.
   it('cannot revive a deleted shared-layout secret by restoring its old key', async () => {
     const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-shared-restore-'))
@@ -296,6 +466,7 @@ describe('FileBackend ownership mirrors the Rust layout rules', () => {
 
     try {
       await fs.mkdir(signingDir)
+      await fs.writeFile(path.join(configDir, '.keys.wrap'), crypto.randomBytes(32))
       await fs.writeFile(keyPath, oldKey, { mode: 0o600 })
       const stale = encryptGcm(oldKey, 'old value')
       await fs.writeFile(`${prefix}.enc`, stale, { mode: 0o600 })

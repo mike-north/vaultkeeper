@@ -44,6 +44,7 @@ import {
   decryptGcm,
   authenticateGcm,
   isGcmEnvelope,
+  mayDecryptAsGcmEnvelope,
   openWrapKeyUnlessSealed,
   readRegularFile,
   readWrapKey,
@@ -694,19 +695,16 @@ export class FileBackend implements ListableBackend, SigningBackend {
     if (established !== undefined) {
       const encoded = established.toString('utf8')
       if (secretOnlyExists && (await this.#sharesSigningDirectory(storageDir))) {
-        // An old store key could revive unknown ciphertext after the `.sec`
-        // is gone. Only positive signing ownership keeps the `.enc` here.
-        let signing: boolean
-        try {
-          signing = await this.#isNativeSigningEnvelope(encoded)
-        } catch (err) {
-          throw new FilesystemError(
-            `Cannot classify older entry: the signing wrapping key could not be read or unlocked. Check key access and the passphrase, then retry deletion.`,
-            path.join(this.#configDir, NATIVE_WRAP_FILE),
-            'read',
-            err,
-          )
-        }
+        // Unknown ciphertext could be revived by an older store key, but it
+        // may also belong to signing. Resolve ownership before either unlink.
+        const isEnvelope =
+          Buffer.from(encoded, 'utf8').equals(established) && mayDecryptAsGcmEnvelope(encoded)
+        const secret =
+          isEnvelope &&
+          (await this.#authenticateSecretEntry(storageDir, encoded, establishedPath).catch(
+            () => false,
+          ))
+        const signing = isEnvelope && !secret && (await this.#signingForDelete(encoded))
         if (!signing) {
           deleted = await unlinkIfPresent(establishedPath, 'older secret file')
         }
@@ -989,6 +987,30 @@ export class FileBackend implements ListableBackend, SigningBackend {
     return false
   }
 
+  /** An ambiguous deletion needs usable signing keys, unless either proves ownership. */
+  async #signingForDelete(encoded: string): Promise<boolean> {
+    let failure: FilesystemError | undefined
+    const candidates: { name: string; mode: 'active' | 'repair' }[] = [
+      { name: NATIVE_WRAP_FILE, mode: 'active' },
+      { name: NATIVE_WRAP_REPAIR_FILE, mode: 'repair' },
+    ]
+    for (const { name, mode } of candidates) {
+      const wrapPath = path.join(this.#configDir, name)
+      try {
+        if (await this.#authenticatesNativeSigning(wrapPath, encoded, mode)) return true
+      } catch (err) {
+        failure ??= new FilesystemError(
+          `Cannot classify older entry because signing wrapping key ${wrapPath} is missing, invalid, unreadable, or locked. Restore .keys.wrap if needed, restore or repair the named key, check access and the passphrase, then retry deletion.`,
+          wrapPath,
+          'read',
+          err,
+        )
+      }
+    }
+    if (failure !== undefined) throw failure
+    return false
+  }
+
   /**
    * Whether the established `.enc` entry at `entryPath`, read without
    * following a link, is proven to be a Rust-native signing identity: it
@@ -1016,12 +1038,18 @@ export class FileBackend implements ListableBackend, SigningBackend {
     return false
   }
 
-  async #authenticatesNativeSigning(wrapPath: string, encoded: string): Promise<boolean> {
+  async #authenticatesNativeSigning(
+    wrapPath: string,
+    encoded: string,
+    mode?: 'active' | 'repair',
+  ): Promise<boolean> {
     let wrapKey: Buffer
     try {
       wrapKey = await fs.readFile(wrapPath)
     } catch (err) {
       if (err instanceof Error && 'code' in err && err.code === 'ENOENT') {
+        if (mode === 'active')
+          throw toFilesystemError(err, 'signing wrapping key', wrapPath, 'read')
         return false
       }
       throw toFilesystemError(err, 'signing wrapping key', wrapPath, 'read')
@@ -1035,6 +1063,7 @@ export class FileBackend implements ListableBackend, SigningBackend {
     try {
       rawWrapKey = decodeKeyFileForProof(wrapKey, wrapPath)
       if (rawWrapKey?.length !== 32) {
+        if (mode !== undefined) throw new DecryptionError('Invalid signing wrapping key.', wrapPath)
         return false
       }
       for (const { digest, info } of NATIVE_SIGNING_HKDF_DERIVATIONS) {

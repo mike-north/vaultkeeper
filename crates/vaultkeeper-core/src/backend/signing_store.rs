@@ -317,6 +317,63 @@ fn decode_proof_key(
     }
 }
 
+/// Classify an ambiguous entry for deletion without treating unavailable key
+/// material as evidence against signing ownership. A repair key can prove
+/// ownership even when the active key cannot be opened.
+pub(super) async fn authenticates_for_delete(
+    host: &dyn HostPlatform,
+    envelope: &str,
+) -> Result<bool, VaultError> {
+    let active = host.config_dir().join(KEY_WRAP_FILE);
+    let repair = host.config_dir().join(format!("{KEY_WRAP_FILE}.r"));
+    let current = delete_key_proof(host, &active, envelope, true).await;
+    let candidate = delete_key_proof(host, &repair, envelope, false).await;
+    if matches!(current, Ok(Some(true))) || matches!(candidate, Ok(Some(true))) {
+        return Ok(true);
+    }
+    current?;
+    candidate?;
+    Ok(false)
+}
+
+/// A missing repair candidate is normal; an occupied but invalid candidate
+/// leaves ownership uncertain. Errors name the key that needs attention.
+async fn delete_key_proof(
+    host: &dyn HostPlatform,
+    path: &Path,
+    envelope: &str,
+    required: bool,
+) -> Result<Option<bool>, VaultError> {
+    let result = async {
+        let Some(bytes) = read_if_present(host, path).await? else {
+            return if required {
+                Err(VaultError::Decryption {
+                    message: "Missing key material".to_string(),
+                    path: path.display().to_string(),
+                })
+            } else {
+                Ok(None)
+            };
+        };
+        let key = decode_proof_key(host, path, bytes)?.ok_or_else(|| VaultError::Decryption {
+            message: "Invalid key material".to_string(),
+            path: path.display().to_string(),
+        })?;
+        let seal = derive_signing_seal_key(&key)?;
+        Ok(Some(
+            decrypt_gcm(&seal, envelope).is_ok() || authenticates_legacy_envelope(&key, envelope),
+        ))
+    }
+    .await;
+    result.map_err(|error| {
+        let code = match &error { VaultError::Filesystem { code, .. } => code.clone(), _ => None };
+        VaultError::Filesystem {
+            message: format!("Cannot classify older entry because signing wrapping key {} is missing, invalid, unreadable, or locked ({error}). Restore .keys.wrap if needed, restore or repair the named key, check access and the passphrase, then retry deletion.", path.display()),
+            path: path.display().to_string(), permission: "read".to_string(), code,
+        }
+    })
+}
+
 /// Metadata evidence available before classifying an ambiguous `.enc` entry.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum EnvelopeAuthenticationState {

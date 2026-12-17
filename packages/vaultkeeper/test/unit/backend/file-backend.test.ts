@@ -559,7 +559,7 @@ describe('FileBackend', () => {
       const established = path.join(signingDir, '736861726564.enc')
       const permError = Object.assign(new Error('Permission denied'), { code: 'EACCES' })
       mockFiles((filePath) => {
-        if (filePath === established) return 'damaged envelope'
+        if (filePath === established) return Buffer.from('damaged envelope')
         return filePath === path.join(signingDir, '736861726564.sec') ? 'current' : undefined
       })
       mockFs.unlink.mockRejectedValueOnce(permError)
