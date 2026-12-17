@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 pub trait FileStoreGuard: Send {
-    async fn release(self: Box<Self>);
+    async fn release(self: Box<Self>) -> Result<(), VaultError>;
 }
 
 /// Output from a subprocess execution.

@@ -609,7 +609,14 @@ export async function acquirePublicationLock(
     for (let attempt = 0; ; attempt++) {
       try {
         await files.rename(stage, lock)
-        return () => removeOwnedLock(files, lock, owner)
+        return async () => {
+          await files.unlink(join(lock, owner))
+          // An empty directory can be reclaimed if its removal fails.
+          await files.rmdir(lock).catch((error: unknown) => {
+            // A successor may already have installed its nonempty lock.
+            if (!codeIs(error, 'ENOENT', 'ENOTEMPTY', 'EEXIST')) throw error
+          })
+        }
       } catch (error) {
         // ENOTDIR: a non-directory entry occupies the lock name.
         const occupied =

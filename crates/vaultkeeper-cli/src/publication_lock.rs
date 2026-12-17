@@ -149,8 +149,42 @@ impl Drop for PublicationLock {
 
 #[async_trait::async_trait]
 impl FileStoreGuard for PublicationLock {
-    async fn release(self: Box<Self>) {
-        drop(self);
+    async fn release(self: Box<Self>) -> Result<(), VaultError> {
+        let path = self.dir.path.join(&self.name);
+        self.dir
+            .remove(&format!("{}/{}", self.name, self.owner), false)
+            .map_err(|error| VaultError::Filesystem {
+                message: format!(
+                    "Failed to release file store lock at {}: {error}",
+                    path.display()
+                ),
+                path: path.display().to_string(),
+                permission: "lock".into(),
+                code: error.raw_os_error().map(|code| code.to_string()),
+            })?;
+        self.dir
+            .remove(&self.name, true)
+            .or_else(|error| {
+                // A successor may have installed its nonempty lock already.
+                if matches!(
+                    error.kind(),
+                    ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty | ErrorKind::AlreadyExists
+                ) {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            })
+            .map_err(|error| VaultError::Filesystem {
+                message: format!(
+                    "Failed to release file store lock at {}: {error}",
+                    path.display()
+                ),
+                path: path.display().to_string(),
+                permission: "lock".into(),
+                code: error.raw_os_error().map(|code| code.to_string()),
+            })?;
+        Ok(())
     }
 }
 
@@ -643,6 +677,17 @@ mod tests {
     /// Acquire with a short budget so a stuck-lock test fails fast.
     fn acquire_briefly(path: &Path) -> Result<PublicationLock, VaultError> {
         PublicationLock::acquire_within(path, Duration::from_millis(50), io_error)
+    }
+
+    /// A failed owner removal must be reported to a completed transaction.
+    #[tokio::test]
+    async fn file_store_release_reports_owner_removal_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = PublicationLock::acquire_file_store(dir.path(), true, io_error).unwrap();
+        let marker = dir.path().join(".vkg").join(&guard.owner);
+        fs::remove_file(&marker).unwrap();
+        fs::create_dir(&marker).unwrap();
+        assert!(Box::new(guard).release().await.is_err());
     }
 
     /// Assert the typed, actionable error for a `.vkl` that never clears.

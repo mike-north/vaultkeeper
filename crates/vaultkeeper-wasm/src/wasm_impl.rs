@@ -529,6 +529,7 @@ struct JsTrustLock {
 struct JsFileStoreLock {
     acquired: JsValue,
     release: Option<Function>,
+    path: PathBuf,
 }
 
 impl Drop for JsFileStoreLock {
@@ -541,12 +542,16 @@ impl Drop for JsFileStoreLock {
 
 #[async_trait::async_trait(?Send)]
 impl vaultkeeper_core::backend::FileStoreGuard for JsFileStoreLock {
-    async fn release(mut self: Box<Self>) {
-        if let Some(release) = self.release.take()
-            && let Ok(promise) = release.call0(&self.acquired)
-        {
-            let _ = JsFuture::from(Promise::from(promise)).await;
+    async fn release(mut self: Box<Self>) -> Result<(), VaultError> {
+        if let Some(release) = self.release.take() {
+            let promise = release
+                .call0(&self.acquired)
+                .map_err(|error| fs_rejection_to_vault_error(&error, &self.path, "lock"))?;
+            JsFuture::from(Promise::from(promise))
+                .await
+                .map_err(|error| fs_rejection_to_vault_error(&error, &self.path, "lock"))?;
         }
+        Ok(())
     }
 }
 
@@ -802,6 +807,7 @@ impl HostPlatform for JsHostPlatform {
         Ok(Some(Box::new(JsFileStoreLock {
             acquired,
             release: Some(release),
+            path: directory.join(".vkg"),
         })))
     }
 

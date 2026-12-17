@@ -127,9 +127,12 @@ impl FileBackend {
             .map_err(map_contention)?;
         let result = operation.await;
         let released = guard.release().await;
-        if let Some(process) = process {
-            process.release().await;
-        }
+        let process_released = if let Some(process) = process {
+            process.release().await
+        } else {
+            Ok(())
+        };
+        process_released?;
         let value = result?;
         released?;
         Ok(value)

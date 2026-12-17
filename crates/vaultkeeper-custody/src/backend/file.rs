@@ -1857,8 +1857,9 @@ mod tests {
     /// In-memory ownership has no asynchronous filesystem cleanup.
     #[async_trait::async_trait]
     impl crate::backend::FileStoreGuard for tokio::sync::OwnedMutexGuard<()> {
-        async fn release(self: Box<Self>) {
+        async fn release(self: Box<Self>) -> Result<(), VaultError> {
             drop(self);
+            Ok(())
         }
     }
 

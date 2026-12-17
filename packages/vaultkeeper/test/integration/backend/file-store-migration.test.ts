@@ -1,6 +1,7 @@
 /** The public migration operation against an isolated on-disk file store. */
 import {
   link,
+  lstat,
   mkdtemp,
   mkdir,
   open,
@@ -8,6 +9,7 @@ import {
   readFile,
   realpath,
   rename,
+  rmdir,
   rm,
   unlink,
   utimes,
@@ -17,12 +19,19 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout } from 'node:timers/promises'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { migrateFileStore } from '../../../src/index.js'
+import { FilesystemError, migrateFileStore } from '../../../src/index.js'
 import { FileBackend } from '../../../src/backend/file-backend.js'
 
 vi.mock('node:fs/promises', async (load) => {
   const fs = await load<typeof import('node:fs/promises')>()
-  return { ...fs, rename: vi.fn(fs.rename), unlink: vi.fn(fs.unlink), open: vi.fn(fs.open) }
+  return {
+    ...fs,
+    rename: vi.fn(fs.rename),
+    unlink: vi.fn(fs.unlink),
+    open: vi.fn(fs.open),
+    lstat: vi.fn(fs.lstat),
+    rmdir: vi.fn(fs.rmdir),
+  }
 })
 
 // AES-256-GCM with a zero key and IV and an empty plaintext.
@@ -44,8 +53,70 @@ afterEach(async () => {
   vi.mocked(rename).mockReset()
   vi.mocked(unlink).mockReset()
   vi.mocked(open).mockReset()
+  vi.mocked(lstat).mockReset()
+  vi.mocked(rmdir).mockReset()
   await rm(configDir, { recursive: true, force: true })
 })
+
+it.each(['migrate', 'delete'] as const)(
+  'reports stage inspection and removal failures from %s as filesystem errors',
+  async (operation) => {
+    const stage = join(store, '.backup-v1', '.abcdefghijkl')
+    await mkdir(stage, { recursive: true })
+    const actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises')
+    for (const failure of ['stage', 'child', 'rmdir'] as const) {
+      if (failure === 'child') await writeFile(join(stage, 'c'), 'stage')
+      vi.mocked(lstat).mockImplementation(async (...args) => {
+        if (args[0] === (failure === 'child' ? join(stage, 'c') : stage) && failure !== 'rmdir')
+          throw Object.assign(new Error('denied'), { code: 'EACCES' })
+        return actual.lstat(...args)
+      })
+      vi.mocked(rmdir).mockImplementation(async (...args) => {
+        if (args[0] === stage && failure === 'rmdir')
+          throw Object.assign(new Error('denied'), { code: 'EACCES' })
+        return actual.rmdir(...args)
+      })
+      const run =
+        operation === 'migrate'
+          ? migrateFileStore({ configDir, offline: true })
+          : new FileBackend(undefined, configDir).delete('a')
+      const error: unknown = await run.catch((err: unknown) => err)
+      expect(error).toBeInstanceOf(FilesystemError)
+      expect(error).toMatchObject({
+        code: 'EACCES',
+        path: failure === 'child' ? join(stage, 'c') : stage,
+      })
+      vi.mocked(lstat).mockReset()
+      vi.mocked(rmdir).mockReset()
+      await rm(join(stage, 'c'), { force: true })
+    }
+  },
+)
+
+it.each(['store', 'delete'] as const)(
+  'reports a failed guard release from %s',
+  async (operation) => {
+    const actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises')
+    for (const failure of ['unlink', 'rmdir'] as const) {
+      vi.mocked(unlink).mockImplementation(async (path) => {
+        if (failure === 'unlink' && String(path).includes('/.vkg/'))
+          throw Object.assign(new Error('denied'), { code: 'EACCES' })
+        return actual.unlink(path)
+      })
+      vi.mocked(rmdir).mockImplementation(async (...args) => {
+        if (failure === 'rmdir' && args[0] === join(store, '.vkg'))
+          throw Object.assign(new Error('denied'), { code: 'EACCES' })
+        return actual.rmdir(...args)
+      })
+      const backend = new FileBackend(undefined, configDir)
+      const run = operation === 'store' ? backend.store('new', 'value') : backend.delete('a')
+      await expect(run).rejects.toMatchObject({ name: 'FilesystemError', code: 'EACCES' })
+      vi.mocked(unlink).mockReset()
+      vi.mocked(rmdir).mockReset()
+      await rm(join(store, '.vkg'), { recursive: true, force: true })
+    }
+  },
+)
 
 it('refuses a linked record without hiding it behind a format marker', async () => {
   const alias = join(configDir, 'alias')

@@ -93,7 +93,9 @@ async function withStoreLock<T>(
     }
     throw error
   } finally {
-    await release()
+    await release().catch((error: unknown) => {
+      throw toFilesystemError(error, 'file store lock', join(directory, '.vkg'), 'lock')
+    })
   }
 }
 
@@ -152,17 +154,23 @@ function isBackupStage(name: string): boolean {
  * original still lives at its primary path, or the completed backup owns
  * another name for the same inode. */
 async function removeBackupStage(path: string): Promise<void> {
-  const metadata = await fs.lstat(path)
+  const inspect = async (entry: string) =>
+    fs.lstat(entry).catch((error: unknown) => {
+      throw toFilesystemError(error, 'migration stage', entry, 'read')
+    })
+  const metadata = await inspect(path)
   if (metadata.isFile()) return removeMigrationBackup(path)
   if (!metadata.isDirectory()) throw new VaultError(`Invalid migration stage at ${path}`)
   for (const name of await names(path)) {
     const entry = join(path, name)
-    if (name !== 'c' || !(await fs.lstat(entry)).isFile()) {
+    if (name !== 'c' || !(await inspect(entry)).isFile()) {
       throw new VaultError(`Invalid migration stage at ${entry}`)
     }
     await removeMigrationBackup(entry)
   }
-  await fs.rmdir(path)
+  await fs.rmdir(path).catch((error: unknown) => {
+    throw toFilesystemError(error, 'migration stage', path, 'delete')
+  })
 }
 
 /** Locate recovery copies for the requested ID before deleting its live entry.
