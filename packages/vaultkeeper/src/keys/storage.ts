@@ -476,8 +476,9 @@ async function persistKeyState(
   const wrapKey = stateExists
     ? await readWrapKey(wrapPath)
     : // `.keys.wrap` seals `keys.enc` and, for the Rust core sharing this
-      // config directory, every enrolled `signing/*.enc` and `signing/*.sig`
-      // identity. A configured file store can share that directory; a secret
+      // config directory, legacy `signing/*.enc` identities and every current
+      // identity published at `signing/*.sig`. A configured file store can
+      // share that directory; a secret
       // it sealed at an `.enc` name under its own `.key` does not count.
       await openWrapKeyUnlessSealed(
         wrapPath,

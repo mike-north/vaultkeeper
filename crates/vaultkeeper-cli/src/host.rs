@@ -4136,7 +4136,7 @@ mod tests {
         let identity = fs::read_dir(config_dir.join("signing"))
             .unwrap()
             .map(|entry| entry.unwrap().path())
-            .find(|path| path.extension().is_some_and(|ext| ext == "enc"))
+            .find(|path| path.extension().is_some_and(|ext| ext == "sig"))
             .unwrap();
         let identity_bytes = fs::read(&identity).unwrap();
         let wrap = config_dir.join(".keys.wrap");
@@ -6549,8 +6549,8 @@ mod tests {
         // `<hex(id)>` is `62` for "b", `63` for "c", `64` for "d", `65` for "e".
         mkfifo(&signing.join("62.enc"));
         mkfifo(&signing.join("63.sig"));
-        symlink(signing.join("7265616c.enc"), signing.join("64.sig")).unwrap();
-        symlink(signing.join("7265616c.enc"), signing.join("65.enc")).unwrap();
+        symlink(signing.join("7265616c.sig"), signing.join("64.sig")).unwrap();
+        symlink(signing.join("7265616c.sig"), signing.join("65.enc")).unwrap();
 
         assert_refused(enroll("b"), "enrolling over a FIFO at .enc");
         assert_refused(enroll("e"), "enrolling over a link at .enc");

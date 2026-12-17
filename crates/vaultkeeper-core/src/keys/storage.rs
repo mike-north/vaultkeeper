@@ -2257,8 +2257,8 @@ async fn write_raw_state(
         read_key(host, &wrap_path).await?
     } else {
         let repair_path = host.config_dir().join(".keys.wrap.r");
-        // `.keys.wrap` seals `keys.enc` and every enrolled signing identity
-        // (`signing/*.enc` and `signing/*.sig`).
+        // `.keys.wrap` seals `keys.enc`, legacy `signing/*.enc` identities,
+        // and every current identity published at `signing/*.sig`.
         let state_path = host.config_dir().join(KEY_STATE_FILE);
         let signing = host.config_dir().join("signing");
         open_key_for_write_unless_sealed(
