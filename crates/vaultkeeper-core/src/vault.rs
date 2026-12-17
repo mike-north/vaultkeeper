@@ -1,5 +1,10 @@
 //! VaultKeeper main struct — wires together all vaultkeeper subsystems.
 
+#[cfg(not(target_arch = "wasm32"))]
+mod native_token;
+#[cfg(not(target_arch = "wasm32"))]
+pub use native_token::{NativeToken, NativeTokenAdmission};
+
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::backend::{
@@ -1142,9 +1147,24 @@ impl VaultKeeper {
         Ok(response)
     }
 
-    /// Validate the secret-token claims and charge their budget before issuing
-    /// a handle. The caller retains ownership of the decrypted value throughout
-    /// this fallible phase so it can scrub the value on any refusal.
+    /// Common authenticated admission before claims enter SDK handle storage
+    /// or the keeper's native release gate. Scrub the decrypted value on refusal.
+    async fn authorize_secret_claims(
+        &mut self,
+        host: &dyn HostPlatform,
+        jwe: &str,
+    ) -> Result<(VaultClaims, VaultResponse), VaultError> {
+        self.refresh_token_keys(host).await?;
+        let (mut claims, is_current) = self.decrypt_claims(jwe)?;
+        let response = self
+            .approve_secret_claims(&claims, is_current)
+            .inspect_err(|_| claims.val.zeroize())?;
+        Ok((claims, response))
+    }
+
+    /// Validate secret claims and charge the core budget before staging their
+    /// value for release. The caller still owns the decrypted value in this
+    /// fallible phase so it can scrub the value on refusal.
     fn approve_secret_claims(
         &mut self,
         claims: &VaultClaims,
@@ -1202,14 +1222,7 @@ impl VaultKeeper {
         host: &dyn HostPlatform,
         jwe: &str,
     ) -> Result<(HandleId, VaultClaims, VaultResponse), VaultError> {
-        self.refresh_token_keys(host).await?;
-        let (mut claims, is_current) = self.decrypt_claims(jwe)?;
-
-        // A refusal skips the handoff to zeroizing handle storage. Scrub the
-        // value while this function still owns the decrypted allocation.
-        let response = self
-            .approve_secret_claims(&claims, is_current)
-            .inspect_err(|_| claims.val.zeroize())?;
+        let (claims, response) = self.authorize_secret_claims(host, jwe).await?;
 
         // The handle's expiry is bound to the token's own `exp` — a
         // long-lived, non-interactively-refreshed token (see the "Why

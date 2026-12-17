@@ -22,6 +22,9 @@ pub enum Reason {
     PresenceUnavailable,
     /// Custody yielded material without evidence of the required action.
     PresenceNotProven,
+    /// The sealed token expired or lost key eligibility before handoff.
+    #[cfg(not(target_arch = "wasm32"))]
+    LeaseEnded,
 }
 
 impl Reason {
@@ -34,6 +37,8 @@ impl Reason {
             Self::PolicyError => "policy-error",
             Self::PresenceUnavailable => "presence-unavailable",
             Self::PresenceNotProven => "presence-not-proven",
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::LeaseEnded => "lease-ended",
         }
     }
 }
@@ -45,7 +50,7 @@ pub enum Outcome {
     Decision,
     Released,
     BackendFailed,
-    /// Custody yielded material which the keeper withheld.
+    /// The keeper withheld material after retrieval or sealed-token admission.
     Voided,
 }
 
@@ -56,6 +61,9 @@ pub enum Outcome {
 pub struct AuditRecord {
     /// Digest of the complete request evaluated by the floor.
     pub request_digest: RequestDigest,
+    /// Correlates records of one sealed release when identical requests overlap.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub attempt_id: Option<[u8; 16]>,
     /// The decision that governs this attempt.
     pub decision: Decision,
     /// Why the floor reached that decision.
@@ -80,6 +88,8 @@ impl AuditRecord {
     ) -> Self {
         Self {
             request_digest,
+            #[cfg(not(target_arch = "wasm32"))]
+            attempt_id: None,
             decision,
             reason,
             policy_hash: None,

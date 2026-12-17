@@ -18,6 +18,8 @@
 //! (no secret egress), and read the secret exactly once via
 //! [`HandleTable::read_secret`] — a second read returns
 //! [`VaultError::AccessorConsumed`] (issue #236).
+//! Native launchers use the same finite-use authorization accounting and
+//! expiry clock, with material held by the keeper instead of a readable handle.
 //!
 //! # Signing vs. secret discrimination (AC3)
 //!

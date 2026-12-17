@@ -5152,7 +5152,7 @@ mod tests {
             .unwrap();
         let keeper = vaultkeeper_keeper::Keeper::new(
             Box::new(backend),
-            crate::profile_audit::ProfileAudit::new(dir.path()),
+            crate::native_audit::NativeAudit::new(dir.path()),
         );
         writer.revoke_key(&host).await.unwrap();
         let mut options = ResolveOptions {

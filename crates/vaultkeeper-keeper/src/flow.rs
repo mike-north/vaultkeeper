@@ -47,7 +47,7 @@ impl ReadRequest {
     }
 }
 
-/// SHA-384 commitment to all decision inputs of a read.
+/// SHA-384 commitment to the inputs of a governed request.
 ///
 /// The input consists of the UTF-8 domain `vaultkeeper-read-v1`, backend,
 /// asset, operation (`reveal`), and sink (`trusted-embedder` or `other`), in
@@ -60,11 +60,10 @@ pub struct RequestDigest([u8; 48]);
 impl RequestDigest {
     /// Recompute the commitment to compare a request with an audit record.
     pub fn for_request(request: &ReadRequest) -> Self {
-        let mut hash = Sha384::new();
         let obligation = request
             .require_presence
             .then_some(b"presence-required".as_slice());
-        for field in [
+        let fields = [
             b"vaultkeeper-read-v1".as_slice(),
             request.backend.as_bytes(),
             request.asset.as_bytes(),
@@ -77,8 +76,25 @@ impl RequestDigest {
             },
         ]
         .into_iter()
-        .chain(obligation)
-        {
+        .chain(obligation);
+        Self::from_fields(fields)
+    }
+
+    /// The compact JWE commits to the authenticated claims. The separate
+    /// domain and variable bind the request to native child-environment release.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn for_sealed_release(jwe: &str, variable: &str) -> Self {
+        Self::from_fields([
+            b"vaultkeeper-sealed-env-v1".as_slice(),
+            jwe.as_bytes(),
+            variable.as_bytes(),
+        ])
+    }
+
+    /// Length-frame every field so adjacent inputs cannot be substituted.
+    fn from_fields<'a>(fields: impl IntoIterator<Item = &'a [u8]>) -> Self {
+        let mut hash = Sha384::new();
+        for field in fields {
             hash.update((field.len() as u64).to_be_bytes());
             hash.update(field);
         }
