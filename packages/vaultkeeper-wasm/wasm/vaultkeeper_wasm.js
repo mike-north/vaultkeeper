@@ -608,6 +608,69 @@ function init() {
 }
 exports.init = init;
 
+/**
+ * Upgrade a store's still-encrypted entries to the current format.
+ *
+ * A pure function: `vault_json` is a serialized vault of encrypted entries
+ * (no file IO happens here), `key` is the store key the host unlocked, and
+ * the result is the same vault in the current format. The host owns all file
+ * work: load the whole vault, stage the result beside the store, swap it in
+ * atomically, keep the old entries until `verifyStoreVault` passes.
+ *
+ * # Errors
+ *
+ * A malformed vault, an entry that does not authenticate, or a format
+ * version this build does not know.
+ * @param {Uint8Array} key
+ * @param {string} vault_json
+ * @returns {string}
+ */
+function migrateStoreVault(key, vault_json) {
+    let deferred4_0;
+    let deferred4_1;
+    try {
+        const ptr0 = passArray8ToWasm0(key, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(vault_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.migrateStoreVault(ptr0, len0, ptr1, len1);
+        var ptr3 = ret[0];
+        var len3 = ret[1];
+        if (ret[3]) {
+            ptr3 = 0; len3 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred4_0 = ptr3;
+        deferred4_1 = len3;
+        return getStringFromWasm0(ptr3, len3);
+    } finally {
+        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+    }
+}
+exports.migrateStoreVault = migrateStoreVault;
+
+/**
+ * Check that every entry of a vault decrypts under its id, returning nothing.
+ *
+ * # Errors
+ *
+ * The first entry that is malformed, in an older format, or that fails
+ * authentication.
+ * @param {Uint8Array} key
+ * @param {string} vault_json
+ */
+function verifyStoreVault(key, vault_json) {
+    const ptr0 = passArray8ToWasm0(key, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(vault_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.verifyStoreVault(ptr0, len0, ptr1, len1);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+exports.verifyStoreVault = verifyStoreVault;
+
 function __wbg_get_imports() {
     const import0 = {
         __proto__: null,
@@ -903,11 +966,11 @@ function __wbg_get_imports() {
         },
         __wbindgen_cast_0000000000000001: function(arg0, arg1) {
             // Cast intrinsic for `Closure(Closure { dtor_idx: 11, function: Function { arguments: [Externref], shim_idx: 12, ret: Boolean, inner_ret: Some(Boolean) }, mutable: false }) -> Externref`.
-            const ret = makeClosure(arg0, arg1, wasm.wasm_bindgen__closure__destroy__h9d62a74cd5320771, wasm_bindgen__convert__closures_____invoke__h2c631b7853c9ee3e);
+            const ret = makeClosure(arg0, arg1, wasm.wasm_bindgen__closure__destroy__he5f729133403373b, wasm_bindgen__convert__closures_____invoke__h07fc0396c2a99cdc);
             return ret;
         },
         __wbindgen_cast_0000000000000002: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { dtor_idx: 316, function: Function { arguments: [Externref], shim_idx: 317, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { dtor_idx: 339, function: Function { arguments: [Externref], shim_idx: 340, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm.wasm_bindgen__closure__destroy__hde7db3f37276f53c, wasm_bindgen__convert__closures_____invoke__h7f0932f474648314);
             return ret;
         },
@@ -954,8 +1017,8 @@ function __wbg_get_imports() {
     };
 }
 
-function wasm_bindgen__convert__closures_____invoke__h2c631b7853c9ee3e(arg0, arg1, arg2) {
-    const ret = wasm.wasm_bindgen__convert__closures_____invoke__h2c631b7853c9ee3e(arg0, arg1, arg2);
+function wasm_bindgen__convert__closures_____invoke__h07fc0396c2a99cdc(arg0, arg1, arg2) {
+    const ret = wasm.wasm_bindgen__convert__closures_____invoke__h07fc0396c2a99cdc(arg0, arg1, arg2);
     return ret !== 0;
 }
 
@@ -1153,6 +1216,13 @@ function makeMutClosure(arg0, arg1, dtor, f) {
     };
     CLOSURE_DTORS.register(real, state, state);
     return real;
+}
+
+function passArray8ToWasm0(arg, malloc) {
+    const ptr = malloc(arg.length * 1, 1) >>> 0;
+    getUint8ArrayMemory0().set(arg, ptr / 1);
+    WASM_VECTOR_LEN = arg.length;
+    return ptr;
 }
 
 function passArrayJsValueToWasm0(array, malloc) {

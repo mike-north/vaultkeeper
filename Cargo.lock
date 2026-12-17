@@ -1429,8 +1429,20 @@ dependencies = [
  "tokio",
  "uuid",
  "vaultkeeper-conformance",
+ "vaultkeeper-store-format",
  "vaultkeeper-stub-tools",
  "wasm-bindgen-futures",
+ "zeroize",
+]
+
+[[package]]
+name = "vaultkeeper-store-format"
+version = "0.7.0"
+dependencies = [
+ "aes-gcm",
+ "base64ct",
+ "serde",
+ "serde_json",
  "zeroize",
 ]
 
@@ -1458,6 +1470,7 @@ dependencies = [
  "serde_json",
  "uuid",
  "vaultkeeper-core",
+ "vaultkeeper-store-format",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "wasm-bindgen-test",

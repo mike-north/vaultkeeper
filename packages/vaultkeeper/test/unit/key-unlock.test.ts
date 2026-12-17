@@ -3,7 +3,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { FileBackend } from '../../src/backend/file-backend.js'
-import { authenticatesUnderKeyFile } from '../../src/util/at-rest.js'
+import { authenticatesUnderKeyFile, entryIdFromPath } from '../../src/util/at-rest.js'
 import { BackendLockedError, DecryptionError } from '../../src/errors.js'
 import {
   decodeKeyFile,
@@ -137,11 +137,12 @@ describe('FileBackend unlock', () => {
     const entry = (await fs.readdir(dir)).find((name) => name.endsWith('.enc'))
     expect(entry).toBeDefined()
     const encoded = await fs.readFile(path.join(dir, entry ?? ''), 'utf8')
-    expect(await authenticatesUnderKeyFile(path.join(dir, '.key'), encoded)).toBe(true)
+    const id = entryIdFromPath(entry ?? '')
+    expect(await authenticatesUnderKeyFile(path.join(dir, '.key'), encoded, id)).toBe(true)
     vi.stubEnv('VAULTKEEPER_PASSPHRASE', 'wrong')
-    await expect(authenticatesUnderKeyFile(path.join(dir, '.key'), encoded)).rejects.toBeInstanceOf(
-      BackendLockedError,
-    )
+    await expect(
+      authenticatesUnderKeyFile(path.join(dir, '.key'), encoded, id),
+    ).rejects.toBeInstanceOf(BackendLockedError)
   })
 
   it('refuses to create a plain key without the development flag', async () => {

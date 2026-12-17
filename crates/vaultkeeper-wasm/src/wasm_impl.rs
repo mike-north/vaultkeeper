@@ -1628,6 +1628,45 @@ pub fn init() {
     console_error_panic_hook::set_once();
 }
 
+/// Upgrade a store's still-encrypted entries to the current format.
+///
+/// A pure function: `vault_json` is a serialized vault of encrypted entries
+/// (no file IO happens here), `key` is the store key the host unlocked, and
+/// the result is the same vault in the current format. The host owns all file
+/// work: load the whole vault, stage the result beside the store, swap it in
+/// atomically, keep the old entries until `verifyStoreVault` passes.
+///
+/// # Errors
+///
+/// A malformed vault, an entry that does not authenticate, or a format
+/// version this build does not know.
+#[wasm_bindgen(js_name = "migrateStoreVault")]
+pub fn migrate_store_vault(key: &[u8], vault_json: &str) -> Result<String, JsValue> {
+    let mut random_failed = false;
+    let migrated = vaultkeeper_store_format::migrate(key, vault_json, &mut |buf: &mut [u8]| {
+        random_failed |= getrandom::fill(buf).is_err();
+    })
+    .map_err(|e| vault_error_to_js(&VaultError::Other(format!("Migration failed: {e}"))))?;
+    if random_failed {
+        return Err(vault_error_to_js(&VaultError::Other(
+            "Migration failed: no random source".to_string(),
+        )));
+    }
+    Ok(migrated)
+}
+
+/// Check that every entry of a vault decrypts under its id, returning nothing.
+///
+/// # Errors
+///
+/// The first entry that is malformed, in an older format, or that fails
+/// authentication.
+#[wasm_bindgen(js_name = "verifyStoreVault")]
+pub fn verify_store_vault(key: &[u8], vault_json: &str) -> Result<(), JsValue> {
+    vaultkeeper_store_format::verify_vault(key, vault_json)
+        .map_err(|e| vault_error_to_js(&VaultError::Other(format!("Verification failed: {e}"))))
+}
+
 /// The canonical list of every machine-readable `vaultErrorCode` this WASM
 /// binary can throw — the single source of truth for the error taxonomy (see
 /// `ALL_ERROR_CODES` in `crates/vaultkeeper-core/src/errors.rs`).

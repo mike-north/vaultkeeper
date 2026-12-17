@@ -226,6 +226,9 @@ export class MaterializeModeUnsupportedError extends VaultError {
 }
 
 // @public
+export function migrateStoreVault(key: Uint8Array, vaultJson: string): Promise<string>;
+
+// @public
 export class NotCapableError extends VaultError {
     constructor(message: string, backendType?: string, capability?: string);
     readonly backendType?: string;
@@ -447,6 +450,9 @@ export interface VaultResponse {
     // (undocumented)
     rotatedJwt?: string | null;
 }
+
+// @public
+export function verifyStoreVault(key: Uint8Array, vaultJson: string): Promise<void>;
 
 // @public
 export interface WasmHostPlatform {

@@ -428,6 +428,44 @@ export class VaultKeeper {
 }
 
 /**
+ * Upgrade a file store's still-encrypted entries to the current entry format.
+ *
+ * A pure function over data: `vaultJson` is the whole store as
+ * `{"version":1,"entries":[{"id":"...","envelope":"..."}]}` and the result is the
+ * same vault in the current format. No file IO happens here. The caller loads
+ * the vault, stages the result beside the store, swaps it in atomically, keeps
+ * the old entries until {@link verifyStoreVault} passes, and clears `key`
+ * afterwards.
+ *
+ * @param key - The unlocked 32-byte store key.
+ * @param vaultJson - The serialized vault of encrypted entries.
+ * @returns The migrated vault, serialized.
+ * @public
+ */
+export async function migrateStoreVault(key: Uint8Array, vaultJson: string): Promise<string> {
+  ensureStringArg(vaultJson, 'vaultJson')
+  const wasm = await loadWasm()
+  return callSync(() => wasm.migrateStoreVault(key, vaultJson))
+}
+
+/**
+ * Check that every entry of a serialized vault decrypts under its own id,
+ * returning nothing. Use it after a migration to reject a swap that does not
+ * read back cleanly.
+ *
+ * @param key - The unlocked 32-byte store key.
+ * @param vaultJson - The serialized vault of encrypted entries.
+ * @public
+ */
+export async function verifyStoreVault(key: Uint8Array, vaultJson: string): Promise<void> {
+  ensureStringArg(vaultJson, 'vaultJson')
+  const wasm = await loadWasm()
+  callSync(() => {
+    wasm.verifyStoreVault(key, vaultJson)
+  })
+}
+
+/**
  * Convenience function to create a VaultKeeper instance.
  *
  * Equivalent to `VaultKeeper.create(options, configDir)`.

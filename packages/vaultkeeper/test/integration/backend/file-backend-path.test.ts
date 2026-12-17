@@ -53,6 +53,7 @@ import { getPlatformDefaultConfigDir } from '../../../src/config.js'
 import { BackendRegistry } from '../../../src/backend/registry.js'
 import { registerBuiltinBackends } from '../../../src/backend/register-builtins.js'
 import type { VaultConfig, BackendConfig } from '../../../src/types.js'
+import { encryptEntry } from '../../../src/util/at-rest.js'
 
 let fakeHome = ''
 let customDir = ''
@@ -417,13 +418,15 @@ describe('BackendConfig.path plumbing (file backend)', () => {
   it('does not release fallback after a store follows an observed deletion', async () => {
     const backend = new FileBackend(undefined, defaultConfigDir)
     const currentDir = path.join(defaultConfigDir, 'file')
-    const legacySource = path.join(currentDir, entryFile('legacy-source'))
     const legacyDir = path.join(fakeHome, '.vaultkeeper', 'file')
     const legacyEntry = path.join(legacyDir, entryFile('key'))
     await backend.store('legacy-source', 'legacy')
     await fs.mkdir(legacyDir, { recursive: true })
     await fs.copyFile(path.join(currentDir, '.key'), path.join(legacyDir, '.key'))
-    await fs.copyFile(legacySource, legacyEntry)
+    await fs.writeFile(
+      legacyEntry,
+      encryptEntry(await fs.readFile(path.join(currentDir, '.key')), 'key', 'legacy'),
+    )
 
     const actualFs = await vi.importActual<typeof fs>('node:fs/promises')
     let legacyReadStarted: (() => void) | undefined

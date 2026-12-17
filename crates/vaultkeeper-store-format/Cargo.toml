@@ -1,0 +1,17 @@
+[package]
+name = "vaultkeeper-store-format"
+description = "File store entry format and forward-only migrator for vaultkeeper (pure, no file IO)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+aes-gcm = { workspace = true, features = ["alloc"] }
+base64ct = { workspace = true }
+zeroize = { workspace = true, features = ["alloc"] }
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+
+[lints.rust]
+unsafe_code = "forbid"

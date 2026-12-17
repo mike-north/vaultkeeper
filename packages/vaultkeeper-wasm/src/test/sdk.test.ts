@@ -141,11 +141,15 @@ async function createTestVault(dir: string): Promise<VaultKeeper> {
 }
 
 /** Encode a fixture using the common AES-GCM file envelope. */
-function fileEnvelope(key: Buffer, value: string): string {
+function fileEnvelope(key: Buffer, value: string, entryId?: string): string {
   const iv = randomBytes(12)
   const cipher = createCipheriv('aes-256-gcm', key, iv)
+  if (entryId !== undefined) {
+    cipher.setAAD(Buffer.concat([Buffer.from('vaultkeeper:file-entry:v2\0'), Buffer.from(entryId)]))
+  }
   const ciphertext = Buffer.concat([cipher.update(value), cipher.final()])
-  return [iv, cipher.getAuthTag(), ciphertext].map((part) => part.toString('base64')).join(':')
+  const fields = [iv, cipher.getAuthTag(), ciphertext].map((part) => part.toString('base64'))
+  return (entryId === undefined ? fields : ['v2', ...fields]).join(':')
 }
 
 /** Use the identity of each published array as the inode in a map-backed host. */
@@ -1859,7 +1863,10 @@ describe('@vaultkeeper/wasm SDK', () => {
       try {
         await writeFile(join(signing, '.key'), key, { mode: 0o600 })
         // The TypeScript file backend uses this envelope and hex-encoded entry name.
-        await writeFile(join(signing, '6c6567616379.enc'), fileEnvelope(key, 'typescript-value'))
+        await writeFile(
+          join(signing, '6c6567616379.enc'),
+          fileEnvelope(key, 'typescript-value', 'legacy'),
+        )
       } finally {
         key.fill(0)
       }

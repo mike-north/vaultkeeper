@@ -23,6 +23,7 @@ import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import {
   authenticatesUnderKeyFile,
+  entryIdFromPath,
   encryptGcm,
   decryptGcm,
   openWrapKeyUnlessSealed,
@@ -496,6 +497,7 @@ async function persistKeyState(
                 return authenticatesUnderKeyFile(
                   path.join(path.dirname(entryPath), '.key'),
                   entry.toString('utf8'),
+                  entryIdFromPath(entryPath),
                 )
               },
             },
