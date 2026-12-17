@@ -23,8 +23,13 @@ export async function useKeeperCustody<T>(
   })
   const custody = new engine.HostCustody(
     {
-      type: backend.type,
-      displayName: backend.displayName,
+      // Read lazily, inside the engine's typed error boundary.
+      get type() {
+        return backend.type
+      },
+      get displayName() {
+        return backend.displayName
+      },
       store: async (id, value) => {
         // Use the same JS code units as the public string API, including isolated
         // surrogates. The backend remains responsible for its storage encoding.
