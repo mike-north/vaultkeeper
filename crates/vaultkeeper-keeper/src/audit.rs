@@ -50,7 +50,7 @@ pub enum Outcome {
     Decision,
     Released,
     BackendFailed,
-    /// The keeper withheld material after retrieval or sealed-token admission.
+    /// The keeper withheld material after retrieval or during sealed-token admission.
     Voided,
 }
 

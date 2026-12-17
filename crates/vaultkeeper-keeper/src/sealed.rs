@@ -59,7 +59,14 @@ impl SealedToken {
         );
         record.attempt_id = Some(self.attempt_id);
         acknowledge(audit, &record).await?;
-        admission.admit().await?;
+        if let Err(error) = admission.admit().await {
+            // Admission may have committed a use before failing its final check.
+            // Withhold the material without asserting that the use was refunded.
+            record.outcome = Outcome::Voided;
+            record.reason = refusal_reason(&error);
+            acknowledge(audit, &record).await?;
+            return Err(error);
+        }
 
         record.outcome = Outcome::Released;
         if let Err(error) = acknowledge(audit, &record).await {
@@ -73,17 +80,22 @@ impl SealedToken {
 
         if let Err(error) = admission.recheck().await {
             record.outcome = Outcome::Voided;
-            record.reason = match error {
-                VaultError::KeyRevoked { .. }
-                | VaultError::TokenRevoked { .. }
-                | VaultError::TokenExpired { .. } => Reason::LeaseEnded,
-                _ => Reason::PolicyError,
-            };
+            record.reason = refusal_reason(&error);
             acknowledge(audit, &record).await?;
             return Err(error);
         }
 
         Ok(self.value)
+    }
+}
+
+/// Report loss of token eligibility distinctly from other admission failures.
+fn refusal_reason(error: &VaultError) -> Reason {
+    match error {
+        VaultError::KeyRevoked { .. }
+        | VaultError::TokenRevoked { .. }
+        | VaultError::TokenExpired { .. } => Reason::LeaseEnded,
+        _ => Reason::PolicyError,
     }
 }
 

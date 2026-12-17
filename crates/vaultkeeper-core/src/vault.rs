@@ -2423,6 +2423,43 @@ mod mint_signing_lease_tests {
         decrypt_token(&vault.key_manager().get_current_key().unwrap().key, jwe).unwrap()
     }
 
+    /// An authenticated secret token without a value is rejected by validation.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn native_token_without_value_is_rejected() {
+        let host = TestHost::new(false);
+        let mut vault = init_vault(&host).await;
+        let token = vault
+            .setup(
+                &host,
+                "test",
+                "value",
+                Some(&SetupOptions {
+                    skip_trust: Some(true),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        let mut claims = peek_claims(&vault, &token);
+        claims.val = None;
+        let key = vault.key_manager().get_current_key().unwrap();
+        let malformed = create_token(
+            &key.key,
+            &claims,
+            &CreateTokenOptions {
+                kid: Some(key.id.clone()),
+            },
+        )
+        .unwrap();
+        let result = vault
+            .authorize_native_token(&host, &malformed, "SECRET")
+            .await;
+        assert!(
+            matches!(result, Err(VaultError::Other(ref message)) if message == "Invalid token: val must not be empty")
+        );
+    }
+
     /// Happy path: a validly issued lease redeems into a signing handle whose
     /// claims match what was issued, and the handle is independently
     /// resolvable via `resolve_signing_claims`.

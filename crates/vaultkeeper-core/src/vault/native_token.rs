@@ -110,13 +110,7 @@ impl VaultKeeper {
         variable: &str,
     ) -> Result<NativeToken<'a>, VaultError> {
         let (mut claims, _) = self.authorize_secret_claims(host, jwe).await?;
-        let value = SecretValue::from(
-            claims
-                .val
-                .take()
-                .expect("approved secret claims carry a value")
-                .into_bytes(),
-        );
+        let value = take_native_value(&mut claims)?;
         Ok(NativeToken {
             value: SealedToken::new(jwe, variable, *uuid::Uuid::new_v4().as_bytes(), value),
             context: TokenContext {
@@ -126,5 +120,35 @@ impl VaultKeeper {
                 vault: self,
             },
         })
+    }
+}
+
+/// Move the authenticated value into the native release gate.
+fn take_native_value(claims: &mut VaultClaims) -> Result<SecretValue, VaultError> {
+    let value = claims
+        .val
+        .take()
+        .ok_or_else(|| VaultError::AccessorConsumed {
+            message: "Secret value is absent; the one-time accessor is consumed".into(),
+        })?;
+    Ok(SecretValue::from(value.into_bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Even if upstream validation changes, missing material is a typed refusal.
+    #[test]
+    fn missing_value_is_a_typed_error() {
+        let mut claims: VaultClaims = serde_json::from_value(serde_json::json!({
+            "jti": "test", "exp": 9999999999_u64, "iat": 1,
+            "sub": "test", "ref": "test", "exe": "dev", "tid": 3
+        }))
+        .unwrap();
+        assert!(matches!(
+            take_native_value(&mut claims),
+            Err(VaultError::AccessorConsumed { .. })
+        ));
     }
 }
