@@ -21,6 +21,7 @@
  */
 
 import { spawn } from 'node:child_process'
+import { decodeSecret } from '../util/decode-secret.js'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 import {
@@ -32,6 +33,7 @@ import {
   ConfigValidationError,
   PresenceDeclinedError,
   PresenceTimeoutError,
+  VaultError,
 } from '../errors.js'
 import type { ListableBackend, PresenceCapableBackend, BackendCapabilities } from './types.js'
 import {
@@ -389,7 +391,17 @@ export class OnePasswordBackend implements ListableBackend, PresenceCapableBacke
       })
 
       child.on('close', (code, signal) => {
-        const raw = Buffer.concat(stdoutChunks).toString('utf8').trim()
+        const bytes = Buffer.concat(stdoutChunks)
+        let raw: string
+        try {
+          raw = decodeSecret(bytes).trim()
+        } catch (err) {
+          reject(err instanceof Error ? err : new VaultError('Could not decode worker output.'))
+          return
+        } finally {
+          bytes.fill(0)
+          for (const chunk of stdoutChunks) chunk.fill(0)
+        }
 
         // If worker produced no stdout, use exit code + stderr for diagnostics
         if (raw === '') {

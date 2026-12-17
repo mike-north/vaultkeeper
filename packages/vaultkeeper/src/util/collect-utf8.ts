@@ -1,4 +1,6 @@
 import type { Readable } from 'node:stream'
+import { decodeSecret } from './decode-secret.js'
+import { VaultError } from '../errors.js'
 
 /** Find a valid but incomplete UTF-8 suffix that must wait for another chunk. */
 function incompleteSuffix(bytes: Buffer): number {
@@ -38,11 +40,12 @@ function incompleteSuffix(bytes: Buffer): number {
  *
  * @internal
  */
-export function collectUtf8(stream: Readable | null) {
+export function collectUtf8(stream: Readable | null, strict = false) {
   const pending = Buffer.alloc(4)
   let pendingLength = 0
   let text = ''
   let discarded = false
+  let decodeFailure: Error | undefined
 
   stream?.on('data', (chunk: Buffer) => {
     let bytes: Buffer | undefined
@@ -54,7 +57,17 @@ export function collectUtf8(stream: Readable | null) {
         pending.fill(0)
         pendingLength = incompleteSuffix(bytes)
         const end = bytes.length - pendingLength
-        text += bytes.toString('utf8', 0, end)
+        if (strict && decodeFailure === undefined) {
+          try {
+            text += decodeSecret(bytes.subarray(0, end))
+          } catch (err) {
+            decodeFailure =
+              err instanceof Error ? err : new VaultError('Could not decode stored value.')
+            text = ''
+          }
+        } else if (!strict) {
+          text += bytes.toString('utf8', 0, end)
+        }
         bytes.copy(pending, 0, end)
       }
     } finally {
@@ -65,11 +78,19 @@ export function collectUtf8(stream: Readable | null) {
 
   return {
     finish(): string {
-      const result = text + pending.toString('utf8', 0, pendingLength)
-      pending.fill(0)
-      pendingLength = 0
-      text = ''
-      return result
+      try {
+        if (decodeFailure !== undefined) throw decodeFailure
+        return (
+          text +
+          (strict
+            ? decodeSecret(pending.subarray(0, pendingLength))
+            : pending.toString('utf8', 0, pendingLength))
+        )
+      } finally {
+        pending.fill(0)
+        pendingLength = 0
+        text = ''
+      }
     },
     discard(): void {
       discarded = true

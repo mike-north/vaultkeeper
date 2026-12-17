@@ -186,6 +186,16 @@ describe('DpapiBackend', () => {
   })
 
   describe('retrieve', () => {
+    it('explains how to access a non-UTF-8 credential without exposing it', async () => {
+      mockFs.access.mockResolvedValue(undefined)
+      mockExecCommand.mockResolvedValue(
+        Buffer.from([112, 114, 105, 118, 97, 116, 101, 255]).toString('base64'),
+      )
+      const error: unknown = await backend.retrieve('id').catch((err: unknown) => err)
+      expect(error).toBeInstanceOf(DecryptionError)
+      expect(error).toHaveProperty('message', expect.stringMatching(/UTF-8.*binary/i))
+      expect(String(error)).not.toContain('private')
+    })
     it('should run powershell decrypt when file exists', async () => {
       mockFs.access.mockResolvedValue(undefined)
       mockExecCommand.mockResolvedValue(Buffer.from('decrypted-secret', 'utf8').toString('base64'))

@@ -216,7 +216,7 @@ interface MockChildProcess {
 }
 
 interface WorkerProcessOptions {
-  stdout?: string
+  stdout?: string | Buffer
   stderr?: string
   exitCode?: number | null
 }
@@ -259,7 +259,7 @@ function makeWorkerProcess(stdoutDataOrOptions: string | WorkerProcessOptions): 
   setTimeout(() => {
     if (stdoutData !== '') {
       for (const listener of stdoutListeners) {
-        listener(Buffer.from(stdoutData, 'utf8'))
+        listener(Buffer.from(stdoutData))
       }
     }
     if (stderrData !== '') {
@@ -705,6 +705,20 @@ describe('OnePasswordBackend', () => {
   // ---- retrieve (per-access mode) ----
 
   describe('retrieve — per-access mode', () => {
+    it('rejects invalid UTF-8 in worker credential output', async () => {
+      const output = Buffer.concat([
+        Buffer.from('{"value":"private'),
+        Buffer.from([0xff]),
+        Buffer.from('"}'),
+      ])
+      mockSpawn.mockReturnValue(makeWorkerProcess({ stdout: output }))
+      const error: unknown = await makePerAccessBackend()
+        .retrieve('id')
+        .catch((err: unknown) => err)
+      expect(error).toHaveProperty('name', 'DecryptionError')
+      expect(error).toHaveProperty('message', expect.stringMatching(/UTF-8.*binary/i))
+      expect(String(error)).not.toContain('private')
+    })
     it('should spawn a child process and return its stdout value', async () => {
       const backend = makePerAccessBackend()
       const proc = makeWorkerProcess(JSON.stringify({ value: 'from-worker' }))

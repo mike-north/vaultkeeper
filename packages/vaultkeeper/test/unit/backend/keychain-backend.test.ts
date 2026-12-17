@@ -10,7 +10,7 @@ import { execCommand, execCommandFull } from '../../../src/util/exec.js'
 import { KeychainBackend } from '../../../src/backend/keychain-backend.js'
 import { KEYCHAIN_CONFIRM_MISS_SCRIPT } from '../../../src/backend/keychain-confirm-miss.js'
 import { KEYCHAIN_UPDATE_SCRIPT } from '../../../src/backend/keychain-update.js'
-import { ExecError, SecretNotFoundError } from '../../../src/errors.js'
+import { DecryptionError, ExecError, SecretNotFoundError } from '../../../src/errors.js'
 
 const mockExecCommand = vi.mocked(execCommand)
 const mockExecCommandFull = vi.mocked(execCommandFull)
@@ -381,6 +381,22 @@ describe('KeychainBackend', () => {
   })
 
   describe('retrieve', () => {
+    it('rejects non-UTF-8 credential bytes without revealing their contents', async () => {
+      mockExecCommandFull.mockResolvedValue(
+        makeResult(0, Buffer.from([115, 101, 99, 114, 101, 116, 255]).toString('base64')),
+      )
+      const error: unknown = await backend.retrieve('id').catch((err: unknown) => err)
+      expect(error).toBeInstanceOf(DecryptionError)
+      expect(error).toHaveProperty('message', expect.stringMatching(/UTF-8.*binary/i))
+      expect(String(error)).not.toContain('secret')
+    })
+
+    it('preserves a leading BOM', async () => {
+      mockExecCommandFull.mockResolvedValue(
+        makeResult(0, Buffer.from('\ufeffvalue').toString('base64')),
+      )
+      await expect(backend.retrieve('id')).resolves.toBe('\ufeffvalue')
+    })
     it('should decode base64 and return the secret', async () => {
       const secret = 'decoded-secret-value'
       const encoded = Buffer.from(secret, 'utf8').toString('base64')

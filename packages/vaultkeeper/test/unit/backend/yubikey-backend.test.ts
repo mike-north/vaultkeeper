@@ -115,7 +115,7 @@ const FAKE_HMAC_RESPONSE = 'deadbeefcafe01234567deadbeefcafe01234567'
  * Produce a valid GCM-encrypted blob for `plaintext` using the same key
  * derivation the backend uses, so retrieve tests can feed a realistic file.
  */
-function makeEncryptedBlob(plaintext: string, id: string): string {
+function makeEncryptedBlob(plaintext: string | Buffer, id: string): string {
   // Replicate the backend's key derivation inline.
   const ikm = Buffer.from(FAKE_HMAC_RESPONSE, 'hex')
   const info = Buffer.from(`vaultkeeper-yubikey:${id}`, 'utf8')
@@ -124,7 +124,7 @@ function makeEncryptedBlob(plaintext: string, id: string): string {
 
   const iv = crypto.randomBytes(12)
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv, { authTagLength: 16 })
-  const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()])
+  const encrypted = Buffer.concat([cipher.update(Buffer.from(plaintext)), cipher.final()])
   const authTag = cipher.getAuthTag()
 
   return [
@@ -312,6 +312,19 @@ describe('YubikeyBackend', () => {
   // ---------------------------------------------------------------------------
 
   describe('retrieve', () => {
+    it('refuses authenticated non-UTF-8 bytes without revealing them', async () => {
+      mockDeviceAvailable()
+      mockChallengeResponse(FAKE_HMAC_RESPONSE)
+      mockFs.access.mockResolvedValue(undefined)
+      mockFs.readFile.mockResolvedValue(
+        makeEncryptedBlob(Buffer.from([115, 101, 99, 114, 101, 116, 255]), 'id'),
+      )
+      const error: unknown = await backend.retrieve('id').catch((err: unknown) => err)
+      expect(error).toBeInstanceOf(DecryptionError)
+      expect(error).toHaveProperty('message', expect.stringMatching(/UTF-8.*binary/i))
+      expect(String(error)).not.toContain('secret')
+    })
+
     it('should throw SecretNotFoundError when file does not exist', async () => {
       mockDeviceAvailable()
 
