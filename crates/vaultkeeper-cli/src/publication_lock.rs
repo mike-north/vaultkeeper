@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use vaultkeeper_core::errors::VaultError;
 use vaultkeeper_core::backend::FileStoreGuard;
+use vaultkeeper_core::errors::VaultError;
 
 const LOCK: &str = ".vkl";
 

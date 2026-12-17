@@ -128,6 +128,21 @@ const timer = setInterval(() => {
     expect(result.exitCode).toBe(42)
   })
 
+  it('reports a failed command even when strict stdout contains invalid UTF-8', async () => {
+    const args = [
+      '-e',
+      "process.stdout.write(Buffer.from([0xff])); process.stderr.write('failed', () => process.exit(42))",
+    ]
+    await expect(execCommandFull(process.execPath, args, { strictStdout: true })).resolves.toEqual({
+      stdout: '',
+      stderr: 'failed',
+      exitCode: 42,
+    })
+    await expect(execCommand(process.execPath, args, { strictStdout: true })).rejects.toThrow(
+      /exit code 42: failed/,
+    )
+  })
+
   it('captures stderr output', async () => {
     const result = await execCommandFull('sh', ['-c', 'echo errout >&2'])
     expect(result.stderr.trim()).toBe('errout')

@@ -16,6 +16,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use vaultkeeper_core::SecretValue;
 
 use vaultkeeper_core::InMemoryBackend;
 use vaultkeeper_core::backend::{
@@ -49,7 +50,7 @@ struct MockPresenceBackend {
     get_capabilities_calls: AtomicUsize,
     fresh_action_demands: AtomicUsize,
     armed: Mutex<VecDeque<PresenceResponse>>,
-    secrets: Mutex<HashMap<String, String>>,
+    secrets: Mutex<HashMap<String, SecretValue>>,
 }
 
 impl MockPresenceBackend {
@@ -125,16 +126,16 @@ impl SecretBackend for MockPresenceBackend {
         true
     }
 
-    async fn store(&self, id: &str, secret: &str) -> Result<(), VaultError> {
+    async fn store(&self, id: &str, secret: &SecretValue) -> Result<(), VaultError> {
         self.demand_presence()?;
         self.secrets
             .lock()
             .expect("secrets lock poisoned")
-            .insert(id.to_string(), secret.to_string());
+            .insert(id.to_string(), secret.clone());
         Ok(())
     }
 
-    async fn retrieve(&self, id: &str) -> Result<String, VaultError> {
+    async fn retrieve(&self, id: &str) -> Result<SecretValue, VaultError> {
         self.demand_presence()?;
         self.secrets
             .lock()
@@ -208,11 +209,11 @@ impl SecretBackend for PlainBackend {
         true
     }
 
-    async fn store(&self, _id: &str, _secret: &str) -> Result<(), VaultError> {
+    async fn store(&self, _id: &str, _secret: &SecretValue) -> Result<(), VaultError> {
         Ok(())
     }
 
-    async fn retrieve(&self, id: &str) -> Result<String, VaultError> {
+    async fn retrieve(&self, id: &str) -> Result<SecretValue, VaultError> {
         Err(VaultError::SecretNotFound {
             message: format!("Secret not found: {id}"),
         })
@@ -365,7 +366,7 @@ async fn permits_and_backend_proceeds_when_covered() {
     // Enforcement passing doesn't itself demand the action — the caller's
     // subsequent backend call does.
     assert_eq!(backend.fresh_action_demands(), 0);
-    backend.store("k", "v").await.unwrap();
+    backend.store("k", &"v".into()).await.unwrap();
     assert_eq!(backend.fresh_action_demands(), 1);
 }
 
@@ -381,12 +382,12 @@ async fn two_operations_each_query_capabilities_and_force_a_fresh_action() {
     enforce_presence_requirement(&backend, PresenceOperation::Store, Some(true))
         .await
         .unwrap();
-    backend.store("a", "1").await.unwrap();
+    backend.store("a", &"1".into()).await.unwrap();
 
     enforce_presence_requirement(&backend, PresenceOperation::Store, Some(true))
         .await
         .unwrap();
-    backend.store("b", "2").await.unwrap();
+    backend.store("b", &"2".into()).await.unwrap();
 
     // No caching across operations: capabilities re-queried for each call.
     assert_eq!(backend.get_capabilities_calls(), 2);
@@ -401,7 +402,7 @@ async fn declined_presence_action_surfaces_presence_declined() {
     enforce_presence_requirement(&backend, PresenceOperation::Store, Some(true))
         .await
         .unwrap();
-    let err = backend.store("k", "v").await.unwrap_err();
+    let err = backend.store("k", &"v".into()).await.unwrap_err();
     match err {
         VaultError::PresenceDeclined { backend_type, .. } => {
             assert_eq!(backend_type, "mock-presence");
@@ -417,7 +418,7 @@ async fn timed_out_presence_action_surfaces_presence_timeout() {
     enforce_presence_requirement(&backend, PresenceOperation::Store, Some(true))
         .await
         .unwrap();
-    let err = backend.store("k", "v").await.unwrap_err();
+    let err = backend.store("k", &"v".into()).await.unwrap_err();
     match err {
         VaultError::PresenceTimeout {
             backend_type,
@@ -443,12 +444,12 @@ async fn two_consecutive_required_presence_operations_each_demand_a_distinct_fre
     enforce_presence_requirement(&backend, PresenceOperation::Store, Some(true))
         .await
         .unwrap();
-    backend.store("a", "1").await.unwrap();
+    backend.store("a", &"1".into()).await.unwrap();
 
     enforce_presence_requirement(&backend, PresenceOperation::Store, Some(true))
         .await
         .unwrap();
-    let err = backend.store("b", "2").await.unwrap_err();
+    let err = backend.store("b", &"2".into()).await.unwrap_err();
     assert!(matches!(err, VaultError::PresenceTimeout { .. }));
 
     // Both operations reached the fresh-action demand independently.
@@ -507,7 +508,7 @@ async fn flagged_read_is_covered_and_forces_a_fresh_action() {
     // action (the mock is a touch device), but no presence *requirement* is
     // asserted for it.
     backend.arm(PresenceResponse::Approve, 1);
-    backend.store("k", "v").await.unwrap();
+    backend.store("k", &"v".into()).await.unwrap();
 
     // The read IS covered, so enforcement passes and the retrieve forces its
     // own fresh action.
@@ -516,7 +517,7 @@ async fn flagged_read_is_covered_and_forces_a_fresh_action() {
         .await
         .unwrap();
     let value = backend.retrieve("k").await.unwrap();
-    assert_eq!(value, "v");
+    assert_eq!(value.as_bytes(), b"v");
     // One action for the seed store, one for the presence-gated read.
     assert_eq!(backend.fresh_action_demands(), 2);
 }

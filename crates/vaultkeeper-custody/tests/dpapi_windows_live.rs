@@ -198,7 +198,7 @@ async fn live_dpapi_round_trip_current_user_scope() {
     );
 
     let secret = "live-round-trip-\"quoted\"\nwith newline and 日本語 🔐";
-    backend.store("live-id", secret).await.unwrap();
+    backend.store("live-id", &secret.into()).await.unwrap();
     let retrieved = backend.retrieve("live-id").await.unwrap();
     assert_eq!(retrieved, secret);
 

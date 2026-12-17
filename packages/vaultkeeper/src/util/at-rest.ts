@@ -20,6 +20,7 @@ import { constants as fsConstants } from 'node:fs'
 import * as crypto from 'node:crypto'
 import * as path from 'node:path'
 import { toFilesystemError, DecryptionError, FilesystemError } from '../errors.js'
+import { decodeSecret } from './decode-secret.js'
 
 import { decodeKeyFile, encodeKeyFile } from './key-unlock.js'
 import {
@@ -70,7 +71,7 @@ export function encryptGcm(key: Buffer, plaintext: string): string {
 export function decryptGcm(key: Buffer, encoded: string, path = ''): string {
   const plaintext = decryptGcmBuffer(key, encoded, path)
   try {
-    return plaintext.toString('utf8')
+    return decodeSecret(plaintext, path)
   } finally {
     plaintext.fill(0)
   }
@@ -130,7 +131,7 @@ export function decryptEntry(key: Buffer, id: string, encoded: string, path = ''
   }
   const plaintext = decryptGcmBuffer(key, encoded, path, id)
   try {
-    return plaintext.toString('utf8')
+    return decodeSecret(plaintext, path)
   } finally {
     plaintext.fill(0)
   }

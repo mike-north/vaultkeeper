@@ -1414,7 +1414,7 @@ mod tests {
         // Same caller-facing name used for both a stored secret and a
         // signing key.
         backend
-            .store("shared-name", "the-secret-value")
+            .store("shared-name", &"the-secret-value".into())
             .await
             .unwrap();
         generate_signing_key(host.as_ref(), "shared-name", SigningAlgorithm::MlDsa87)
@@ -1423,7 +1423,7 @@ mod tests {
 
         // Both are independently readable/usable, unaffected by the other.
         let secret = backend.retrieve("shared-name").await.unwrap();
-        assert_eq!(secret, "the-secret-value");
+        assert_eq!(secret.as_bytes(), b"the-secret-value");
 
         let signature = sign_with_key(host.as_ref(), "shared-name", b"msg")
             .await

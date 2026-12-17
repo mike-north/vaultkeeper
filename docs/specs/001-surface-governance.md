@@ -251,6 +251,9 @@ persisted keys before issuing the lease, using the same clock as `setup`.
 
 ### 2.1 Organizing principles (SHOULD BE, normative)
 
+- **Rust custody boundary.** `vaultkeeper-custody` provides secret and signing backends and their host
+  interfaces independently of vault orchestration. `vaultkeeper-core` re-exports custody backends,
+  host interfaces and shared types for consumers of the core crate.
 - **L1 — Everything through `index.ts`.** The public API is exactly the re-exports of `src/index.ts`; a
   symbol not re-exported is not public regardless of file visibility. API Extractor's report is the mechanical
   witness (§2.5).
@@ -438,6 +441,13 @@ persisted keys before issuing the lease, using the same clock as `setup`.
   protocol; an earlier release still deletes by path.
 
 ### 2.2 The surface by concept (IS)
+
+**Rust custody values and signing suites.** `SecretBackend::store` accepts `&SecretValue` and
+`retrieve` returns `SecretValue`, an owned, zeroizing byte value with redacted debug output.
+Text-only boundaries refuse non-UTF-8 secret bytes with `VaultError::InvalidSecretEncoding`.
+`SigningBackend::signing_suites` probes the suites a configured backend can create and use; its
+default reports none. Each `generate_signing_key` implementation must probe on every call and refuse
+an unreported suite with `VaultError::InvalidAlgorithm` before generating or writing key material.
 
 **Store key unlock.** A store key (the file store's `.key` and the config directory's `.keys.wrap`)
 rests wrapped under a passphrase: one ASCII line,
@@ -1040,7 +1050,7 @@ edits and ratifies each line.** Tensions are flagged **⚠ OWNER-DECIDES**, not 
 | **issue / redeem / revoke** | The lease lifecycle verbs: issue (create), redeem (present back to the issuer for its accounted, at-most-once effect), revoke (kill). | `lease issue`, `lease redeem` (designed), `lease revoke` | Ratified §3.3.1 r.3 — `mint` replaced by `issue`; `redeem` names the effect at the issuer, not the gesture. |
 | **minting key** | The key that signs (mints) leases. | (no surface name yet) | ⚠ OWNER-DECIDES — **most ambiguous term.** Is the minting key the **vault key** (the AES/KeyManager key that seals leases) or a distinct signing key? *Rec:* define precisely before it reaches any surface; today the vault key both encrypts state and mints leases — if that stays, "minting key" = "vault key" and one term should win. |
 | **vault key** | The `KeyManager` key sealing key-state and lease JWEs. | internal; `rotate-key`, `revoke-key` (CLI) | See minting key. |
-| **signing key** | The ML-DSA-87 key a signing lease authorizes use of (private half never leaves the backend). | `createSigningKey`, `authorizeSigningKey`, `SigningBackend`; `signingKey` (profile entry) | Distinct from vault key; keep separate. |
+| **signing key** | A key with one signing suite, fixed at creation, that a signing lease authorizes use of (private half never leaves the backend). Existing keys use ML-DSA-87. | `createSigningKey`, `authorizeSigningKey`, `SigningBackend`; `signingKey` (profile entry) | Distinct from vault key; keep separate. |
 | **presence** | A human-in-the-loop approval at the moment of an operation. | `--require-presence-per-use` (CLI, see B5); `PresenceOperation`, `PresenceCapableBackend`; `pres` claim | ⚠ OWNER-DECIDES: **presence vs `perApprovalAction`** (the assurance-claim field). *Rec:* "presence" is the user/product term; `perApprovalAction` is the assurance wire field — document them as the same concept at two layers. |
 | **backend** | A storage adapter for a specific OS/store. | `backend` (CLI noun); `SecretBackend`, `BackendRegistry` | Stable. |
 | **custody** | The layer that holds material in a backend and operates on it. Returns material to whoever calls it; makes no decision. | (layer name; crate and package names per spec 003 §8.1 when they land) | Ratified §3.3.3 r.1. Spec 003 §2. |

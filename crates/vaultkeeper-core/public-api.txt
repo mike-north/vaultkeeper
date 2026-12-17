@@ -5,6 +5,7 @@ pub use vaultkeeper_core::ExecutableTrustRequiredReason
 pub use vaultkeeper_core::InMemoryBackend
 pub use vaultkeeper_core::PresenceCapableBackend
 pub use vaultkeeper_core::PresenceOperation
+pub use vaultkeeper_core::SecretValue
 pub use vaultkeeper_core::SigningAlgorithm
 pub use vaultkeeper_core::SigningPublicKey
 pub use vaultkeeper_core::VaultError

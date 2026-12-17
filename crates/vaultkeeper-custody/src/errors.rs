@@ -52,6 +52,13 @@ pub enum VaultError {
     #[error("{message}")]
     SecretNotFound { message: String },
 
+    /// A text-only operation cannot represent the supplied secret bytes as UTF-8.
+    #[error("{message}")]
+    InvalidSecretEncoding {
+        /// The text boundary that refused the value and how to proceed, without the value itself.
+        message: String,
+    },
+
     /// A stored secret entry could not be decrypted — the ciphertext is
     /// corrupted/truncated or the AES-GCM authentication tag failed to verify.
     #[error("{message}")]

@@ -677,9 +677,16 @@ const REVOCATION_LOCK_FILE: &str = "keys.enc.lock";
 /// touches it.
 const OS_LOCK_FILE: &str = "keys.enc.oslock";
 
-use vaultkeeper_custody::marker_lock::{LOCK_STALE_AFTER_MS, LOCK_WAIT_BUDGET_MS, LockGuard, LockWait, acquire_lock_at, pause_before_retry};
+use vaultkeeper_custody::marker_lock::{
+    LOCK_STALE_AFTER_MS, LOCK_WAIT_BUDGET_MS, LockGuard, LockWait, acquire_lock_at,
+    pause_before_retry,
+};
 #[cfg(test)]
-use vaultkeeper_custody::marker_lock::{RETRY_PAUSE_MS, RETRY_PAUSE_MAX_MS, abandon_marker, aside_path, claim_aside, is_aside_name, lock_is_stale, marker_abandoned, marker_created_ms, new_lock_marker, random_token, retry_pause_ms, take_over_if_stale};
+use vaultkeeper_custody::marker_lock::{
+    RETRY_PAUSE_MAX_MS, RETRY_PAUSE_MS, abandon_marker, aside_path, claim_aside, is_aside_name,
+    lock_is_stale, marker_abandoned, marker_created_ms, new_lock_marker, random_token,
+    retry_pause_ms, take_over_if_stale,
+};
 
 /// A critical section's proof of which lock it holds, checked again
 /// immediately before it publishes `keys.enc` (fencing).
@@ -778,7 +785,13 @@ async fn acquire_lock_within(
     host: &dyn HostPlatform,
     wait: LockWait,
 ) -> Result<LockGuard<'_>, VaultError> {
-    acquire_lock_at(host, host.config_dir().join(REVOCATION_LOCK_FILE), wait, false).await
+    acquire_lock_at(
+        host,
+        host.config_dir().join(REVOCATION_LOCK_FILE),
+        wait,
+        false,
+    )
+    .await
 }
 
 /// Acquire the `keys.enc.lock` marker lock alone (without the OS-level lock
@@ -4695,7 +4708,10 @@ mod tests {
             second.lock().unwrap().clone().unwrap(),
         );
         assert_eq!(guard.proof().1, first);
-        assert!(guard.was_interfered_with(), "an adopted lock was interfered with");
+        assert!(
+            guard.was_interfered_with(),
+            "an adopted lock was interfered with"
+        );
         assert!(
             marker_abandoned(&host.inner, &lock_path, &second).await,
             "the marker just created must be tombstoned"

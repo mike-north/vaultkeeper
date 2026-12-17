@@ -30,16 +30,18 @@ async fn run_case(case: &BackendConformanceCase) -> Result<(), String> {
 
     for step in &case.steps {
         match step {
-            BackendStep::Store { id, secret } => backend
-                .store(id, secret)
-                .await
-                .map_err(|e| format!("store({id:?}) failed: {e}"))?,
+            BackendStep::Store { id, secret } => {
+                backend
+                    .store(id, &secret.as_str().into())
+                    .await
+                    .map_err(|e| format!("store({id:?}) failed: {e}"))?
+            }
             BackendStep::ExpectRetrieve { id, secret } => {
                 let got = backend
                     .retrieve(id)
                     .await
                     .map_err(|e| format!("retrieve({id:?}) failed: {e}"))?;
-                if &got != secret {
+                if got.as_bytes() != secret.as_bytes() {
                     return Err(format!(
                         "retrieve({id:?}) returned {got:?}, expected {secret:?}"
                     ));

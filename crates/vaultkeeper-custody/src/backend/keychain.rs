@@ -23,6 +23,7 @@
 //! uses a regular add in the default keychain. Before that add, a separate
 //! metadata query confirms absence in each keychain in the search list.
 
+use crate::SecretValue;
 use crate::backend::types::{ExecOptions, HostPlatform, ListableBackend, Platform, SecretBackend};
 use crate::errors::VaultError;
 use base64ct::{Base64, Encoding};
@@ -263,7 +264,7 @@ impl KeychainBackend {
         &self,
         path: &str,
         service: &str,
-        secret: &str,
+        secret: &[u8],
         encoded_bytes: usize,
     ) -> Result<(), VaultError> {
         // The native API takes a UInt32 byte count, independent of the security CLI line limit.
@@ -273,7 +274,7 @@ impl KeychainBackend {
                 command: KEYCHAIN_BRIDGE.to_owned(),
             })?
             .to_string();
-        let encoded = Zeroizing::new(Base64::encode_string(secret.as_bytes()));
+        let encoded = Zeroizing::new(Base64::encode_string(secret));
         let mut output = self
             .host
             .exec(
@@ -314,7 +315,7 @@ impl KeychainBackend {
     async fn add_new(
         &self,
         service: &str,
-        secret: &str,
+        secret: &[u8],
         encoded_bytes: usize,
     ) -> Result<(), VaultError> {
         let service_token = Self::quote_for_interactive_stream(service);
@@ -322,7 +323,7 @@ impl KeychainBackend {
         let suffix = "\"\n";
         check_command_size(prefix.len() + encoded_bytes + suffix.len() - 1)?;
         self.confirm_missing(service).await?;
-        let encoded = Zeroizing::new(Base64::encode_string(secret.as_bytes()));
+        let encoded = Zeroizing::new(Base64::encode_string(secret));
         let script = interactive_script(&prefix, &encoded, suffix);
         let mut output = self
             .host
@@ -442,9 +443,11 @@ impl SecretBackend for KeychainBackend {
         }
     }
 
-    async fn store(&self, id: &str, secret: &str) -> Result<(), VaultError> {
+    async fn store(&self, id: &str, secret: &SecretValue) -> Result<(), VaultError> {
         Self::reject_multiline_id(id)?;
         let service = Self::service_name(id);
+        // The Keychain password has always been Base64, which carries arbitrary bytes.
+        let secret = secret.as_bytes();
         let encoded_bytes = secret.len().div_ceil(3).saturating_mul(4);
         // Bound service metadata before giving it to either subprocess.
         check_command_size(service.len())?;
@@ -457,7 +460,7 @@ impl SecretBackend for KeychainBackend {
         }
     }
 
-    async fn retrieve(&self, id: &str) -> Result<String, VaultError> {
+    async fn retrieve(&self, id: &str) -> Result<SecretValue, VaultError> {
         Self::reject_multiline_id(id)?;
         let service = Self::service_name(id);
         let output = self
@@ -475,6 +478,7 @@ impl SecretBackend for KeychainBackend {
                 ExecOptions::default(),
             )
             .await?;
+        let encoded = Zeroizing::new(output.stdout);
         if output.exit_code != 0 {
             if Self::is_locked_keychain_error(&output.stderr) {
                 return Err(VaultError::BackendLocked {
@@ -488,15 +492,9 @@ impl SecretBackend for KeychainBackend {
                 message: format!("Secret not found in macOS Keychain: {id}"),
             });
         }
-        let encoded = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let decoded = Base64::decode_vec(&encoded).map_err(|e| {
+        super::decode_secret_base64(&encoded).map_err(|e| {
             VaultError::Other(format!(
                 "macOS Keychain returned malformed base64 for {id}: {e}"
-            ))
-        })?;
-        String::from_utf8(decoded).map_err(|e| {
-            VaultError::Other(format!(
-                "macOS Keychain entry for {id} decoded to invalid UTF-8: {e}"
             ))
         })
     }
@@ -996,7 +994,10 @@ mod tests {
     async fn store_issues_one_security_write() {
         let host = TestHost::new();
         let backend = KeychainBackend::new(host.clone());
-        backend.store("my-secret", "secret-value").await.unwrap();
+        backend
+            .store("my-secret", &"secret-value".into())
+            .await
+            .unwrap();
 
         let calls = host.calls.lock().unwrap();
         assert_eq!(calls.len(), 3);
@@ -1021,16 +1022,22 @@ mod tests {
         let host = TestHost::new();
         let backend = KeychainBackend::new(host.clone());
 
-        backend.store("upsert-id", "first-value").await.unwrap();
-        assert_eq!(backend.retrieve("upsert-id").await.unwrap(), "first-value");
+        backend
+            .store("upsert-id", &"first-value".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.retrieve("upsert-id").await.unwrap().as_bytes(),
+            b"first-value"
+        );
 
         backend
-            .store("upsert-id", "second-value")
+            .store("upsert-id", &"second-value".into())
             .await
             .expect("storing the same id again must succeed by overwriting, not erroring");
         assert_eq!(
-            backend.retrieve("upsert-id").await.unwrap(),
-            "second-value",
+            backend.retrieve("upsert-id").await.unwrap().as_bytes(),
+            b"second-value",
             "the second store must have replaced the first value"
         );
     }
@@ -1040,15 +1047,18 @@ mod tests {
         let host = TestHost::new();
         let backend = KeychainBackend::new(host.clone());
         let prior = "still-valid-🔐\ncredential";
-        backend.store("id", prior).await.unwrap();
+        backend.store("id", &prior.into()).await.unwrap();
         host.reject_writes
             .store(true, std::sync::atomic::Ordering::Relaxed);
 
         assert!(matches!(
-            backend.store("id", "rejected").await,
+            backend.store("id", &"rejected".into()).await,
             Err(VaultError::Exec { .. })
         ));
-        assert_eq!(backend.retrieve("id").await.unwrap(), prior);
+        assert_eq!(
+            backend.retrieve("id").await.unwrap().as_bytes(),
+            prior.as_bytes()
+        );
         assert!(!host.shadow_item.load(std::sync::atomic::Ordering::Relaxed));
     }
 
@@ -1059,15 +1069,18 @@ mod tests {
         let host = TestHost::new();
         let backend = KeychainBackend::new(host.clone());
         let prior = "still-valid-🔐\ncredential";
-        backend.store("id", prior).await.unwrap();
+        backend.store("id", &prior.into()).await.unwrap();
         host.owner_unavailable.store(true, Relaxed);
 
         assert!(matches!(
-            backend.store("id", "replacement").await,
+            backend.store("id", &"replacement".into()).await,
             Err(VaultError::Exec { .. })
         ));
         host.owner_unavailable.store(false, Relaxed);
-        assert_eq!(backend.retrieve("id").await.unwrap(), prior);
+        assert_eq!(
+            backend.retrieve("id").await.unwrap().as_bytes(),
+            prior.as_bytes()
+        );
         assert!(!host.shadow_item.load(Relaxed));
     }
 
@@ -1078,10 +1091,10 @@ mod tests {
         let host = TestHost::new();
         let backend = KeychainBackend::new(host.clone());
         let prior = "still-valid-🔐\ncredential";
-        backend.store("id", prior).await.unwrap();
+        backend.store("id", &prior.into()).await.unwrap();
         host.owner_lost_during_lookup.store(true, Relaxed);
 
-        let result = backend.store("id", "replacement").await;
+        let result = backend.store("id", &"replacement".into()).await;
         host.owner_lost_during_lookup.store(false, Relaxed);
 
         assert!(
@@ -1089,20 +1102,25 @@ mod tests {
             "got {result:?}"
         );
         assert!(!host.shadow_item.load(Relaxed));
-        assert_eq!(backend.retrieve("id").await.unwrap(), prior);
+        assert_eq!(
+            backend.retrieve("id").await.unwrap().as_bytes(),
+            prior.as_bytes()
+        );
     }
 
     #[tokio::test]
     async fn oversized_creates_fail_after_lookup_and_before_writing() {
         let host = TestHost::new();
         let backend = KeychainBackend::new(host.clone());
-        backend.store("id", "prior").await.unwrap();
+        backend.store("id", &"prior".into()).await.unwrap();
         assert!(matches!(
-            backend.store("new-id", &"🔐".repeat(1024)).await,
+            backend
+                .store("new-id", &SecretValue::from("🔐".repeat(1024).into_bytes()))
+                .await,
             Err(VaultError::Exec { .. })
         ));
         assert!(matches!(
-            backend.store(&"a".repeat(300_000), "value").await,
+            backend.store(&"a".repeat(300_000), &"value".into()).await,
             Err(VaultError::Exec { .. })
         ));
         {
@@ -1111,17 +1129,23 @@ mod tests {
             assert_eq!(calls[3].args[0], "find-generic-password");
             assert_eq!(calls[3].args[4], "vaultkeeper:new-id");
         }
-        assert_eq!(backend.retrieve("id").await.unwrap(), "prior");
+        assert_eq!(backend.retrieve("id").await.unwrap().as_bytes(), b"prior");
     }
 
     #[tokio::test]
     async fn replacement_can_exceed_the_interactive_create_limit() {
         let backend = KeychainBackend::new(TestHost::new());
-        backend.store("id", "prior").await.unwrap();
+        backend.store("id", &"prior".into()).await.unwrap();
         let replacement = "🔐".repeat(1024);
 
-        backend.store("id", &replacement).await.unwrap();
-        assert_eq!(backend.retrieve("id").await.unwrap(), replacement);
+        backend
+            .store("id", &replacement.as_str().into())
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.retrieve("id").await.unwrap().as_bytes(),
+            replacement.as_bytes()
+        );
     }
 
     #[tokio::test]
@@ -1129,7 +1153,10 @@ mod tests {
         let host = TestHost::new();
         let backend = KeychainBackend::new(host.clone());
         const SENTINEL: &str = "argv-sentinel-should-never-appear-in-args";
-        backend.store("sentinel-id", SENTINEL).await.unwrap();
+        backend
+            .store("sentinel-id", &SENTINEL.into())
+            .await
+            .unwrap();
 
         let encoded = Base64::encode_string(SENTINEL.as_bytes());
         let calls = host.calls.lock().unwrap();
@@ -1165,9 +1192,9 @@ mod tests {
         let backend = KeychainBackend::new(host.clone());
         const SENTINEL: &str = "super-secret-value-42";
 
-        backend.store("rt-id", SENTINEL).await.unwrap();
+        backend.store("rt-id", &SENTINEL.into()).await.unwrap();
         let retrieved = backend.retrieve("rt-id").await.unwrap();
-        assert_eq!(retrieved, SENTINEL);
+        assert_eq!(retrieved.as_bytes(), SENTINEL.as_bytes());
         assert!(backend.exists("rt-id").await.unwrap());
         backend.delete("rt-id").await.unwrap();
 
@@ -1190,13 +1217,28 @@ mod tests {
     // ── AC2: byte-for-byte round trip of spaces/quotes/newlines/non-ASCII ──
 
     #[tokio::test]
+    async fn base64_password_preserves_binary_plaintext_on_create_and_replace() {
+        let backend = KeychainBackend::new(TestHost::new());
+        for bytes in [b"\0\xff\r\n", b"\xfe\n\0x"] {
+            backend
+                .store("binary", &SecretValue::from(bytes.to_vec()))
+                .await
+                .unwrap();
+            assert_eq!(backend.retrieve("binary").await.unwrap().as_bytes(), bytes);
+        }
+    }
+
+    #[tokio::test]
     async fn round_trips_secret_with_spaces_quotes_and_embedded_newlines() {
         let host = TestHost::new();
         let backend = KeychainBackend::new(host.clone());
         let secret = "hello \"world\" 'quoted'\nmiddle line\nend";
-        backend.store("spaces-quotes-id", secret).await.unwrap();
+        backend
+            .store("spaces-quotes-id", &secret.into())
+            .await
+            .unwrap();
         let retrieved = backend.retrieve("spaces-quotes-id").await.unwrap();
-        assert_eq!(retrieved, secret);
+        assert_eq!(retrieved.as_bytes(), secret.as_bytes());
     }
 
     #[tokio::test]
@@ -1204,9 +1246,9 @@ mod tests {
         let host = TestHost::new();
         let backend = KeychainBackend::new(host.clone());
         let secret = "pässwörd-日本語-emoji-🔐-Ñoño";
-        backend.store("non-ascii-id", secret).await.unwrap();
+        backend.store("non-ascii-id", &secret.into()).await.unwrap();
         let retrieved = backend.retrieve("non-ascii-id").await.unwrap();
-        assert_eq!(retrieved, secret);
+        assert_eq!(retrieved.as_bytes(), secret.as_bytes());
     }
 
     #[tokio::test]
@@ -1216,9 +1258,9 @@ mod tests {
         let host = TestHost::new();
         let backend = KeychainBackend::new(host.clone());
         let id = "my id with \"quotes\" and \\backslash";
-        backend.store(id, "value").await.unwrap();
+        backend.store(id, &"value".into()).await.unwrap();
         assert!(backend.exists(id).await.unwrap());
-        assert_eq!(backend.retrieve(id).await.unwrap(), "value");
+        assert_eq!(backend.retrieve(id).await.unwrap().as_bytes(), b"value");
     }
 
     #[tokio::test]
@@ -1227,7 +1269,7 @@ mod tests {
         // prompt; quoting guarantees a value token even for "".
         let host = TestHost::new();
         let backend = KeychainBackend::new(host.clone());
-        backend.store("empty-id", "").await.unwrap();
+        backend.store("empty-id", &"".into()).await.unwrap();
 
         {
             // Scoped: exists() below records into the same calls mutex, so
@@ -1254,7 +1296,7 @@ mod tests {
             inner: TestHost::new(),
         });
         let err = KeychainBackend::new(host)
-            .store("id", "secret")
+            .store("id", &"secret".into())
             .await
             .unwrap_err();
         assert!(
@@ -1280,7 +1322,7 @@ mod tests {
         let host = TestHost::new();
         let backend = KeychainBackend::new(host.clone());
         let err = backend
-            .store("evil\nid", "value")
+            .store("evil\nid", &"value".into())
             .await
             .expect_err("an id with an embedded newline must be rejected");
         assert!(matches!(err, VaultError::Other(_)), "got {err:?}");
@@ -1331,7 +1373,7 @@ mod tests {
         let host = TestHost::new();
         let backend = KeychainBackend::new(host.clone());
         let err = backend
-            .store("evil\0id", "value")
+            .store("evil\0id", &"value".into())
             .await
             .expect_err("an id with an embedded NUL byte must be rejected");
         assert!(matches!(err, VaultError::Other(_)), "got {err:?}");
@@ -1349,7 +1391,7 @@ mod tests {
         let backend = KeychainBackend::new(host.clone());
         let injection_id = "a\"\ndelete-generic-password -s other -a x\nadd-generic-password -a x -s other -w evil";
         let err = backend
-            .store(injection_id, "value")
+            .store(injection_id, &"value".into())
             .await
             .expect_err("an injection-shaped id must be rejected");
         assert!(matches!(err, VaultError::Other(_)), "got {err:?}");
@@ -1365,10 +1407,13 @@ mod tests {
     async fn retrieve_delete_exists_are_plain_argv_exec_calls() {
         let host = TestHost::new();
         let backend = KeychainBackend::new(host.clone());
-        backend.store("plain-id", "value").await.unwrap();
+        backend.store("plain-id", &"value".into()).await.unwrap();
 
         host.calls.lock().unwrap().clear();
-        assert_eq!(backend.retrieve("plain-id").await.unwrap(), "value");
+        assert_eq!(
+            backend.retrieve("plain-id").await.unwrap().as_bytes(),
+            b"value"
+        );
         assert!(backend.exists("plain-id").await.unwrap());
         backend.delete("plain-id").await.unwrap();
 
@@ -1393,12 +1438,15 @@ mod tests {
     async fn list_parses_plain_and_hex_escaped_dump_keychain_entries() {
         let host = TestHost::new();
         let backend = KeychainBackend::new(host.clone());
-        backend.store("alpha", "val-a").await.unwrap();
+        backend.store("alpha", &"val-a".into()).await.unwrap();
         backend
-            .store("awkward name: with spaces", "val-b")
+            .store("awkward name: with spaces", &"val-b".into())
             .await
             .unwrap();
-        backend.store("日本語-emoji-🔐", "val-c").await.unwrap();
+        backend
+            .store("日本語-emoji-🔐", &"val-c".into())
+            .await
+            .unwrap();
 
         let mut ids = backend.list().await.unwrap();
         ids.sort();
@@ -1418,7 +1466,7 @@ mod tests {
         let host = TestHost::new();
         let backend = KeychainBackend::new(host.clone());
         let id = r#"has "quotes" inside"#;
-        backend.store(id, "value").await.unwrap();
+        backend.store(id, &"value".into()).await.unwrap();
 
         let ids = backend.list().await.unwrap();
         assert_eq!(
@@ -1438,7 +1486,7 @@ mod tests {
         let host = TestHost::new();
         let backend = KeychainBackend::new(host.clone());
         let id = r#"ends with quote""#;
-        backend.store(id, "value").await.unwrap();
+        backend.store(id, &"value".into()).await.unwrap();
 
         let ids = backend.list().await.unwrap();
         assert_eq!(ids, vec![id.to_string()]);
@@ -1591,7 +1639,7 @@ mod tests {
         let host = TestHost::new();
         let backend = KeychainBackend::new(host);
         assert!(!backend.exists("nonexistent").await.unwrap());
-        backend.store("present-id", "value").await.unwrap();
+        backend.store("present-id", &"value".into()).await.unwrap();
         assert!(backend.exists("present-id").await.unwrap());
     }
 
@@ -1800,7 +1848,7 @@ mod tests {
             inner: TestHost::new(),
         });
         let err = KeychainBackend::new(host)
-            .store("id", "secret")
+            .store("id", &"secret".into())
             .await
             .unwrap_err();
         assert!(
@@ -1886,7 +1934,7 @@ mod tests {
             inner: TestHost::new(),
         });
         let err = KeychainBackend::new(host)
-            .store("id", SENTINEL)
+            .store("id", &SENTINEL.into())
             .await
             .unwrap_err();
         let message = err.to_string();

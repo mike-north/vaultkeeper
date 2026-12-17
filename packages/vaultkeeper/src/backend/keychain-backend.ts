@@ -9,6 +9,7 @@
 
 import { constants as bufferConstants, isUtf8 } from 'node:buffer'
 import { execCommandFull } from '../util/exec.js'
+import { decodeSecret } from '../util/decode-secret.js'
 import { BackendLockedError, ExecError, SecretNotFoundError } from '../errors.js'
 import { KEYCHAIN_CONFIRM_MISS_SCRIPT } from './keychain-confirm-miss.js'
 import { KEYCHAIN_UPDATE_SCRIPT } from './keychain-update.js'
@@ -220,7 +221,7 @@ export class KeychainBackend implements ListableBackend {
     const encoded = result.stdout.trim()
     const raw = Buffer.from(encoded, 'base64')
     try {
-      return raw.toString('utf8')
+      return decodeSecret(raw)
     } finally {
       raw.fill(0)
     }

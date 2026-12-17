@@ -122,12 +122,11 @@ describe('SecretToolBackend', () => {
 
       await backend.retrieve('--label')
 
-      expect(mockExecCommandFull).toHaveBeenCalledWith('secret-tool', [
-        'lookup',
-        '--',
-        'vaultkeeper-id',
-        '--label',
-      ])
+      expect(mockExecCommandFull).toHaveBeenCalledWith(
+        'secret-tool',
+        ['lookup', '--', 'vaultkeeper-id', '--label'],
+        { strictStdout: true },
+      )
     })
   })
 

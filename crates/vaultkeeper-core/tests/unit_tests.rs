@@ -772,7 +772,10 @@ mod backend_registry {
         assert_eq!(backend.backend_type(), "dpapi");
         assert_eq!(backend.display_name(), "Windows DPAPI");
 
-        backend.store("id", "secret").await.unwrap();
+        backend
+            .store("id", &vaultkeeper_core::SecretValue::from("secret"))
+            .await
+            .unwrap();
 
         let write_calls = host.write_file_calls.lock().unwrap();
         assert!(
@@ -1233,6 +1236,10 @@ mod vault_keeper {
 
         let host = Arc::new(TestHost::with_config());
         let backend = FileBackend::new(host);
+        assert_eq!(
+            backend.signing_suites().await.unwrap(),
+            vec![SigningAlgorithm::MlDsa87]
+        );
         backend
             .generate_signing_key("real-backend-key", SigningAlgorithm::MlDsa87)
             .await
@@ -2476,11 +2483,15 @@ mod signing {
             true
         }
 
-        async fn store(&self, _id: &str, _secret: &str) -> Result<(), VaultError> {
+        async fn store(
+            &self,
+            _id: &str,
+            _secret: &vaultkeeper_core::SecretValue,
+        ) -> Result<(), VaultError> {
             Err(VaultError::Other("not a secret store".into()))
         }
 
-        async fn retrieve(&self, _id: &str) -> Result<String, VaultError> {
+        async fn retrieve(&self, _id: &str) -> Result<vaultkeeper_core::SecretValue, VaultError> {
             Err(VaultError::Other("not a secret store".into()))
         }
 

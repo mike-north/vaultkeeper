@@ -387,7 +387,7 @@ async fn keychain_backend_conformance_against_real_security_binary() {
     );
 
     backend
-        .store(&name, &secret)
+        .store(&name, &secret.as_str().into())
         .await
         .expect("store must succeed against a real Keychain");
 
@@ -401,16 +401,20 @@ async fn keychain_backend_conformance_against_real_security_binary() {
         .await
         .expect("retrieve must succeed for a just-stored entry");
     assert_eq!(
-        retrieved, secret,
+        retrieved.as_bytes(),
+        secret.as_bytes(),
         "retrieved secret must match the stored value byte-for-byte"
     );
 
     let replacement = "replacement-🔐\nvalue";
     backend
-        .store(&name, replacement)
+        .store(&name, &replacement.into())
         .await
         .expect("replacement must update the existing Keychain item");
-    assert_eq!(backend.retrieve(&name).await.unwrap(), replacement);
+    assert_eq!(
+        backend.retrieve(&name).await.unwrap().as_bytes(),
+        replacement.as_bytes()
+    );
 
     let listed = backend.list().await.expect("list must succeed");
     // Not just `contains` — the search-list replacement in
@@ -482,7 +486,7 @@ async fn keychain_backend_list_round_trips_a_quoted_id_against_real_security_bin
     let id = format!("has \"quotes\" inside-{}", std::process::id());
 
     backend
-        .store(&id, "quoted-id-secret")
+        .store(&id, &"quoted-id-secret".into())
         .await
         .expect("store must succeed for an id with an embedded double quote");
 
@@ -494,8 +498,8 @@ async fn keychain_backend_list_round_trips_a_quoted_id_against_real_security_bin
     );
 
     assert_eq!(
-        backend.retrieve(&id).await.unwrap(),
-        "quoted-id-secret",
+        backend.retrieve(&id).await.unwrap().as_bytes(),
+        b"quoted-id-secret",
         "retrieve must still work for the same quoted id"
     );
 

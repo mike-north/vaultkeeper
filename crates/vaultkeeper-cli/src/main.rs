@@ -23,6 +23,7 @@ use vaultkeeper_core::run::{
     validate_as_var_name,
 };
 use vaultkeeper_core::vault::{MintLeaseOptions, enforce_presence_requirement};
+use vaultkeeper_core::{SecretValue, VaultError};
 use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Parser)]
@@ -388,21 +389,31 @@ async fn cmd_store(
     raw: bool,
     require_presence_per_use: bool,
 ) -> i32 {
-    // Read secret from stdin
-    let mut secret = Zeroizing::new(String::new());
-    if let Err(e) = io::stdin().read_to_string(&mut secret) {
+    // CLI input is still text, including in raw mode. Keep the input in a
+    // zeroizing allocation even when it fails UTF-8 validation.
+    let mut input = Zeroizing::new(Vec::new());
+    if let Err(e) = io::stdin().read_to_end(&mut input) {
         eprintln!("Error: Failed to read stdin: {e}");
         return 1;
     }
+    let Ok(secret) = std::str::from_utf8(&input) else {
+        let error = VaultError::InvalidSecretEncoding {
+            message: "Cannot store secret from stdin because this command requires UTF-8 text. \
+                      Supply UTF-8 text or encode the binary value as text."
+                .to_owned(),
+        };
+        eprintln!("Error: {error}");
+        return 1;
+    };
     // Line mode consumes only the final line terminator supplied by tools such
     // as echo; raw mode retains it for credentials where it is significant.
     let secret = if raw {
-        secret.as_str()
+        secret
     } else {
         secret
             .strip_suffix("\r\n")
             .or_else(|| secret.strip_suffix('\n'))
-            .unwrap_or(&secret)
+            .unwrap_or(secret)
     };
 
     // Apply the token validator's nonblank requirement without changing the
@@ -411,6 +422,9 @@ async fn cmd_store(
         eprintln!("Error: No secret provided on stdin");
         return 1;
     }
+    let secret_len = secret.len();
+    input.truncate(secret_len);
+    let secret = SecretValue::from(input);
 
     let backend = match configured_file_backend(host).await {
         Ok(backend) => backend,
@@ -431,7 +445,7 @@ async fn cmd_store(
         return 1;
     }
 
-    if let Err(e) = backend.store(name, secret).await {
+    if let Err(e) = backend.store(name, &secret).await {
         eprintln!("Error: {e}");
         return 1;
     }

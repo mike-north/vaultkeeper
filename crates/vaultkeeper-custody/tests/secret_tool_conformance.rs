@@ -200,7 +200,7 @@ async fn secret_tool_backend_conformance_against_real_secret_tool() {
     );
 
     backend
-        .store(&name, &secret)
+        .store(&name, &secret.as_str().into())
         .await
         .expect("store must succeed against a real Secret Service");
 
@@ -214,7 +214,8 @@ async fn secret_tool_backend_conformance_against_real_secret_tool() {
         .await
         .expect("retrieve must succeed for a just-stored entry");
     assert_eq!(
-        retrieved, secret,
+        retrieved.as_bytes(),
+        secret.as_bytes(),
         "retrieved secret must match the stored value byte-for-byte"
     );
 
@@ -296,7 +297,7 @@ async fn secret_tool_backend_hardening_against_real_secret_tool() {
     // and round-trips only because of the separator.
     let hostile_id = format!("--label-vk-297-hostile-{suffix}");
     backend
-        .store(&hostile_id, "hostile-id-secret")
+        .store(&hostile_id, &"hostile-id-secret".into())
         .await
         .expect("store with a hostile id must succeed against the real secret-tool binary");
     assert!(backend.exists(&hostile_id).await.unwrap());
@@ -304,14 +305,14 @@ async fn secret_tool_backend_hardening_against_real_secret_tool() {
         .retrieve(&hostile_id)
         .await
         .expect("retrieve of a hostile id must succeed");
-    assert_eq!(retrieved, "hostile-id-secret");
+    assert_eq!(retrieved.as_bytes(), b"hostile-id-secret");
     backend.delete(&hostile_id).await.unwrap();
 
     // AC2: a legitimately empty stored value must be distinguishable from
     // "not found" — both by `exists` and by `retrieve` not erroring.
     let empty_id = format!("vk-297-empty-{suffix}");
     backend
-        .store(&empty_id, "")
+        .store(&empty_id, &"".into())
         .await
         .expect("store of an empty secret must succeed against the real secret-tool binary");
     assert!(
@@ -322,7 +323,7 @@ async fn secret_tool_backend_hardening_against_real_secret_tool() {
         .retrieve(&empty_id)
         .await
         .expect("retrieve of a legitimately empty stored value must not report SecretNotFound");
-    assert_eq!(retrieved_empty, "");
+    assert_eq!(retrieved_empty.as_bytes(), b"");
     backend.delete(&empty_id).await.unwrap();
 
     // AC2 (whitespace variant): a whitespace-only value must round-trip
@@ -330,7 +331,7 @@ async fn secret_tool_backend_hardening_against_real_secret_tool() {
     let whitespace_id = format!("vk-297-whitespace-{suffix}");
     let whitespace_secret = "   \t  ";
     backend
-        .store(&whitespace_id, whitespace_secret)
+        .store(&whitespace_id, &whitespace_secret.into())
         .await
         .expect("store of a whitespace-only secret must succeed");
     let retrieved_whitespace = backend
@@ -338,7 +339,8 @@ async fn secret_tool_backend_hardening_against_real_secret_tool() {
         .await
         .expect("retrieve of a whitespace-only secret must not report SecretNotFound");
     assert_eq!(
-        retrieved_whitespace, whitespace_secret,
+        retrieved_whitespace.as_bytes(),
+        whitespace_secret.as_bytes(),
         "a whitespace-only secret must round-trip byte-for-byte against the real binary"
     );
     backend.delete(&whitespace_id).await.unwrap();
