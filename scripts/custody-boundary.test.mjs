@@ -1,6 +1,8 @@
 // Store format is the only workspace layer below custody.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { readdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import test from 'node:test'
 
 test('custody depends only on the workspace store format leaf and core depends on custody', () => {
@@ -11,11 +13,17 @@ test('custody depends only on the workspace store format leaf and core depends o
   const packages = metadata.packages.filter((pkg) => workspace.has(pkg.id))
   const custody = packages.find((pkg) => pkg.name === 'vaultkeeper-custody')
   const core = packages.find((pkg) => pkg.name === 'vaultkeeper-core')
+  const keeper = packages.find((pkg) => pkg.name === 'vaultkeeper-keeper')
   const format = packages.find((pkg) => pkg.name === 'vaultkeeper-store-format')
   assert.ok(custody, 'custody must be a workspace crate')
   assert.ok(core, 'core must remain a workspace crate')
+  assert.ok(keeper, 'keeper must be a workspace crate')
   assert.ok(format, 'store format must be a workspace crate')
   const names = new Set(packages.map((pkg) => pkg.name))
+  assert.deepEqual(
+    keeper.dependencies.filter((dep) => names.has(dep.name)).map((dep) => dep.name),
+    ['vaultkeeper-custody'],
+  )
   assert.deepEqual(
     custody.dependencies
       .filter((dep) => dep.kind !== 'dev' && names.has(dep.name))
@@ -29,4 +37,17 @@ test('custody depends only on the workspace store format leaf and core depends o
   assert.ok(
     core.dependencies.some((dep) => dep.name === 'vaultkeeper-custody' && dep.kind === null),
   )
+})
+
+test('keeper source does not use a SHA-256 hasher', () => {
+  function checkDirectory(directory) {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const path = join(directory, entry.name)
+      if (entry.isDirectory()) checkDirectory(path)
+      else if (entry.name.endsWith('.rs')) {
+        assert.doesNotMatch(readFileSync(path, 'utf8'), /sha[_-]?256/i, path)
+      }
+    }
+  }
+  checkDirectory('crates/vaultkeeper-keeper/src')
 })

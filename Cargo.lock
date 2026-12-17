@@ -1414,6 +1414,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "vaultkeeper-keeper"
+version = "0.7.0"
+dependencies = [
+ "async-trait",
+ "sha2",
+ "tokio",
+ "vaultkeeper-custody",
+]
+
+[[package]]
 name = "vaultkeeper-store-format"
 version = "0.7.0"
 dependencies = [
