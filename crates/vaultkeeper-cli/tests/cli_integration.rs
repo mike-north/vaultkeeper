@@ -1529,8 +1529,7 @@ mod session {
 
 // ─── Session mint command (issue #299) ───────────────────────────
 //
-// Deep presence-mechanism unit coverage (backend-touch vs. host-approval,
-// NotCapable on an incapable backend, exp/kgen derivation) lives at the
+// Unit coverage for presence evidence, host approval and lease authority lives at the
 // `vaultkeeper-core` layer (`crates/vaultkeeper-core/src/vault.rs`'s
 // `mint_signing_lease_tests`), using mock `SigningBackend`/`HostPlatform`
 // doubles the `file` backend can't provide (it never advertises
@@ -1549,6 +1548,73 @@ mod session_mint {
     };
     use vaultkeeper_core::errors::VaultError;
     use vaultkeeper_core::types::SigningAlgorithm;
+
+    /// A signing key lookup must wait for the same owner-only audit sink used
+    /// by other governed calls. A failed audit cannot yield a lease on stdout.
+    #[tokio::test]
+    async fn signing_lease_is_withheld_when_audit_cannot_acknowledge() {
+        let (mut cmd, dir) = cli_test_env();
+        // Leave the key absent. A lookup before audit would surface a key
+        // error instead of refusing at the audit boundary.
+        write_profile(
+            &dir,
+            "github-mcp",
+            &serde_json::json!({
+                "version": 1,
+                "name": "github-mcp",
+                "entries": { "VK_SIGNING_LEASE": {
+                    "signingKey": "release-signer", "materialize": "lease"
+                } }
+            }),
+        );
+        std::fs::create_dir(dir.path().join("keeper-audit.jsonl")).unwrap();
+        cmd.args([
+            "session",
+            "mint",
+            "github-mcp",
+            "--entry",
+            "VK_SIGNING_LEASE",
+        ])
+        .assert()
+        .failure()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(
+            "audit record was not acknowledged",
+        ));
+    }
+
+    /// File custody cannot satisfy a profile's per-signature presence policy.
+    /// Issuance must not silently turn that profile into a usable lease.
+    #[tokio::test]
+    async fn file_signing_lease_refuses_per_use_presence_policy() {
+        let (mut cmd, dir) = cli_test_env();
+        enroll_signing_key(dir.path(), "release-signer").await;
+        write_profile(
+            &dir,
+            "github-mcp",
+            &serde_json::json!({
+                "version": 1,
+                "name": "github-mcp",
+                "entries": { "VK_SIGNING_LEASE": {
+                    "signingKey": "release-signer", "materialize": "lease",
+                    "requirePresencePerUse": true
+                } }
+            }),
+        );
+        cmd.args([
+            "session",
+            "mint",
+            "github-mcp",
+            "--entry",
+            "VK_SIGNING_LEASE",
+        ])
+        .assert()
+        .failure()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(
+            "file backend cannot prove fresh presence per signature",
+        ));
+    }
 
     /// Read a regular file of at most `max_len` bytes through one handle,
     /// without following a link at its final component and without blocking
@@ -1603,14 +1669,8 @@ mod session_mint {
     }
 
     /// A `HostPlatform` backed by the real filesystem, scoped to a single
-    /// config directory — just enough to enroll a signing key on disk
-    /// (`FileBackend::generate_signing_key`) *before* spawning the CLI
-    /// subprocess under test, so the subprocess's own `session mint` finds a
-    /// real enrolled key at the same `VAULTKEEPER_CONFIG_DIR`. There is no
-    /// CLI subcommand to enroll a signing key yet, so this is the only way
-    /// to set up the precondition without reaching into CLI internals (this
-    /// crate has no `[lib]` target, so `vaultkeeper-cli`'s own
-    /// `NativeHostPlatform` is not visible from an integration test).
+    /// config directory. It enrolls a file key before native `session mint`
+    /// and redeems a lease against the same on-disk vault afterward.
     struct RealFsHost {
         config_dir: PathBuf,
     }
@@ -1619,6 +1679,26 @@ mod session_mint {
     impl HostPlatform for RealFsHost {
         fn key_unlock(&self) -> vaultkeeper_core::backend::KeyUnlock {
             vaultkeeper_core::backend::KeyUnlock::development_plain_key()
+        }
+        /// The CLI subprocess has finished publishing the key state before the
+        /// test redeems its lease. This fixture never replaces the key store.
+        async fn file_fingerprint(
+            &self,
+            path: &Path,
+        ) -> Result<vaultkeeper_core::backend::FileFingerprintStatus, VaultError> {
+            use vaultkeeper_core::backend::{FileFingerprint, FileFingerprintStatus};
+            match std::fs::metadata(path) {
+                Ok(metadata) => Ok(FileFingerprintStatus::Present(FileFingerprint {
+                    device: 1,
+                    inode: 1,
+                    size: metadata.len(),
+                    modified_ns: 0,
+                })),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(FileFingerprintStatus::Absent)
+                }
+                Err(error) => Err(VaultError::Other(error.to_string())),
+            }
         }
         async fn exec(
             &self,
@@ -1837,7 +1917,8 @@ mod session_mint {
                     "VK_SIGNING_LEASE": {
                         "signingKey": "release-signer",
                         "materialize": "lease",
-                        "ttlSeconds": 900
+                        "ttlSeconds": 900,
+                        "useLimit": 1
                     }
                 }
             }),
@@ -1878,7 +1959,7 @@ mod session_mint {
         let host = Arc::new(RealFsHost {
             config_dir: dir.path().to_path_buf(),
         });
-        let vault = vaultkeeper_core::VaultKeeper::init(
+        let mut vault = vaultkeeper_core::VaultKeeper::init(
             host.as_ref(),
             Some(vaultkeeper_core::vault::VaultKeeperOptions {
                 skip_doctor: true,
@@ -1899,7 +1980,7 @@ mod session_mint {
             Some(vaultkeeper_core::types::ClaimsKind::SigningKey)
         );
         assert!(
-            !claims.kid.unwrap_or_default().is_empty(),
+            !claims.kid.as_deref().unwrap_or_default().is_empty(),
             "kid must be non-empty"
         );
         assert!(claims.kgen.is_some(), "kgen must be present");
@@ -1907,6 +1988,67 @@ mod session_mint {
             claims.val.is_none(),
             "val must never be present on a signing-key lease"
         );
+
+        let audit_lines = std::fs::read_to_string(dir.path().join("keeper-audit.jsonl")).unwrap();
+        let records: Vec<serde_json::Value> = audit_lines
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), 1, "issuance only looked up the public key");
+        assert_eq!(records[0]["outcome"], "decision");
+        assert_eq!(records[0]["decision"], "allow");
+        assert!(records[0]["evidence"].is_null());
+
+        // Exercise the trusted Rust adapter with a lease produced by the
+        // shipping native command. The same sealed key supplies the JWS and
+        // its independently loaded verification key.
+        let backend = FileBackend::from_config(host.clone(), vault.config()).unwrap();
+        let public_key = backend
+            .get_public_key("signing-key:release-signer")
+            .await
+            .unwrap();
+        let signer = vaultkeeper_keeper::SigningKeeper::new(Box::new(backend), TestSigningAudit);
+        let (handle, _) = vault
+            .redeem_signing_lease(host.as_ref(), jwe)
+            .await
+            .unwrap();
+        let payload = b"authorize this payload\x00\xff";
+        let jws = vault
+            .sign_with_handle(host.as_ref(), &signer, &handle, payload, false)
+            .await
+            .unwrap();
+        assert!(
+            vaultkeeper_core::signing::verify_detached_jws(
+                &vaultkeeper_core::types::VerifyRequest {
+                    payload: payload.to_vec(),
+                    jws,
+                    public_key: public_key.public_key_pem,
+                }
+            )
+            .unwrap()
+        );
+        assert!(matches!(
+            vault
+                .sign_with_handle(host.as_ref(), &signer, &handle, b"another payload", false)
+                .await,
+            Err(VaultError::AuthorizationDenied { .. })
+        ));
+        assert!(
+            vault
+                .redeem_signing_lease(host.as_ref(), jwe)
+                .await
+                .is_err()
+        );
+    }
+
+    /// The signing half of the round trip uses an in-process trusted audit port.
+    struct TestSigningAudit;
+
+    #[async_trait::async_trait]
+    impl vaultkeeper_keeper::AuditSink for TestSigningAudit {
+        async fn record(&self, _: &vaultkeeper_keeper::AuditRecord) -> Result<(), VaultError> {
+            Ok(())
+        }
     }
 
     #[test]

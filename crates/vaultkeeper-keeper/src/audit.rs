@@ -18,7 +18,7 @@ pub enum Reason {
     SinkNotAllowed,
     NotConfigured,
     PolicyError,
-    /// The configured backend could not establish capability for this read.
+    /// The configured backend could not establish capability for this operation.
     PresenceUnavailable,
     /// Custody yielded material without evidence of the required action.
     PresenceNotProven,
@@ -48,7 +48,7 @@ pub enum Outcome {
     Decision,
     Released,
     BackendFailed,
-    /// The keeper withheld material after retrieval or during sealed-token admission.
+    /// The keeper cancelled a use before handoff, including a provisional release.
     Voided,
 }
 

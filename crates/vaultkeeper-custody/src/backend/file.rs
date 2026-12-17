@@ -1670,6 +1670,18 @@ impl SigningBackend for FileBackend {
     async fn sign_with_key(&self, id: &str, data: &[u8]) -> Result<Vec<u8>, VaultError> {
         signing_store::sign_with_key(self.host.as_ref(), id, data).await
     }
+
+    async fn sign_for_key(
+        &self,
+        id: &str,
+        kid: &str,
+        algorithm: SigningAlgorithm,
+        data: &[u8],
+    ) -> Result<crate::CustodyOutcome<Vec<u8>>, VaultError> {
+        signing_store::sign_for_key(self.host.as_ref(), id, kid, algorithm, data)
+            .await
+            .map(crate::CustodyOutcome::new)
+    }
 }
 
 impl FileBackend {

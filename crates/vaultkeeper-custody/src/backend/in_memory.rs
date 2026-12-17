@@ -230,6 +230,29 @@ impl SigningBackend for InMemoryBackend {
             })?;
         Ok(ml_dsa::sign(signing_key, data))
     }
+
+    async fn sign_for_key(
+        &self,
+        id: &str,
+        kid: &str,
+        algorithm: SigningAlgorithm,
+        data: &[u8],
+    ) -> Result<crate::CustodyOutcome<Vec<u8>>, VaultError> {
+        let signing_keys = self
+            .signing_keys
+            .lock()
+            .expect("signing key store lock poisoned");
+        let signing_key = signing_keys
+            .get(id)
+            .ok_or_else(|| VaultError::SigningKeyNotFound {
+                message:
+                    "Signing was refused because the enrolled key could not be found. Enroll the \
+                      key and obtain a new signing lease."
+                        .into(),
+                id: id.to_owned(),
+            })?;
+        ml_dsa::sign_for_identity(signing_key, kid, algorithm, data).map(crate::CustodyOutcome::new)
+    }
 }
 
 #[cfg(test)]

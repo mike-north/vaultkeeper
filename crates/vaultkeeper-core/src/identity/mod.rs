@@ -7,7 +7,7 @@ pub mod manifest;
 pub mod trust;
 mod types;
 
-pub use handles::{HANDLE_TABLE_MAX_SIZE, HandleId, HandleTable, StoredClaims};
+pub use handles::{HANDLE_TABLE_MAX_SIZE, HandleId, HandleTable};
 pub use types::{
     IdentityInfo, TrustManifest, TrustManifestEntry, TrustOptions, TrustVerificationResult,
 };

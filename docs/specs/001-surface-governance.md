@@ -275,6 +275,41 @@ reader MUST NOT count releases without grouping by `attemptId`. A release record
 the launcher. The ledger keeps an admitted use spent if handoff or launch fails.
 Unlimited-use tokens have no ledger entry and still require audit and key checks.
 
+Native `session mint` uses the same owner-only audit file for the signing-key
+lookup and any capability probe. Issuance performs no signature. For entries
+that require presence at mint, a backend capability report supplies no evidence
+of a completed action. An interactive host can approve issuance when the backend
+reports no signing presence. A probe failure or an advertised action without
+evidence refuses issuance. Unattended invocations never prompt.
+The native file backend cannot enforce presence per signature, so `session mint`
+refuses signing entries with `requirePresencePerUse`.
+
+Rust `VaultKeeper::mint_signing_lease` accepts a `SigningKeeper<A>` that owns
+the configured signing backend and audit sink. It issues a JWE that binds the
+backend type, enrolled key reference and public-key fingerprint. The existing
+signing lease format uses ML-DSA-87 for detached compact JWS. A legacy lease
+without a backend type binds to the native file backend. A legacy `backend-touch`
+claim requires reissuance because it could have come from a capability probe.
+
+`VaultKeeper::redeem_signing_lease` returns an opaque handle and a `VaultResponse`.
+It charges the existing redemption budget and retains the authenticated lease
+and authenticating vault key ID internally. `VaultKeeper::sign_with_handle` consumes
+the handle for one attempt, using the trusted embedder as the JWS destination.
+Redeem again for another attempt. The Rust raw-backend JWS helper and public
+signing-handle claims resolution are removed. `verify_detached_jws` remains an
+offline verification operation. The native CLI and `@vaultkeeper/wasm` expose no
+signature-producing command or method.
+
+`SigningKeeper::sign` binds the authorization to the configured backend, key
+reference, public-key fingerprint, suite, SHA-384 payload digest, sink and
+presence requirement. The keeper acknowledges a decision before custody and
+an outcome before handing off the JWS. The legacy adapter rechecks vault-key
+eligibility, JTI and key-generation revocation, and expiry before custody, after
+custody, and after release acknowledgement. If authority ends or required fresh
+presence is absent from the signing outcome, the signature stays inside the
+keeper and the audit uses `voided`. An admitted use remains spent. Signing
+records use an `attemptId` and the same last-outcome rule as sealed releases.
+
 The WASM SDK routes `retrieve()` and the secret accessor's `read()` through the keeper.
 For `retrieve()`, the keeper requires an acknowledged allow before custody access and an
 acknowledged release before the UTF-8 handoff. If the stored bytes cannot be returned as
@@ -319,7 +354,7 @@ failures. `AuditRecord::to_json_line` defines the shared native and WASM record 
   access and records the outcome before releasing zeroizing material. An unacknowledged audit record
   prevents release. Records contain a request digest and decision metadata, never secret material. The
   keeper exposes neither its backend nor its one-use authorization. This floor does not yet implement
-  leases or policy evaluation; embedders must prevent untrusted code from accessing custody separately.
+  record leases or policy evaluation; embedders must prevent untrusted code from accessing custody separately.
   The profile adapter exposes the backend type for sealed claims and accepts verified trust from the
   resolver. The audit digest includes the presence requirement when set; `presence-unavailable` denies
   before retrieval and `presence-not-proven` voids the read before release.
@@ -344,6 +379,10 @@ failures. `AuditRecord::to_json_line` defines the shared native and WASM record 
   challenge-response reported waiting for a touch and `HostPlatform::unix_time_secs` supplied an observation
   time. Hosts that leave the clock at its default cannot supply this evidence. Asset versions describe revisions,
   so envelope format versions do not populate that field.
+  `SigningBackend::sign_for_key` is the keeper's custody entry point. It checks
+  the authorized suite and fingerprint against the same key instance used to
+  sign. Backends that cannot make that guarantee refuse by default. The file
+  and in-memory backends supply key-bound signatures without presence evidence.
 - **L1 — Everything through `index.ts`.** The public API is exactly the re-exports of `src/index.ts`; a
   symbol not re-exported is not public regardless of file visibility. API Extractor's report is the mechanical
   witness (§2.5).
@@ -837,8 +876,8 @@ no compatibility path:
   is `#[non_exhaustive]` and the TS union is documented as open, so further post-quantum algorithms can be
   added later. Classical algorithms (Ed25519, ECDSA, RSA) are not to be added.
 - Identifiers are fully-specified JOSE `alg` values (one value names one key type). The JWS `alg` header
-  is the key's algorithm. `create_detached_jws`/`createDetachedJws` take the key's `{ kid, algorithm }`
-  rather than a bare `kid`, so the header always names the algorithm the key actually signs with. The
+  names the key's algorithm. The Rust keeper binds the suite and `kid` before custody, and the TypeScript
+  `createDetachedJws` uses the key's `{ kid, algorithm }` for the protected header. The
   verifier accepts only supported algorithms and parses the public key strictly for the header's
   algorithm; a classical `alg` (including the former `EdDSA`) is a non-verifying signature.
 - Keys are SPKI PEM (public) and RFC 9881 seed-only PKCS#8 PEM (private), as `node:crypto` and `jose`
