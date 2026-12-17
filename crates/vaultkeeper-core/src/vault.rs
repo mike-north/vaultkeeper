@@ -31,22 +31,11 @@ const PRESENCE_PER_USE_QUALIFYING_BACKENDS: &str = "A qualifying backend forces 
      (which enforces presence for reads only today, not writes). Switch to (or \
      reconfigure) such a backend, or drop the presence requirement.";
 
-/// Shared enforcement for a presence-per-use requirement.
+/// Shared capability check for custody operations outside the keeper read path.
 ///
 /// Mirrors the TypeScript library's `VaultKeeper.#enforcePresenceRequirement`
-/// (`packages/vaultkeeper/src/vault.ts`) exactly. This is meant to be the
-/// single, non-bypassable point of enforcement for every backend-touching
-/// core operation — not duplicated per caller.
-///
-/// **Seam note (issue #242 AC3):** `vaultkeeper-core`'s [`VaultKeeper`] does
-/// not yet have backend-touching `store`/`retrieve`/`delete`/`sign` methods —
-/// today the native CLI calls a [`SecretBackend`] directly (pre-dating the
-/// single-core consolidation, see issue #234 Phases 2–3), and the signing
-/// path is landing concurrently in issue #237. This function is the ported,
-/// fully-tested enforcement primitive those future call sites must invoke
-/// before touching their backend, exactly as `store`/`delete`/`setup`/`sign`
-/// do in the TS reference; wiring it into new core methods is left to the PRs
-/// that add them so this issue does not block on or duplicate that work.
+/// (`packages/vaultkeeper/src/vault.ts`). Governed profile reads use the
+/// keeper, which owns custody and also requires evidence before release.
 ///
 /// When `require` is not `Some(true)` this is a no-op. Otherwise it queries
 /// the backend's capabilities **fresh on every call** (never cached across
@@ -123,8 +112,8 @@ pub async fn enforce_presence_requirement(
     Ok(())
 }
 
-/// Secret and policy ready for issuance. The caller resolves trust and
-/// presence requirements before handing plaintext to the vault's mint path.
+/// Secret and policy ready for issuance. Profile callers resolve trust and
+/// receive the value from the keeper before entering the fresh-key mint path.
 pub(crate) struct SecretTokenOptions<'a> {
     /// The secret's subject and backend reference.
     pub(crate) name: &'a str,

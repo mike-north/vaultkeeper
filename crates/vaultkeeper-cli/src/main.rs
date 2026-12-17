@@ -3,6 +3,7 @@
 //! Matches the command surface and output format of the TypeScript CLI.
 
 mod host;
+mod profile_audit;
 mod publication_lock;
 mod usage;
 
@@ -24,6 +25,7 @@ use vaultkeeper_core::run::{
 };
 use vaultkeeper_core::vault::{MintLeaseOptions, enforce_presence_requirement};
 use vaultkeeper_core::{SecretValue, VaultError};
+use vaultkeeper_keeper::Keeper;
 use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Parser)]
@@ -693,8 +695,8 @@ async fn cmd_run_profile(
         }
     };
 
-    let backend = match FileBackend::from_config(host.clone(), &cfg) {
-        Ok(backend) => backend,
+    let keeper = match profile_keeper(host, &cfg) {
+        Ok(keeper) => keeper,
         Err(e) => {
             stderr_diag(&format!("Error: {e}"));
             return 1;
@@ -709,7 +711,7 @@ async fn cmd_run_profile(
     }
 
     let mut resolve_options = ResolveOptions {
-        backend: &backend,
+        keeper: &keeper,
         vault: &mut vault,
         host: host.as_ref(),
         // `run` does not yet perform executable-trust verification of the
@@ -731,6 +733,19 @@ async fn cmd_run_profile(
     };
 
     launch_and_wait(&command, Zeroizing::new(ResolvedEnvMap(resolved))).await
+}
+
+/// Give custody directly to the keeper so neither launcher receives a raw
+/// backend. File-only selection is shared by profiles and token overlays.
+fn profile_keeper(
+    host: &Arc<NativeHostPlatform>,
+    cfg: &vaultkeeper_core::VaultConfig,
+) -> Result<Keeper<profile_audit::ProfileAudit>, VaultError> {
+    let backend = FileBackend::from_config(host.clone(), cfg)?;
+    Ok(Keeper::new(
+        Box::new(backend),
+        profile_audit::ProfileAudit::new(host.config_dir()),
+    ))
 }
 
 /// `run --token`/`exec` — redeem an already-minted JWE directly (never mints,
@@ -904,8 +919,8 @@ async fn cmd_run_token(
             stderr_diag(&format!("Error: {e}"));
             return 1;
         }
-        let backend = match FileBackend::from_config(host.clone(), &cfg) {
-            Ok(backend) => backend,
+        let keeper = match profile_keeper(host, &cfg) {
+            Ok(keeper) => keeper,
             Err(e) => {
                 stderr_diag(&format!("Error: {e}"));
                 return 1;
@@ -923,7 +938,7 @@ async fn cmd_run_token(
         }
 
         let mut resolve_options = ResolveOptions {
-            backend: &backend,
+            keeper: &keeper,
             vault: &mut vault,
             host: host.as_ref(),
             executable_identity: None,
