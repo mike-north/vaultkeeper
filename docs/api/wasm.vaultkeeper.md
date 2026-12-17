@@ -44,7 +44,7 @@ Description
 
 Decrypt and validate a JWE token after checking for published token key changes.
 
-The returned `claims` never contain the raw secret value. Read the secret through the one-time [SecretAccessor](./wasm.secretaccessor.md) on `result.secret`<!-- -->.
+The returned `claims` never contain the raw secret value. Read the secret through the one-time [SecretAccessor](./wasm.secretaccessor.md) on `result.secret`<!-- -->, which requires audit acknowledgement and checks token expiry at release.
 
 
 </td></tr>
@@ -130,7 +130,7 @@ Run doctor preflight checks.
 
 </td><td>
 
-Retrieve a secret via the file backend.
+Retrieve a UTF-8 secret via the file backend after keeper audit acknowledgement.
 
 
 </td></tr>

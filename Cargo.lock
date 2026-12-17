@@ -1421,9 +1421,11 @@ name = "vaultkeeper-keeper"
 version = "0.7.0"
 dependencies = [
  "async-trait",
+ "serde_json",
  "sha2",
  "tokio",
  "vaultkeeper-custody",
+ "zeroize",
 ]
 
 [[package]]
@@ -1461,6 +1463,7 @@ dependencies = [
  "serde_json",
  "uuid",
  "vaultkeeper-core",
+ "vaultkeeper-keeper",
  "vaultkeeper-store-format",
  "wasm-bindgen",
  "wasm-bindgen-futures",

@@ -40,11 +40,18 @@ pub vaultkeeper_keeper::AuditRecord::request_digest: vaultkeeper_keeper::Request
 pub vaultkeeper_keeper::AuditRecord::version: core::option::Option<alloc::string::String>
 impl vaultkeeper_keeper::AuditRecord
 pub fn vaultkeeper_keeper::AuditRecord::new(vaultkeeper_keeper::RequestDigest, vaultkeeper_keeper::Decision, vaultkeeper_keeper::Reason, vaultkeeper_keeper::Outcome) -> Self
+impl vaultkeeper_keeper::AuditRecord
+pub fn vaultkeeper_keeper::AuditRecord::to_json_line(&self) -> alloc::string::String
+pub struct vaultkeeper_keeper::EmbeddedRelease
+impl vaultkeeper_keeper::EmbeddedRelease
+pub fn vaultkeeper_keeper::EmbeddedRelease::new(&str, [u8; 16]) -> Self
+pub fn vaultkeeper_keeper::EmbeddedRelease::release(self, impl core::ops::function::FnMut(&vaultkeeper_keeper::AuditRecord) -> core::result::Result<(), vaultkeeper_custody::errors::VaultError>, impl core::ops::function::FnOnce() -> core::result::Result<zeroize::Zeroizing<alloc::string::String>, vaultkeeper_custody::errors::VaultError>) -> core::result::Result<zeroize::Zeroizing<alloc::string::String>, vaultkeeper_custody::errors::VaultError>
 pub struct vaultkeeper_keeper::Keeper<A>
 impl<A: vaultkeeper_keeper::AuditSink> vaultkeeper_keeper::Keeper<A>
 pub fn vaultkeeper_keeper::Keeper<A>::backend_type(&self) -> &str
 pub fn vaultkeeper_keeper::Keeper<A>::new(alloc::boxed::Box<dyn vaultkeeper_custody::backend::types::SecretBackend>, A) -> Self
 pub async fn vaultkeeper_keeper::Keeper<A>::read(&self, vaultkeeper_keeper::ReadRequest) -> core::result::Result<vaultkeeper_custody::types::SecretValue, vaultkeeper_keeper::KeeperError>
+pub async fn vaultkeeper_keeper::Keeper<A>::read_embedded_secret<T>(&self, &str, [u8; 16], impl core::ops::function::FnOnce(vaultkeeper_custody::types::SecretValue) -> core::result::Result<T, vaultkeeper_custody::errors::VaultError>) -> core::result::Result<T, vaultkeeper_custody::errors::VaultError>
 pub async fn vaultkeeper_keeper::Keeper<A>::read_profile_secret(&self, &str, bool) -> core::result::Result<vaultkeeper_custody::types::SecretValue, vaultkeeper_custody::errors::VaultError>
 #[non_exhaustive] pub struct vaultkeeper_keeper::ReadRequest
 pub vaultkeeper_keeper::ReadRequest::asset: alloc::string::String

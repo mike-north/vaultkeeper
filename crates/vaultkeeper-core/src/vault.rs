@@ -1,5 +1,7 @@
 //! VaultKeeper main struct — wires together all vaultkeeper subsystems.
 
+mod embedded_token;
+pub use embedded_token::EmbeddedToken;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_token;
 #[cfg(not(target_arch = "wasm32"))]

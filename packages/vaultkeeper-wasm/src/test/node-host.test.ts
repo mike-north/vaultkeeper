@@ -415,7 +415,7 @@ function storeWithNodePermissions(
   const script = `
     import * as assert from 'node:assert/strict'
     import { randomUUID } from 'node:crypto'
-    import { VaultKeeper } from ${JSON.stringify(new URL('../index.js', import.meta.url))}
+    import { AuthorizationDeniedError, VaultKeeper } from ${JSON.stringify(new URL('../index.js', import.meta.url))}
 
     assert.equal(process.permission.has('child'), ${String(allowChild)})
     process.umask(${String(umask)})
@@ -425,7 +425,11 @@ function storeWithNodePermissions(
     try {
       const value = randomUUID()
       await vault.store('permission-test', value)
-      assert.equal(await vault.retrieve('permission-test'), value)
+      if (${String(allowChild)}) {
+        assert.equal(await vault.retrieve('permission-test'), value)
+      } else {
+        await assert.rejects(vault.retrieve('permission-test'), AuthorizationDeniedError)
+      }
     } finally {
       vault.dispose()
     }
@@ -467,7 +471,7 @@ await test(
         if (umask === 0o777) {
           await mkdir(join(directory, 'file'), { mode: 0o700 })
         }
-        const child = storeWithNodePermissions(await realpath(directory), isMac, umask)
+        const child = storeWithNodePermissions(await realpath(directory), true, umask)
         assert.ifError(child.error)
         assert.equal(child.status, 0, child.stderr)
         assert.equal((await stat(join(directory, 'file'))).mode & 0o777, 0o700)

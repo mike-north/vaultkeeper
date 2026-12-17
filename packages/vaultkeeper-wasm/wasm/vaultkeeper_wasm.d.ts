@@ -4,38 +4,16 @@
 /**
  * Result of a successful [`WasmVaultKeeper::authorize`] call.
  *
- * Holds the validated claims (with the raw secret redacted) and the raw
- * secret behind a one-time read. The secret is deliberately not part of the
- * `claims` shape — callers must opt in explicitly via the exported
- * `readSecret()` method, which yields the value exactly once.
- *
- * Also carries the underlying core capability handle id (`handleId`, issue
- * #241 AC6) so a caller can additionally use `WasmVaultKeeper`'s
- * handle-based entry points (`resolveSecretClaims`/`releaseHandle`)
- * directly — the primitives a future engine swap builds on instead of this
- * eager wrapper.
+ * Carries redacted metadata and a one-use request bound to a vault-local
+ * handle. The handle can also be used for metadata lookup or cancellation.
  */
 export class WasmAuthorization {
     private constructor();
     free(): void;
     [Symbol.dispose](): void;
     /**
-     * Read the raw secret value exactly once. Subsequent calls throw an
-     * `accessor-consumed` error. This is the explicit, deliberately-named
-     * escape hatch for flows that must touch the plaintext secret.
-     *
-     * The Rust side never clones the secret to produce this value: the
-     * plaintext is moved out of the `Zeroizing<String>` wrapper (leaving it
-     * holding an empty string, which is a no-op to scrub on drop) rather
-     * than copied out. The one residual, unprotected copy this cannot close
-     * is on the far side of the `wasm-bindgen`-generated FFI glue itself —
-     * returning an owned `String` from a `#[wasm_bindgen]` method has that
-     * glue copy the bytes into a fresh JS string and then free this Rust
-     * `String` via ordinary (non-zeroizing) `Drop`. That hand-off is
-     * generated code we do not control, and JS strings are immutable and
-     * cannot be scrubbed by this crate regardless — the same trust boundary
-     * already noted for a dishonest/misbehaving JS host elsewhere in this
-     * file (see `JsHostPlatform`'s "No-reentrancy contract").
+     * Consume the keeper release request synchronously. The JS string is
+     * created from a borrow so the original Rust allocation is scrubbed.
      */
     readSecret(): string;
     /**
@@ -52,8 +30,7 @@ export class WasmAuthorization {
      */
     readonly response: any;
     /**
-     * Whether the secret is still available to read (i.e. `readSecret()` has
-     * not yet been called).
+     * Whether a read attempt remains pending. Release still checks eligibility.
      */
     readonly secretAvailable: boolean;
 }
@@ -66,21 +43,8 @@ export class WasmVaultKeeper {
     free(): void;
     [Symbol.dispose](): void;
     /**
-     * Decrypt a JWE token, validate its claims, and return a
-     * [`WasmAuthorization`].
-     *
-     * The returned object's `claims` **never** contains the raw secret value
-     * (`val` is redacted) — `vaultkeeper_core::VaultKeeper::authorize` (issue
-     * #241) never returns it either; it stays behind a core-side capability
-     * handle. This call performs the one-time `read_secret` against that
-     * handle immediately, internally, and caches the result on the returned
-     * `WasmAuthorization` exactly as this method always has, so the
-     * `@vaultkeeper/wasm` public shape (`claims`, `response`,
-     * `secretAvailable`, `readSecret()`) is unchanged. The handle itself is
-     * also retained (exposed as `WasmAuthorization.handleId`) so a caller
-     * can additionally use the handle-based entry points below
-     * (`resolveSecretClaims`/`releaseHandle`) — the primitives a future
-     * engine swap would build directly on instead of this eager wrapper.
+     * Admit a sealed token and expose redacted metadata. Only the opaque
+     * capability handle leaves core storage until synchronous keeper release.
      */
     authorize(jwe: string): Promise<WasmAuthorization>;
     /**
@@ -106,15 +70,12 @@ export class WasmVaultKeeper {
      */
     releaseHandle(handle_id: string): boolean;
     /**
-     * Resolve the non-secret claims behind a capability handle id (issue
-     * #241 AC6 — a new, handle-based entry point for the future engine
-     * swap, alongside the eager `authorize()`/`WasmAuthorization` wrapper
-     * above). Returns the claims as JSON, with `val` always absent. Refuses
-     * a signing-key handle.
+     * Resolve non-secret claims for a live secret handle. The `val` field is absent.
      */
     resolveSecretClaims(handle_id: string): any;
     /**
-     * Retrieve a secret via the file backend.
+     * Retrieve a file-backed secret through the keeper, then decode for the
+     * SDK's text boundary while the custody allocation remains zeroizing.
      */
     retrieve(id: string): Promise<string>;
     /**

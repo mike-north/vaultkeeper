@@ -10,6 +10,8 @@ repository.workspace = true
 vaultkeeper-custody = { workspace = true }
 async-trait = { workspace = true }
 sha2 = { workspace = true }
+serde_json = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

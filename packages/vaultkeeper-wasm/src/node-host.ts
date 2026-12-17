@@ -29,6 +29,7 @@ import { homedir, platform as osPlatform } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { lockTrustManifest } from '../host/trust-lock.js'
+import { appendKeeperAudit } from './node-audit.js'
 import { LockingNotSupportedError, VaultError } from './errors.js'
 import { PublicationLockTimeoutError, withPublicationLock } from './publication-lock.js'
 import type {
@@ -709,6 +710,10 @@ export function createNodeHost(
     : undefined
 
   const host: WasmHostPlatform = {
+    recordAudit(line) {
+      return appendKeeperAudit(configDir, line)
+    },
+
     async exec(
       cmd: string,
       args: string[],
