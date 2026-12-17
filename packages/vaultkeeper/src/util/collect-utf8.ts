@@ -95,6 +95,8 @@ export function collectUtf8(stream: Readable | null, strict = false) {
     discard(): void {
       discarded = true
       text = ''
+      // Discarding output also discards errors derived from those bytes.
+      decodeFailure = undefined
       pending.fill(0)
       pendingLength = 0
     },

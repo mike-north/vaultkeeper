@@ -249,6 +249,9 @@ persisted keys before issuing the lease, using the same clock as `setup`.
 
 ### 2.1 Organizing principles (SHOULD BE, normative)
 
+- **Rust custody boundary.** `vaultkeeper-custody` provides secret and signing backends and their host
+  interfaces independently of vault orchestration. `vaultkeeper-core` re-exports custody backends,
+  host interfaces and shared types for consumers of the core crate.
 - **L1 — Everything through `index.ts`.** The public API is exactly the re-exports of `src/index.ts`; a
   symbol not re-exported is not public regardless of file visibility. API Extractor's report is the mechanical
   witness (§2.5).
@@ -435,6 +438,13 @@ persisted keys before issuing the lease, using the same clock as `setup`.
   protocol; an earlier release still deletes by path.
 
 ### 2.2 The surface by concept (IS)
+
+**Rust custody values and signing suites.** `SecretBackend::store` accepts `&SecretValue` and
+`retrieve` returns `SecretValue`, an owned, zeroizing byte value with redacted debug output.
+Text-only boundaries refuse non-UTF-8 secret bytes with `VaultError::InvalidSecretEncoding`.
+`SigningBackend::signing_suites` probes the suites a configured backend can create and use; its
+default reports none. Each `generate_signing_key` implementation must probe on every call and refuse
+an unreported suite with `VaultError::InvalidAlgorithm` before generating or writing key material.
 
 **Store key unlock.** A store key (the file store's `.key` and the config directory's `.keys.wrap`)
 rests wrapped under a passphrase: one ASCII line,
