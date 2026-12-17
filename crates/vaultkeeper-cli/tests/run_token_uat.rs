@@ -856,6 +856,58 @@ async fn run_token_combines_with_set_into_the_same_environment() {
         output.stdout,
         b"token=token-value extra=extra-secret-value".as_slice()
     );
+
+    // Only the overlay retrieves from custody. The existing JWE admission
+    // path does not create a profile read record.
+    let audit = dir.path().join("keeper-audit.jsonl");
+    let contents = fs::read_to_string(&audit).unwrap();
+    assert!(!contents.contains("extra-secret-value") && !contents.contains("token-value"));
+    let records: Vec<serde_json::Value> = contents
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["decision"], "allow");
+    assert_eq!(records[0]["outcome"], "decision");
+    assert_eq!(records[1]["outcome"], "released");
+    assert_eq!(records[0]["requestDigest"], records[1]["requestDigest"]);
+
+    // Refusal of the overlay must also withhold the already redeemed input.
+    fs::remove_file(&audit).unwrap();
+    fs::create_dir(&audit).unwrap();
+    let dry_run = Command::new(vk_bin())
+        .env("VAULTKEEPER_CONFIG_DIR", dir.path())
+        .args([
+            "run",
+            "--token",
+            &token,
+            "--set",
+            "EXTRA=extra-secret",
+            "--dry-run",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(dry_run.status.success());
+    assert!(audit.is_dir(), "planning leaves the audit path untouched");
+    let output = Command::new(vk_bin())
+        .env("VAULTKEEPER_CONFIG_DIR", dir.path())
+        .args([
+            "run",
+            "--token",
+            &token,
+            "--set",
+            "EXTRA=extra-secret",
+            "--",
+            "echo",
+            "child-launched",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("nothing was released"));
 }
 
 // ─── AC4: exec still works; deprecation notice on stderr only ────

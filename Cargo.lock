@@ -1354,7 +1354,9 @@ dependencies = [
  "tempfile",
  "tokio",
  "vaultkeeper-core",
+ "vaultkeeper-keeper",
  "vaultkeeper-stub-tools",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
@@ -1385,6 +1387,7 @@ dependencies = [
  "tokio",
  "uuid",
  "vaultkeeper-custody",
+ "vaultkeeper-keeper",
  "wasm-bindgen-futures",
  "zeroize",
 ]

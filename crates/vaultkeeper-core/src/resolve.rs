@@ -4,8 +4,8 @@
 //! environment map, dispatching each entry to the right materialization
 //! path:
 //!
-//! - `materialize: "secret"` retrieves the real value via
-//!   [`SecretBackend::retrieve`].
+//! - `materialize: "secret"` obtains the real value from the keeper after
+//!   it has recorded an allow and a release.
 //! - `materialize: "lease"` hands the retrieved secret and resolved policy
 //!   to [`VaultKeeper::mint_secret_token`], the same issuing path used by
 //!   [`VaultKeeper::setup`]. The vault checks persisted keys at that point,
@@ -13,12 +13,10 @@
 //!   executable verification as one-time evidence for profile resolution.
 //!   Dev-tier leases use the `"dev"` sentinel.
 //!
-//! This is pure core logic over abstractions core already owns:
+//! This is core delivery logic over an audited custody boundary:
 //!
-//! - **Written against the [`SecretBackend`] trait object only.** The
-//!   resolver never names a concrete backend type — [`ResolveOptions`] holds
-//!   a `&dyn SecretBackend`, so any registered backend (including a future
-//!   registry-reachable JS backend) resolves through the same code path.
+//! - **Keeper-owned custody.** [`ResolveOptions`] accepts a [`Keeper`], which
+//!   exposes only governed reads and the backend identifier needed for claims.
 //! - **All-or-nothing failure semantics.** [`resolve_profile`] resolves every
 //!   entry into a scratch buffer first, and only builds the returned
 //!   [`ResolvedEnv`] once every entry has succeeded. Any single entry's
@@ -42,13 +40,8 @@
 //! `secret` source is refused the same way. The resolver has no host approval
 //! policy for secret-backed leases, so it cannot issue one with that guarantee.
 //!
-//! A `materialize: "secret"` (or `"lease"`) entry's `requirePresencePerUse`
-//! is enforced via the shared [`crate::vault::enforce_presence_requirement`]
-//! primitive — the same one the native CLI's backend-touching commands
-//! (`store`/`delete`) use — called with
-//! [`crate::backend::PresenceOperation::Read`] immediately before
-//! [`SecretBackend::retrieve`]. A flagged entry against a non-qualifying
-//! backend is refused before the backend is ever touched.
+//! For `requirePresencePerUse`, the keeper checks the backend's read capability
+//! before retrieval and the same operation's evidence before release.
 //!
 //! Elevated-trust secret and lease entries require caller-supplied verified
 //! identity at least as strong as their minimum, before backend retrieval.
@@ -67,13 +60,15 @@ use std::collections::HashMap;
 
 use zeroize::Zeroizing;
 
-use crate::backend::{HostPlatform, PresenceOperation, SecretBackend};
+use vaultkeeper_keeper::{AuditSink, Keeper};
+
+use crate::backend::HostPlatform;
 use crate::errors::VaultError;
 use crate::identity::IdentityInfo;
 use crate::profile::loader::{EntrySource, LoadedProfile, ProfileEntry};
 use crate::profile::types::MaterializeMode;
 use crate::types::TrustTier;
-use crate::vault::{SecretTokenOptions, VaultKeeper, enforce_presence_requirement};
+use crate::vault::{SecretTokenOptions, VaultKeeper};
 
 /// A resolved environment: env-var name → resolved string value (either the
 /// real secret, for `materialize: "secret"`, or a compact JWE lease string,
@@ -83,14 +78,20 @@ pub type ResolvedEnv = HashMap<String, String>;
 /// The dependencies [`resolve_profile`] needs to materialize a profile's
 /// entries.
 ///
-pub struct ResolveOptions<'a> {
-    /// The active secret backend, used only through the [`SecretBackend`]
-    /// trait — never named as a concrete type.
-    pub backend: &'a dyn SecretBackend,
+/// ```compile_fail
+/// use vaultkeeper_core::ResolveOptions;
+/// use vaultkeeper_keeper::AuditSink;
+/// async fn bypass<A: AuditSink>(options: ResolveOptions<'_, A>) {
+///     options.keeper.retrieve("secret").await.unwrap();
+/// }
+/// ```
+pub struct ResolveOptions<'a, A> {
+    /// Keeper bound to the active backend and the embedder's audit sink.
+    pub keeper: &'a Keeper<A>,
     /// The open vault that owns issuance and checks key state for each lease.
     pub vault: &'a mut VaultKeeper,
     /// The vault's host, using the same configuration directory as at open.
-    /// Raw secret materialization uses only the backend.
+    /// Sealed issuance uses this host to check persisted token keys.
     pub host: &'a dyn HostPlatform,
     /// Evidence obtained by the caller for the executable receiving the
     /// environment. The resolver does not perform verification itself: it
@@ -110,9 +111,9 @@ pub struct ResolveOptions<'a> {
 /// Returns the first entry's resolution failure (in profile entry order).
 /// On any error, no environment map is returned and no other entry's
 /// resolved value is observable to the caller.
-pub async fn resolve_profile(
+pub async fn resolve_profile<A: AuditSink>(
     profile: &LoadedProfile,
-    opts: &mut ResolveOptions<'_>,
+    opts: &mut ResolveOptions<'_, A>,
 ) -> Result<ResolvedEnv, VaultError> {
     // A scratch buffer, not the final return value: each already-resolved
     // entry's value is held in a `Zeroizing` wrapper so that if a later
@@ -137,10 +138,10 @@ pub async fn resolve_profile(
 }
 
 /// Resolve a single entry to its materialized string value.
-async fn resolve_entry(
+async fn resolve_entry<A: AuditSink>(
     name: &str,
     entry: &ProfileEntry,
-    opts: &mut ResolveOptions<'_>,
+    opts: &mut ResolveOptions<'_, A>,
 ) -> Result<String, VaultError> {
     match &entry.source {
         EntrySource::SigningKey(key_name) => {
@@ -184,16 +185,12 @@ async fn resolve_entry(
             let executable_hash =
                 verified_executable_hash_for_entry(name, secret_name, entry, opts)?;
 
-            enforce_presence_requirement(
-                opts.backend,
-                PresenceOperation::Read,
-                Some(entry.require_presence_per_use),
-            )
-            .await?;
-
             // Environment values and JWE claims both require text. Borrow it
-            // from the custody value until creating the existing output.
-            let secret = opts.backend.retrieve(secret_name).await?;
+            // from the keeper's zeroizing value until materializing the entry.
+            let secret = opts
+                .keeper
+                .read_profile_secret(secret_name, entry.require_presence_per_use)
+                .await?;
             let value = std::str::from_utf8(secret.as_bytes()).map_err(|_| {
                 VaultError::InvalidSecretEncoding {
                     message: format!(
@@ -214,11 +211,11 @@ async fn resolve_entry(
 
 /// Return the pre-verified executable identity required by an entry's
 /// `minTrust` policy, or `None` for Dev-tier entries that need no binding.
-fn verified_executable_hash_for_entry(
+fn verified_executable_hash_for_entry<A>(
     name: &str,
     secret_name: &str,
     entry: &ProfileEntry,
-    opts: &ResolveOptions<'_>,
+    opts: &ResolveOptions<'_, A>,
 ) -> Result<Option<String>, VaultError> {
     let tier = entry.min_trust.to_trust_tier();
     // Raw secret materialization and lease minting both grant the resolving
@@ -292,12 +289,12 @@ const DEFENSIVE_DEFAULT_TTL_SECONDS: u64 =
 
 /// Issue a secret-backed lease with the entry's resolved policy. The vault
 /// selects the key after the entry has retrieved the secret.
-async fn mint_secret_lease(
+async fn mint_secret_lease<A: AuditSink>(
     secret_name: &str,
     value: &str,
     executable_hash: Option<String>,
     entry: &ProfileEntry,
-    opts: &mut ResolveOptions<'_>,
+    opts: &mut ResolveOptions<'_, A>,
 ) -> Result<String, VaultError> {
     let mut ttl_seconds = entry
         .ttl_seconds
@@ -326,7 +323,7 @@ async fn mint_secret_lease(
                 executable_hash: executable_hash.unwrap_or_else(|| "dev".into()),
                 use_limit: entry.use_limit,
                 trust_tier: entry.min_trust.to_trust_tier(),
-                backend_type: opts.backend.backend_type().to_string(),
+                backend_type: opts.keeper.backend_type().to_string(),
             },
         )
         .await
@@ -336,7 +333,7 @@ async fn mint_secret_lease(
 mod tests {
     use super::*;
     use crate::SecretValue;
-    use crate::backend::InMemoryBackend;
+    use crate::backend::{CustodyOutcome, InMemoryBackend, PresenceEvidence, SecretBackend};
     use crate::jwe::decrypt_token;
     use crate::keys::KeyManager;
     use crate::profile::loader::{ProfileDefaults, load_profile_from_str};
@@ -344,8 +341,33 @@ mod tests {
     use crate::types::TrustTier;
     use crate::vault::{TokenTestHost, VaultKeeperOptions};
     use assert_matches::assert_matches;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
     use tokio::sync::Notify;
+    use vaultkeeper_keeper::{AuditRecord, Decision, Outcome};
+
+    /// Acknowledges records and can refuse one at a chosen boundary.
+    #[derive(Default)]
+    struct TestAudit {
+        records: Arc<Mutex<Vec<AuditRecord>>>,
+        fail_on: Option<usize>,
+    }
+
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+    impl AuditSink for TestAudit {
+        async fn record(&self, record: &AuditRecord) -> Result<(), VaultError> {
+            let mut records = self.records.lock().unwrap();
+            records.push(record.clone());
+            if self.fail_on == Some(records.len()) {
+                return Err(VaultError::Other("audit unavailable".into()));
+            }
+            Ok(())
+        }
+    }
+
+    fn test_keeper(backend: &SpyBackend) -> Keeper<TestAudit> {
+        Keeper::new(Box::new(backend.clone()), TestAudit::default())
+    }
 
     fn defaults() -> ProfileDefaults {
         ProfileDefaults {
@@ -367,17 +389,70 @@ mod tests {
         .unwrap()
     }
 
-    async fn seeded_backend(entries: &[(&str, &str)]) -> InMemoryBackend {
-        let backend = InMemoryBackend::new();
+    async fn seeded_backend(entries: &[(&str, &str)]) -> SpyBackend {
+        let backend = SpyBackend::new();
         for &(id, value) in entries {
             backend.store(id, &value.into()).await.unwrap();
         }
         backend
     }
 
+    /// Both output modes depend on the release acknowledgement. Failure on
+    /// the second entry withholds the first and prevents subsequent reads.
+    #[tokio::test]
+    async fn failing_release_withholds_the_entire_profile() {
+        let host = TokenTestHost::new(false);
+        let profile = load_profile_from_str(
+            r#"{"version":1,"name":"mixed","entries":{
+              "FIRST":{"secret":"one","materialize":"secret"},
+              "SECOND":{"secret":"two","materialize":"lease"},
+              "THIRD":{"secret":"three","materialize":"secret"}
+            }}"#,
+            &defaults(),
+        )
+        .unwrap();
+        for (fail_on, expected_reads) in [(1, &[][..]), (4, &["one", "two"][..])] {
+            let backend = seeded_backend(&[("one", "v1"), ("two", "v2"), ("three", "v3")]).await;
+            let records = Arc::new(Mutex::new(Vec::new()));
+            let keeper = Keeper::new(
+                Box::new(backend.clone()),
+                TestAudit {
+                    records: records.clone(),
+                    fail_on: Some(fail_on),
+                },
+            );
+            let mut vault = in_memory_vault(&host).await;
+            let mut options = ResolveOptions {
+                keeper: &keeper,
+                host: &host,
+                vault: &mut vault,
+                executable_identity: None,
+            };
+            let error = resolve_profile(&profile, &mut options)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("audit")
+                    && error.contains("nothing was released")
+                    && error.contains("retry")
+            );
+            assert_eq!(backend.retrieve_calls(), expected_reads);
+            let records = records.lock().unwrap();
+            assert_eq!(records.len(), fail_on);
+            assert_eq!(records[0].decision, Decision::Allow);
+            if fail_on == 4 {
+                assert_eq!(records[1].outcome, Outcome::Released);
+                assert_eq!(records[2].outcome, Outcome::Decision);
+                assert_eq!(records[3].outcome, Outcome::Released);
+                assert_eq!(records[2].request_digest, records[3].request_digest);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn refuses_binary_secrets_at_the_environment_and_lease_text_boundaries() {
-        let backend = InMemoryBackend::new();
+        let backend = SpyBackend::new();
         backend
             .store("binary", &SecretValue::from(vec![0xff]))
             .await
@@ -385,7 +460,7 @@ mod tests {
         let host = TokenTestHost::new(false);
         let mut vault = in_memory_vault(&host).await;
         let mut opts = ResolveOptions {
-            backend: &backend,
+            keeper: &test_keeper(&backend),
             vault: &mut vault,
             host: &host,
             executable_identity: None,
@@ -428,7 +503,7 @@ mod tests {
         let host = TokenTestHost::new(false);
         let mut vault = in_memory_vault(&host).await;
         let mut opts = ResolveOptions {
-            backend: &backend,
+            keeper: &test_keeper(&backend),
             vault: &mut vault,
             host: &host,
             // The entry's minTrust ("sigstore") requires a verified
@@ -471,17 +546,18 @@ mod tests {
     // --- AC2: all-or-nothing failure on a mid-profile resolution error ---
 
     /// A `SecretBackend` that wraps an [`InMemoryBackend`] and records every
-    /// id passed to `retrieve()`, in call order. Used to prove
+    /// id passed to `retrieve_with_outcome()`, in call order. Used to prove
     /// `resolve_profile` genuinely short-circuits on a failing entry — i.e.
     /// it never even *attempts* to resolve a later entry — rather than
     /// merely relying on the `Result` signature to withhold a partial map
     /// (which would be true even of a resolver that kept resolving every
     /// entry and only discarded the results at the end).
+    #[derive(Clone)]
     struct SpyBackend {
-        inner: InMemoryBackend,
-        retrieve_calls: Mutex<Vec<String>>,
+        inner: Arc<InMemoryBackend>,
+        retrieve_calls: Arc<Mutex<Vec<String>>>,
         /// Pause retrieval so a writer can publish while a lease entry waits for its backend.
-        retrieval_gate: Option<(Notify, Notify)>,
+        retrieval_gate: Option<Arc<(Notify, Notify)>>,
         /// When `true`, this backend reports `presence_per_use: true` for
         /// every operation — used by the requirePresencePerUse tests below
         /// to model a qualifying backend.
@@ -491,8 +567,8 @@ mod tests {
     impl SpyBackend {
         fn new() -> Self {
             Self {
-                inner: InMemoryBackend::new(),
-                retrieve_calls: Mutex::new(Vec::new()),
+                inner: Arc::new(InMemoryBackend::new()),
+                retrieve_calls: Arc::new(Mutex::new(Vec::new())),
                 retrieval_gate: None,
                 presence_capable: false,
             }
@@ -500,8 +576,8 @@ mod tests {
 
         fn new_presence_capable() -> Self {
             Self {
-                inner: InMemoryBackend::new(),
-                retrieve_calls: Mutex::new(Vec::new()),
+                inner: Arc::new(InMemoryBackend::new()),
+                retrieve_calls: Arc::new(Mutex::new(Vec::new())),
                 retrieval_gate: None,
                 presence_capable: true,
             }
@@ -531,16 +607,27 @@ mod tests {
             self.inner.store(id, secret).await
         }
 
-        async fn retrieve(&self, id: &str) -> Result<SecretValue, VaultError> {
+        async fn retrieve(&self, _: &str) -> Result<SecretValue, VaultError> {
+            panic!("profile resolution must retain the custody outcome")
+        }
+
+        async fn retrieve_with_outcome(
+            &self,
+            id: &str,
+        ) -> Result<CustodyOutcome<SecretValue>, VaultError> {
             self.retrieve_calls
                 .lock()
                 .expect("lock poisoned")
                 .push(id.to_string());
-            if let Some((started, proceed)) = &self.retrieval_gate {
+            if let Some((started, proceed)) = self.retrieval_gate.as_deref() {
                 started.notify_one();
                 proceed.notified().await;
             }
-            self.inner.retrieve(id).await
+            let mut outcome = CustodyOutcome::new(self.inner.retrieve(id).await?);
+            if self.presence_capable {
+                outcome.evidence = Some(PresenceEvidence::new("test-touch".into(), 42));
+            }
+            Ok(outcome)
         }
 
         async fn delete(&self, id: &str) -> Result<(), VaultError> {
@@ -590,7 +677,7 @@ mod tests {
         let mut reader = open().await.unwrap();
         let mut writer = open().await.unwrap();
         let backend = SpyBackend {
-            retrieval_gate: Some((Notify::new(), Notify::new())),
+            retrieval_gate: Some(Arc::new((Notify::new(), Notify::new()))),
             ..SpyBackend::new_presence_capable()
         };
         backend.store("shared", &"value".into()).await.unwrap();
@@ -599,12 +686,12 @@ mod tests {
             &defaults(),
         ).unwrap();
         let mut options = ResolveOptions {
-            backend: &backend,
+            keeper: &test_keeper(&backend),
             vault: &mut reader,
             host: &host,
             executable_identity: None,
         };
-        let (started, proceed) = backend.retrieval_gate.as_ref().unwrap();
+        let (started, proceed) = backend.retrieval_gate.as_deref().unwrap();
         let publish = async {
             started.notified().await;
             let result = writer.revoke_key(&host).await;
@@ -645,7 +732,7 @@ mod tests {
         let host = TokenTestHost::new(false);
         let mut vault = in_memory_vault(&host).await;
         let mut opts = ResolveOptions {
-            backend: &backend,
+            keeper: &test_keeper(&backend),
             vault: &mut vault,
             host: &host,
             executable_identity: None,
@@ -685,7 +772,7 @@ mod tests {
         let host = TokenTestHost::new(false);
         let mut vault = in_memory_vault(&host).await;
         let mut opts = ResolveOptions {
-            backend: &backend,
+            keeper: &test_keeper(&backend),
             vault: &mut vault,
             host: &host,
             executable_identity: None,
@@ -726,7 +813,7 @@ mod tests {
         let host = TokenTestHost::new(false);
         let mut vault = in_memory_vault(&host).await;
         let mut opts = ResolveOptions {
-            backend: &backend,
+            keeper: &test_keeper(&backend),
             vault: &mut vault,
             host: &host,
             executable_identity: None,
@@ -774,7 +861,7 @@ mod tests {
         let host = TokenTestHost::new(false);
         let mut vault = in_memory_vault(&host).await;
         let mut opts = ResolveOptions {
-            backend: &backend,
+            keeper: &test_keeper(&backend),
             vault: &mut vault,
             host: &host,
             executable_identity: None,
@@ -803,11 +890,11 @@ mod tests {
             "entries": { "SESSION": { "signingKey": "release-signer", "materialize": "lease" } }
         }"#;
         let profile = load_profile_from_str(json, &defaults()).unwrap();
-        let backend = InMemoryBackend::new();
+        let backend = SpyBackend::new();
         let host = TokenTestHost::new(false);
         let mut vault = in_memory_vault(&host).await;
         let mut opts = ResolveOptions {
-            backend: &backend,
+            keeper: &test_keeper(&backend),
             vault: &mut vault,
             host: &host,
             executable_identity: None,
@@ -840,7 +927,7 @@ mod tests {
         let host = TokenTestHost::new(false);
         let mut vault = in_memory_vault(&host).await;
         let mut opts = ResolveOptions {
-            backend: &backend,
+            keeper: &test_keeper(&backend),
             vault: &mut vault,
             host: &host,
             executable_identity: None,
@@ -872,7 +959,7 @@ mod tests {
         let host = TokenTestHost::new(false);
         let mut vault = in_memory_vault(&host).await;
         let mut opts = ResolveOptions {
-            backend: &backend,
+            keeper: &test_keeper(&backend),
             vault: &mut vault,
             host: &host,
             executable_identity: None,
@@ -902,7 +989,7 @@ mod tests {
         let host = TokenTestHost::new(false);
         let mut vault = in_memory_vault(&host).await;
         let mut opts = ResolveOptions {
-            backend: &backend,
+            keeper: &test_keeper(&backend),
             vault: &mut vault,
             host: &host,
             executable_identity: None,
@@ -937,7 +1024,7 @@ mod tests {
             (TrustTier::Sigstore, true, "dev"),
         ] {
             let mut opts = ResolveOptions {
-                backend: &backend,
+                keeper: &test_keeper(&backend),
                 vault: &mut vault,
                 host: &host,
                 executable_identity: Some(crate::identity::IdentityInfo {
@@ -971,7 +1058,7 @@ mod tests {
         let host = TokenTestHost::new(false);
         let mut vault = in_memory_vault(&host).await;
         let mut opts = ResolveOptions {
-            backend: &backend,
+            keeper: &test_keeper(&backend),
             vault: &mut vault,
             host: &host,
             executable_identity: None,
@@ -1002,7 +1089,7 @@ mod tests {
         let host = TokenTestHost::new(false);
         let mut vault = in_memory_vault(&host).await;
         let mut opts = ResolveOptions {
-            backend: &backend,
+            keeper: &test_keeper(&backend),
             vault: &mut vault,
             host: &host,
             executable_identity: Some(crate::identity::IdentityInfo {
@@ -1030,7 +1117,7 @@ mod tests {
         let host = TokenTestHost::new(false);
         let mut vault = in_memory_vault(&host).await;
         let mut opts = ResolveOptions {
-            backend: &backend,
+            keeper: &test_keeper(&backend),
             vault: &mut vault,
             host: &host,
             executable_identity: None,
@@ -1056,7 +1143,7 @@ mod tests {
         let host = TokenTestHost::new(false);
         let mut vault = in_memory_vault(&host).await;
         let mut opts = ResolveOptions {
-            backend: &backend,
+            keeper: &test_keeper(&backend),
             vault: &mut vault,
             host: &host,
             executable_identity: None,
@@ -1079,7 +1166,7 @@ mod tests {
         let host = TokenTestHost::new(false);
         let mut vault = in_memory_vault(&host).await;
         let mut opts = ResolveOptions {
-            backend: &backend,
+            keeper: &test_keeper(&backend),
             vault: &mut vault,
             host: &host,
             executable_identity: Some(crate::identity::IdentityInfo {
@@ -1113,7 +1200,7 @@ mod tests {
         let host = TokenTestHost::new(false);
         let mut vault = in_memory_vault(&host).await;
         let mut opts = ResolveOptions {
-            backend: &backend,
+            keeper: &test_keeper(&backend),
             vault: &mut vault,
             host: &host,
             // A caller-supplied hash must not leak into a Dev-tier lease's
@@ -1150,7 +1237,7 @@ mod tests {
         let host = TokenTestHost::new(false);
         let mut vault = in_memory_vault(&host).await;
         let mut opts = ResolveOptions {
-            backend: &backend,
+            keeper: &test_keeper(&backend),
             vault: &mut vault,
             host: &host,
             executable_identity: Some(crate::identity::IdentityInfo {
@@ -1190,7 +1277,7 @@ mod tests {
         let host = TokenTestHost::new(false);
         let mut vault = in_memory_vault(&host).await;
         let mut opts = ResolveOptions {
-            backend: &backend,
+            keeper: &test_keeper(&backend),
             vault: &mut vault,
             host: &host,
             executable_identity: None,
@@ -1216,7 +1303,7 @@ mod tests {
         let mut vault = in_memory_vault(&host).await;
         *vault.key_manager_mut() = KeyManager::new();
         let mut opts = ResolveOptions {
-            backend: &backend,
+            keeper: &test_keeper(&backend),
             vault: &mut vault,
             host: &host,
             executable_identity: None,
@@ -1241,7 +1328,7 @@ mod tests {
         let host = TokenTestHost::new(false);
         let mut vault = in_memory_vault(&host).await;
         let mut opts = ResolveOptions {
-            backend: &backend,
+            keeper: &test_keeper(&backend),
             vault: &mut vault,
             host: &host,
             executable_identity: None,

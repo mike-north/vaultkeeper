@@ -387,12 +387,12 @@ pub fn vaultkeeper_core::profile::render_show(&vaultkeeper_core::profile::loader
 pub fn vaultkeeper_core::profile::scaffold_profile(&str) -> vaultkeeper_core::profile::types::ProfileFile
 pub fn vaultkeeper_core::profile::validate_profile_name(&str) -> core::result::Result<(), vaultkeeper_custody::errors::VaultError>
 pub mod vaultkeeper_core::resolve
-pub struct vaultkeeper_core::resolve::ResolveOptions<'a>
-pub vaultkeeper_core::resolve::ResolveOptions::backend: &'a dyn vaultkeeper_custody::backend::types::SecretBackend
+pub struct vaultkeeper_core::resolve::ResolveOptions<'a, A>
 pub vaultkeeper_core::resolve::ResolveOptions::executable_identity: core::option::Option<vaultkeeper_core::identity::IdentityInfo>
 pub vaultkeeper_core::resolve::ResolveOptions::host: &'a dyn vaultkeeper_custody::backend::types::HostPlatform
+pub vaultkeeper_core::resolve::ResolveOptions::keeper: &'a vaultkeeper_keeper::flow::Keeper<A>
 pub vaultkeeper_core::resolve::ResolveOptions::vault: &'a mut vaultkeeper_core::vault::VaultKeeper
-pub async fn vaultkeeper_core::resolve::resolve_profile(&vaultkeeper_core::profile::loader::LoadedProfile, &mut vaultkeeper_core::resolve::ResolveOptions<'_>) -> core::result::Result<vaultkeeper_core::resolve::ResolvedEnv, vaultkeeper_custody::errors::VaultError>
+pub async fn vaultkeeper_core::resolve::resolve_profile<A: vaultkeeper_keeper::audit::AuditSink>(&vaultkeeper_core::profile::loader::LoadedProfile, &mut vaultkeeper_core::resolve::ResolveOptions<'_, A>) -> core::result::Result<vaultkeeper_core::resolve::ResolvedEnv, vaultkeeper_custody::errors::VaultError>
 pub type vaultkeeper_core::resolve::ResolvedEnv = std::collections::hash::map::HashMap<alloc::string::String, alloc::string::String>
 pub mod vaultkeeper_core::run
 pub struct vaultkeeper_core::run::RunPlan
@@ -628,10 +628,10 @@ pub vaultkeeper_core::PreflightResult::checks: alloc::vec::Vec<vaultkeeper_core:
 pub vaultkeeper_core::PreflightResult::next_steps: alloc::vec::Vec<alloc::string::String>
 pub vaultkeeper_core::PreflightResult::ready: bool
 pub vaultkeeper_core::PreflightResult::warnings: alloc::vec::Vec<alloc::string::String>
-pub struct vaultkeeper_core::ResolveOptions<'a>
-pub vaultkeeper_core::ResolveOptions::backend: &'a dyn vaultkeeper_custody::backend::types::SecretBackend
+pub struct vaultkeeper_core::ResolveOptions<'a, A>
 pub vaultkeeper_core::ResolveOptions::executable_identity: core::option::Option<vaultkeeper_core::identity::IdentityInfo>
 pub vaultkeeper_core::ResolveOptions::host: &'a dyn vaultkeeper_custody::backend::types::HostPlatform
+pub vaultkeeper_core::ResolveOptions::keeper: &'a vaultkeeper_keeper::flow::Keeper<A>
 pub vaultkeeper_core::ResolveOptions::vault: &'a mut vaultkeeper_core::vault::VaultKeeper
 pub struct vaultkeeper_core::RunPlan
 pub vaultkeeper_core::RunPlan::ad_hoc: alloc::collections::btree::set::BTreeSet<alloc::string::String>
@@ -709,5 +709,5 @@ pub async fn vaultkeeper_core::enforce_presence_requirement(&dyn vaultkeeper_cus
 pub fn vaultkeeper_core::file_only_degradation_applies(&vaultkeeper_core::run::RunPlan, &str) -> bool
 pub fn vaultkeeper_core::parse_set_flag(&str) -> core::result::Result<vaultkeeper_core::run::SetEntry, vaultkeeper_custody::errors::VaultError>
 pub fn vaultkeeper_core::render_dry_run(&vaultkeeper_core::run::RunPlan, &str, bool) -> alloc::string::String
-pub async fn vaultkeeper_core::resolve_profile(&vaultkeeper_core::profile::loader::LoadedProfile, &mut vaultkeeper_core::resolve::ResolveOptions<'_>) -> core::result::Result<vaultkeeper_core::resolve::ResolvedEnv, vaultkeeper_custody::errors::VaultError>
+pub async fn vaultkeeper_core::resolve_profile<A: vaultkeeper_keeper::audit::AuditSink>(&vaultkeeper_core::profile::loader::LoadedProfile, &mut vaultkeeper_core::resolve::ResolveOptions<'_, A>) -> core::result::Result<vaultkeeper_core::resolve::ResolvedEnv, vaultkeeper_custody::errors::VaultError>
 pub type vaultkeeper_core::ResolvedEnv = std::collections::hash::map::HashMap<alloc::string::String, alloc::string::String>

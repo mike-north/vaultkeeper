@@ -18,6 +18,10 @@ pub enum Reason {
     SinkNotAllowed,
     NotConfigured,
     PolicyError,
+    /// The configured backend could not establish capability for this read.
+    PresenceUnavailable,
+    /// Custody yielded material without evidence of the required action.
+    PresenceNotProven,
 }
 
 impl Reason {
@@ -28,6 +32,8 @@ impl Reason {
             Self::SinkNotAllowed => "sink-not-allowed",
             Self::NotConfigured => "not-configured",
             Self::PolicyError => "policy-error",
+            Self::PresenceUnavailable => "presence-unavailable",
+            Self::PresenceNotProven => "presence-not-proven",
         }
     }
 }
@@ -39,6 +45,8 @@ pub enum Outcome {
     Decision,
     Released,
     BackendFailed,
+    /// Custody yielded material which the keeper withheld.
+    Voided,
 }
 
 /// An attempt's digest and decision, plus facts available at this stage.

@@ -243,9 +243,22 @@ and achieved tier; the caller must authenticate the evidence and ensure it
 applies to the receiving executable. Elevated identities carry a lowercase
 SHA-384 hex digest (96 characters); Dev-tier leases retain the `dev` sentinel.
 `resolve_profile` takes mutable `ResolveOptions` containing the open vault and
-its host. Each secret-backed lease goes through the vault's issuing path after
-the entry's presence checks and secret retrieval. The vault verifies its
-persisted keys before issuing the lease, using the same clock as `setup`.
+its host, plus a `vaultkeeper_keeper::Keeper<A>` with an audit sink. The
+resolver has no backend handle. For both raw and sealed entries it calls
+`Keeper::read_profile_secret`, which verifies the configured backend's read
+capability when presence is required. After retrieval it withholds the value
+if the operation did not supply fresh presence evidence. The keeper records
+an allow before retrieval and a release before handing bytes to the resolver.
+The vault checks the persisted keys after that handoff and before sealing a
+secret-backed lease. The profile resolves to a complete environment or an error.
+
+Native profile and overlay reads acknowledge records by appending and syncing
+`keeper-audit.jsonl` in the vault configuration directory. Each line carries a
+schema version, request digest, decision, reason and outcome, with asset version
+and evidence when available. The file is owner-only. If the CLI cannot use it
+safely or save a record, the launch fails. A release records the handoff to the
+resolver. The child starts only after every entry resolves. Dry runs do not
+access the file.
 
 ### 2.1 Organizing principles (SHOULD BE, normative)
 
@@ -259,6 +272,9 @@ persisted keys before issuing the lease, using the same clock as `setup`.
   prevents release. Records contain a request digest and decision metadata, never secret material. The
   keeper exposes neither its backend nor its one-use authorization. This floor does not yet implement
   leases or policy evaluation; embedders must prevent untrusted code from accessing custody separately.
+  The profile adapter exposes the backend type for sealed claims and accepts verified trust from the
+  resolver. The audit digest includes the presence requirement when set; `presence-unavailable` denies
+  before retrieval and `presence-not-proven` voids the read before release.
   Its public Rust surface is recorded in `crates/vaultkeeper-keeper/public-api.txt` and checked alongside
   the custody and core listings under the surface-artifact gate (§3.5).
 - **Rust custody outcomes.** `SecretBackend::{retrieve_with_outcome,store_with_outcome,delete_with_outcome}`

@@ -1,6 +1,9 @@
 //! The public embedding boundary records both decisions and releases.
 use std::sync::{Arc, Mutex};
-use vaultkeeper_custody::{CustodyOutcome, SecretValue, VaultError, backend::SecretBackend};
+use vaultkeeper_custody::{
+    BackendCapabilities, CustodyOutcome, PresenceCapableBackend, SecretValue, VaultError,
+    backend::SecretBackend,
+};
 use vaultkeeper_keeper::{
     AuditRecord, AuditSink, Decision, Keeper, KeeperError, Operation, Outcome, ReadRequest, Reason,
     RequestDigest, Sink,
@@ -14,6 +17,8 @@ struct State {
     records: Vec<AuditRecord>,
     fail_audit: usize,
     backend_fails: bool,
+    presence_capable: bool,
+    omit_evidence: bool,
 }
 struct Audit(Arc<Mutex<State>>);
 #[async_trait::async_trait]
@@ -60,6 +65,9 @@ impl SecretBackend for Backend {
     async fn exists(&self, _: &str) -> Result<bool, VaultError> {
         unreachable!()
     }
+    fn as_presence_capable(&self) -> Option<&dyn PresenceCapableBackend> {
+        Some(self)
+    }
     async fn retrieve_with_outcome(
         &self,
         id: &str,
@@ -73,11 +81,25 @@ impl SecretBackend for Backend {
         }
         let mut outcome = CustodyOutcome::new(SecretValue::from(SECRET.to_vec()));
         outcome.version = Some("revision-7".into());
-        outcome.evidence = Some(vaultkeeper_custody::PresenceEvidence::new(
-            "touch".into(),
-            42,
-        ));
+        if !state.omit_evidence {
+            outcome.evidence = Some(vaultkeeper_custody::PresenceEvidence::new(
+                "touch".into(),
+                42,
+            ));
+        }
         Ok(outcome)
+    }
+}
+
+#[async_trait::async_trait]
+impl PresenceCapableBackend for Backend {
+    async fn get_capabilities(&self) -> Result<BackendCapabilities, VaultError> {
+        let mut state = self.0.lock().unwrap();
+        state.events.push("probe".into());
+        Ok(BackendCapabilities {
+            presence_per_use: state.presence_capable,
+            presence_enforced_operations: None,
+        })
     }
 }
 fn request() -> ReadRequest {
@@ -112,6 +134,62 @@ async fn allowed_read_records_before_each_boundary() {
         state.records[1].request_digest
     );
     assert!(!format!("{:?}", state.records).contains("sentinel-secret"));
+}
+
+/// Capability authorizes attempting custody; only the resulting evidence permits handoff.
+#[tokio::test]
+async fn profile_read_requires_capability_and_evidence_for_this_call() {
+    let state = Arc::new(Mutex::new(State::default()));
+    let keeper = keeper(&state);
+    assert!(matches!(
+        keeper.read_profile_secret("asset-a", true).await,
+        Err(VaultError::NotCapable { .. })
+    ));
+    {
+        let mut state = state.lock().unwrap();
+        assert_eq!(state.events, ["probe", "decision"]);
+        assert_eq!(state.records[0].decision, Decision::Deny);
+        assert_eq!(state.records[0].reason.as_str(), "presence-unavailable");
+        state.presence_capable = true;
+        state.events.clear();
+    }
+    assert_eq!(
+        keeper
+            .read_profile_secret("asset-a", true)
+            .await
+            .unwrap()
+            .as_bytes(),
+        SECRET
+    );
+    {
+        let mut state = state.lock().unwrap();
+        assert_eq!(
+            state.events,
+            ["probe", "decision", "retrieve:asset-a", "release"]
+        );
+        assert_ne!(
+            state.records[1].request_digest,
+            RequestDigest::for_request(&request())
+        );
+        assert_eq!(state.records[2].outcome, Outcome::Released);
+        assert!(state.records[2].evidence.is_some());
+        state.omit_evidence = true;
+        state.events.clear();
+    }
+    let error = keeper
+        .read_profile_secret("asset-a", true)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("fresh presence"));
+    assert!(error.to_string().contains("retry"));
+    let state = state.lock().unwrap();
+    assert_eq!(
+        state.events,
+        ["probe", "decision", "retrieve:asset-a", "release"]
+    );
+    assert_eq!(state.records[4].reason.as_str(), "presence-not-proven");
+    assert_eq!(state.records[4].outcome, Outcome::Voided);
+    assert!(state.records[4].evidence.is_none());
 }
 
 #[tokio::test]

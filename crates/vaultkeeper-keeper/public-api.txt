@@ -15,10 +15,13 @@ pub vaultkeeper_keeper::Operation::Reveal
 pub vaultkeeper_keeper::Outcome::BackendFailed
 pub vaultkeeper_keeper::Outcome::Decision
 pub vaultkeeper_keeper::Outcome::Released
+pub vaultkeeper_keeper::Outcome::Voided
 #[non_exhaustive] pub enum vaultkeeper_keeper::Reason
 pub vaultkeeper_keeper::Reason::Allowed
 pub vaultkeeper_keeper::Reason::NotConfigured
 pub vaultkeeper_keeper::Reason::PolicyError
+pub vaultkeeper_keeper::Reason::PresenceNotProven
+pub vaultkeeper_keeper::Reason::PresenceUnavailable
 pub vaultkeeper_keeper::Reason::SinkNotAllowed
 impl vaultkeeper_keeper::Reason
 pub fn vaultkeeper_keeper::Reason::as_str(self) -> &'static str
@@ -37,8 +40,10 @@ impl vaultkeeper_keeper::AuditRecord
 pub fn vaultkeeper_keeper::AuditRecord::new(vaultkeeper_keeper::RequestDigest, vaultkeeper_keeper::Decision, vaultkeeper_keeper::Reason, vaultkeeper_keeper::Outcome) -> Self
 pub struct vaultkeeper_keeper::Keeper<A>
 impl<A: vaultkeeper_keeper::AuditSink> vaultkeeper_keeper::Keeper<A>
+pub fn vaultkeeper_keeper::Keeper<A>::backend_type(&self) -> &str
 pub fn vaultkeeper_keeper::Keeper<A>::new(alloc::boxed::Box<dyn vaultkeeper_custody::backend::types::SecretBackend>, A) -> Self
 pub async fn vaultkeeper_keeper::Keeper<A>::read(&self, vaultkeeper_keeper::ReadRequest) -> core::result::Result<vaultkeeper_custody::types::SecretValue, vaultkeeper_keeper::KeeperError>
+pub async fn vaultkeeper_keeper::Keeper<A>::read_profile_secret(&self, &str, bool) -> core::result::Result<vaultkeeper_custody::types::SecretValue, vaultkeeper_custody::errors::VaultError>
 #[non_exhaustive] pub struct vaultkeeper_keeper::ReadRequest
 pub vaultkeeper_keeper::ReadRequest::asset: alloc::string::String
 pub vaultkeeper_keeper::ReadRequest::backend: alloc::string::String

@@ -3,7 +3,7 @@ mod governed_backend;
 use crate::audit::{AuditRecord, AuditSink, Decision, Outcome, Reason};
 use governed_backend::GovernedBackend;
 use sha2::{Digest, Sha384};
-use vaultkeeper_custody::{SecretValue, backend::SecretBackend};
+use vaultkeeper_custody::{SecretValue, VaultError, backend::SecretBackend};
 
 /// Operation named by the request and bound to its authorization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +30,8 @@ pub struct ReadRequest {
     pub operation: Operation,
     /// The intended recipient of material.
     pub sink: Sink,
+    // The profile adapter can require a fresh action as part of the decision.
+    require_presence: bool,
 }
 
 impl ReadRequest {
@@ -40,6 +42,7 @@ impl ReadRequest {
             asset,
             operation,
             sink,
+            require_presence: false,
         }
     }
 }
@@ -48,7 +51,8 @@ impl ReadRequest {
 ///
 /// The input consists of the UTF-8 domain `vaultkeeper-read-v1`, backend,
 /// asset, operation (`reveal`), and sink (`trusted-embedder` or `other`), in
-/// that order. Each field is prefixed by its byte length as a big-endian u64.
+/// that order. A request requiring presence appends `presence-required`.
+/// Each field is prefixed by its byte length as a big-endian u64.
 /// This framing lets an auditor independently reproduce the commitment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RequestDigest([u8; 48]);
@@ -57,6 +61,9 @@ impl RequestDigest {
     /// Recompute the commitment to compare a request with an audit record.
     pub fn for_request(request: &ReadRequest) -> Self {
         let mut hash = Sha384::new();
+        let obligation = request
+            .require_presence
+            .then_some(b"presence-required".as_slice());
         for field in [
             b"vaultkeeper-read-v1".as_slice(),
             request.backend.as_bytes(),
@@ -68,7 +75,10 @@ impl RequestDigest {
                 Sink::TrustedEmbedder => b"trusted-embedder",
                 Sink::Other => b"other",
             },
-        ] {
+        ]
+        .into_iter()
+        .chain(obligation)
+        {
             hash.update((field.len() as u64).to_be_bytes());
             hash.update(field);
         }
@@ -120,6 +130,16 @@ struct Authorization {
     _sink: Sink,
 }
 
+/// The shared flow distinguishes custody errors for the profile adapter while
+/// the general embedding API exposes only its material-free error vocabulary.
+enum ReadFailure {
+    Denied(Reason),
+    Audit,
+    Custody(VaultError),
+    PresenceUnavailable(VaultError),
+    PresenceNotProven,
+}
+
 // The build fails if `Authorization` becomes `Clone` (and so also if it becomes
 // `Copy`), which keeps each authorization usable exactly once.
 const _: fn() = || {
@@ -158,6 +178,63 @@ impl<A: AuditSink> Keeper<A> {
 
     /// Return zeroizing bytes only after both records have been acknowledged.
     pub async fn read(&self, request: ReadRequest) -> Result<SecretValue, KeeperError> {
+        self.read_governed(request)
+            .await
+            .map_err(|failure| match failure {
+                ReadFailure::Denied(reason) => KeeperError::Denied(reason),
+                ReadFailure::Audit => KeeperError::AuditUnacknowledged,
+                ReadFailure::Custody(_) => KeeperError::CustodyFailed,
+                ReadFailure::PresenceUnavailable(_) => {
+                    KeeperError::Denied(Reason::PresenceUnavailable)
+                }
+                ReadFailure::PresenceNotProven => KeeperError::Denied(Reason::PresenceNotProven),
+            })
+    }
+
+    /// Backend identifier for claims issued from this keeper's reads.
+    pub fn backend_type(&self) -> &str {
+        self.backend.backend_type()
+    }
+
+    /// Reveal one named secret to the trusted profile resolver, which has
+    /// already checked executable trust. The optional obligation requires
+    /// both read capability and evidence from the actual retrieval. The
+    /// resolver receives zeroizing bytes only after the keeper records release.
+    /// Typed custody errors preserve profile diagnostics for existing stores.
+    pub async fn read_profile_secret(
+        &self,
+        asset: &str,
+        require_presence: bool,
+    ) -> Result<SecretValue, VaultError> {
+        let mut request = ReadRequest::new(
+            self.backend_type().to_owned(),
+            asset.to_owned(),
+            Operation::Reveal,
+            Sink::TrustedEmbedder,
+        );
+        request.require_presence = require_presence;
+        self.read_governed(request).await.map_err(|failure| match failure {
+            ReadFailure::Denied(reason) => VaultError::Other(KeeperError::Denied(reason).to_string()),
+            ReadFailure::Audit => VaultError::Other(
+                "Profile read failed and nothing was released because the audit record could not \
+                 be saved. Restore a writable, owner-only audit file in the vault configuration \
+                 directory and retry.".into(),
+            ),
+            ReadFailure::Custody(VaultError::Other(_)) => VaultError::Other(KeeperError::CustodyFailed.to_string()),
+            ReadFailure::Custody(error) | ReadFailure::PresenceUnavailable(error) => error,
+            ReadFailure::PresenceNotProven => VaultError::NotCapable {
+                message: "Profile read was withheld because the backend returned no fresh presence \
+                          evidence for this read. Use a backend that attests each required human \
+                          action, then retry.".into(),
+                backend_type: self.backend_type().to_owned(),
+                capability: "presencePerUse".into(),
+            },
+        })
+    }
+
+    /// The only path from the decision floor to custody and back to an embedder.
+    async fn read_governed(&self, request: ReadRequest) -> Result<SecretValue, ReadFailure> {
+        let mut presence_error = None;
         let reason = if request.sink != Sink::TrustedEmbedder {
             Reason::SinkNotAllowed
         } else if request.backend != self.backend.backend_type() {
@@ -165,7 +242,14 @@ impl<A: AuditSink> Keeper<A> {
         } else if request.asset.is_empty() {
             Reason::PolicyError
         } else {
-            Reason::Allowed
+            if request.require_presence {
+                presence_error = self.backend.check_read_presence().await.err();
+            }
+            if presence_error.is_some() {
+                Reason::PresenceUnavailable
+            } else {
+                Reason::Allowed
+            }
         };
         let decision = if reason == Reason::Allowed {
             Decision::Allow
@@ -178,12 +262,12 @@ impl<A: AuditSink> Keeper<A> {
             reason,
             Outcome::Decision,
         );
-        self.audit
-            .record(&record)
-            .await
-            .map_err(|_| KeeperError::AuditUnacknowledged)?;
+        self.acknowledge(&record).await?;
         if decision == Decision::Deny {
-            return Err(KeeperError::Denied(reason));
+            return Err(presence_error.map_or(
+                ReadFailure::Denied(reason),
+                ReadFailure::PresenceUnavailable,
+            ));
         }
         let authorization = Authorization {
             asset: request.asset,
@@ -193,23 +277,31 @@ impl<A: AuditSink> Keeper<A> {
         let outcome = self.backend.retrieve(authorization).await;
         match outcome {
             Ok(outcome) => {
-                record.outcome = Outcome::Released;
                 record.version = outcome.version;
                 record.evidence = outcome.evidence;
-                self.audit
-                    .record(&record)
-                    .await
-                    .map_err(|_| KeeperError::AuditUnacknowledged)?;
+                if request.require_presence && record.evidence.is_none() {
+                    record.outcome = Outcome::Voided;
+                    record.reason = Reason::PresenceNotProven;
+                    self.acknowledge(&record).await?;
+                    return Err(ReadFailure::PresenceNotProven);
+                }
+                record.outcome = Outcome::Released;
+                self.acknowledge(&record).await?;
                 Ok(outcome.value)
             }
-            Err(_) => {
+            Err(error) => {
                 record.outcome = Outcome::BackendFailed;
-                self.audit
-                    .record(&record)
-                    .await
-                    .map_err(|_| KeeperError::AuditUnacknowledged)?;
-                Err(KeeperError::CustodyFailed)
+                self.acknowledge(&record).await?;
+                Err(ReadFailure::Custody(error))
             }
         }
+    }
+
+    /// Audit is a gate at both boundaries. Sink diagnostics never cross it.
+    async fn acknowledge(&self, record: &AuditRecord) -> Result<(), ReadFailure> {
+        self.audit
+            .record(record)
+            .await
+            .map_err(|_| ReadFailure::Audit)
     }
 }

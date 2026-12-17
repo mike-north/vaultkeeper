@@ -5,7 +5,7 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 
-test('custody depends only on the workspace store format leaf and core depends on custody', () => {
+test('keeper owns the governed custody edge above the workspace store format leaf', () => {
   const metadata = JSON.parse(
     execFileSync('cargo', ['metadata', '--format-version', '1', '--no-deps'], { encoding: 'utf8' }),
   )
@@ -36,6 +36,9 @@ test('custody depends only on the workspace store format leaf and core depends o
   )
   assert.ok(
     core.dependencies.some((dep) => dep.name === 'vaultkeeper-custody' && dep.kind === null),
+  )
+  assert.ok(
+    core.dependencies.some((dep) => dep.name === 'vaultkeeper-keeper' && dep.kind === null),
   )
 })
 
