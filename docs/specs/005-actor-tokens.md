@@ -178,8 +178,8 @@ sub-agent's placeholder refers directly to the reference, and the keeper keeps t
   their supervisor's limit.
 - **A limit does not outlive its count.** The keeper holds every count in memory, like leases (spec 003 §6.2),
   and writes none of them to disk. Each start of a keeper draws a new random instance id. A token or enrollment
-  that carries a limit names one instance id, and a keeper with any other id refuses it, and with it everything
-  issued under it. So after a restart nothing limited is honored until the owner or a supervisor issues it again,
+  that carries a limit names one instance id. A keeper with any other id refuses it, and everything issued under
+  it, unless a share below it on the chain stands for it (§4.5). So after a restart nothing limited is honored until the owner or a supervisor issues it again,
   and restarting never refills a limit. A use limit is exact. A token budget can be passed by the
   bounded overshoot of §4.5.
 - **Policies see the actual caller.** Each policy on the chain is evaluated against the sub-agent's attempt, so
@@ -193,9 +193,15 @@ and, later, money. An owner can say "up to 1,000,000 tokens, and come back for m
 - **Charged at every link**, like a use limit (§4.4). Where links are served by one keeper, the charge is one
   atomic step.
 - **A separate keeper gets a share.** A pod's keeper cannot charge its parent's counter while it runs alone. So
-  the issuer sets the share aside from its own budget when it issues the pod's token, and the shares plus what
-  the issuer spends never exceed its limit. The pod's token names the pod keeper's instance id. A restarted pod
-  keeper refuses it, and the share is not returned.
+  the keeper that holds the parent's counts sets an amount aside from every limited link above the pod's
+  statement, and signs a **share**: that statement's id, the amount and the pod keeper's instance id. The pod's
+  keeper pins that keeper's signing key when the pod is set up. A signature by a holder alone moves no budget,
+  so without a share the pod's keeper refuses a limited chain that names another instance.
+  - Under a share, the pod's keeper checks the signature, scope, expiry, ending and policy of every link above,
+    and counts against the share instead of those links' limits. It counts each share once.
+  - A share outlives a restart of the keeper that signed it, until the statement expires or is ended. Its amount
+    was already set aside, so this refills nothing.
+  - A restarted pod keeper refuses the share, and the amount is not returned.
 - **No spending is recorded on disk.** A restart ends every limited token and enrollment (§4.4), so there is no
   balance to recover.
 - **Metered units need proxied delivery**, where the keeper makes the call to the provider itself and reads the
@@ -220,7 +226,8 @@ and, later, money. An owner can say "up to 1,000,000 tokens, and come back for m
 ## §5 Ending a token
 
 The owner, or the token's supervisor, or a holder of `revoke` over its issuer, ends a token by id. A keeper
-records ended ids on disk until the token would have expired, and does not start if the record it expects is
+records ended ids on disk until the token would have expired. An ending is acknowledged only once it is on
+disk. A keeper does not start if the record it expects is
 unreadable (AT7).
 
 That record does not protect against someone who can delete it or put an older copy back: an ended token that
@@ -278,6 +285,6 @@ This spec uses "issue" and does not use "grant" or "mint", which spec 001 §3.3 
 
 A TLA+ model in [`005-formal/`](005-formal/README.md) checks that authority only narrows (AT1, AT2): no chain of
 tokens and enrollments, however signed, gets a key an operation, target, policy or number of uses beyond what
-the owner issued. Each rule in §4.3 and §4.4 has a configuration that breaks it on purpose and fails. The model
+the owner issued. Configurations that break a keeper rule on purpose fail; the model's README lists them. The model
 checks bounded sizes; its README gives the argument for longer chains. Loss of an owner key (§3.3) is not modeled yet, and neither is a provider's usage report being wrong. A second model in the same folder checks the accounting
 of §4.5: reserving, settling, set-aside shares, restart and the overshoot bound.

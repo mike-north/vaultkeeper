@@ -181,7 +181,8 @@ the old signed statement remains bound to its original instance. A child
 statement names the child keeper's instance, and issuing it charges the
 parent's current budget. Restarting the child does not return its share.
 The model allows either keeper to be presented with a statement. A child
-share is independent once issued, including when the parent restarts.
+share is independent once issued, including when the parent restarts. Only the parent keeper can create a
+child share in the model; the signature that makes a share unforgeable is not modeled.
 The two abstractions run separately, not as a combined state space.
 
 `StatementLimit` checks uses plus allocated shares against each signed
