@@ -2,22 +2,25 @@
 mod governed_backend;
 use crate::audit::{AuditRecord, AuditSink, Decision, Outcome, Reason};
 use governed_backend::GovernedBackend;
-use sha2::{Digest, Sha256};
-use vaultkeeper_custody::{SecretValue, VaultError, backend::SecretBackend};
+use sha2::{Digest, Sha384};
+use vaultkeeper_custody::{SecretValue, backend::SecretBackend};
 
 /// Operation named by the request and bound to its authorization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Operation {
     Reveal,
 }
 /// Intended recipient of material. Only trusted embedders are supported here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Sink {
     TrustedEmbedder,
     Other,
 }
 /// The complete input to the present floor, containing names but no material.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ReadRequest {
     /// The type of the configured backend expected to hold the asset.
     pub backend: String,
@@ -28,6 +31,78 @@ pub struct ReadRequest {
     /// The intended recipient of material.
     pub sink: Sink,
 }
+
+impl ReadRequest {
+    /// Describe the complete request that the keeper will decide.
+    pub fn new(backend: String, asset: String, operation: Operation, sink: Sink) -> Self {
+        Self {
+            backend,
+            asset,
+            operation,
+            sink,
+        }
+    }
+}
+
+/// SHA-384 commitment to all decision inputs of a read.
+///
+/// The input consists of the UTF-8 domain `vaultkeeper-read-v1`, backend,
+/// asset, operation (`reveal`), and sink (`trusted-embedder` or `other`), in
+/// that order. Each field is prefixed by its byte length as a big-endian u64.
+/// This framing lets an auditor independently reproduce the commitment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RequestDigest([u8; 48]);
+
+impl RequestDigest {
+    /// Recompute the commitment to compare a request with an audit record.
+    pub fn for_request(request: &ReadRequest) -> Self {
+        let mut hash = Sha384::new();
+        for field in [
+            b"vaultkeeper-read-v1".as_slice(),
+            request.backend.as_bytes(),
+            request.asset.as_bytes(),
+            match request.operation {
+                Operation::Reveal => b"reveal",
+            },
+            match request.sink {
+                Sink::TrustedEmbedder => b"trusted-embedder",
+                Sink::Other => b"other",
+            },
+        ] {
+            hash.update((field.len() as u64).to_be_bytes());
+            hash.update(field);
+        }
+        Self(hash.finalize().into())
+    }
+
+    /// Expose the digest for storage or comparison outside the process.
+    pub fn as_bytes(&self) -> &[u8; 48] {
+        &self.0
+    }
+}
+
+/// Material-free failure at the keeper boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KeeperError {
+    /// The floor refused the request for the given stable reason.
+    Denied(Reason),
+    /// An audit record was not acknowledged, so no material was released.
+    AuditUnacknowledged,
+    /// Custody did not retrieve the requested material.
+    CustodyFailed,
+}
+
+impl std::fmt::Display for KeeperError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Denied(reason) => write!(f, "keeper denied the request: {}", reason.as_str()),
+            Self::AuditUnacknowledged => f.write_str("audit record was not acknowledged"),
+            Self::CustodyFailed => f.write_str("custody retrieval failed"),
+        }
+    }
+}
+impl std::error::Error for KeeperError {}
 
 /// One-use authority created only after the allow record is acknowledged.
 /// Its owned request binds the operation and sink as well as the custody name.
@@ -73,7 +148,7 @@ impl<B: SecretBackend, A: AuditSink> Keeper<B, A> {
     }
 
     /// Return zeroizing bytes only after both records have been acknowledged.
-    pub async fn read(&self, request: ReadRequest) -> Result<SecretValue, VaultError> {
+    pub async fn read(&self, request: ReadRequest) -> Result<SecretValue, KeeperError> {
         let reason = if request.sink != Sink::TrustedEmbedder {
             Reason::SinkNotAllowed
         } else if request.backend != self.backend.backend_type() {
@@ -88,18 +163,18 @@ impl<B: SecretBackend, A: AuditSink> Keeper<B, A> {
         } else {
             Decision::Deny
         };
-        let mut record = AuditRecord {
-            request_digest: digest(&request),
+        let mut record = AuditRecord::new(
+            RequestDigest::for_request(&request),
             decision,
             reason,
-            policy_hash: None,
-            evidence: None,
-            version: None,
-            outcome: Outcome::Decision,
-        };
-        self.audit.record(&record).map_err(|_| audit_error())?;
+            Outcome::Decision,
+        );
+        self.audit
+            .record(&record)
+            .await
+            .map_err(|_| KeeperError::AuditUnacknowledged)?;
         if decision == Decision::Deny {
-            return Err(VaultError::Other("Secret read was denied by the keeper floor; check the requested backend, asset, and sink before retrying.".into()));
+            return Err(KeeperError::Denied(reason));
         }
         let authorization = Authorization {
             asset: request.asset,
@@ -112,37 +187,20 @@ impl<B: SecretBackend, A: AuditSink> Keeper<B, A> {
                 record.outcome = Outcome::Released;
                 record.version = outcome.version;
                 record.evidence = outcome.evidence;
-                self.audit.record(&record).map_err(|_| audit_error())?;
+                self.audit
+                    .record(&record)
+                    .await
+                    .map_err(|_| KeeperError::AuditUnacknowledged)?;
                 Ok(outcome.value)
             }
             Err(_) => {
                 record.outcome = Outcome::BackendFailed;
-                self.audit.record(&record).map_err(|_| audit_error())?;
-                Err(VaultError::Other("Secret read failed because the custody backend could not retrieve it; check the backend and asset before retrying.".into()))
+                self.audit
+                    .record(&record)
+                    .await
+                    .map_err(|_| KeeperError::AuditUnacknowledged)?;
+                Err(KeeperError::CustodyFailed)
             }
         }
     }
-}
-
-/// Length-delimited fields prevent ambiguous request encodings from colliding.
-fn digest(request: &ReadRequest) -> [u8; 32] {
-    let mut hash = Sha256::new();
-    for field in [
-        b"vaultkeeper-read-v1".as_slice(),
-        request.backend.as_bytes(),
-        request.asset.as_bytes(),
-        b"reveal",
-        match request.sink {
-            Sink::TrustedEmbedder => b"trusted-embedder",
-            Sink::Other => b"other",
-        },
-    ] {
-        hash.update((field.len() as u64).to_be_bytes());
-        hash.update(field);
-    }
-    hash.finalize().into()
-}
-
-fn audit_error() -> VaultError {
-    VaultError::Other("Secret read could not complete because its audit record was not acknowledged; restore the audit sink and retry.".into())
 }

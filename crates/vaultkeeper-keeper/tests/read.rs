@@ -2,7 +2,8 @@
 use std::sync::{Arc, Mutex};
 use vaultkeeper_custody::{CustodyOutcome, SecretValue, VaultError, backend::SecretBackend};
 use vaultkeeper_keeper::{
-    AuditRecord, AuditSink, Decision, Keeper, Operation, Outcome, ReadRequest, Reason, Sink,
+    AuditRecord, AuditSink, Decision, Keeper, KeeperError, Operation, Outcome, ReadRequest, Reason,
+    RequestDigest, Sink,
 };
 
 const SECRET: &[u8] = b"sentinel-secret\xff";
@@ -15,8 +16,10 @@ struct State {
     backend_fails: bool,
 }
 struct Audit(Arc<Mutex<State>>);
+#[async_trait::async_trait]
 impl AuditSink for Audit {
-    fn record(&self, record: &AuditRecord) -> Result<(), VaultError> {
+    async fn record(&self, record: &AuditRecord) -> Result<(), VaultError> {
+        tokio::task::yield_now().await;
         let mut state = self.0.lock().unwrap();
         state.events.push(
             match record.outcome {
@@ -78,12 +81,12 @@ impl SecretBackend for Backend {
     }
 }
 fn request() -> ReadRequest {
-    ReadRequest {
-        backend: "test".into(),
-        asset: "asset-a".into(),
-        operation: Operation::Reveal,
-        sink: Sink::TrustedEmbedder,
-    }
+    ReadRequest::new(
+        "test".into(),
+        "asset-a".into(),
+        Operation::Reveal,
+        Sink::TrustedEmbedder,
+    )
 }
 fn keeper(state: &Arc<Mutex<State>>) -> Keeper<Backend, Audit> {
     Keeper::new(Backend(state.clone()), Audit(state.clone()))
@@ -113,23 +116,52 @@ async fn allowed_read_records_before_each_boundary() {
 
 #[tokio::test]
 async fn floor_denies_untrusted_sink_and_wrong_backend() {
-    for request in [
-        ReadRequest {
-            sink: Sink::Other,
-            ..request()
-        },
-        ReadRequest {
-            backend: "other".into(),
-            ..request()
-        },
+    for (request, reason) in [
+        (
+            ReadRequest::new(
+                "test".into(),
+                "asset-a".into(),
+                Operation::Reveal,
+                Sink::Other,
+            ),
+            Reason::SinkNotAllowed,
+        ),
+        (
+            ReadRequest::new(
+                "other".into(),
+                "asset-a".into(),
+                Operation::Reveal,
+                Sink::TrustedEmbedder,
+            ),
+            Reason::NotConfigured,
+        ),
+        (
+            ReadRequest::new(
+                "test".into(),
+                "".into(),
+                Operation::Reveal,
+                Sink::TrustedEmbedder,
+            ),
+            Reason::PolicyError,
+        ),
     ] {
         let state = Arc::new(Mutex::new(State::default()));
-        assert!(keeper(&state).read(request).await.is_err());
+        assert_eq!(
+            keeper(&state).read(request).await.unwrap_err(),
+            KeeperError::Denied(reason)
+        );
         let state = state.lock().unwrap();
         assert_eq!(state.events, ["decision"]);
         assert_eq!(state.records[0].decision, Decision::Deny);
         assert_ne!(state.records[0].reason, Reason::Allowed);
     }
+}
+
+#[test]
+fn denial_reasons_expose_specified_stable_codes() {
+    assert_eq!(Reason::SinkNotAllowed.as_str(), "sink-not-allowed");
+    assert_eq!(Reason::NotConfigured.as_str(), "not-configured");
+    assert_eq!(Reason::PolicyError.as_str(), "policy-error");
 }
 
 #[tokio::test]
@@ -143,6 +175,7 @@ async fn audit_failure_prevents_or_discards_material() {
             ..State::default()
         }));
         let error = keeper(&state).read(request()).await.unwrap_err();
+        assert_eq!(error, KeeperError::AuditUnacknowledged);
         assert!(!format!("{error:?} {error}").contains("sentinel-secret"));
         assert_eq!(state.lock().unwrap().events, expected);
     }
@@ -155,6 +188,7 @@ async fn backend_failure_is_recorded_without_exposing_diagnostics() {
         ..State::default()
     }));
     let error = keeper(&state).read(request()).await.unwrap_err();
+    assert_eq!(error, KeeperError::CustodyFailed);
     assert!(!format!("{error:?} {error}").contains("sentinel-secret"));
     let state = state.lock().unwrap();
     assert_eq!(state.events, ["decision", "retrieve:asset-a", "release"]);
@@ -168,18 +202,24 @@ async fn digest_binds_each_request_field() {
     let keeper = keeper(&state);
     for request in [
         request(),
-        ReadRequest {
-            asset: "asset-b".into(),
-            ..request()
-        },
-        ReadRequest {
-            backend: "other".into(),
-            ..request()
-        },
-        ReadRequest {
-            sink: Sink::Other,
-            ..request()
-        },
+        ReadRequest::new(
+            "test".into(),
+            "asset-b".into(),
+            Operation::Reveal,
+            Sink::TrustedEmbedder,
+        ),
+        ReadRequest::new(
+            "other".into(),
+            "asset-a".into(),
+            Operation::Reveal,
+            Sink::TrustedEmbedder,
+        ),
+        ReadRequest::new(
+            "test".into(),
+            "asset-a".into(),
+            Operation::Reveal,
+            Sink::Other,
+        ),
     ] {
         let _ = keeper.read(request).await;
     }
@@ -191,4 +231,55 @@ async fn digest_binds_each_request_field() {
         .map(|record| record.request_digest)
         .collect();
     assert_eq!(digests.len(), 4);
+    assert_eq!(
+        state.records[0].request_digest,
+        RequestDigest::for_request(&request())
+    );
+    assert_eq!(state.records[0].request_digest.as_bytes().len(), 48);
+    let expected = "a92d0f51e6311f2f1a0ae39714fa25d6333da7433a02ca7fa6b12293055fa53452ee6f51f9be5db5c460da1ed961fd29";
+    let actual: String = RequestDigest::for_request(&request())
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(actual, expected);
+    let left = ReadRequest::new("ab".into(), "c".into(), Operation::Reveal, Sink::Other);
+    let right = ReadRequest::new("a".into(), "bc".into(), Operation::Reveal, Sink::Other);
+    assert_ne!(
+        RequestDigest::for_request(&left),
+        RequestDigest::for_request(&right)
+    );
+}
+
+#[tokio::test]
+async fn unacknowledged_records_take_precedence_over_denial_and_custody_failure() {
+    let denied_state = Arc::new(Mutex::new(State {
+        fail_audit: 1,
+        ..State::default()
+    }));
+    let denied = ReadRequest::new(
+        "test".into(),
+        "asset-a".into(),
+        Operation::Reveal,
+        Sink::Other,
+    );
+    assert_eq!(
+        keeper(&denied_state).read(denied).await.unwrap_err(),
+        KeeperError::AuditUnacknowledged
+    );
+    assert_eq!(denied_state.lock().unwrap().events, ["decision"]);
+
+    let failed_state = Arc::new(Mutex::new(State {
+        fail_audit: 2,
+        backend_fails: true,
+        ..State::default()
+    }));
+    assert_eq!(
+        keeper(&failed_state).read(request()).await.unwrap_err(),
+        KeeperError::AuditUnacknowledged
+    );
+    assert_eq!(
+        failed_state.lock().unwrap().records[1].outcome,
+        Outcome::BackendFailed
+    );
 }

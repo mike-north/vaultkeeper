@@ -8,4 +8,4 @@ mod audit;
 mod flow;
 
 pub use audit::{AuditRecord, AuditSink, Decision, Outcome, Reason};
-pub use flow::{Keeper, Operation, ReadRequest, Sink};
+pub use flow::{Keeper, KeeperError, Operation, ReadRequest, RequestDigest, Sink};
