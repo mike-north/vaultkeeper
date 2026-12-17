@@ -196,6 +196,8 @@ regular-file check then rejects the FIFO without waiting.
 
 ## Action-to-code mapping
 
+Line references on this page are to commit `5d0cce57`.
+
 | Model action | Repository behavior |
 |---|---|
 | `Begin` | Public mutation entry points: `crates/vaultkeeper-core/src/vault.rs:402-454`; `packages/vaultkeeper/src/vault.ts:1232-1297` |
