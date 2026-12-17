@@ -63,7 +63,7 @@ interface LockOwnerDescription {
 
 /**
  * Wall-clock budget for acquiring the `.vkl` lock. Matches the revocation-state
- * lock (`LOCK_WAIT_BUDGET_MS` in crates/vaultkeeper-core/src/keys/storage.rs).
+ * lock (`LOCK_WAIT_BUDGET_MS` in crates/vaultkeeper-custody/src/marker_lock.rs).
  *
  * @internal
  */
@@ -578,12 +578,27 @@ export async function withPublicationLock<T>(
   publish: () => Promise<T>,
   waitBudgetMs: number = LOCK_WAIT_BUDGET_MS,
 ): Promise<T> {
+  const held = await acquirePublicationLock(dir, waitBudgetMs, '.vkl')
+  try {
+    return await publish()
+  } finally {
+    await held()
+  }
+}
+
+/** Hold a non-expiring owner marker until release. The file store uses a
+ * distinct name because its transaction can publish keys under `.vkl`.
+ * @internal
+ */
+export async function acquirePublicationLock(
+  dir: string,
+  waitBudgetMs: number,
+  lock: '.vkl' | '.vkg',
+): Promise<() => Promise<void>> {
   const files = await lockFilesystem(dir)
   const scope = await localOwnerScope()
   const stage = await files.makeStage()
   const owner = randomBytes(12).toString('base64url')
-  const lock = '.vkl'
-  let installed = false
   try {
     if (platform() !== 'win32') await files.chmod(stage, 0o700)
     const marker = join(stage, owner)
@@ -594,8 +609,7 @@ export async function withPublicationLock<T>(
     for (let attempt = 0; ; attempt++) {
       try {
         await files.rename(stage, lock)
-        installed = true
-        break
+        return () => removeOwnedLock(files, lock, owner)
       } catch (error) {
         // ENOTDIR: a non-directory entry occupies the lock name.
         const occupied =
@@ -604,6 +618,8 @@ export async function withPublicationLock<T>(
         if (!occupied) throw error
         await reclaimLock(files, lock, scope)
         const waited = Date.now() - started
+        // A try-lock retries once after inspecting a possibly abandoned owner.
+        if (waitBudgetMs === 0 && attempt === 0) continue
         if (waited >= waitBudgetMs) {
           throw new PublicationLockTimeoutError(
             join(files.directory, lock),
@@ -615,8 +631,8 @@ export async function withPublicationLock<T>(
         await setTimeout(retryPauseMs(attempt))
       }
     }
-    return await publish()
-  } finally {
-    await removeOwnedLock(files, installed ? lock : stage, owner)
+  } catch (error) {
+    await removeOwnedLock(files, stage, owner)
+    throw error
   }
 }

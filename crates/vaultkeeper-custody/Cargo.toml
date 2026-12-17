@@ -22,6 +22,10 @@ pkcs8 = { workspace = true }
 hkdf = { workspace = true }
 argon2 = { workspace = true }
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = { workspace = true }
+wasm-bindgen-futures = { workspace = true }
+
 [dev-dependencies]
 tokio = { workspace = true }
 serial_test = { workspace = true }

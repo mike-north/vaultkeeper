@@ -2,8 +2,9 @@
 //! The format crate owns entry authentication and conversion. This module
 //! deals only with the names, ciphertext and transaction state on disk.
 
-use super::{FileBackend, SECRET_SUFFIX, hex_decode, hex_encode, signing_store};
+use super::{FileBackend, RecordBeforeWrite, SECRET_SUFFIX, hex_decode, hex_encode, signing_store};
 use crate::errors::VaultError;
+use crate::marker_lock::{LockWait, acquire_lock_at};
 use std::path::{Path, PathBuf};
 use vaultkeeper_store_format::{self as format, Vault, VaultEntry};
 
@@ -22,7 +23,7 @@ const FORMAT_MARKER_CONTENT: &[u8] = b"vaultkeeper-file-store:2\n";
 /// Ciphertext originals, addressed by their original names. A retry may
 /// reuse a backup only when the original bytes still agree.
 const BACKUP_DIR: &str = ".backup-v1";
-/// Both runtimes claim this empty file exclusively before mutating the store.
+/// Recoverable marker shared by both runtimes before either mutates the store.
 const MIGRATION_LOCK: &str = ".vkm";
 
 /// One physical record. Both established and secret-only files must be
@@ -77,76 +78,102 @@ impl FileBackend {
                 message: "File store migration requires atomic file replacement".into(),
             });
         }
-        self.with_file_writer(&directory, self.migrate_entries(&directory, dry_run))
+        self.with_store_lock(&directory, false, self.migrate_entries(&directory, dry_run))
             .await
     }
 
-    /// Hold the same exclusive lock for store, delete, preview and upgrade.
-    /// An interrupted process leaves the lock for offline operator recovery.
+    /// Ordinary operations queue under the same ownership as migration.
     pub(super) async fn with_file_writer<T>(
         &self,
         directory: &Path,
         operation: impl Future<Output = Result<T, VaultError>>,
     ) -> Result<T, VaultError> {
-        let lock = directory.join(MIGRATION_LOCK);
-        match self.host.try_create_lock_file(&lock, b"").await {
-            Ok(()) => self.release_registration(&lock, operation.await).await,
-            Err(error) if super::has_fs_code(&error, "EEXIST") => Err(busy(&lock)),
-            Err(VaultError::Filesystem {
-                message,
-                path,
-                code,
-                ..
-            }) => Err(VaultError::Filesystem {
-                message,
-                path,
-                code,
-                permission: "write".into(),
-            }),
-            Err(error) => Err(error),
-        }
+        self.with_store_lock(directory, true, operation).await
     }
 
-    /// Surface cleanup failures without losing the cause of an operation that failed.
-    async fn release_registration<T>(
+    /// A long upgrade may outlive the marker lock's stale threshold. Hold
+    /// the process-lifetime guard through rollback and backup retirement.
+    async fn with_store_lock<T>(
         &self,
-        path: &Path,
-        result: Result<T, VaultError>,
+        directory: &Path,
+        wait: bool,
+        operation: impl Future<Output = Result<T, VaultError>>,
     ) -> Result<T, VaultError> {
-        match self.host.delete_file(path).await {
-            Ok(()) => result,
-            Err(cleanup) => Err(VaultError::Other(format!(
-                "{} could not release file store lock {}: {cleanup}",
-                match result {
-                    Ok(_) => "Operation finished but".to_string(),
-                    Err(error) => format!("{error}; also"),
-                },
-                path.display()
-            ))),
+        let path = directory.join(MIGRATION_LOCK);
+        let map_contention = |error| {
+            if super::has_fs_code(&error, "EEXIST") {
+                busy(&path)
+            } else {
+                error
+            }
+        };
+        let process = self
+            .host
+            .lock_file_store(directory, wait)
+            .await
+            .map_err(map_contention)?;
+        if !wait && process.is_none() {
+            return Err(VaultError::LockingNotSupported {
+                message: "File store migration requires a process-lifetime store lock".into(),
+            });
         }
+        let budget = if wait {
+            LockWait::unbounded()
+        } else {
+            LockWait::start(0)
+        };
+        let guard = acquire_lock_at(self.host.as_ref(), path.clone(), budget, process.is_some())
+            .await
+            .map_err(map_contention)?;
+        let result = operation.await;
+        let released = guard.release().await;
+        if let Some(process) = process {
+            process.release().await;
+        }
+        let value = result?;
+        released?;
+        Ok(value)
     }
 
-    /// Deletion cannot succeed while recovery ciphertext might still contain
-    /// the requested secret. Migration owns the recovery namespace and must
-    /// reconcile it under the same lock before deletion can continue.
-    pub(super) async fn refuse_pending_backups(&self, directory: &Path) -> Result<(), VaultError> {
-        if !self.backup_names(directory).await?.is_empty() {
-            return Err(migration_error(
-                "Pending migration backups. Run `vaultkeeper migrate --offline` before deleting",
-            ));
+    /// Locate only this ID's recovery copies before deleting the live entry.
+    pub(super) async fn backups_for_deletion(
+        &self,
+        directory: &Path,
+        id: &str,
+        retire_stages: bool,
+    ) -> Result<Vec<PathBuf>, VaultError> {
+        let backup = directory.join(BACKUP_DIR);
+        let names = self.backup_names(directory, retire_stages).await?;
+        if retire_stages
+            && names
+                .iter()
+                .any(|name| entry_id(&name.to_ascii_lowercase()).is_none())
+        {
+            return Err(migration_error(format!(
+                "Unrecognized migration backup in {}",
+                backup.display()
+            )));
         }
-        Ok(())
+        Ok(names
+            .into_iter()
+            .filter(|name| entry_id(&name.to_ascii_lowercase()).as_deref() == Some(id))
+            .map(|name| backup.join(name))
+            .collect())
     }
 
     /// Enumerate every recovery file, including those left by previous runs.
-    async fn backup_names(&self, directory: &Path) -> Result<Vec<String>, VaultError> {
+    async fn backup_names(
+        &self,
+        directory: &Path,
+        retire_stages: bool,
+    ) -> Result<Vec<String>, VaultError> {
         let path = directory.join(BACKUP_DIR);
         let result = async {
             self.ensure_unaliased(&path).await?;
             self.host.list_dir(&path).await
         }
         .await;
-        match result {
+        let names = match result {
             // Some existing stores have room in the path budget for `.key`
             // but not for `.backup-v1`. A parent inventory can prove absence.
             Err(error) if super::has_fs_code(&error, "ENAMETOOLONG") => {
@@ -160,6 +187,50 @@ impl FileBackend {
                 Ok(Vec::new())
             }
             result => result,
+        }?;
+        let mut records = Vec::new();
+        for name in names {
+            if publication_metadata(&name) {
+                continue;
+            }
+            if is_backup_stage(&name) {
+                if retire_stages {
+                    self.remove_backup_stage(&path.join(name)).await?;
+                }
+            } else {
+                records.push(name);
+            }
+        }
+        Ok(records)
+    }
+
+    /// The private stage contains no unique recovery data. Before a backup
+    /// is published the primary still holds the original, and after a link
+    /// publication the backup has another name for the same inode.
+    async fn remove_backup_stage(&self, path: &Path) -> Result<(), VaultError> {
+        match self.host.read_regular_file_snapshot(path, 0, false).await {
+            Ok(_) => self.remove_migration_backup(path).await,
+            Err(error)
+                if super::has_fs_code(&error, "EFBIG") || super::has_fs_code(&error, "EMLINK") =>
+            {
+                self.remove_migration_backup(path).await
+            }
+            Err(error) if super::has_fs_code(&error, "ELOOP") => {
+                self.ensure_unaliased(path).await?;
+                for name in self.host.list_dir(path).await? {
+                    if name != "c" {
+                        return Err(migration_error(format!(
+                            "Invalid migration stage at {}",
+                            path.display()
+                        )));
+                    }
+                    // No read is needed. The directory is unaliased and the
+                    // unlink removes the stage's own directory entry.
+                    self.remove_migration_backup(&path.join(name)).await?;
+                }
+                Ok(())
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -214,7 +285,9 @@ impl FileBackend {
         };
         for name in names {
             let Some(id) = entry_id(&name) else {
-                if name.ends_with(".enc") || name.ends_with(".sec") {
+                if name.to_ascii_lowercase().ends_with(".enc")
+                    || name.to_ascii_lowercase().ends_with(".sec")
+                {
                     return Err(migration_error(format!(
                         "Unrecognized file store entry: {name}"
                     )));
@@ -327,7 +400,7 @@ impl FileBackend {
             Some(bytes) if bytes == FORMAT_MARKER_CONTENT => true,
             Some(_) => return Err(migration_error("Invalid file store format marker")),
         };
-        let backup_names = self.backup_names(directory).await?;
+        let backup_names = self.backup_names(directory, !dry_run).await?;
         let recovery_key = if backup_names.is_empty() {
             None
         } else {
@@ -398,28 +471,26 @@ impl FileBackend {
         let result = async {
             for (index, (original, entry)) in originals.iter().zip(&upgraded.entries).enumerate() {
                 let content = entry.envelope.as_bytes();
-                match &original.recovery {
+                let expected = match &original.recovery {
                     Some(Recovery { previous: None }) => {
                         if !self
                             .host
-                            .write_file_if_absent(&original.path, content, 0o600)
+                            .publish_recovered_entry(&original.path, content, &backup)
                             .await?
                         {
                             return Err(changed(&original.path));
                         }
+                        written.push(index);
+                        continue;
                     }
                     Some(Recovery {
                         previous: Some(bytes),
-                    }) => {
-                        self.publish_file_checked(&original.path, content, Some(bytes))
-                            .await?;
-                    }
-                    None if content != original.bytes => {
-                        self.publish_file_checked(&original.path, content, Some(&original.bytes))
-                            .await?;
-                    }
+                    }) => RecordBeforeWrite::Exact(bytes),
+                    None if content != original.bytes => RecordBeforeWrite::Exact(&original.bytes),
                     None => continue,
-                }
+                };
+                self.publish_with_stage(&original.path, content, Some(&backup), expected)
+                    .await?;
                 written.push(index);
             }
             for (original, entry) in originals.iter().zip(&upgraded.entries) {
@@ -445,10 +516,11 @@ impl FileBackend {
             for index in written {
                 let original = &originals[index];
                 if self
-                    .publish_file_checked(
+                    .publish_with_stage(
                         &original.path,
                         &original.bytes,
-                        Some(upgraded.entries[index].envelope.as_bytes()),
+                        Some(&backup),
+                        RecordBeforeWrite::Exact(upgraded.entries[index].envelope.as_bytes()),
                     )
                     .await
                     .is_err()
@@ -467,16 +539,20 @@ impl FileBackend {
         }
         // Cleanup follows the commit point. A failed unlink leaves a valid
         // marked store and a backup that the next invocation must retire.
-        for name in self.backup_names(directory).await? {
-            let path = backup.join(name);
-            self.host.delete_file(&path).await.map_err(|error| {
-                migration_error(format!(
-                    "Could not remove migration backup {}: {error}",
-                    path.display()
-                ))
-            })?;
+        for name in self.backup_names(directory, true).await? {
+            self.remove_migration_backup(&backup.join(name)).await?;
         }
         Ok(report)
+    }
+
+    /// Report cleanup failure before a mutation claims the old copy is gone.
+    pub(super) async fn remove_migration_backup(&self, path: &Path) -> Result<(), VaultError> {
+        self.host.delete_file(path).await.map_err(|error| {
+            migration_error(format!(
+                "Could not remove migration backup {}: {error}",
+                path.display()
+            ))
+        })
     }
 
     /// Compare through the same no-follow, single-link read used by migration.
@@ -494,6 +570,42 @@ impl FileBackend {
         }
         Ok(bytes)
     }
+}
+
+/// Base64url names have no path separators and cannot name an entry.
+fn stage_token(name: &str, length: usize) -> bool {
+    name.len() == length
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+/// Lock owner directories in the backup namespace contain metadata only.
+fn publication_metadata(name: &str) -> bool {
+    name == ".vkl"
+        || name
+            .strip_prefix(".vkt-")
+            .is_some_and(|token| stage_token(token, 6))
+}
+
+/// Match private stages written by the native and Node publishers. These
+/// names are reserved only in the migration-owned backup directory.
+fn is_backup_stage(name: &str) -> bool {
+    stage_token(name, 2)
+        || stage_token(name, 4)
+        || ((1..=32).contains(&name.len()) && name.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        || name
+            .strip_prefix(".vk-")
+            .is_some_and(|token| stage_token(token, 12))
+        || name
+            .strip_prefix(".v")
+            .is_some_and(|token| stage_token(token, 2))
+        || name.strip_prefix('.').is_some_and(|token| {
+            [1, 2, 12].iter().any(|length| stage_token(token, *length))
+                || token.strip_suffix(".t").is_some_and(|hex| {
+                    hex.len() == 16 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+        })
 }
 
 /// Operator guidance for an occupied store write lock.

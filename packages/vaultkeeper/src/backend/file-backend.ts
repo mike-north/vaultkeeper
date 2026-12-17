@@ -60,7 +60,8 @@ import { afterPublicationSettles, makeOwnerOnlyDir, publishKeyFile } from '../ut
 import { getDefaultConfigDir, getPlatformDefaultConfigDir } from '../config.js'
 import {
   migrateFileEntries,
-  refusePendingMigrationBackups,
+  backupsForDeletion,
+  removeMigrationBackup,
   withFileWriter,
 } from './file-migration.js'
 import type { FileStoreMigrationReport } from '../file-store-migration.js'
@@ -409,6 +410,7 @@ async function getOrCreateKey(
   isSigningEntry: (entryPath: string) => Promise<boolean>,
   dangerouslySkipAclCheck: boolean,
   publication: WrapKeyPublication = 'ordinary',
+  keyWasMissing = false,
 ): Promise<Buffer> {
   // Creation publishes by hard link (or a `.vkl`-guarded rename) and repair by
   // rename, which never write through a link, and the key and its repair
@@ -427,7 +429,7 @@ async function getOrCreateKey(
         { path: path.join(storageDir, SIGNING_DIR_NAME), suffixes: [SECRET_SUFFIX] },
       ],
     },
-    { noFollow: true, dangerouslySkipAclCheck },
+    { noFollow: true, dangerouslySkipAclCheck, keyWasMissing },
   )
 }
 
@@ -501,11 +503,32 @@ export class FileBackend implements ListableBackend, SigningBackend {
   async store(id: string, secret: string): Promise<void> {
     const storageDir = this.#storageDir
     await ensureStorageDir(storageDir)
-    return withFileWriter(storageDir, () => this.#storeSecret(storageDir, id, secret))
+    // Probe first-use absence before queuing. Enrollment checks for sealed
+    // records under the lock and an exclusive publish adopts a key created
+    // by the preceding writer. An existing key is opened under the lock.
+    const keyWasMissing = await readFileThroughHandle(
+      path.join(storageDir, KEY_FILE),
+      'store key',
+      {
+        maxBytes: 0,
+        settleHardLinks: false,
+      },
+    ).then(
+      ({ kind }) => kind === 'absent',
+      () => false,
+    )
+    return withFileWriter(storageDir, (resolved) =>
+      this.#storeSecret(resolved, id, secret, keyWasMissing && resolved === storageDir),
+    )
   }
 
   /** Store while registered with the primary directory's migration lock. */
-  async #storeSecret(storageDir: string, id: string, secret: string): Promise<void> {
+  async #storeSecret(
+    storageDir: string,
+    id: string,
+    secret: string,
+    keyWasMissing: boolean,
+  ): Promise<void> {
     const secretOnlyPath = getEntryPath(storageDir, id, SECRET_ONLY_SUFFIX)
     let entryPath = getEntryPath(storageDir, id, SECRET_SUFFIX)
     if (await regularEntryExists(secretOnlyPath, 'secret file')) {
@@ -534,6 +557,8 @@ export class FileBackend implements ListableBackend, SigningBackend {
       storageDir,
       (entryPath) => this.#isProvenSigningEntry(entryPath),
       this.#dangerouslySkipAclCheck,
+      'ordinary',
+      keyWasMissing,
     )
     let encrypted: string
     try {
@@ -623,15 +648,19 @@ export class FileBackend implements ListableBackend, SigningBackend {
 
   async delete(id: string): Promise<void> {
     await ensureStorageDir(this.#storageDir)
-    return withFileWriter(this.#storageDir, async () => {
-      await refusePendingMigrationBackups(this.#storageDir)
-      return this.#deleteSecret(id)
+    return withFileWriter(this.#storageDir, async (storageDir) => {
+      const backups = await backupsForDeletion(storageDir, id, true)
+      try {
+        await this.#deleteSecret(storageDir, id)
+      } catch (error) {
+        if (!(error instanceof SecretNotFoundError) || backups.length === 0) throw error
+      }
+      for (const backup of backups) await removeMigrationBackup(backup)
     })
   }
 
   /** Retire current and fallback lookup names while registered as a writer. */
-  async #deleteSecret(id: string): Promise<void> {
-    const storageDir = this.#storageDir
+  async #deleteSecret(storageDir: string, id: string): Promise<void> {
     const legacyDir = this.#legacyStorageDir
     if (legacyDir === undefined || (await sameStorageDirectory(storageDir, legacyDir))) {
       if (await this.#tryDeleteFrom(storageDir, id)) return
@@ -654,7 +683,7 @@ export class FileBackend implements ListableBackend, SigningBackend {
       // suppresses it and the link refusal is what the caller must act on.
       await publishDeletionMarker(storageDir, id)
       try {
-        await this.#tryDeleteFrom(legacyDir, id)
+        await this.#retireFallback(storageDir, legacyDir, id)
       } catch {
         // Reported by the retry the refusal asks for.
       }
@@ -662,7 +691,9 @@ export class FileBackend implements ListableBackend, SigningBackend {
     }
     let legacyExists: boolean
     try {
-      legacyExists = await this.#secretEntryPresent(legacyDir, id)
+      legacyExists =
+        (await this.#secretEntryPresent(legacyDir, id)) ||
+        (await backupsForDeletion(legacyDir, id)).length > 0
     } catch (err) {
       // A broken legacy store (EACCES, ENOTDIR, ...) must not make the
       // requested id unrevocable. The marker suppresses any legacy copy for
@@ -689,7 +720,7 @@ export class FileBackend implements ListableBackend, SigningBackend {
     // Retire fallback first so the current credential remains visible until
     // its own unlink and fallback can never resurface between the two.
     try {
-      await this.#tryDeleteFrom(legacyDir, id)
+      await this.#retireFallback(storageDir, legacyDir, id)
     } catch (err) {
       // A legacy unlink failure must not leave the requested id retrievable.
       // Suppress the legacy copy durably, remove the current entry this
@@ -702,6 +733,22 @@ export class FileBackend implements ListableBackend, SigningBackend {
     }
 
     if (currentExists) await this.#tryDeleteFrom(storageDir, id)
+  }
+
+  /** A configured store can point at this fallback independently. Its
+   * migration must exclude these unlinks and recovery-copy retirement too. */
+  async #retireFallback(storageDir: string, legacyDir: string, id: string): Promise<void> {
+    // The legacy location is optional. Never create it just to lock a delete.
+    const resolved = await fs.realpath(legacyDir).catch((error: unknown) => {
+      if (isMissing(error)) return undefined
+      throw toFilesystemError(error, 'legacy store directory', legacyDir, 'delete')
+    })
+    if (resolved === undefined || resolved === storageDir) return
+    await withFileWriter(resolved, async (directory) => {
+      const backups = await backupsForDeletion(directory, id, true)
+      await this.#tryDeleteFrom(directory, id)
+      for (const backup of backups) await removeMigrationBackup(backup)
+    })
   }
 
   /**
@@ -1168,9 +1215,9 @@ export class FileBackend implements ListableBackend, SigningBackend {
   // --- Signing contract (SigningBackend) ---
 
   /** On-disk path of the encrypted private key for a signing-key id. */
-  #signingKeyPath(id: string): string {
+  #signingKeyPath(id: string, directory = this.#signingDir): string {
     const safeId = Buffer.from(id, 'utf8').toString('hex')
-    return path.join(this.#signingDir, `${safeId}.pem.enc`)
+    return path.join(directory, `${safeId}.pem.enc`)
   }
 
   /**
@@ -1211,18 +1258,19 @@ export class FileBackend implements ListableBackend, SigningBackend {
       )
     }
     await ensureStorageDir(this.#storageDir)
-    return withFileWriter(this.#storageDir, () => this.#generateSigningKey(id))
+    return withFileWriter(this.#storageDir, (directory) => this.#generateSigningKey(directory, id))
   }
 
   /** Enrollment can initialize the same store key as an ordinary writer. */
-  async #generateSigningKey(id: string): Promise<void> {
+  async #generateSigningKey(storageDir: string, id: string): Promise<void> {
+    const signingDir = path.join(storageDir, SIGNING_DIR_NAME)
     try {
-      await makeOwnerOnlyDir(this.#signingDir)
+      await makeOwnerOnlyDir(signingDir)
     } catch (err) {
-      throw toFilesystemError(err, 'signing-key directory', this.#signingDir, 'create')
+      throw toFilesystemError(err, 'signing-key directory', signingDir, 'create')
     }
 
-    const keyPath = this.#signingKeyPath(id)
+    const keyPath = this.#signingKeyPath(id, signingDir)
     // Never silently replace an existing signing key — a regenerated key would
     // invalidate every previously exported/pinned public key (a signature-trust
     // break). Probe for an existing key, but distinguish the three outcomes:
@@ -1251,7 +1299,7 @@ export class FileBackend implements ListableBackend, SigningBackend {
     const { privateKey } = crypto.generateKeyPairSync(ML_DSA_87_KEY_TYPE)
     const pkcs8Pem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
     const wrapKey = await getOrCreateKey(
-      this.#storageDir,
+      storageDir,
       (entryPath) => this.#isProvenSigningEntry(entryPath),
       this.#dangerouslySkipAclCheck,
       'atomic',

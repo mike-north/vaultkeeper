@@ -294,6 +294,9 @@ export interface KeyReadOptions {
 /** Keep the caller's write policy with key enrollment and repair. */
 interface KeyWriteOptions extends KeyReadOptions {
   readonly dangerouslySkipAclCheck?: boolean
+  /** An earlier no-follow probe found no key. Enrollment still uses an
+   * exclusive publish and reopens a key installed before it could publish. */
+  readonly keyWasMissing?: boolean
 }
 
 /**
@@ -517,8 +520,9 @@ export async function replaceFile(
   content: string | Buffer,
   resource: string,
   beforeReplace?: () => Promise<void>,
+  stageDirectory?: string,
 ): Promise<void> {
-  await publishFile(dest, content, resource, 'replace', undefined, beforeReplace)
+  await publishFile(dest, content, resource, 'replace', undefined, beforeReplace, stageDirectory)
 }
 
 /**
@@ -773,7 +777,8 @@ export async function openWrapKeyUnlessSealed(
   let reason: string
   let malformed: boolean
   try {
-    const existing = await readKeyForWrite(keyPath, options)
+    const existing =
+      options.keyWasMissing === true ? undefined : await readKeyForWrite(keyPath, options)
     if (existing !== undefined) return existing
     reason = 'Missing key material'
     malformed = false

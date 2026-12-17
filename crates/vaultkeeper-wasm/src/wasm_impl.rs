@@ -525,6 +525,31 @@ struct JsTrustLock {
     release: Function,
 }
 
+/// Keep the Node owner's callback until explicit release or cancellation.
+struct JsFileStoreLock {
+    acquired: JsValue,
+    release: Option<Function>,
+}
+
+impl Drop for JsFileStoreLock {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            let _ = release.call0(&self.acquired);
+        }
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl vaultkeeper_core::backend::FileStoreGuard for JsFileStoreLock {
+    async fn release(mut self: Box<Self>) {
+        if let Some(release) = self.release.take()
+            && let Ok(promise) = release.call0(&self.acquired)
+        {
+            let _ = JsFuture::from(Promise::from(promise)).await;
+        }
+    }
+}
+
 impl Drop for JsTrustLock {
     fn drop(&mut self) {
         let _ = self.release.call0(&self.acquired);
@@ -745,6 +770,36 @@ impl HostPlatform for JsHostPlatform {
             .filter(|value| !value.is_empty())
             .ok_or_else(|| js_err("lockTrustManifest must return the resolved directory"))?;
         Ok((PathBuf::from(directory), Box::new(guard)))
+    }
+
+    async fn lock_file_store(
+        &self,
+        directory: &Path,
+        wait: bool,
+    ) -> Result<Option<Box<dyn vaultkeeper_core::backend::FileStoreGuard>>, VaultError> {
+        let name = "lockFileStore";
+        let permission = if wait { "write" } else { "lock" };
+        let callback = Reflect::get(&self.host, &JsValue::from_str(name))
+            .map_err(|e| fs_rejection_to_vault_error(&e, directory, permission))?;
+        if callback.is_undefined() {
+            return Ok(None);
+        }
+        let callback = callback
+            .dyn_into::<Function>()
+            .map_err(|_| js_err("lockFileStore is not a function"))?;
+        let promise = callback
+            .call2(
+                &self.host,
+                &JsValue::from_str(&directory.to_string_lossy()),
+                &JsValue::from_bool(wait),
+            )
+            .map_err(|e| fs_rejection_to_vault_error(&e, directory, permission))?;
+        let acquired = JsFuture::from(Promise::from(promise))
+            .await
+            .map_err(|e| fs_rejection_to_vault_error(&e, directory, permission))?;
+        let release = get_method(&acquired, "release")
+            .map_err(|_| js_err("lockFileStore must return a release function"))?;
+        Ok(Some(Box::new(JsFileStoreLock { acquired, release: Some(release) })))
     }
 
     async fn write_file_if_absent(

@@ -475,26 +475,17 @@ describe('overlapping first use', () => {
     await overlapMissingReads([
       path.join(configDir, 'keys.enc'),
       path.join(configDir, '.keys.wrap'),
+      path.join(secretsDir, '.key'),
     ])
     const [first, second] = await Promise.all([newProcess(), newProcess()])
     const records = ['first', 'second']
-    const writes = await Promise.allSettled([
-      first.store('first', 'first'),
-      second.store('second', 'second'),
-    ])
-    for (const [index, result] of writes.entries()) {
-      if (result.status === 'rejected') {
-        expect(result.reason).toMatchObject({ code: 'EEXIST', permission: 'lock' })
-        const vault = [first, second].at(index)
-        const id = records.at(index)
-        if (vault === undefined || id === undefined) throw new Error('missing writer')
+    const tokens = await Promise.all(
+      [first, second].map(async (vault, index) => {
+        const id = records[index] ?? 'unexpected'
         await vault.store(id, id)
-      }
-    }
-    const tokens = await Promise.all([
-      first.setup('first', { skipTrust: true }),
-      second.setup('second', { skipTrust: true }),
-    ])
+        return vault.setup(id, { skipTrust: true })
+      }),
+    )
 
     const reopened = await newProcess()
     for (const [index, jwe] of tokens.entries()) {
@@ -508,17 +499,8 @@ describe('overlapping first use', () => {
   it('reopens both successful file records after concurrent master-key creation', async () => {
     const first = await newProcess()
     const second = await newProcess()
-    const writes = await Promise.allSettled([
-      first.store('first', 'one'),
-      second.store('second', 'two'),
-    ])
-    for (const [index, result] of writes.entries()) {
-      if (result.status === 'rejected') {
-        expect(result.reason).toMatchObject({ code: 'EEXIST', permission: 'lock' })
-        if (index === 0) await first.store('first', 'one')
-        else await second.store('second', 'two')
-      }
-    }
+    await overlapMissingReads([path.join(secretsDir, '.key')])
+    await Promise.all([first.store('first', 'one'), second.store('second', 'two')])
 
     const reopened = await newProcess()
     const records: [string, string][] = [

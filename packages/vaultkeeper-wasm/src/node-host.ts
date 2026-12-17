@@ -30,7 +30,11 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { lockTrustManifest } from '../host/trust-lock.js'
 import { LockingNotSupportedError, VaultError } from './errors.js'
-import { PublicationLockTimeoutError, withPublicationLock } from './publication-lock.js'
+import {
+  PublicationLockTimeoutError,
+  acquirePublicationLock,
+  withPublicationLock,
+} from './publication-lock.js'
 import type {
   ExecOptions,
   FileFingerprint,
@@ -708,7 +712,24 @@ export function createNodeHost(
     ? legacyFileStoreDirFor(homedir())
     : undefined
 
+  // The filesystem-backed host keeps an owner guard across the Rust
+  // transaction, including any asynchronous I/O and rollback.
+  const filesystemOwnership = {
+    async lockFileStore(
+      directory: string,
+      wait: boolean,
+    ): Promise<{ release: () => Promise<void> }> {
+      await makeOwnerOnlyDir(directory)
+      const release = await acquirePublicationLock(
+        directory,
+        wait ? Number.POSITIVE_INFINITY : 0,
+        '.vkg',
+      )
+      return { release }
+    },
+  }
   const host: WasmHostPlatform = {
+    ...filesystemOwnership,
     async exec(
       cmd: string,
       args: string[],

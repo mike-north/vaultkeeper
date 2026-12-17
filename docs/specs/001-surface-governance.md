@@ -480,14 +480,14 @@ failure restores the replaced entries and retains their backups. If restoration 
 identifies the backup location. When the primary is missing or damaged, an authenticated backup under
 its canonical filename can restore it. A marked store can recover only from already-bound ciphertext.
 Unexpected or unsafe backup paths fail closed. A post-commit backup unlink failure returns an error and
-leaves the marked store available for a later cleanup retry. Delete refuses while any recovery files remain.
+leaves the marked store available for a later cleanup retry. Delete removes the requested secret's
+recovery copies before reporting success, including when only a recovery copy remains.
 
-Store, delete, and both migration modes hold the exclusive `.vkm` lock throughout the operation.
-Contention fails before changes to records or backup state. Older releases ignore the lock and must
-be stopped before the caller acknowledges offline access. The lock cannot detect a process that
-ignores it. An interrupted process can leave `.vkm` behind. After verifying that no vaultkeeper
-process is using the store, remove the stale lock before retrying. Leave encrypted backups in place
-for the retry to reconcile.
+Store, delete, and both migration modes hold the same exclusive lock throughout the operation.
+The process owner in `.vkg` protects the recoverable `.vkm` marker for the full transaction.
+Ordinary writes wait for the holder. A competing migration reports a busy store before changing
+records or backups. A verified process exit lets the next operation reclaim both locks. Older
+releases ignore this protocol and must be stopped before the caller acknowledges offline access.
 
 Before restoring an entry, migration compares its live ciphertext with the bytes that it published.
 A mismatch leaves the entry and backup in place and reports the incomplete restore. This comparison

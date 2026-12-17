@@ -1052,6 +1052,19 @@ fn publish_local_file(
     allow_rename: bool,
     dangerously_skip_acl_check: bool,
 ) -> Result<bool, VaultError> {
+    publish_local_file_from(path, content, mode, allow_rename, dangerously_skip_acl_check, None)
+}
+
+/// A recovery write keeps the private stage in the recovery inventory even
+/// when it installs into the primary directory.
+fn publish_local_file_from(
+    path: &Path,
+    content: &[u8],
+    mode: u32,
+    allow_rename: bool,
+    dangerously_skip_acl_check: bool,
+    stage_parent: Option<&Path>,
+) -> Result<bool, VaultError> {
     use std::io::ErrorKind;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1079,6 +1092,7 @@ fn publish_local_file(
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     create_dir_all_secure(parent).map_err(error)?;
+    let stage_parent = stage_parent.unwrap_or(parent);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -1122,7 +1136,7 @@ fn publish_local_file(
             {
                 continue;
             }
-            let dir = parent.join(name);
+            let dir = stage_parent.join(name);
             match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
                 Ok(()) => {}
                 Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
@@ -1136,7 +1150,7 @@ fn publish_local_file(
         };
         #[cfg(not(target_os = "macos"))]
         let (stage, stage_dir): (PathBuf, Option<PathBuf>) =
-            (parent.join(publication_stage_name(ticket)), None);
+            (stage_parent.join(publication_stage_name(ticket)), None);
         match options.open(&stage) {
             Ok(file) => break (stage, file, stage_dir),
             Err(err) if stage_dir.is_none() && err.kind() == ErrorKind::AlreadyExists => continue,
@@ -1759,6 +1773,15 @@ impl HostPlatform for NativeHostPlatform {
         publish_local_file(path, content, mode, false, self.dangerously_skip_acl_check)
     }
 
+    async fn publish_recovered_entry(
+        &self,
+        path: &Path,
+        content: &[u8],
+        backup_directory: &Path,
+    ) -> Result<bool, VaultError> {
+        publish_local_file_from(path, content, 0o600, false, self.dangerously_skip_acl_check, Some(backup_directory))
+    }
+
     async fn file_exists(&self, path: &Path) -> Result<bool, VaultError> {
         // `Path::exists()` swallows every error (including EACCES) and
         // reports `false`, which would let a permission failure masquerade
@@ -1891,6 +1914,27 @@ impl HostPlatform for NativeHostPlatform {
     ) -> Result<(PathBuf, Box<dyn Send>), VaultError> {
         let (directory, guard) = trust_lock::acquire(path, nonce).await?;
         Ok((directory, Box::new(guard)))
+    }
+
+    async fn lock_file_store(
+        &self,
+        directory: &Path,
+        wait: bool,
+    ) -> Result<Option<Box<dyn vaultkeeper_core::backend::FileStoreGuard>>, VaultError> {
+        let directory = directory.to_owned();
+        let guard = tokio::task::spawn_blocking(move || {
+            let error = |source: std::io::Error| VaultError::Filesystem {
+                message: format!("Failed to lock file store {}: {source}", directory.display()),
+                path: directory.display().to_string(),
+                permission: if wait { "write" } else { "lock" }.into(),
+                code: io_error_code(&source),
+            };
+            create_dir_all_secure(&directory).map_err(error)?;
+            PublicationLock::acquire_file_store(&directory, wait, error)
+        })
+        .await
+        .map_err(|error| VaultError::Other(format!("File store lock failed: {error}")))??;
+        Ok(Some(Box::new(guard)))
     }
 
     /// Claim the key-state lock file `path` with `content` as its marker.
@@ -4437,9 +4481,11 @@ mod tests {
             fs::hard_link(&old, &outside).unwrap();
             let original = fs::read(&old).unwrap();
             let err = backend.delete("victim").await.unwrap_err();
+            let resolved = fs::canonicalize(&old).unwrap();
             assert!(
-                matches!(err, VaultError::Filesystem { code: Some(code), path, .. }
-                if code == "EMLINK" && Path::new(&path) == old)
+                matches!(&err, VaultError::Filesystem { code: Some(code), path, .. }
+                if code == "EMLINK" && fs::canonicalize(path).is_ok_and(|actual| actual == resolved)),
+                "{err:?}"
             );
             assert_eq!(fs::read(&old).unwrap(), original);
             assert_eq!(fs::read(&outside).unwrap(), original);

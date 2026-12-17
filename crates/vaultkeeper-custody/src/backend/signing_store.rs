@@ -856,6 +856,17 @@ mod tests {
             self.files.lock().unwrap().remove(path);
             Ok(())
         }
+        fn supports_atomic_rename(&self) -> bool {
+            true
+        }
+        async fn rename_file(&self, from: &Path, to: &Path) -> Result<(), VaultError> {
+            let mut files = self.files.lock().unwrap();
+            let data = files.remove(from).ok_or_else(|| {
+                VaultError::Other(format!("Missing rename source {}", from.display()))
+            })?;
+            files.insert(to.to_owned(), data);
+            Ok(())
+        }
         async fn try_create_lock_file(
             &self,
             path: &Path,

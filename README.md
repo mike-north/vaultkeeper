@@ -140,15 +140,16 @@ In TypeScript, call `migrateFileStore({ configDir, dryRun, offline: true })` fro
 the same offline precaution. Both return counts and keep the
 unlocked store key and decrypted values in process for the operation only.
 
-Store, delete, and both migration modes take the same exclusive `.vkm` lock.
-A dry run creates and releases only this temporary lock. The upgrade retains
+Store, delete, and both migration modes share an exclusive store lock.
+Ordinary writes wait for the holder, while migration reports a busy store.
+Abandoned locks from a previous process are reclaimed automatically when
+its exit can be verified. A dry run changes only temporary lock state. The upgrade retains
 encrypted originals in `.backup-v1` until replacements are authenticated from
 disk. A retry uses authenticated backups for missing or damaged records and
 cleans up all recovery copies before reporting success. A marked store refuses
 unbound older ciphertext, including for recovery. If backup cleanup fails,
-migration reports an error and can be retried. Delete refuses while recovery
-copies remain. If an interrupted process leaves `.vkm`, remove the stale lock
-only after confirming the store is idle, then rerun migration.
+migration reports an error and can be retried. Delete removes recovery copies
+for the requested secret before reporting success.
 
 ## CLI usage
 

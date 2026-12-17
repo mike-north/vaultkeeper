@@ -178,24 +178,15 @@ describe('file backend without hard links', () => {
     },
   )
 
-  it('keeps both first writes readable after contention is retried without hard links', async () => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-no-hardlinks-'))
+  it('keeps both concurrent first writes readable without caller retries or hard links', async () => {
+    const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'vk-no-hardlinks-')))
     try {
       const keyPath = path.join(dir, '.key')
       const rename = vi.spyOn(fs, 'rename')
       try {
         const backend = new FileBackend(dir)
         const attempts = ['first', 'second'].map((id) => ({ id, value: `${id} value` }))
-        const results = await Promise.allSettled(
-          attempts.map(({ id, value }) => backend.store(id, value)),
-        )
-        for (const [index, result] of results.entries()) {
-          if (result.status === 'rejected') {
-            expect(result.reason).toMatchObject({ code: 'EEXIST', permission: 'lock' })
-            const attempt = attempts.at(index)
-            if (attempt !== undefined) await backend.store(attempt.id, attempt.value)
-          }
-        }
+        await Promise.all(attempts.map(({ id, value }) => backend.store(id, value)))
         expect(rename.mock.calls.filter(([, dest]) => dest === keyPath)).toHaveLength(1)
         const reopened = new FileBackend(dir)
         expect(await reopened.retrieve('first')).toBe('first value')
@@ -239,13 +230,16 @@ describe('file backend without hard links', () => {
   )
 
   it('requires atomic wrapping-key publication even if the signing subdirectory supports links', async () => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-no-hardlinks-'))
+    const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'vk-no-hardlinks-')))
     try {
       // A signing subdirectory can reside on a different filesystem from the wrapping key.
       const actual = await vi.importActual<typeof fs>('node:fs/promises')
-      vi.mocked(fs.link)
-        .mockRejectedValueOnce(Object.assign(new Error('unsupported'), { code: 'ENOTSUP' }))
-        .mockImplementation(actual.link)
+      vi.mocked(fs.link).mockImplementation(async (from, to) => {
+        if (to === path.join(dir, '.key')) {
+          throw Object.assign(new Error('unsupported'), { code: 'ENOTSUP' })
+        }
+        await actual.link(from, to)
+      })
       const backend = new FileBackend(dir)
       const result: unknown = await backend
         .generateSigningKey('signing-key:test', 'ML-DSA-87')

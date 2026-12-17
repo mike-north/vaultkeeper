@@ -87,7 +87,7 @@ let storageDir: string
 let backend: FileBackend
 
 beforeEach(async () => {
-  storageDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-file-signing-'))
+  storageDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'vk-file-signing-')))
   backend = new FileBackend(storageDir)
 })
 

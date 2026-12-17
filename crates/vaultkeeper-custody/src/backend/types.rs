@@ -5,6 +5,15 @@ use crate::types::{SigningAlgorithm, SigningPublicKey};
 pub use crate::util::key_unlock::KeyUnlock;
 use std::path::{Path, PathBuf};
 
+/// Process-lifetime ownership of a file store. Dropping initiates release
+/// on cancellation, while a completed mutation awaits release before returning.
+#[doc(hidden)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+pub trait FileStoreGuard: Send {
+    async fn release(self: Box<Self>);
+}
+
 /// Output from a subprocess execution.
 #[derive(Debug, Clone)]
 pub struct ExecOutput {
@@ -475,6 +484,32 @@ pub trait HostPlatform: Send + Sync {
     async fn file_modified_ms(&self, path: &Path) -> Result<Option<u64>, VaultError> {
         let _ = path;
         Ok(None)
+    }
+
+    /// Optional process-lifetime guard for a file-store transaction. The
+    /// built-in hosts use a common owner-marker directory so a live process
+    /// cannot lose exclusion to the marker lock's age-based takeover.
+    /// With `wait` false, contention is reported as an `EEXIST` lock error.
+    #[doc(hidden)]
+    async fn lock_file_store(
+        &self,
+        _directory: &Path,
+        _wait: bool,
+    ) -> Result<Option<Box<dyn FileStoreGuard>>, VaultError> {
+        Ok(None)
+    }
+
+    /// Publish a recovered record only if its primary name is still absent.
+    /// Filesystem hosts stage recovery writes inside the backup directory so
+    /// interrupted writes leave no copy outside the recovery inventory.
+    #[doc(hidden)]
+    async fn publish_recovered_entry(
+        &self,
+        path: &Path,
+        content: &[u8],
+        _backup_directory: &Path,
+    ) -> Result<bool, VaultError> {
+        self.write_file_if_absent(path, content, 0o600).await
     }
 
     /// Sample one file's metadata without reading its contents, following

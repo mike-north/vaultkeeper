@@ -3,8 +3,10 @@
 import * as fs from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { FilesystemError, VaultError, toFilesystemError } from '../errors.js'
+import { withMarkerLock } from '../keys/state-lock.js'
 import { readFileThroughHandle, readWrapKey, replaceFile } from '../util/at-rest.js'
 import { makeOwnerOnlyDir, publishKeyFile } from '../util/publish-file.js'
+import { acquirePublicationLock } from '../util/publication-lock.js'
 import type { FileStoreMigrationReport } from '../file-store-migration.js'
 
 /** Wire names shared with Rust's file/migration module. */
@@ -44,24 +46,6 @@ function busy(lock: string): FilesystemError {
   )
 }
 
-/** Reserve an empty marker without following or replacing an existing name. */
-async function register(marker: string): Promise<boolean> {
-  let file: fs.FileHandle
-  try {
-    file = await fs.open(marker, 'wx', 0o600)
-  } catch (error) {
-    if (hasCode(error, 'EEXIST')) return false
-    throw toFilesystemError(error, 'file store lock', marker, 'lock')
-  }
-  try {
-    await file.close()
-  } catch (error) {
-    await fs.unlink(marker).catch(() => undefined)
-    throw toFilesystemError(error, 'file store lock', marker, 'lock')
-  }
-  return true
-}
-
 /** Missing is the only condition that proves a marker absent. */
 async function exists(path: string): Promise<boolean> {
   try {
@@ -73,46 +57,44 @@ async function exists(path: string): Promise<boolean> {
   }
 }
 
-/** Release only the registration this operation created. Preserve its error
- * if cleanup also fails, so the caller can diagnose the original failure. */
-async function whileRegistered<T>(marker: string, operation: () => Promise<T>): Promise<T> {
-  let outcome: { value: T } | { failure: unknown }
-  try {
-    outcome = { value: await operation() }
-  } catch (error) {
-    outcome = { failure: error }
-  }
-  try {
-    await fs.unlink(marker)
-  } catch (error) {
-    const prefix =
-      'failure' in outcome ? `${message(outcome.failure)}. Also` : 'Operation finished but'
-    throw new FilesystemError(
-      `${prefix} could not release file store lock ${marker}`,
-      marker,
-      'lock',
-      error,
-    )
-  }
-  if ('failure' in outcome) {
-    throw outcome.failure instanceof Error
-      ? outcome.failure
-      : new VaultError(message(outcome.failure))
-  }
-  return outcome.value
-}
-
-/** Hold the same exclusive lock for store, delete, preview and upgrade.
- * An interrupted process leaves the lock for offline operator recovery.
+/** Ordinary operations queue under the same ownership as migration.
  * @internal
  */
 export async function withFileWriter<T>(
   directory: string,
+  operation: (resolvedDirectory: string) => Promise<T>,
+): Promise<T> {
+  const resolved = await fs.realpath(directory).catch((error: unknown) => {
+    throw toFilesystemError(error, 'file store directory', directory, 'read')
+  })
+  return withStoreLock(resolved, Number.POSITIVE_INFINITY, () => operation(resolved))
+}
+
+/** Protect the marker protocol itself with a process-lifetime owner, since
+ * an upgrade can remain live past the marker's age-based recovery interval. */
+async function withStoreLock<T>(
+  directory: string,
+  waitMs: number,
   operation: () => Promise<T>,
 ): Promise<T> {
   const lock = join(directory, MIGRATION_LOCK)
-  if (!(await register(lock))) throw busy(lock)
-  return whileRegistered(lock, operation)
+  let release: () => Promise<void>
+  try {
+    release = await acquirePublicationLock(directory, waitMs, '.vkg')
+  } catch (error) {
+    if (hasCode(error, 'EEXIST') && waitMs === 0) throw busy(lock)
+    throw toFilesystemError(error, 'file store lock', lock, 'lock')
+  }
+  try {
+    return await withMarkerLock(lock, operation, waitMs, true)
+  } catch (error) {
+    if (error instanceof FilesystemError && error.path === lock && hasCode(error, 'EEXIST')) {
+      throw busy(lock)
+    }
+    throw error
+  } finally {
+    await release()
+  }
 }
 
 /** Enumerate the primary directory strictly. Public listing may omit entries
@@ -127,7 +109,7 @@ async function names(directory: string): Promise<string[]> {
 }
 
 /** Refuse a linked backup directory before inspecting its contents. */
-async function backupNames(directory: string): Promise<string[]> {
+async function backupNames(directory: string, retireStages = false): Promise<string[]> {
   const backup = join(directory, BACKUP_DIR)
   try {
     if (!(await fs.lstat(backup)).isDirectory()) {
@@ -144,18 +126,67 @@ async function backupNames(directory: string): Promise<string[]> {
     if (error instanceof VaultError) throw error
     throw toFilesystemError(error, 'migration backup directory', backup, 'read')
   }
-  return names(backup)
+  const inventory = await names(backup)
+  const records: string[] = []
+  for (const name of inventory) {
+    // Publication locking leaves owner metadata only.
+    if (name === '.vkl' || /^\.vkt-[A-Za-z0-9_-]{6}$/u.test(name)) continue
+    if (isBackupStage(name)) {
+      if (retireStages) await removeBackupStage(join(backup, name))
+    } else {
+      records.push(name)
+    }
+  }
+  return records
 }
 
-/** Migration must reconcile its recovery copies before deletion can succeed.
+/** Private stage names used by the file publishers on supported hosts. This
+ * grammar is reserved only inside the migration-owned backup directory. */
+function isBackupStage(name: string): boolean {
+  return /^(?:\.(?:[A-Za-z0-9_-]{1,2}|[A-Za-z0-9_-]{12}|vk-[A-Za-z0-9_-]{12}|[a-f0-9]{16}\.t)|[A-Za-z0-9_-]{2}|[A-Za-z0-9_-]{4}|[a-f0-9]{1,32}|\.v[A-Za-z0-9_-]{2})$/u.test(
+    name,
+  )
+}
+
+/** A private stage is expendable while the store is locked. Either the
+ * original still lives at its primary path, or the completed backup owns
+ * another name for the same inode. */
+async function removeBackupStage(path: string): Promise<void> {
+  const metadata = await fs.lstat(path)
+  if (metadata.isFile()) return removeMigrationBackup(path)
+  if (!metadata.isDirectory()) throw new VaultError(`Invalid migration stage at ${path}`)
+  for (const name of await names(path)) {
+    const entry = join(path, name)
+    if (name !== 'c' || !(await fs.lstat(entry)).isFile()) {
+      throw new VaultError(`Invalid migration stage at ${entry}`)
+    }
+    await removeMigrationBackup(entry)
+  }
+  await fs.rmdir(path)
+}
+
+/** Locate recovery copies for the requested ID before deleting its live entry.
  * @internal
  */
-export async function refusePendingMigrationBackups(directory: string): Promise<void> {
-  if ((await backupNames(directory)).length > 0) {
-    throw new VaultError(
-      'Migration failed: Pending migration backups. Run `vaultkeeper migrate --offline` before deleting',
-    )
+export async function backupsForDeletion(
+  directory: string,
+  id: string,
+  retireStages = false,
+): Promise<string[]> {
+  const backups = await backupNames(directory, retireStages)
+  if (retireStages && backups.some((name) => entryId(name.toLowerCase()) === undefined)) {
+    throw new VaultError(`Unrecognized migration backup in ${join(directory, BACKUP_DIR)}`)
   }
+  return backups
+    .filter((name) => /\.(?:enc|sec)$/iu.test(name) && entryId(name.toLowerCase()) === id)
+    .map((name) => join(directory, BACKUP_DIR, name))
+}
+
+/** Retire recovery copies before reporting a successful delete or migration. @internal */
+export async function removeMigrationBackup(path: string): Promise<void> {
+  await fs.unlink(path).catch((error: unknown) => {
+    throw toFilesystemError(error, 'migration backup', path, 'delete')
+  })
 }
 
 /** Decode canonical filename stems without interpreting their envelopes. */
@@ -166,6 +197,11 @@ function entryId(name: string): string | undefined {
   } catch {
     return undefined
   }
+}
+
+/** Include malformed names in the strict inventory so they fail validation. */
+function isRecordName(name: string): boolean {
+  return /\.(?:enc|sec)$/iu.test(name)
 }
 
 /** Refuse aliases, special files and oversized records through the opened
@@ -249,7 +285,7 @@ export async function migrateFileEntries(io: MigrationIO): Promise<FileStoreMigr
     throw toFilesystemError(error, 'file store directory', io.directory, 'read')
   }
   const scoped = { ...io, directory }
-  return withFileWriter(directory, () => migrateSnapshot(scoped))
+  return withStoreLock(directory, 0, () => migrateSnapshot(scoped))
 }
 
 /** A damaged primary can be recovered only from an authenticated backup
@@ -273,7 +309,7 @@ async function readOriginals(
   for (const name of files) {
     const id = entryId(name)
     if (id === undefined) {
-      if (name.endsWith('.enc') || name.endsWith('.sec')) {
+      if (isRecordName(name)) {
         throw new VaultError(`Migration failed: Unrecognized file store entry: ${name}`)
       }
       continue
@@ -340,8 +376,8 @@ async function migrateSnapshot(io: MigrationIO): Promise<FileStoreMigrationRepor
   }
   const marked = markerData !== undefined
   const primaryNames = await names(io.directory)
-  const backups = new Set(await backupNames(io.directory))
-  if (backups.size === 0 && !primaryNames.some((name) => entryId(name) !== undefined)) {
+  const backups = new Set(await backupNames(io.directory, !io.dryRun))
+  if (backups.size === 0 && !primaryNames.some(isRecordName)) {
     return { migrated: 0, alreadyCurrent: 0 }
   }
 
@@ -424,12 +460,19 @@ async function publishMigration(
           'recovered file store record',
           'ordinary',
           io.dangerouslySkipAclCheck,
+          backup,
         )
         if (!created) throw changed(original.path)
       } else {
-        await replaceFile(original.path, envelope, 'file store record', async () => {
-          await requireCiphertext(original.path, previous)
-        })
+        await replaceFile(
+          original.path,
+          envelope,
+          'file store record',
+          async () => {
+            await requireCiphertext(original.path, previous)
+          },
+          backup,
+        )
       }
       written.push({ original, envelope })
     }
@@ -450,9 +493,15 @@ async function publishMigration(
     let unrestored = 0
     for (const { original, envelope } of written) {
       try {
-        await replaceFile(original.path, original.data, 'file store record', async () => {
-          await requireCiphertext(original.path, Buffer.from(envelope))
-        })
+        await replaceFile(
+          original.path,
+          original.data,
+          'file store record',
+          async () => {
+            await requireCiphertext(original.path, Buffer.from(envelope))
+          },
+          backup,
+        )
       } catch {
         unrestored++
       }
@@ -467,11 +516,8 @@ async function publishMigration(
 
   // Cleanup is after commit. Failure leaves the marked store usable and
   // the backup is retried by the next migration.
-  for (const name of await backupNames(io.directory)) {
-    const path = join(backup, name)
-    await fs.unlink(path).catch((error: unknown) => {
-      throw toFilesystemError(error, 'migration backup', path, 'delete')
-    })
+  for (const name of await backupNames(io.directory, true)) {
+    await removeMigrationBackup(join(backup, name))
   }
 }
 

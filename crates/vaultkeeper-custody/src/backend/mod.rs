@@ -19,6 +19,8 @@ pub use in_memory::InMemoryBackend;
 pub use keychain::KeychainBackend;
 pub use registry::BackendRegistry;
 pub use secret_tool::SecretToolBackend;
+#[doc(hidden)]
+pub use types::FileStoreGuard;
 pub use types::{
     ApprovalContext, BackendCapabilities, ExecOptions, ExecOutput, FileFingerprint,
     FileFingerprintStatus, HostPlatform, HttpRequest, HttpResponse, KeyUnlock, ListableBackend,
