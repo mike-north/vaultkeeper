@@ -180,7 +180,8 @@ sub-agent's placeholder refers directly to the reference, and the keeper keeps t
   and writes none of them to disk. Each start of a keeper draws a new random instance id. A token or enrollment
   that carries a limit names one instance id, and a keeper with any other id refuses it, and with it everything
   issued under it. So after a restart nothing limited is honored until the owner or a supervisor issues it again,
-  and no signed statement ever yields more than its limit.
+  and restarting never refills a limit. A use limit is exact. A token budget can be passed by the
+  bounded overshoot of §4.5.
 - **Policies see the actual caller.** Each policy on the chain is evaluated against the sub-agent's attempt, so
   a parent policy that names one executable also refuses the sub-agents it did not foresee.
 
