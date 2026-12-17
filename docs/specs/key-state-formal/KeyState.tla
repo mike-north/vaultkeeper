@@ -10,8 +10,10 @@
 (* same lineage. Losing an entry therefore means a reported change was     *)
 (* overwritten by a candidate derived from an older envelope.              *)
 (*                                                                         *)
-(* NativeWriters take keys.enc.oslock before entering the marker protocol. *)
-(* Other writers do not observe that OS lock. Every writer still uses the  *)
+(* NativeWriters try keys.enc.oslock before entering the marker protocol.  *)
+(* A host may report that OS locking is unsupported, in which case the     *)
+(* native writer continues with the marker alone. Other writers do not     *)
+(* observe the OS lock. Every writer still uses the                       *)
 (* shared keys.enc.lock marker. A fence checks the marker and disk version,*)
 (* but the current implementations rename keys.enc in a later host call.   *)
 (* EnableTakeoverRace exposes the documented move-aside/restore race in    *)
@@ -31,11 +33,13 @@ CONSTANTS
   EnableStaleTakeover,
   EnableTakeoverRace,
   ReclaimDeadNativePid,
-  NonblockingOsLockOpen
+  NonblockingOsLockOpen,
+  NativeOsLockSupported
 
 VARIABLES
   diskCurrent,          \* Current key published in keys.enc.
   diskPrevious,         \* Grace-period key, or NoKey.
+  diskPreviousExpired,  \* Whether the persisted previous key is past grace.
   diskEffects,          \* Ghost lineage of changes incorporated on disk.
   diskVersion,          \* Identity of the exact envelope a writer read.
   pc,                   \* Per-writer protocol phase.
@@ -55,7 +59,7 @@ VARIABLES
   started               \* Writers that began a mutation call.
 
 vars == <<
-  diskCurrent, diskPrevious, diskEffects, diskVersion,
+  diskCurrent, diskPrevious, diskPreviousExpired, diskEffects, diskVersion,
   pc, kind, readCurrent, readPrevious, readEffects, readVersion,
   candidateCurrent, candidatePrevious, candidateEffects,
   markerOwner, markerAge, osOwner, reported, revoked, started
@@ -65,17 +69,21 @@ Keys == {InitialKey} \cup Writers
 
 PcStates == {
   "idle", "waitingOs", "blockedOsOpen", "waitingMarker", "holding",
-  "prepared", "fenced", "published", "done", "failed", "crashed"
+  "prepared", "fenced", "published", "done", "failed", "crashed",
+  "timedOut"
 }
 
 MutationKinds == {"none", "rotate", "revoke"}
 
-Usable(current, previous) ==
-  IF previous = NoKey THEN {current} ELSE {current, previous}
+(* An expired previous key can remain in the authenticated envelope, but a   *)
+(* load discards it before callers can use or carry it into a later write.   *)
+Usable(current, previous, previousExpired) ==
+  IF previous = NoKey \/ previousExpired THEN {current} ELSE {current, previous}
 
 Init ==
   /\ diskCurrent = InitialKey
   /\ diskPrevious = NoKey
+  /\ diskPreviousExpired = FALSE
   /\ diskEffects = {}
   /\ diskVersion = 0
   /\ pc = [w \in Writers |-> "idle"]
@@ -98,6 +106,8 @@ TypeOK ==
   /\ NativeWriters \subseteq Writers
   /\ diskCurrent \in Keys
   /\ diskPrevious \in Keys \cup {NoKey}
+  /\ diskPreviousExpired \in BOOLEAN
+  /\ diskPrevious = NoKey => ~diskPreviousExpired
   /\ diskEffects \subseteq Writers
   /\ diskVersion \in Nat
   /\ pc \in [Writers -> PcStates]
@@ -127,7 +137,7 @@ Begin(w, mutation) ==
   /\ kind' = [kind EXCEPT ![w] = mutation]
   /\ started' = started \cup {w}
   /\ UNCHANGED <<
-       diskCurrent, diskPrevious, diskEffects, diskVersion,
+       diskCurrent, diskPrevious, diskPreviousExpired, diskEffects, diskVersion,
        readCurrent, readPrevious, readEffects, readVersion,
        candidateCurrent, candidatePrevious, candidateEffects,
        markerOwner, markerAge, osOwner, reported, revoked
@@ -137,25 +147,30 @@ Begin(w, mutation) ==
 (* forever while opening a mode-0400 FIFO, before the regular-file check.   *)
 BlockOpeningOsLock(w) ==
   /\ ~NonblockingOsLockOpen
+  /\ NativeOsLockSupported
   /\ w \in NativeWriters
   /\ pc[w] = "waitingOs"
   /\ pc' = [pc EXCEPT ![w] = "blockedOsOpen"]
   /\ UNCHANGED <<
-       diskCurrent, diskPrevious, diskEffects, diskVersion,
+       diskCurrent, diskPrevious, diskPreviousExpired, diskEffects, diskVersion,
        kind, readCurrent, readPrevious, readEffects, readVersion,
        candidateCurrent, candidatePrevious, candidateEffects,
        markerOwner, markerAge, osOwner, reported, revoked, started
      >>
 
-(* Native writers acquire the OS lock. TypeScript and WASM enter the marker *)
-(* protocol directly and neither acquire nor respect osOwner.               *)
+(* Native writers acquire the OS lock when supported and otherwise take the *)
+(* same marker-only path as TypeScript and WASM. Marker-only writers neither *)
+(* acquire nor respect osOwner.                                              *)
 EnterMarkerProtocol(w) ==
   /\ pc[w] = "waitingOs"
-  /\ IF w \in NativeWriters THEN osOwner = NoWriter ELSE TRUE
+  /\ IF w \in NativeWriters /\ NativeOsLockSupported
+       THEN osOwner = NoWriter
+       ELSE TRUE
   /\ pc' = [pc EXCEPT ![w] = "waitingMarker"]
-  /\ osOwner' = IF w \in NativeWriters THEN w ELSE osOwner
+  /\ osOwner' =
+       IF w \in NativeWriters /\ NativeOsLockSupported THEN w ELSE osOwner
   /\ UNCHANGED <<
-       diskCurrent, diskPrevious, diskEffects, diskVersion,
+       diskCurrent, diskPrevious, diskPreviousExpired, diskEffects, diskVersion,
        kind, readCurrent, readPrevious, readEffects, readVersion,
        candidateCurrent, candidatePrevious, candidateEffects,
        markerOwner, markerAge, reported, revoked, started
@@ -169,7 +184,7 @@ AcquireMarker(w) ==
   /\ markerAge' = "fresh"
   /\ pc' = [pc EXCEPT ![w] = "holding"]
   /\ UNCHANGED <<
-       diskCurrent, diskPrevious, diskEffects, diskVersion,
+       diskCurrent, diskPrevious, diskPreviousExpired, diskEffects, diskVersion,
        kind, readCurrent, readPrevious, readEffects, readVersion,
        candidateCurrent, candidatePrevious, candidateEffects,
        osOwner, reported, revoked, started
@@ -179,9 +194,11 @@ AcquireMarker(w) ==
 (* replaces the current key and removes every previous key immediately.     *)
 Prepare(w) ==
   /\ pc[w] = "holding"
-  /\ kind[w] = "revoke" \/ diskPrevious = NoKey
+  /\ kind[w] = "revoke" \/ diskPrevious = NoKey \/ diskPreviousExpired
   /\ readCurrent' = [readCurrent EXCEPT ![w] = diskCurrent]
-  /\ readPrevious' = [readPrevious EXCEPT ![w] = diskPrevious]
+  /\ readPrevious' =
+       [readPrevious EXCEPT
+          ![w] = IF diskPreviousExpired THEN NoKey ELSE diskPrevious]
   /\ readEffects' = [readEffects EXCEPT ![w] = diskEffects]
   /\ readVersion' = [readVersion EXCEPT ![w] = diskVersion]
   /\ candidateCurrent' = [candidateCurrent EXCEPT ![w] = w]
@@ -190,7 +207,7 @@ Prepare(w) ==
   /\ candidateEffects' = [candidateEffects EXCEPT ![w] = diskEffects \cup {w}]
   /\ pc' = [pc EXCEPT ![w] = "prepared"]
   /\ UNCHANGED <<
-       diskCurrent, diskPrevious, diskEffects, diskVersion,
+       diskCurrent, diskPrevious, diskPreviousExpired, diskEffects, diskVersion,
        kind, markerOwner, markerAge, osOwner, reported, revoked, started
      >>
 
@@ -199,12 +216,13 @@ RejectRotationInProgress(w) ==
   /\ pc[w] = "holding"
   /\ kind[w] = "rotate"
   /\ diskPrevious # NoKey
+  /\ ~diskPreviousExpired
   /\ pc' = [pc EXCEPT ![w] = "failed"]
   /\ markerOwner' = IF markerOwner = w THEN NoWriter ELSE markerOwner
   /\ markerAge' = IF markerOwner = w THEN "none" ELSE markerAge
   /\ osOwner' = IF osOwner = w THEN NoWriter ELSE osOwner
   /\ UNCHANGED <<
-       diskCurrent, diskPrevious, diskEffects, diskVersion,
+       diskCurrent, diskPrevious, diskPreviousExpired, diskEffects, diskVersion,
        kind, readCurrent, readPrevious, readEffects, readVersion,
        candidateCurrent, candidatePrevious, candidateEffects,
        reported, revoked, started
@@ -217,7 +235,7 @@ Fence(w) ==
   /\ (~FenceChecksMarker \/ (markerOwner = w /\ diskVersion = readVersion[w]))
   /\ pc' = [pc EXCEPT ![w] = "fenced"]
   /\ UNCHANGED <<
-       diskCurrent, diskPrevious, diskEffects, diskVersion,
+       diskCurrent, diskPrevious, diskPreviousExpired, diskEffects, diskVersion,
        kind, readCurrent, readPrevious, readEffects, readVersion,
        candidateCurrent, candidatePrevious, candidateEffects,
        markerOwner, markerAge, osOwner, reported, revoked, started
@@ -232,10 +250,51 @@ FenceRejects(w) ==
   /\ markerAge' = IF markerOwner = w THEN "none" ELSE markerAge
   /\ osOwner' = IF osOwner = w THEN NoWriter ELSE osOwner
   /\ UNCHANGED <<
-       diskCurrent, diskPrevious, diskEffects, diskVersion,
+       diskCurrent, diskPrevious, diskPreviousExpired, diskEffects, diskVersion,
        kind, readCurrent, readPrevious, readEffects, readVersion,
        candidateCurrent, candidatePrevious, candidateEffects,
        reported, revoked, started
+     >>
+
+(* A call waiting on either lock returns an error when its shared 10-second  *)
+(* budget is exhausted. Dropping a native call also releases its OS lock.   *)
+WaitBudgetExpires(w) ==
+  /\ \/ (pc[w] = "waitingMarker" /\ markerOwner # NoWriter)
+     \/ (pc[w] = "waitingOs" /\ w \in NativeWriters
+           /\ NativeOsLockSupported /\ osOwner # NoWriter)
+  /\ pc' = [pc EXCEPT ![w] = "timedOut"]
+  /\ osOwner' = IF osOwner = w THEN NoWriter ELSE osOwner
+  /\ UNCHANGED <<
+       diskCurrent, diskPrevious, diskPreviousExpired, diskEffects, diskVersion,
+       kind, readCurrent, readPrevious, readEffects, readVersion,
+       candidateCurrent, candidatePrevious, candidateEffects,
+       markerOwner, markerAge, reported, revoked, started
+     >>
+
+(* A timed-out caller may make the same mutation request again. Re-entering *)
+(* through waitingOs preserves the native fallback and OS-lock semantics.   *)
+RetryTimedOutCall(w) ==
+  /\ pc[w] = "timedOut"
+  /\ pc' = [pc EXCEPT ![w] = "waitingOs"]
+  /\ UNCHANGED <<
+       diskCurrent, diskPrevious, diskPreviousExpired, diskEffects, diskVersion,
+       kind, readCurrent, readPrevious, readEffects, readVersion,
+       candidateCurrent, candidatePrevious, candidateEffects,
+       markerOwner, markerAge, osOwner, reported, revoked, started
+     >>
+
+(* Grace expiry changes which persisted keys a load exposes without changing*)
+(* the authenticated envelope bytes. A later rotation can replace the stale *)
+(* previous-key field with a new grace-period key.                          *)
+ExpireGracePeriod ==
+  /\ diskPrevious # NoKey
+  /\ ~diskPreviousExpired
+  /\ diskPreviousExpired' = TRUE
+  /\ UNCHANGED <<
+       diskCurrent, diskPrevious, diskEffects, diskVersion,
+       pc, kind, readCurrent, readPrevious, readEffects, readVersion,
+       candidateCurrent, candidatePrevious, candidateEffects,
+       markerOwner, markerAge, osOwner, reported, revoked, started
      >>
 
 (***************************************************************************)
@@ -247,7 +306,7 @@ AgeMarker ==
   /\ markerAge = "fresh"
   /\ markerAge' = "stale"
   /\ UNCHANGED <<
-       diskCurrent, diskPrevious, diskEffects, diskVersion,
+       diskCurrent, diskPrevious, diskPreviousExpired, diskEffects, diskVersion,
        pc, kind, readCurrent, readPrevious, readEffects, readVersion,
        candidateCurrent, candidatePrevious, candidateEffects,
        markerOwner, osOwner, reported, revoked, started
@@ -257,7 +316,10 @@ WaiterCanChallenge(owner) ==
   \E w \in Writers : w # owner /\ pc[w] = "waitingMarker"
 
 MarkerOnlyWaiterCanChallenge(owner) ==
-  \E w \in (Writers \ NativeWriters) : w # owner /\ pc[w] = "waitingMarker"
+  \E w \in Writers :
+    /\ w # owner
+    /\ pc[w] = "waitingMarker"
+    /\ (w \notin NativeWriters \/ ~NativeOsLockSupported)
 
 (* A stale marker is moved aside and removed. Native OS locks still serialize*)
 (* native waiters; a marker-only waiter can challenge any holder directly. *)
@@ -269,7 +331,7 @@ TakeOverStale ==
   /\ markerOwner' = NoWriter
   /\ markerAge' = "none"
   /\ UNCHANGED <<
-       diskCurrent, diskPrevious, diskEffects, diskVersion,
+       diskCurrent, diskPrevious, diskPreviousExpired, diskEffects, diskVersion,
        pc, kind, readCurrent, readPrevious, readEffects, readVersion,
        candidateCurrent, candidatePrevious, candidateEffects,
        osOwner, reported, revoked, started
@@ -278,8 +340,8 @@ TakeOverStale ==
 (* The documented stale-takeover race can move a newly recreated marker     *)
 (* aside. If the holder already fenced, it can still reach its later rename.*)
 (* With the fence disabled, displacement just before the check has the same *)
-(* effect. Only a TypeScript or WASM waiter can overlap a native holder's OS *)
-(* lock; two native writers cannot take this action against one another.    *)
+(* effect. A writer without an OS lock can overlap a native OS-lock holder;  *)
+(* two native writers with supported OS locking cannot take this action.    *)
 DisplaceMarkerInTakeoverRace(w) ==
   /\ EnableTakeoverRace
   /\ markerOwner = w
@@ -288,7 +350,7 @@ DisplaceMarkerInTakeoverRace(w) ==
   /\ markerOwner' = NoWriter
   /\ markerAge' = "none"
   /\ UNCHANGED <<
-       diskCurrent, diskPrevious, diskEffects, diskVersion,
+       diskCurrent, diskPrevious, diskPreviousExpired, diskEffects, diskVersion,
        pc, kind, readCurrent, readPrevious, readEffects, readVersion,
        candidateCurrent, candidatePrevious, candidateEffects,
        osOwner, reported, revoked, started
@@ -305,6 +367,7 @@ Publish(w) ==
   /\ (~AtomicCompareAndPublish \/ diskVersion = readVersion[w])
   /\ diskCurrent' = candidateCurrent[w]
   /\ diskPrevious' = candidatePrevious[w]
+  /\ diskPreviousExpired' = FALSE
   /\ diskEffects' = candidateEffects[w]
   /\ diskVersion' = diskVersion + 1
   /\ pc' = [pc EXCEPT ![w] = "published"]
@@ -323,7 +386,7 @@ CompareAndPublishRejects(w) ==
   /\ markerAge' = IF markerOwner = w THEN "none" ELSE markerAge
   /\ osOwner' = IF osOwner = w THEN NoWriter ELSE osOwner
   /\ UNCHANGED <<
-       diskCurrent, diskPrevious, diskEffects, diskVersion,
+       diskCurrent, diskPrevious, diskPreviousExpired, diskEffects, diskVersion,
        kind, readCurrent, readPrevious, readEffects, readVersion,
        candidateCurrent, candidatePrevious, candidateEffects,
        reported, revoked, started
@@ -337,13 +400,13 @@ ReleaseAndReport(w) ==
   /\ reported' = reported \cup {w}
   /\ revoked' =
        IF kind[w] = "revoke"
-         THEN revoked \cup Usable(readCurrent[w], readPrevious[w])
+         THEN revoked \cup Usable(readCurrent[w], readPrevious[w], FALSE)
          ELSE revoked
   /\ markerOwner' = IF markerOwner = w THEN NoWriter ELSE markerOwner
   /\ markerAge' = IF markerOwner = w THEN "none" ELSE markerAge
   /\ osOwner' = IF osOwner = w THEN NoWriter ELSE osOwner
   /\ UNCHANGED <<
-       diskCurrent, diskPrevious, diskEffects, diskVersion,
+       diskCurrent, diskPrevious, diskPreviousExpired, diskEffects, diskVersion,
        kind, readCurrent, readPrevious, readEffects, readVersion,
        candidateCurrent, candidatePrevious, candidateEffects, started
      >>
@@ -364,7 +427,7 @@ Crash(w) ==
          THEN "none"
          ELSE markerAge
   /\ UNCHANGED <<
-       diskCurrent, diskPrevious, diskEffects, diskVersion,
+       diskCurrent, diskPrevious, diskPreviousExpired, diskEffects, diskVersion,
        kind, readCurrent, readPrevious, readEffects, readVersion,
        candidateCurrent, candidatePrevious, candidateEffects,
        reported, revoked, started
@@ -381,6 +444,8 @@ Next ==
        \/ RejectRotationInProgress(w)
        \/ Fence(w)
        \/ FenceRejects(w)
+       \/ WaitBudgetExpires(w)
+       \/ RetryTimedOutCall(w)
        \/ DisplaceMarkerInTakeoverRace(w)
        \/ Publish(w)
        \/ CompareAndPublishRejects(w)
@@ -388,14 +453,21 @@ Next ==
        \/ Crash(w)
   \/ AgeMarker
   \/ TakeOverStale
+  \/ ExpireGracePeriod
 
-(* Weak fairness represents elapsed wall time and a waiting writer retrying  *)
-(* stale takeover. It does not require any mutation call itself to start.    *)
+(* Fair timeout and retry actions model a stream of later calls without      *)
+(* assuming that any one 10-second call waits for the 30-second stale age.   *)
+(* Strong fairness for takeover is required because those finite calls make  *)
+(* the stale-marker challenge enabled repeatedly rather than continuously.   *)
 Spec ==
   Init
   /\ [][Next]_vars
   /\ WF_vars(AgeMarker)
-  /\ WF_vars(TakeOverStale)
+  /\ WF_vars(ExpireGracePeriod)
+  /\ (\A w \in Writers : WF_vars(EnterMarkerProtocol(w)))
+  /\ (\A w \in Writers : WF_vars(WaitBudgetExpires(w)))
+  /\ (\A w \in Writers : WF_vars(RetryTimedOutCall(w)))
+  /\ SF_vars(TakeOverStale)
 
 (***************************************************************************)
 (* Required properties                                                      *)
@@ -404,18 +476,19 @@ Spec ==
 (* P1. Once emergency revoke reports success, none of the keys it removed   *)
 (* can reappear as current or grace-period key in keys.enc.                  *)
 RevokedKeysStayUnusable ==
-  revoked \cap Usable(diskCurrent, diskPrevious) = {}
+  revoked \cap Usable(diskCurrent, diskPrevious, diskPreviousExpired) = {}
 
 (* P2. The current envelope incorporates every mutation that returned       *)
 (* success; a stale writer cannot silently erase one.                       *)
 SuccessfulChangesRemain == reported \subseteq diskEffects
 
-(* P3. Once another writer is waiting, a crashed marker holder cannot keep  *)
-(* that marker forever. The 30-second threshold is abstracted as AgeMarker. *)
-CrashedHolderNeverBlocksWriters ==
+(* P3. Once a later call encounters a crashed holder, repeated finite-budget *)
+(* calls eventually reclaim its marker. Reclamation lets a later write      *)
+(* enter the critical section; arbitrary later crashes remain out of scope. *)
+CrashedHolderEventuallyReclaimed ==
   \A w \in Writers :
-    []((pc[w] = "crashed" /\ markerOwner = w /\ WaiterCanChallenge(w))
-       => <>(markerOwner # w \/ ~WaiterCanChallenge(w)))
+    []((pc[w] = "crashed" /\ markerOwner = w)
+       => (([]<>WaiterCanChallenge(w)) => <>(markerOwner # w)))
 
 (***************************************************************************)
 (* Current hardening gaps                                                    *)
@@ -428,4 +501,11 @@ NativeCrashReclaimsMarkerPromptly ==
 (* Issue #497: opening the OS lock path must not block before validation.    *)
 NoNativeWriterBlocksOpeningOsLock ==
   \A w \in NativeWriters : pc[w] # "blockedOsOpen"
+
+(* A host that reports LockingNotSupported must not strand a native call at *)
+(* the optional OS-lock step; the call continues to the shared marker.       *)
+NativeFallbackReachesMarkerProtocol ==
+  ~NativeOsLockSupported =>
+    \A w \in NativeWriters :
+      [](pc[w] = "waitingOs" => <>(pc[w] # "waitingOs"))
 =============================================================================
