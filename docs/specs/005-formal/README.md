@@ -132,7 +132,7 @@ signed context and the bounded adversary input, time, and request histories.
 Cryptography and signature formats, signing-device custody and presence,
 request freshness and replay protection, owner rotation, authorization and
 transport of end notices, crash and restart, rollback and durable storage,
-separate keepers or budget shares (see [Budgets.tla](Budgets.tla) for
+which keeper a token names, separate keepers or budget shares (see [Budgets.tla](Budgets.tla) for
 restart and share accounting), policy syntax and the keeper's policy
 floor, backend and delivery behavior, secret bytes and side channels, and
 liveness. Only the opaque placeholder and its direct reference and use kind

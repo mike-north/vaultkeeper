@@ -58,13 +58,13 @@ whether it is an agent. In this design an actor comes to supervise by enrolling 
 
 ## §2 Actor tokens and credential placeholders
 
-|                              | Credential placeholder or lease        | Actor token                                         |
-| ---------------------------- | -------------------------------------- | --------------------------------------------------- |
-| Lets the holder              | Have one secret put to use             | Perform an operation on vaultkeeper                 |
-| Decided by                   | Policy over the attempt (spec 003 §5)  | The token chain, then policy                        |
-| Bound to                     | A record in one keeper                 | The holder's public key                             |
-| Verified                     | By lookup in the keeper that issued it | By signature, by any keeper that pins the owner key |
-| Can give authority to others | No                                     | Only by enrollment (§4.3)                           |
+|                              | Credential placeholder or lease        | Actor token                                                |
+| ---------------------------- | -------------------------------------- | ---------------------------------------------------------- |
+| Lets the holder              | Have one secret put to use             | Perform an operation on vaultkeeper                        |
+| Decided by                   | Policy over the attempt (spec 003 §5)  | The token chain, then policy                               |
+| Bound to                     | A record in one keeper                 | The holder's public key                                    |
+| Verified                     | By lookup in the keeper that issued it | By signature, by a keeper it names that pins the owner key |
+| Can give authority to others | No                                     | Only by enrollment (§4.3)                                  |
 
 Holding an actor token releases no secret. A `use` scope (§4.4) lets the holder ask for a placeholder, and
 what that placeholder does still goes through the use flow like any other caller's.
@@ -87,10 +87,10 @@ stolen owner key does not open a store, and an open store gives nobody authority
 - These backends differ in strength, and vaultkeeper reports which one signed rather than treating them as
   equal. A hardware key cannot be copied. A key in 1Password can be exported by someone who controls the
   1Password account. A login keychain key is protected only as well as the user's session.
-- Every owner signature covers a statement that names its own type, so a signature made for one purpose cannot
-  be replayed as another.
+- Every signature in this spec, by an owner, a holder or a keeper, covers a statement that names its own type,
+  so a signature made for one purpose cannot be replayed as another.
 
-**Starting a daemon.** A keeper that runs as a daemon starts with no authority. It makes its own key pair, and
+**Starting a daemon.** A keeper that runs as a daemon starts with no authority. It makes its own key pair once, keeps it across restarts, and
 the owner signs a token for that public key. The daemon holds only what the token says, and the owner private
 key never reaches it. Unlocking the daemon's store is a separate step.
 
@@ -114,13 +114,16 @@ offer ML-DSA is a backend capability, to be checked when the work starts.
 ## §4 The token
 
 A token is a signed statement (a compact JWS) with: a version, the issuer's key id, the holder's public
-key and suite, the scopes, an expiry, and the id of the token it was issued under, if any. A token's **id** is the digest of its signed bytes, so one id
-can never name two statements. Parent links, endings and accounting all rely on that.
+key and suite, the scopes, an expiry, and the id of the token it was issued under, if any. An owner token also
+names the **keepers it is for**, by their public keys. Where they apply it carries a policy (§4.4), a limit and
+instance id (§4.4), and the keeper keys trusted to sign shares (§4.5). A token's **id** is the digest of its
+signing input, without the signature, so one id can never name two statements. Parent links, endings and accounting all rely on that.
 
-It is **not a bearer credential**. Every request is signed by the holder's key over the operation, its target
-and a fresh value from the keeper, so a copied token is useless without the private key.
+It is **not a bearer credential**. Every request is signed by the holder's key over the keeper's public key,
+the token id, the operation, its target and a fresh value from that keeper, so a copied token is useless without the private key.
 
-A keeper allows an operation only when all of these hold: the chain verifies to a pinned owner key, every link
+A keeper allows an operation only when all of these hold: the chain verifies to a pinned owner key, the owner
+token at the root names this keeper (or a share names this keeper's instance, §4.5), every link
 is unexpired and not ended, the scope names this operation and this target, the request is signed by the holder,
 and policy does not deny it. Anything unknown or unverifiable is a deny (spec 003 KP3).
 
@@ -243,7 +246,8 @@ tokens for remote keepers are short-lived and renewed.
 
 Giving a co-developer on the same machine limited access is not a permission inside the main vault. It is a
 **second vault** holding only what they should have, served by a keeper that holds a token over that vault and
-no other. Their actor token names their key and that vault. The main vault's store key is never given to that
+no other. Their actor token names their key, and names that keeper and no other,
+so the main keeper refuses it. The main vault's store key is never given to that
 keeper, so no error in scope checking can reach the main vault.
 
 A pod is the same shape: a keeper elsewhere, a vault of its own, and a token that covers only that.
