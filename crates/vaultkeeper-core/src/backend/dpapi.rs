@@ -428,6 +428,9 @@ mod tests {
 
     #[async_trait::async_trait]
     impl HostPlatform for TestHost {
+        fn key_unlock(&self) -> crate::backend::KeyUnlock {
+            crate::backend::KeyUnlock::development_plain_key()
+        }
         async fn exec(
             &self,
             cmd: &str,
@@ -810,6 +813,9 @@ mod tests {
 
         #[async_trait::async_trait]
         impl HostPlatform for FailingHost {
+            fn key_unlock(&self) -> crate::backend::KeyUnlock {
+                crate::backend::KeyUnlock::development_plain_key()
+            }
             async fn exec(
                 &self,
                 _cmd: &str,

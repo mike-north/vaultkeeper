@@ -91,6 +91,13 @@ pub async fn run_doctor(
         }
     }
 
+    if host.key_unlock().allows_plain_key() {
+        warnings.push(
+            "Development mode: plain store key files are allowed (VAULTKEEPER_DEV_PLAIN_KEY=1). Store keys may rest unprotected; unset it and set VAULTKEEPER_PASSPHRASE outside development"
+                .to_string(),
+        );
+    }
+
     let checks = entries
         .into_iter()
         .map(|e| ScopedPreflightCheck {

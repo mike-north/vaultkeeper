@@ -2,6 +2,7 @@
 
 use crate::errors::VaultError;
 use crate::types::{SigningAlgorithm, SigningPublicKey};
+pub use crate::util::key_unlock::KeyUnlock;
 use std::path::{Path, PathBuf};
 
 /// Output from a subprocess execution.
@@ -490,6 +491,15 @@ pub trait HostPlatform: Send + Sync {
 
     /// Get config directory.
     fn config_dir(&self) -> &Path;
+
+    /// How store keys are opened on this host: the passphrase that wraps them,
+    /// and whether a plain key file may be used (development only).
+    ///
+    /// The default is locked, so a host must supply a passphrase before any
+    /// file store or signing key can be created or opened.
+    fn key_unlock(&self) -> KeyUnlock {
+        KeyUnlock::locked()
+    }
 
     /// Return the pre-#99 file-store directory when this host shares storage
     /// with clients that still consult `$HOME/.vaultkeeper/file`.

@@ -115,6 +115,17 @@ Perform an HTTP request through the host's networking stack (issue \#239). [crea
 </td></tr>
 <tr><td>
 
+[keyUnlock()?](./wasm.wasmhostplatform.keyunlock.md)
+
+
+</td><td>
+
+_(Optional)_ How store keys are opened: the passphrase that wraps them, and whether a plain key file may be used (development only). A host without this method is locked: no file store or signing key can be created or opened. [createNodeHost()](./wasm.createnodehost.md) reads `VAULTKEEPER_PASSPHRASE` and `VAULTKEEPER_DEV_PLAIN_KEY=1` from the environment.
+
+
+</td></tr>
+<tr><td>
+
 [legacyFileStoreDir()?](./wasm.wasmhostplatform.legacyfilestoredir.md)
 
 

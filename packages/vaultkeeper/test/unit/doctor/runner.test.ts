@@ -50,6 +50,8 @@ const mockLoadConfig = vi.mocked(loadConfig)
 
 beforeEach(() => {
   vi.resetAllMocks()
+  // The suite runs with development plain keys, which doctor reports as a warning.
+  vi.stubEnv('VAULTKEEPER_DEV_PLAIN_KEY', '')
 })
 
 // ---------------------------------------------------------------------------

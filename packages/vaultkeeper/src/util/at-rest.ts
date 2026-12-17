@@ -21,6 +21,7 @@ import * as crypto from 'node:crypto'
 import * as path from 'node:path'
 import { toFilesystemError, DecryptionError, FilesystemError } from '../errors.js'
 
+import { decodeKeyFile, encodeKeyFile } from './key-unlock.js'
 import { hasErrorCode, publishFile, publishKeyFile, settleExistingFile } from './publish-file.js'
 
 const GCM_IV_BYTES = 12
@@ -223,10 +224,12 @@ async function readKeyIfPresent(
     case 'file':
       break
   }
-  const key = result.data
-  if (key.byteLength === GCM_KEY_BYTES) return key
-  key.fill(0)
-  throw new DecryptionError('Invalid key material: expected 32 bytes', keyPath)
+  const stored = result.data
+  try {
+    return decodeKeyFile(stored, keyPath)
+  } finally {
+    stored.fill(0)
+  }
 }
 
 /**
@@ -262,7 +265,7 @@ async function createWrapKey(
     if (
       await publishKeyFile(
         keyPath,
-        candidate,
+        encodeKeyFile(candidate, keyPath),
         'wrapping key file',
         mode,
         options.dangerouslySkipAclCheck,
@@ -376,7 +379,16 @@ export async function authenticatesUnderKeyFile(
   }
   if (key === undefined) return false
   try {
-    return key.byteLength === GCM_KEY_BYTES && authenticateGcm(key, encoded)
+    const opened = decodeKeyFile(key, keyPath)
+    try {
+      return opened.byteLength === GCM_KEY_BYTES && authenticateGcm(opened, encoded)
+    } finally {
+      opened.fill(0)
+    }
+  } catch (error) {
+    // Malformed key material proves nothing; a locked store is not proof.
+    if (error instanceof DecryptionError) return false
+    throw error
   } finally {
     key.fill(0)
   }
@@ -644,7 +656,7 @@ async function repairWrapKey(
     if (
       !(await publishKeyFile(
         repairPath,
-        candidate,
+        encodeKeyFile(candidate, repairPath),
         'wrapping key repair',
         mode,
         options.dangerouslySkipAclCheck,
@@ -668,7 +680,7 @@ async function repairWrapKey(
       if (!(error instanceof DecryptionError)) throw error
       await publishKeyFile(
         keyPath,
-        candidate,
+        encodeKeyFile(candidate, keyPath),
         'wrapping key repair',
         'replace',
         options.dangerouslySkipAclCheck,

@@ -1593,6 +1593,9 @@ mod mint_signing_lease_tests {
 
     #[async_trait::async_trait]
     impl HostPlatform for TestHost {
+        fn key_unlock(&self) -> crate::backend::KeyUnlock {
+            crate::backend::KeyUnlock::development_plain_key()
+        }
         /// Envelopes in this map have no filesystem identity. Hash the bytes
         /// to give the fake metadata a distinct identity when they change.
         async fn file_fingerprint(&self, path: &Path) -> Result<FileFingerprintStatus, VaultError> {

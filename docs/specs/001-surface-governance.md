@@ -436,6 +436,19 @@ persisted keys before issuing the lease, using the same clock as `setup`.
 
 ### 2.2 The surface by concept (IS)
 
+**Store key unlock.** A store key (the file store's `.key` and the config directory's `.keys.wrap`)
+rests wrapped under a passphrase: one ASCII line,
+`vkkey1:argon2id:<m_kib>:<t>:<p>:<salt>:<iv>:<ciphertext||tag>` (base64 fields), sealed with
+AES-256-GCM under an Argon2id-derived key, with the header text as associated data. New keys use
+19 MiB, 2 passes, 1 lane; a reader rejects parameters beyond 1 GiB, 16 passes or 16 lanes. A host
+supplies the passphrase through `HostPlatform::key_unlock()` (Rust; default locked) or the optional
+`WasmHostPlatform.keyUnlock()`. `NativeHostPlatform` and the Node host read
+`VAULTKEEPER_PASSPHRASE`; the TypeScript library reads the same variable. A plain 32-byte key file
+is read or created only when `VAULTKEEPER_DEV_PLAIN_KEY=1` (development), and `doctor` reports that
+mode as a warning. A missing or wrong passphrase fails with `BackendLocked` /
+`BackendLockedError` (never a repairable malformed-key error), so a locked store is never
+replaced. Both runtimes read each other's wrapped files.
+
 The Rust `FileBackend::from_config` constructor selects the first enabled
 file backend's configured path for encrypted secret storage, falling back to
 the host's default file directory when no path is configured. It validates the

@@ -689,6 +689,9 @@ mod backend_registry {
 
         #[async_trait::async_trait]
         impl HostPlatform for MinimalHost {
+            fn key_unlock(&self) -> vaultkeeper_core::backend::KeyUnlock {
+                vaultkeeper_core::backend::KeyUnlock::development_plain_key()
+            }
             async fn exec(
                 &self,
                 _cmd: &str,
@@ -973,6 +976,9 @@ mod vault_keeper {
 
     #[async_trait::async_trait]
     impl HostPlatform for TestHost {
+        fn key_unlock(&self) -> vaultkeeper_core::backend::KeyUnlock {
+            vaultkeeper_core::backend::KeyUnlock::development_plain_key()
+        }
         /// Model the identity of this map's immutable publication using a hash.
         async fn file_fingerprint(
             &self,
@@ -2019,6 +2025,9 @@ mod doctor_scoping {
 
     #[async_trait::async_trait]
     impl HostPlatform for DoctorTestHost {
+        fn key_unlock(&self) -> vaultkeeper_core::backend::KeyUnlock {
+            vaultkeeper_core::backend::KeyUnlock::development_plain_key()
+        }
         async fn exec(
             &self,
             _cmd: &str,
@@ -2066,6 +2075,20 @@ mod doctor_scoping {
         fn config_dir(&self) -> &Path {
             Path::new("/test/config")
         }
+    }
+
+    #[tokio::test]
+    async fn doctor_flags_development_plain_keys() {
+        let host = DoctorTestHost {
+            plat: Platform::Linux,
+        };
+        let result = vaultkeeper_core::doctor::run_doctor(&host, None).await;
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("plain store key files are allowed"))
+        );
     }
 
     #[tokio::test]

@@ -1605,6 +1605,9 @@ mod session_mint {
 
     #[async_trait::async_trait]
     impl HostPlatform for RealFsHost {
+        fn key_unlock(&self) -> vaultkeeper_core::backend::KeyUnlock {
+            vaultkeeper_core::backend::KeyUnlock::development_plain_key()
+        }
         async fn exec(
             &self,
             _cmd: &str,
@@ -1997,4 +2000,69 @@ mod dev_mode {
             .success()
             .stdout(predicate::str::contains("Dev mode disabled"));
     }
+}
+
+/// With a passphrase the store key rests wrapped, never as a plain key file,
+/// and the store opens only for that passphrase.
+#[test]
+fn file_store_key_is_wrapped_under_the_passphrase() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |passphrase: Option<&str>, dev_plain: bool, args: &[&str], stdin: &str| {
+        let mut cmd = Command::cargo_bin("vaultkeeper").unwrap();
+        cmd.env("VAULTKEEPER_CONFIG_DIR", dir.path())
+            .env_remove("VAULTKEEPER_PASSPHRASE")
+            .env_remove("VAULTKEEPER_DEV_PLAIN_KEY")
+            .args(args)
+            .write_stdin(stdin);
+        if let Some(passphrase) = passphrase {
+            cmd.env("VAULTKEEPER_PASSPHRASE", passphrase);
+        }
+        if dev_plain {
+            cmd.env("VAULTKEEPER_DEV_PLAIN_KEY", "1");
+        }
+        cmd.assert()
+    };
+    run(
+        Some("correct horse"),
+        false,
+        &["store", "--name", "a"],
+        "value",
+    )
+    .success();
+    let key = fs::read(dir.path().join("file/.key")).unwrap();
+    assert!(key.starts_with(b"vkkey1:argon2id:"), "key must be wrapped");
+    run(
+        Some("correct horse"),
+        false,
+        &["store", "--name", "b"],
+        "value",
+    )
+    .success();
+    run(Some("wrong"), false, &["store", "--name", "c"], "value").failure();
+    run(None, false, &["store", "--name", "c"], "value").failure();
+    // A passphrase-protected key is not opened by the development flag alone.
+    run(None, true, &["store", "--name", "c"], "value").failure();
+    run(Some("correct horse"), false, &["delete", "--name", "a"], "").success();
+}
+
+/// A plain key file is refused unless the development flag is set.
+#[test]
+fn plain_store_key_needs_the_development_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |dev_plain: bool| {
+        let mut cmd = Command::cargo_bin("vaultkeeper").unwrap();
+        cmd.env("VAULTKEEPER_CONFIG_DIR", dir.path())
+            .env_remove("VAULTKEEPER_PASSPHRASE")
+            .env_remove("VAULTKEEPER_DEV_PLAIN_KEY")
+            .args(["store", "--name", "a"])
+            .write_stdin("value");
+        if dev_plain {
+            cmd.env("VAULTKEEPER_DEV_PLAIN_KEY", "1");
+        }
+        cmd.assert()
+    };
+    run(false).failure();
+    run(true).success();
+    assert_eq!(fs::read(dir.path().join("file/.key")).unwrap().len(), 32);
+    run(false).failure();
 }

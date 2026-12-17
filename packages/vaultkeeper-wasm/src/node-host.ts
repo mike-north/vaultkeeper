@@ -1107,6 +1107,17 @@ export function createNodeHost(
     },
 
     /**
+     * Store key unlock: `VAULTKEEPER_PASSPHRASE` wraps store keys, and
+     * `VAULTKEEPER_DEV_PLAIN_KEY=1` permits plain key files (development only).
+     */
+    keyUnlock(): { passphrase?: string; allowPlainKey: boolean } {
+      const passphrase = process.env.VAULTKEEPER_PASSPHRASE
+      return {
+        ...(passphrase === undefined || passphrase === '' ? {} : { passphrase }),
+        allowPlainKey: process.env.VAULTKEEPER_DEV_PLAIN_KEY === '1',
+      }
+    },
+    /**
      * Issue #239: bridges `HostPlatform::http_fetch` to Node's global
      * `fetch` (stable since Node 20, this package's minimum supported
      * version). No core consumer calls this yet — see the trait default's
