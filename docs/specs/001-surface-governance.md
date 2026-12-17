@@ -448,7 +448,7 @@ is read or created only when `VAULTKEEPER_DEV_PLAIN_KEY=1` is set and no passphr
 mode as a warning. A missing or wrong passphrase fails with `BackendLocked` /
 `BackendLockedError` (never a repairable malformed-key error), so a locked store is never
 replaced. Both runtimes read each other's wrapped files. A process keeps up to eight unwrapped keys, keyed by a
-digest of the exact file bytes and the passphrase, so repeated reads of one file derive once.
+digest of the exact file bytes and the passphrase, so repeated reads of one file derive once. Entries live until evicted or the process ends.
 
 The Rust `FileBackend::from_config` constructor selects the first enabled
 file backend's configured path for encrypted secret storage, falling back to

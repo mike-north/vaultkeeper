@@ -46,7 +46,8 @@ const DEFAULT_ITERATIONS: u32 = 2;
 /// key file many times (listing a store) runs Argon2id once. An entry is keyed
 /// by a digest of the exact file bytes and the passphrase, so a changed file
 /// or a different passphrase never hits. Holds a few keys, oldest dropped
-/// first, and zeroes them on drop.
+/// first, and zeroes them when evicted. They live until evicted or the
+/// process ends, so a long-lived host holds up to eight unwrapped keys.
 static KEY_CACHE: Mutex<Vec<([u8; 32], Zeroizing<Vec<u8>>)>> = Mutex::new(Vec::new());
 const KEY_CACHE_ENTRIES: usize = 8;
 
@@ -235,7 +236,6 @@ pub(crate) fn encode_key(
         Base64::encode_string(&iv),
         Base64::encode_string(&sealed)
     );
-    cache_put(cache_id(line.as_bytes(), passphrase), key);
     Ok(Zeroizing::new(line.into_bytes()))
 }
 

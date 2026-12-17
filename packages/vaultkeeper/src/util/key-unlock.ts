@@ -77,7 +77,8 @@ export function currentKeyUnlock(env: NodeJS.ProcessEnv = process.env): KeyUnloc
  * key file many times (listing a store) runs Argon2id once. An entry is keyed
  * by a digest of the exact file bytes and the passphrase, so a changed file or
  * a different passphrase never hits. Holds a few keys, oldest dropped first,
- * zeroed on eviction.
+ * zeroed on eviction. Entries live until evicted or the process ends, so a
+ * long-lived host holds up to eight unwrapped keys.
  */
 const keyCache = new Map<string, Buffer>()
 const KEY_CACHE_ENTRIES = 8
@@ -161,7 +162,6 @@ export function encodeKeyFile(
     cipher.setAAD(Buffer.from(header))
     const sealed = Buffer.concat([cipher.update(key), cipher.final(), cipher.getAuthTag()])
     const file = Buffer.from(`${header}:${iv.toString('base64')}:${sealed.toString('base64')}`)
-    cachePut(cacheId(file, unlock.passphrase), key)
     return file
   } finally {
     wrapping.fill(0)
