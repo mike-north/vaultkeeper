@@ -15,15 +15,15 @@ three states.
 
 **Decided by the owner.** These are settled and this spec only records them.
 
-| Decision | Date | Where |
-|---|---|---|
-| The layers are named custody, keeper and delivery. | 2026-12-15 | §1, spec 001 §3.3.3 r.1 |
-| There is one kind of lease: a record held by the running keeper. Sealed JWE leases and the vault key are retired. | 2026-12-14 | §6 |
-| A signing key declares its signing suite. The default is post-quantum, and a verifier pins the key and its suite. | 2026-12-14 | §7 |
-| Policy is a CEL expression that sees whatever is known about an attempt and answers allow or deny. | 2026-12-16 | §5.5.1, §5.5.2 |
-| For the crawl stage the policy is embedded in a signed policy document (a JWS). There is no policy database and no lookup by reference; those are revisited for later stages. | 2026-12-16 | §5.5.3, §5.5.4 |
-| An embedded policy is at most 4 KB. A larger one is a hard error at configuration time and is not accepted. | 2026-12-16 | §5.5.3 |
-| The lease decision of 2026-12-14 holds. The JWS is the policy document and not the lease. | 2026-12-16 | §5.5.5 |
+| Decision                                                                                                                                                                      | Date       | Where                   |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- | ----------------------- |
+| The layers are named custody, keeper and delivery.                                                                                                                            | 2026-12-15 | §1, spec 001 §3.3.3 r.1 |
+| There is one kind of lease: a record held by the running keeper. Sealed JWE leases and the vault key are retired.                                                             | 2026-12-14 | §6                      |
+| A signing key declares its signing suite. The default is post-quantum, and a verifier pins the key and its suite.                                                             | 2026-12-14 | §7                      |
+| Policy is a CEL expression that sees whatever is known about an attempt and answers allow or deny.                                                                            | 2026-12-16 | §5.5.1, §5.5.2          |
+| For the crawl stage the policy is embedded in a signed policy document (a JWS). There is no policy database and no lookup by reference; those are revisited for later stages. | 2026-12-16 | §5.5.3, §5.5.4          |
+| An embedded policy is at most 4 KB. A larger one is a hard error at configuration time and is not accepted.                                                                   | 2026-12-16 | §5.5.3                  |
+| The lease decision of 2026-12-14 holds. The JWS is the policy document and not the lease.                                                                                     | 2026-12-16 | §5.5.5                  |
 
 **Proposed by this spec.** The building blocks and invariants (§2 to §4), the use flow and obligations (§5), the
 reason codes (§5.3), the field names of the attempt context (§5.5.2), which key signs a policy document
@@ -38,11 +38,11 @@ glossary entries; that stays an owner edit of spec 001 §3.3.
 
 The layers differ in one thing a caller can test: who receives the material, and what has to be true first.
 
-| Layer | Promise | Returns material to | Only after |
-|---|---|---|---|
-| **Custody** | Holds material in a backend and operates on it. | Whoever calls it. | Nothing. Custody is a mechanism and makes no decision. |
-| **Keeper** | Decides, remembers and records every use. | Trusted code that embeds the keeper. | A recorded decision whose obligations held. |
-| **Delivery** | Puts material into a sink for a caller that never receives it. | Nobody. Material goes to a sink. | A recorded decision, made on behalf of a caller that is not trusted. |
+| Layer        | Promise                                                        | Returns material to                  | Only after                                                           |
+| ------------ | -------------------------------------------------------------- | ------------------------------------ | -------------------------------------------------------------------- |
+| **Custody**  | Holds material in a backend and operates on it.                | Whoever calls it.                    | Nothing. Custody is a mechanism and makes no decision.               |
+| **Keeper**   | Decides, remembers and records every use.                      | Trusted code that embeds the keeper. | A recorded decision whose obligations held.                          |
+| **Delivery** | Puts material into a sink for a caller that never receives it. | Nobody. Material goes to a sink.     | A recorded decision, made on behalf of a caller that is not trusted. |
 
 **Dependency rule.** Delivery depends on the keeper. The keeper depends on custody. No layer is skipped and
 nothing points the other way. The rule is enforced by crate and package dependencies (§8.1), not by
@@ -63,14 +63,14 @@ made by the keeper (KP1).
 
 ### 2.1 Building blocks
 
-| Building block | Kind | Holds |
-|---|---|---|
-| Backend | Entity | One configured instance: its descriptor, and capabilities probed on each call. |
-| Asset reference | Value | Backend, kind (secret or signing key), name, and an optional native reference such as `op://Infra/github/token`. |
-| Secret value | Value | Zeroizing bytes. Never a string. |
-| Signing key | Entity | Name, signing suite (§7), public key, and custody facts: when the device demands presence, and its attestation chain when it has one (spec 002). |
-| Outcome | Value | Revealed, signed or written, with a version where the backend has one, and with evidence. |
-| Evidence | Value | Method, time, the party that vouches (spec 002 `vouchedBy`), and whether the action was forced for this call alone (spec 002 `perApprovalAction`). |
+| Building block  | Kind   | Holds                                                                                                                                              |
+| --------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Backend         | Entity | One configured instance: its descriptor, and capabilities probed on each call.                                                                     |
+| Asset reference | Value  | Backend, kind (secret or signing key), name, and an optional native reference such as `op://Infra/github/token`.                                   |
+| Secret value    | Value  | Zeroizing bytes. Never a string.                                                                                                                   |
+| Signing key     | Entity | Name, signing suite (§7), public key, and custody facts: when the device demands presence, and its attestation chain when it has one (spec 002).   |
+| Outcome         | Value  | Revealed, signed or written, with a version where the backend has one, and with evidence.                                                          |
+| Evidence        | Value  | Method, time, the party that vouches (spec 002 `vouchedBy`), and whether the action was forced for this call alone (spec 002 `perApprovalAction`). |
 
 ### 2.2 Invariants
 
@@ -90,16 +90,16 @@ tool such as `security` or `ykman`. Custody makes no network request and shows n
 
 ### 3.1 Building blocks
 
-| Building block | Kind | Holds |
-|---|---|---|
-| Request | Value | Who asks, which asset and operation, which sink, the evidence offered, and the time. |
-| Decision | Value | Allow with obligations, deny, or step-up with the evidence it would accept. Always a reason code (§5.3). |
-| Policy | Value | Tiers joined by severity: the native floor, the baseline, and narrowing supplied with the request. A tier other than the floor is a CEL expression over the attempt context (§5.5). |
-| Lease | Aggregate | Scope, holder binding, expiry, budget (limit, reserved, spent), evidence at issue, status (§6). |
-| Pin set | Aggregate | Approved hashes for each executable. A first use is recorded only after the operation succeeds. |
-| Approval request | Aggregate | Nonce, request digest, expiry, status. |
-| Authorization | Value | Proof that a decision allowed one request. It cannot be constructed outside the keeper and is consumed by exactly one custody call. |
-| Audit record | Event | Request digest, decision, reason, policy hash, evidence summary, outcome. Never material. |
+| Building block   | Kind      | Holds                                                                                                                                                                               |
+| ---------------- | --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Request          | Value     | Who asks, which asset and operation, which sink, the evidence offered, and the time.                                                                                                |
+| Decision         | Value     | Allow with obligations, deny, or step-up with the evidence it would accept. Always a reason code (§5.3).                                                                            |
+| Policy           | Value     | Tiers joined by severity: the native floor, the baseline, and narrowing supplied with the request. A tier other than the floor is a CEL expression over the attempt context (§5.5). |
+| Lease            | Aggregate | Scope, holder binding, expiry, budget (limit, reserved, spent), evidence at issue, status (§6).                                                                                     |
+| Pin set          | Aggregate | Approved hashes for each executable. A first use is recorded only after the operation succeeds.                                                                                     |
+| Approval request | Aggregate | Nonce, request digest, expiry, status.                                                                                                                                              |
+| Authorization    | Value     | Proof that a decision allowed one request. It cannot be constructed outside the keeper and is consumed by exactly one custody call.                                                 |
+| Audit record     | Event     | Request digest, decision, reason, policy hash, evidence summary, outcome. Never material.                                                                                           |
 
 ### 3.2 Invariants
 
@@ -122,12 +122,12 @@ audit sink.
 
 ### 4.1 Building blocks
 
-| Building block | Kind | Holds |
-|---|---|---|
-| Profile | Aggregate | Named entries: variable, source, materialization, requirements. Names and requirements only, never values. |
-| Environment | Value | The resolved result of a profile at launch (spec 001 §3.3.1 r.8). Never stored. |
-| Sink | Value | Where material goes: a child's environment, an outbound request, a signature, or the caller itself when policy permits. |
-| Client session | Entity | One connected caller, identified by what its channel can prove. |
+| Building block | Kind      | Holds                                                                                                                   |
+| -------------- | --------- | ----------------------------------------------------------------------------------------------------------------------- |
+| Profile        | Aggregate | Named entries: variable, source, materialization, requirements. Names and requirements only, never values.              |
+| Environment    | Value     | The resolved result of a profile at launch (spec 001 §3.3.1 r.8). Never stored.                                         |
+| Sink           | Value     | Where material goes: a child's environment, an outbound request, a signature, or the caller itself when policy permits. |
+| Client session | Entity    | One connected caller, identified by what its channel can prove.                                                         |
 
 ### 4.2 Invariants
 
@@ -144,27 +144,27 @@ A process spawner, an HTTP client that refuses redirects, and a transport for cl
 A **use** is one release of secret material or one signature. Every use, in every deployment shape, goes
 through the same nine steps, implemented once in the keeper.
 
-| # | Step | Who | What happens |
-|---|---|---|---|
-| 1 | Request | Delivery, or the embedding code | Builds a request: the caller (executable hash, trust tier, user), the operation, the asset, the sink, and for a signature the digest of the payload. |
-| 2 | Evidence | Keeper | Collects what it already knows: a lease record if a token was presented, recent presence, the pin set entry, the use counts. |
-| 3 | Decision | Keeper, as a pure function | Evaluates floor, baseline and narrowing and joins them by severity (KP2). The result is a decision, a reason code and a list of obligations. |
-| 4 | Step-up | Keeper | Only when the decision was step-up. The keeper asks a person, locally or through a remote approver. The approval is bound to the digest of this request and is usable once (§5.4). It becomes evidence and the decision is evaluated one more time. |
-| 5 | Reserve | Keeper | Checks the budget and reserves one use in a single atomic step, then writes a `reserved` audit record. |
-| 6 | Fetch | Custody | The keeper calls the backend with the obligations attached. The backend returns the material or a signature, with evidence of what it enforced. |
-| 7 | Recheck | Keeper | Confirms the lease was not ended while the backend was working. If it was, the material is zeroed and the use is voided. |
-| 8 | Release | Keeper, then delivery | Hands the material to the sink, or returns it to the embedding code. Writes a `released` audit record that names the secret version. |
-| 9 | Settle | Keeper | If the backend yielded nothing, the reservation is refunded. If the backend yielded and the release then failed, the use stays spent. |
+| #   | Step     | Who                             | What happens                                                                                                                                                                                                                                        |
+| --- | -------- | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | Request  | Delivery, or the embedding code | Builds a request: the caller (executable hash, trust tier, user), the operation, the asset, the sink, and for a signature the digest of the payload.                                                                                                |
+| 2   | Evidence | Keeper                          | Collects what it already knows: a lease record if a token was presented, recent presence, the pin set entry, the use counts.                                                                                                                        |
+| 3   | Decision | Keeper, as a pure function      | Evaluates floor, baseline and narrowing and joins them by severity (KP2). The result is a decision, a reason code and a list of obligations.                                                                                                        |
+| 4   | Step-up  | Keeper                          | Only when the decision was step-up. The keeper asks a person, locally or through a remote approver. The approval is bound to the digest of this request and is usable once (§5.4). It becomes evidence and the decision is evaluated one more time. |
+| 5   | Reserve  | Keeper                          | Checks the budget and reserves one use in a single atomic step, then writes a `reserved` audit record.                                                                                                                                              |
+| 6   | Fetch    | Custody                         | The keeper calls the backend with the obligations attached. The backend returns the material or a signature, with evidence of what it enforced.                                                                                                     |
+| 7   | Recheck  | Keeper                          | Confirms the lease was not ended while the backend was working. If it was, the material is zeroed and the use is voided.                                                                                                                            |
+| 8   | Release  | Keeper, then delivery           | Hands the material to the sink, or returns it to the embedding code. Writes a `released` audit record that names the secret version.                                                                                                                |
+| 9   | Settle   | Keeper                          | If the backend yielded nothing, the reservation is refunded. If the backend yielded and the release then failed, the use stays spent.                                                                                                               |
 
 ### 5.1 Obligations
 
 An allow is often "allow, provided that". The proviso is a short, closed list that travels with the decision.
 
-| Obligation | Who must satisfy it | How it is checked |
-|---|---|---|
-| `presence` | The backend | Before the call, the keeper checks that the backend can force presence (a capability, CU2). After the call, it checks the evidence that the backend did (CU4). A backend that cannot prove it fails the use. |
-| `budget` | The keeper | Step 5. One use is reserved before the backend is called. |
-| `sink` | Delivery | Material may go only to the class of sink the decision named, for example a child's environment and never standard output. |
+| Obligation | Who must satisfy it | How it is checked                                                                                                                                                                                            |
+| ---------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `presence` | The backend         | Before the call, the keeper checks that the backend can force presence (a capability, CU2). After the call, it checks the evidence that the backend did (CU4). A backend that cannot prove it fails the use. |
+| `budget`   | The keeper          | Step 5. One use is reserved before the backend is called.                                                                                                                                                    |
+| `sink`     | Delivery            | Material may go only to the class of sink the decision named, for example a child's environment and never standard output.                                                                                   |
 
 Recording is not an obligation, because it is never optional (KP4).
 
@@ -224,19 +224,19 @@ The rule is that **whatever the keeper knows about the attempt is visible to the
 keeper must protect is.** Every fact used to build the request (§5 step 1) and collected as evidence (step 2)
 is in the context. Material never is.
 
-| Field | Present for | Holds |
-|---|---|---|
-| `contextVersion` | All | The version of this shape. A policy written for a version the engine does not know is refused. |
-| `kind` | All | `fetch`, `exec`, `reveal` or `sign`. |
-| `now` | All | The keeper's clock at step 3. |
-| `caller` | All | `exeHash`, `exePath`, `trustTier`, `user`. What the keeper established about who is asking. |
-| `asset` | All | `backend`, `kind` (secret or signing key), `name`. |
-| `sink` | All | The class of sink the material is headed for. |
-| `lease` | When a token was presented | `issuedAt`, `expiresAt`, `ageSeconds`, and `uses` where the keeper counts them. |
-| `presence` | When there is presence evidence | `method`, `at`, `vouchedBy`, `perApprovalAction` (spec 002). |
-| `fetch` | A delegated fetch | `method`, `scheme`, `host`, `port`, `path`, and the names of the query parameters and headers. |
-| `exec` | A delegated command, or a command launched by `run` | `program`, `args`, `cwd`. |
-| `sign` | A signature | `payloadDigest`, and `payloadFormat` when the keeper recognises the payload. |
+| Field            | Present for                                         | Holds                                                                                          |
+| ---------------- | --------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `contextVersion` | All                                                 | The version of this shape. A policy written for a version the engine does not know is refused. |
+| `kind`           | All                                                 | `fetch`, `exec`, `reveal` or `sign`.                                                           |
+| `now`            | All                                                 | The keeper's clock at step 3.                                                                  |
+| `caller`         | All                                                 | `exeHash`, `exePath`, `trustTier`, `user`. What the keeper established about who is asking.    |
+| `asset`          | All                                                 | `backend`, `kind` (secret or signing key), `name`.                                             |
+| `sink`           | All                                                 | The class of sink the material is headed for.                                                  |
+| `lease`          | When a token was presented                          | `issuedAt`, `expiresAt`, `ageSeconds`, and `uses` where the keeper counts them.                |
+| `presence`       | When there is presence evidence                     | `method`, `at`, `vouchedBy`, `perApprovalAction` (spec 002).                                   |
+| `fetch`          | A delegated fetch                                   | `method`, `scheme`, `host`, `port`, `path`, and the names of the query parameters and headers. |
+| `exec`           | A delegated command, or a command launched by `run` | `program`, `args`, `cwd`.                                                                      |
+| `sign`           | A signature                                         | `payloadDigest`, and `payloadFormat` when the keeper recognises the payload.                   |
 
 Rules for the context:
 
@@ -313,14 +313,14 @@ lease with a key made by the keeper at start and held in memory.
 A lease is a record in the ledger of the running keeper. The token a holder carries is a random reference to
 that record. It contains no secret and nothing to decrypt.
 
-| Field | Meaning |
-|---|---|
-| Subject | The caller identity the lease was issued to. |
-| Asset and operation | One secret to reveal, or one signing key to sign with. |
-| Limits | Expiry and number of uses. |
-| Issued under | The evidence at issue time, for example presence at a stated time from a named backend. |
-| Policy | The verified policy that governs the lease, copied from its policy document at issue (§5.5.3). |
-| State | Live, ended (revoked or expired) or exhausted. |
+| Field               | Meaning                                                                                        |
+| ------------------- | ---------------------------------------------------------------------------------------------- |
+| Subject             | The caller identity the lease was issued to.                                                   |
+| Asset and operation | One secret to reveal, or one signing key to sign with.                                         |
+| Limits              | Expiry and number of uses.                                                                     |
+| Issued under        | The evidence at issue time, for example presence at a stated time from a named backend.        |
+| Policy              | The verified policy that governs the lease, copied from its policy document at issue (§5.5.3). |
+| State               | Live, ended (revoked or expired) or exhausted.                                                 |
 
 Redeeming a lease is an ordinary use (§5). The lease is one piece of evidence at step 2. It is not a bypass
 around the decision.
@@ -348,12 +348,12 @@ processes.
 
 How far a lease reaches is decided by where its keeper runs:
 
-| Shape | Who owns the ledger | How far a lease reaches |
-|---|---|---|
-| Embedded | The process that links the library. | That process only. |
-| Supervisor | `vaultkeeper run`, for as long as its child lives. | The child's process tree, over a channel the child inherits. |
-| User keeper | A per-user background process. | Any process of that user. |
-| Sidecar | A keeper under a different user or in a different container. | A sandbox that cannot read the backend at all. |
+| Shape       | Who owns the ledger                                          | How far a lease reaches                                      |
+| ----------- | ------------------------------------------------------------ | ------------------------------------------------------------ |
+| Embedded    | The process that links the library.                          | That process only.                                           |
+| Supervisor  | `vaultkeeper run`, for as long as its child lives.           | The child's process tree, over a channel the child inherits. |
+| User keeper | A per-user background process.                               | Any process of that user.                                    |
+| Sidecar     | A keeper under a different user or in a different container. | A sandbox that cannot read the backend at all.               |
 
 Embedded and supervisor need no background process and no install step. The order of the other two is open
 (§10).
@@ -402,15 +402,15 @@ in the backend's capability descriptor, not in this spec.
 
 ### 8.1 Layout
 
-| Crate or package | Layer | Holds | May depend on |
-|---|---|---|---|
-| `vaultkeeper-custody` | Custody | Backend traits, capability descriptors, all backends, the host ports for files and helper tools. | Nothing in the workspace. |
-| `vaultkeeper-keeper` | Keeper | The pure policy module, the ledger, approvals, the audit log, the pin set. | Custody. |
-| `vaultkeeper-delivery` | Delivery | Profiles, resolution, sinks, `run` as supervisor, delegated fetch and exec, both ends of the keeper channel. | Keeper. |
-| `vaultkeeper-cli` | All | One command tree over the three. | Delivery. |
-| `vaultkeeper-wasm` | All | One engine for Node. | Delivery. |
-| `@vaultkeeper/custody` (npm) | Custody | A thin typed wrapper over the engine, for consumers that need custody alone. | The engine. |
-| `vaultkeeper` (npm) | Keeper and delivery | A thin typed wrapper over the engine. | The engine. |
+| Crate or package             | Layer               | Holds                                                                                                        | May depend on             |
+| ---------------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------ | ------------------------- |
+| `vaultkeeper-custody`        | Custody             | Backend traits, capability descriptors, all backends, the host ports for files and helper tools.             | Nothing in the workspace. |
+| `vaultkeeper-keeper`         | Keeper              | The pure policy module, the ledger, approvals, the audit log, the pin set.                                   | Custody.                  |
+| `vaultkeeper-delivery`       | Delivery            | Profiles, resolution, sinks, `run` as supervisor, delegated fetch and exec, both ends of the keeper channel. | Keeper.                   |
+| `vaultkeeper-cli`            | All                 | One command tree over the three.                                                                             | Delivery.                 |
+| `vaultkeeper-wasm`           | All                 | One engine for Node.                                                                                         | Delivery.                 |
+| `@vaultkeeper/custody` (npm) | Custody             | A thin typed wrapper over the engine, for consumers that need custody alone.                                 | The engine.               |
+| `vaultkeeper` (npm)          | Keeper and delivery | A thin typed wrapper over the engine.                                                                        | The engine.               |
 
 `vaultkeeper-core` is dissolved into the first three crates. Nothing named `VaultKeeper` remains as an
 orchestrator. The host platform trait is split by layer, so each layer's test double implements only the
@@ -436,32 +436,32 @@ this order.
 Nothing is superseded by merging this spec. Each row takes effect in the PR that lands the named step, which
 updates spec 001 in the same change.
 
-| Spec 001 text | Superseded by | When |
-|---|---|---|
-| §3.3 **vault key** and §3.3.1 r.4 | §6.5 | Step 3 |
-| §3.3 **token** as "compact JWE", and "encrypted" in §3.3.1 r.1 | §6.1: the token is an opaque reference | Step 3 |
-| The token-state parts of L8 and L9 | §6.3 | Step 3 |
-| §3.3 **signing key** as "the ML-DSA-87 key" | §7 | Step 1 |
-| The registry of allowed differences between the two CLIs | #248, #249 | When the TypeScript CLI is retired |
+| Spec 001 text                                                  | Superseded by                          | When                               |
+| -------------------------------------------------------------- | -------------------------------------- | ---------------------------------- |
+| §3.3 **vault key** and §3.3.1 r.4                              | §6.5                                   | Step 3                             |
+| §3.3 **token** as "compact JWE", and "encrypted" in §3.3.1 r.1 | §6.1: the token is an opaque reference | Step 3                             |
+| The token-state parts of L8 and L9                             | §6.3                                   | Step 3                             |
+| §3.3 **signing key** as "the ML-DSA-87 key"                    | §7                                     | Step 1                             |
+| The registry of allowed differences between the two CLIs       | #248, #249                             | When the TypeScript CLI is retired |
 
 ## §9 Vocabulary
 
 Ratified terms are in spec 001 §3.3. This spec uses these additional terms.
 
-| Term | Meaning | Status |
-|---|---|---|
-| **custody** | The layer that holds material in a backend and operates on it. | Ratified, spec 001 §3.3.3 r.1 |
-| **keeper** | The layer, and the single point, that decides, remembers and records every use. | Ratified, spec 001 §3.3.3 r.1 |
-| **delivery** | The layer that puts material into a sink for a caller that never receives it. | Ratified, spec 001 §3.3.3 r.1 |
-| **signing suite** | The algorithm and signature format a signing key uses. | Decided as a concept (§7). Glossary row proposed. |
-| **decision** | Allow, deny or step-up, with a reason code. | Proposed |
-| **obligation** | A condition on an allow that must hold before release. | Proposed |
-| **evidence** | A fact offered to a decision, with the party that vouches for it. | Proposed |
-| **sink** | Where delivered material goes. | Proposed |
-| **use** | One release of secret material or one signature. | Proposed |
-| **attempt** | One request for a use, whether or not it is allowed. | Proposed |
-| **attempt context** | What the keeper knows about an attempt, as the fields a policy can read. Never material. | Proposed |
-| **policy document** | A signed JWS that carries one policy as text. | Proposed |
+| Term                | Meaning                                                                                  | Status                                            |
+| ------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------- |
+| **custody**         | The layer that holds material in a backend and operates on it.                           | Ratified, spec 001 §3.3.3 r.1                     |
+| **keeper**          | The layer, and the single point, that decides, remembers and records every use.          | Ratified, spec 001 §3.3.3 r.1                     |
+| **delivery**        | The layer that puts material into a sink for a caller that never receives it.            | Ratified, spec 001 §3.3.3 r.1                     |
+| **signing suite**   | The algorithm and signature format a signing key uses.                                   | Decided as a concept (§7). Glossary row proposed. |
+| **decision**        | Allow, deny or step-up, with a reason code.                                              | Proposed                                          |
+| **obligation**      | A condition on an allow that must hold before release.                                   | Proposed                                          |
+| **evidence**        | A fact offered to a decision, with the party that vouches for it.                        | Proposed                                          |
+| **sink**            | Where delivered material goes.                                                           | Proposed                                          |
+| **use**             | One release of secret material or one signature.                                         | Proposed                                          |
+| **attempt**         | One request for a use, whether or not it is allowed.                                     | Proposed                                          |
+| **attempt context** | What the keeper knows about an attempt, as the fields a policy can read. Never material. | Proposed                                          |
+| **policy document** | A signed JWS that carries one policy as text.                                            | Proposed                                          |
 
 **Backend** keeps its ratified meaning and is the only noun for a storage adapter. This spec does not use
 "store" as a noun or "gate" for the decision point; the second would collide with the term of the same name in
@@ -473,11 +473,11 @@ reference.
 
 ## §10 Open decisions (owner)
 
-| # | Question | Recommendation | What waits on it |
-|---|---|---|---|
-| 1 | Which keeper shape comes first after embedded: `run` as supervisor, or a per-user background process? | Supervisor. It needs no install step. | §8.2 step 3 |
-| 2 | Is there a caller that needs a lease redeemed where no keeper is running? | None was found. If one exists, add an encrypted export to custody and do not call it a lease. | §6.5 |
-| 3 | Are sets of environment variables modelled as profiles of bindings, with backend-side collections as an optional capability? | Yes. | §8.2 step 5. Not specified here. |
+| #   | Question                                                                                                                     | Recommendation                                                                                | What waits on it                 |
+| --- | ---------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- | -------------------------------- |
+| 1   | Which keeper shape comes first after embedded: `run` as supervisor, or a per-user background process?                        | Supervisor. It needs no install step.                                                         | §8.2 step 3                      |
+| 2   | Is there a caller that needs a lease redeemed where no keeper is running?                                                    | None was found. If one exists, add an encrypted export to custody and do not call it a lease. | §6.5                             |
+| 3   | Are sets of environment variables modelled as profiles of bindings, with backend-side collections as an optional capability? | Yes.                                                                                          | §8.2 step 5. Not specified here. |
 
 Not covered by this spec, and left to their own: approval of a change set with one signature (now
 [spec 004](004-change-set-signing.md)), policy named
