@@ -619,14 +619,7 @@ pub(crate) async fn generate_signing_key(
     // cannot shadow an enrollment that won that mixed-version race. Both
     // publishers check after publishing, so at least one overlapping attempt
     // withdraws; both may withdraw, which fails closed (retry enrolls).
-    match sole_identity_after_publication(
-        host,
-        &signing_only_path,
-        &established_path,
-        &signing_only_path,
-    )
-    .await
-    {
+    match sole_identity_after_publication(host, &established_path).await {
         Ok(true) => Ok(()),
         Ok(false) => {
             host.delete_file(&signing_only_path).await?;
@@ -644,18 +637,12 @@ pub(crate) async fn generate_signing_key(
     }
 }
 
-/// Whether the identity just published at `published` is the only signing
-/// identity for its id, i.e. no concurrent enrollment published under the
-/// other filename.
+/// Whether the identity just published at `.sig` is the only signing identity
+/// for its id, i.e. no older release enrolled at `.enc` concurrently.
 async fn sole_identity_after_publication(
     host: &dyn HostPlatform,
-    published: &Path,
     established_path: &Path,
-    signing_only_path: &Path,
 ) -> Result<bool, VaultError> {
-    if published == established_path {
-        return Ok(!host.file_exists(signing_only_path).await?);
-    }
     // Anything other than a proven secret at `.enc` may be an identity
     // published concurrently by an older release. Absence is safe because a
     // later legacy publisher detects the already-published `.sig` identity.

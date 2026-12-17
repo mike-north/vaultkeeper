@@ -35,4 +35,7 @@ java -cp tla2tools.jar tlc2.TLC -deadlock -config EntryNames_ok.cfg EntryNames.t
   publishes a new one at that name.
 - A process running an older release can still publish at `.enc`
   (`mixedversion`).
+- A new enrollment in the model withdraws only when another identity is at
+  `.enc`. The code also withdraws for damaged bytes there, so the model lets
+  more enrollments succeed than the code does.
 - Cryptography, crashes and filesystem failures are not modeled.
