@@ -307,11 +307,11 @@ earlier candidate. `fixed_shared_repair` checks both parts and passes.
 
 Observed user-level interleaving:
 
-1. Native and WASM elect the same repair candidate and both pass the active
+1. Two processes on a custom native host elect the same repair candidate and both pass the active
    reread while `.key` is malformed.
-2. Native completes the default copy-style replacement, seals a secret, and
+2. The first completes the default copy-style replacement, seals a secret, and
    publishes it under the repaired key.
-3. WASM begins copying its complete private stage over `.key`; the destination
+3. The second begins copying its complete private stage over `.key`; the destination
    becomes partial before the copy completes.
 4. The already-published secret is temporarily unreadable even though both
    repairers selected the same raw key.
