@@ -4170,6 +4170,9 @@ mod tests {
         lock_reads: std::sync::atomic::AtomicUsize,
         /// The marker the second contender's fresh lock holds.
         recreated: &'static [u8],
+        /// Replace the lock right after the first read instead of just
+        /// before the second.
+        after_first_read: bool,
     }
 
     #[async_trait::async_trait]
@@ -4198,7 +4201,15 @@ mod tests {
                 let call = self
                     .lock_reads
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if call == 1 {
+                if call == 0 && self.after_first_read {
+                    let observed = self.inner.read_file(path).await;
+                    self.inner
+                        .write_file(path, self.recreated, 0o600)
+                        .await
+                        .unwrap();
+                    return observed;
+                }
+                if call == 1 && !self.after_first_read {
                     // This is `take_over_if_stale`'s confirmation read — the
                     // second time it reads the lock marker, immediately
                     // before it would otherwise delete it. Simulate a
@@ -4274,6 +4285,7 @@ mod tests {
             inner,
             lock_reads: std::sync::atomic::AtomicUsize::new(0),
             recreated: b"fresh-holders-marker",
+            after_first_read: false,
         };
 
         take_over_if_stale(&host, &lock_path).await;
@@ -4284,6 +4296,29 @@ mod tests {
             "the concurrent contender's freshly recreated lock must survive \
              take_over_if_stale untouched"
         );
+    }
+
+    /// A process-guarded waiter shares a store with hosts that have no guard,
+    /// so it must not delete an unmarked lock that one of them recreated.
+    #[tokio::test]
+    async fn a_guarded_waiter_never_deletes_a_recreated_unguarded_lock() {
+        let inner = TestHost::new();
+        let lock_path = inner.config_dir().join(REVOCATION_LOCK_FILE);
+        inner.write_file(&lock_path, b"0", 0o600).await.unwrap();
+        let fresh = format!("{}-{}", now_ms(), "a".repeat(32))
+            .into_bytes()
+            .leak();
+        let host = RaceDuringTakeoverHost {
+            inner,
+            lock_reads: std::sync::atomic::AtomicUsize::new(0),
+            recreated: fresh,
+            after_first_read: true,
+        };
+
+        let result = acquire_lock_at(&host, lock_path.clone(), LockWait::start(0), true).await;
+
+        assert!(result.is_err());
+        assert_eq!(host.inner.read_file(&lock_path).await.unwrap(), fresh);
     }
 
     /// The same re-read guard for an empty marker: two empty lock files have
@@ -4300,6 +4335,7 @@ mod tests {
             inner,
             lock_reads: std::sync::atomic::AtomicUsize::new(0),
             recreated: b"",
+            after_first_read: false,
         };
 
         take_over_if_stale(&host, &lock_path).await;

@@ -313,10 +313,8 @@ async function takeOverIfStale(lockPath: string, processGuarded: boolean): Promi
   const observedMtime = await modifiedMs(lockPath)
   const abandoned = await markerAbandoned(lockPath, observed)
   if (!abandoned && !isStaleLock(observed, observedMtime, Date.now())) return false
-  if (processGuarded) {
-    await fs.unlink(lockPath)
-    return true
-  }
+  // An unmarked holder is not covered by the process guard (another host
+  // sharing this store may lack one), so it is fenced like any other.
   let current: string | undefined
   try {
     current = await readMarker(lockPath)

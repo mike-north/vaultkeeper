@@ -541,7 +541,8 @@ pub async fn take_over_if_stale(host: &dyn HostPlatform, lock_path: &Path) -> bo
         .unwrap_or(false)
 }
 
-/// A process guard proves an earlier guarded holder has already left.
+/// A process guard proves an earlier guarded holder has already left, so only
+/// a `guarded:` marker is removed without the move-and-judge fence.
 async fn reclaim_marker(
     host: &dyn HostPlatform,
     lock_path: &Path,
@@ -561,11 +562,8 @@ async fn reclaim_marker(
     if !abandoned && !lock_is_stale(&existing, modified, now_millis()) {
         return Ok(false);
     }
-    if process_guarded {
-        host.delete_file(lock_path).await?;
-        return Ok(true);
-    }
-
+    // An unmarked holder is not covered by the process guard (another host
+    // sharing this store may lack one), so it is fenced like any other.
     // Re-verify before acting — see the doc comment above.
     let Ok(current) = host.read_file(lock_path).await else {
         // Already gone: a concurrent takeover or a normal release beat us
