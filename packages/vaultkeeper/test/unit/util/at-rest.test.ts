@@ -1,6 +1,13 @@
 import { describe, it, expect, vi } from 'vitest'
 import * as crypto from 'node:crypto'
-import { encryptGcm, decryptGcm } from '../../../src/util/at-rest.js'
+import {
+  encryptGcm,
+  decryptGcm,
+  encryptEntry,
+  decryptEntry,
+  entryIdFromPath,
+  isGcmEnvelope,
+} from '../../../src/util/at-rest.js'
 import { DecryptionError } from '../../../src/errors.js'
 
 const KEY = crypto.randomBytes(32)
@@ -98,5 +105,37 @@ describe('encryptGcm / decryptGcm', () => {
     } finally {
       update.mockRestore()
     }
+  })
+})
+
+describe('encryptEntry / decryptEntry', () => {
+  it('round-trips under the id it was sealed for', () => {
+    const encrypted = encryptEntry(KEY, 'alpha', 'hunter2')
+    expect(encrypted.startsWith('v2:')).toBe(true)
+    expect(isGcmEnvelope(encrypted)).toBe(true)
+    expect(decryptEntry(KEY, 'alpha', encrypted, '/entries/a.enc')).toBe('hunter2')
+  })
+
+  it('does not open under another id', () => {
+    const encrypted = encryptEntry(KEY, 'alpha', 'hunter2')
+    expect(() => decryptEntry(KEY, 'beta', encrypted)).toThrow(DecryptionError)
+  })
+
+  it('refuses an older envelope with a migrate instruction', () => {
+    const legacy = encryptGcm(KEY, 'hunter2')
+    expect(() => decryptEntry(KEY, 'alpha', legacy)).toThrow(/Migrate the store/u)
+  })
+
+  it('rejects a v2 envelope that is not exactly four strict parts', () => {
+    const encrypted = encryptEntry(KEY, 'alpha', 'x')
+    const [, , tag = '', ct = ''] = encrypted.split(':')
+    expect(() => decryptEntry(KEY, 'alpha', `v2:${tag}:${ct}`)).toThrow(DecryptionError)
+    expect(() => decryptEntry(KEY, 'alpha', `v2:AA==:${tag}:${ct}`)).toThrow(DecryptionError)
+  })
+
+  it('derives the id from an entry path', () => {
+    const hex = Buffer.from('alpha', 'utf8').toString('hex')
+    expect(entryIdFromPath(`/store/${hex}.enc`)).toBe('alpha')
+    expect(entryIdFromPath('/store/.key')).toBeUndefined()
   })
 })

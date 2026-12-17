@@ -450,6 +450,25 @@ mode as a warning. A missing or wrong passphrase fails with `BackendLocked` /
 replaced. Both runtimes read each other's wrapped files. A process keeps up to eight unwrapped keys, keyed by a
 digest of the exact file bytes and the passphrase, so repeated reads of one file derive once. Entries live until evicted or the process ends.
 
+**File store entry format.** Each entry file holds one envelope, `v2:<iv>:<tag>:<ciphertext>` (base64
+fields), sealed with AES-256-GCM under the store key. The associated data is the domain string
+`vaultkeeper:file-entry:v2` and a zero byte, followed by the entry id, so an entry opens only under
+the id it was written for. The first format, `<iv>:<tag>:<ciphertext>` with no associated data, is
+read only by the migrator: retrieving one fails with an instruction to migrate the store. The format
+lives in the `vaultkeeper-store-format` crate (`no_std`, no file IO), shared by the native core and
+the WASM build. Its migrator is a forward-only chain of integer-versioned steps and a pure function:
+a serialized vault of still-encrypted entries and the unlocked key go in, the vault in the current
+format comes out; versions it does not know are refused, and every entry is authenticated even when
+nothing needs upgrading. Hosts do the file work. `FileBackend::migrate` (Rust, crate-private until the migrate command exists) copies the old entries
+to a `.backup-v1` directory inside the store, replaces each entry atomically after checking it still
+holds what was read, then trial-decrypts every entry from disk under its id and restores the copies
+on any failure. On success it deletes the copies and writes a `.format` marker; once that exists,
+older entries are refused rather than migrated. Replacing the entries is not atomic as a whole, and
+the store must not be written while it runs. `FileBackend::verify_all` (Rust) and
+the wasm `verifyStoreVault` decrypt every entry and return nothing; the wasm `migrateStoreVault`
+exposes the migrator to TypeScript hosts. None of these is public API yet: the Rust methods are
+crate-private and the TypeScript wrappers are not exported from the package index. Signing-key envelopes keep the first format.
+
 The Rust `FileBackend::from_config` constructor selects the first enabled
 file backend's configured path for encrypted secret storage, falling back to
 the host's default file directory when no path is configured. It validates the

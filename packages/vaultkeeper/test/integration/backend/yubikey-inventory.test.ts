@@ -81,6 +81,7 @@ vi.mock('../../../src/util/exec.js', () => ({
 
 import { YubikeyBackend } from '../../../src/backend/yubikey-backend.js'
 import { FileBackend } from '../../../src/backend/file-backend.js'
+import { encryptEntry } from '../../../src/util/at-rest.js'
 import { DecryptionError, FilesystemError, SecretNotFoundError } from '../../../src/errors.js'
 
 /** Produce the shared GCM fields for legacy YubiKey and ordinary file fixtures. */
@@ -199,10 +200,11 @@ describe('YubiKey inventory', () => {
   it('excludes records belonging to the file backend and directories', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'vk-yubikey-inventory-'))
     try {
-      // A valid FileBackend IV can be all digits after Base64 encoding.
-      const iv = Buffer.from('1234567890123456', 'base64')
       await writeFile(join(dir, '.key'), Buffer.alloc(32, 0x42))
-      await writeFile(join(dir, '666f726569676e.enc'), encryptFixture(Buffer.alloc(32, 0x42), iv))
+      await writeFile(
+        join(dir, '666f726569676e.enc'),
+        encryptEntry(Buffer.alloc(32, 0x42), 'foreign', 'value'),
+      )
       await mkdir(join(dir, '616c706861.enc'))
       expect(await new YubikeyBackend(dir).list()).toEqual([])
       expect(await new FileBackend(dir).retrieve('foreign')).toBe('value')

@@ -77,6 +77,80 @@ export function decryptGcm(key: Buffer, encoded: string, path = ''): string {
 }
 
 /**
+ * Prefix of a current-format entry envelope: `v2:iv:authTag:ciphertext`. The
+ * envelope is bound to the entry it belongs to by feeding the entry id to the
+ * cipher as associated data, so an entry moved or copied under another name
+ * no longer opens. Mirrors `vaultkeeper-store-format`.
+ */
+const ENTRY_V2_PREFIX = 'v2'
+const ENTRY_V2_AAD_DOMAIN = 'vaultkeeper:file-entry:v2\0'
+
+function entryAad(id: string): Buffer {
+  return Buffer.concat([Buffer.from(ENTRY_V2_AAD_DOMAIN, 'utf8'), Buffer.from(id, 'utf8')])
+}
+
+/**
+ * Encrypt a stored secret as a current-format (`v2`) entry bound to `id`.
+ *
+ * @param key - 32-byte AES-256 store key.
+ * @param id - The entry id the envelope is bound to.
+ * @param plaintext - UTF-8 string to encrypt.
+ * @internal
+ */
+export function encryptEntry(key: Buffer, id: string, plaintext: string): string {
+  const iv = crypto.randomBytes(GCM_IV_BYTES)
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv, {
+    authTagLength: GCM_TAG_LENGTH_BITS / 8,
+  })
+  cipher.setAAD(entryAad(id))
+  const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()])
+  const authTag = cipher.getAuthTag()
+  return [
+    ENTRY_V2_PREFIX,
+    iv.toString('base64'),
+    authTag.toString('base64'),
+    encrypted.toString('base64'),
+  ].join(':')
+}
+
+/**
+ * Decrypt a current-format entry for `id`. An entry in an older format is
+ * refused with an instruction to migrate the store.
+ *
+ * @throws {DecryptionError} If the envelope is malformed, older, bound to a
+ * different id, or fails authentication.
+ * @internal
+ */
+export function decryptEntry(key: Buffer, id: string, encoded: string, path = ''): string {
+  if (!encoded.startsWith(`${ENTRY_V2_PREFIX}:`)) {
+    throw new DecryptionError(
+      'The secret is stored in an older file store format. Migrate the store before reading it',
+      path,
+    )
+  }
+  const plaintext = decryptGcmBuffer(key, encoded, path, id)
+  try {
+    return plaintext.toString('utf8')
+  } finally {
+    plaintext.fill(0)
+  }
+}
+
+/**
+ * The entry id a file store entry path belongs to: the hex stem of its file
+ * name, decoded. An unparseable name yields `undefined`, so no id-bound entry
+ * is proven under it.
+ *
+ * @internal
+ */
+export function entryIdFromPath(entryPath: string): string | undefined {
+  const base = entryPath.split(/[\\/]/u).pop() ?? ''
+  const stem = base.split('.')[0] ?? ''
+  if (stem.length === 0 || stem.length % 2 !== 0 || !/^[0-9a-f]+$/iu.test(stem)) return undefined
+  return Buffer.from(stem, 'hex').toString('utf8')
+}
+
+/**
  * Authenticate an at-rest envelope without exposing its plaintext.
  *
  * Ownership probes need the authentication decision, not the protected value.
@@ -85,10 +159,15 @@ export function decryptGcm(key: Buffer, encoded: string, path = ''): string {
  *
  * @internal
  */
-export function authenticateGcm(key: Buffer, encoded: string, path = ''): boolean {
+export function authenticateGcm(
+  key: Buffer,
+  encoded: string,
+  path = '',
+  entryId?: string,
+): boolean {
   let plaintext: Buffer | undefined
   try {
-    plaintext = decryptGcmBuffer(key, encoded, path)
+    plaintext = decryptGcmBuffer(key, encoded, path, entryId)
     return true
   } catch {
     return false
@@ -110,6 +189,7 @@ const STRICT_BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]
  */
 export function isGcmEnvelope(encoded: string): boolean {
   const parts = encoded.split(':')
+  if (parts.length === 4 && parts[0] === ENTRY_V2_PREFIX) parts.shift()
   if (parts.length !== 3 || !parts.every((part) => STRICT_BASE64.test(part))) return false
   const [iv = '', authTag = ''] = parts
   return (
@@ -130,6 +210,7 @@ export function isGcmEnvelope(encoded: string): boolean {
  */
 export function mayDecryptAsGcmEnvelope(encoded: string): boolean {
   const parts = encoded.split(':')
+  if (parts.length === 4 && parts[0] === ENTRY_V2_PREFIX) parts.shift()
   if (parts.length !== 3) return false
   const [iv = '', authTag = ''] = parts
   return (
@@ -139,8 +220,22 @@ export function mayDecryptAsGcmEnvelope(encoded: string): boolean {
 }
 
 /** Decrypt to zeroizable bytes; callers own and must clear the returned buffer. */
-function decryptGcmBuffer(key: Buffer, encoded: string, path: string): Buffer {
+function decryptGcmBuffer(key: Buffer, encoded: string, path: string, entryId?: string): Buffer {
   const parts = encoded.split(':')
+  let aad: Buffer | undefined
+  if (parts[0] === ENTRY_V2_PREFIX) {
+    if (parts.length !== 4 || Buffer.from(parts[1] ?? '', 'base64').byteLength !== GCM_IV_BYTES) {
+      throw new DecryptionError(
+        'Invalid encrypted envelope: expected v2:iv:authTag:ciphertext',
+        path,
+      )
+    }
+    if (entryId === undefined) {
+      throw new DecryptionError('Entry envelope needs the entry id it is bound to', path)
+    }
+    aad = entryAad(entryId)
+    parts.shift()
+  }
   if (parts.length !== 3) {
     throw new DecryptionError('Invalid encrypted envelope: expected iv:authTag:ciphertext', path)
   }
@@ -162,6 +257,7 @@ function decryptGcmBuffer(key: Buffer, encoded: string, path: string): Buffer {
       authTagLength: GCM_TAG_LENGTH_BITS / 8,
     })
     decipher.setAuthTag(authTag)
+    if (aad !== undefined) decipher.setAAD(aad)
     // Track unauthenticated plaintext before final() can reject the envelope.
     plaintextChunks.push(decipher.update(ciphertext))
     plaintextChunks.push(decipher.final())
@@ -379,6 +475,7 @@ async function firstSealedRecord(sealed: SealedRecords): Promise<string | undefi
 export async function authenticatesUnderKeyFile(
   keyPath: string,
   encoded: string,
+  entryId?: string,
 ): Promise<boolean> {
   if (!isGcmEnvelope(encoded)) return false
   let key: Buffer | undefined
@@ -391,7 +488,7 @@ export async function authenticatesUnderKeyFile(
   try {
     const opened = decodeKeyFile(key, keyPath)
     try {
-      return opened.byteLength === GCM_KEY_BYTES && authenticateGcm(opened, encoded)
+      return opened.byteLength === GCM_KEY_BYTES && authenticateGcm(opened, encoded, '', entryId)
     } finally {
       opened.fill(0)
     }

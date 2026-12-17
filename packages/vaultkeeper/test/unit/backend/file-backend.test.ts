@@ -81,7 +81,7 @@ import * as fs from 'node:fs/promises'
 import { FileBackend } from '../../../src/backend/file-backend.js'
 import { getDefaultConfigDir } from '../../../src/config.js'
 import { SecretNotFoundError, FilesystemError, DecryptionError } from '../../../src/errors.js'
-import { encryptGcm } from '../../../src/util/at-rest.js'
+import { encryptEntry, entryIdFromPath } from '../../../src/util/at-rest.js'
 
 const mockFs = vi.mocked(fs)
 
@@ -214,9 +214,9 @@ describe('FileBackend', () => {
       expect(mockFs.writeFile).not.toHaveBeenCalled()
       const entry = publishedEntry()
       expect(entry?.dest).toEqual(expect.stringContaining('.enc'))
-      // Stored value is a base64:base64:base64 string (iv:authTag:ciphertext)
+      // Stored value is a v2:iv:authTag:ciphertext string
       expect(entry?.content).toEqual(
-        expect.stringMatching(/^[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]*$/),
+        expect.stringMatching(/^v2:[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]*$/),
       )
     })
 
@@ -366,15 +366,7 @@ describe('FileBackend', () => {
     it('retrieve falls back to the legacy location when absent from the new default', async () => {
       const crypto = await import('node:crypto')
       const key = crypto.randomBytes(32)
-      const iv = crypto.randomBytes(12)
-      const cipher = crypto.createCipheriv('aes-256-gcm', key, iv, { authTagLength: 16 })
-      const encrypted = Buffer.concat([cipher.update('legacy-value', 'utf8'), cipher.final()])
-      const authTag = cipher.getAuthTag()
-      const encoded = [
-        iv.toString('base64'),
-        authTag.toString('base64'),
-        encrypted.toString('base64'),
-      ].join(':')
+      const encoded = encryptEntry(key, 'legacy-secret', 'legacy-value')
 
       mockFiles((filePath) => {
         if (filePath.startsWith(defaultStorageDir) || filePath.endsWith('.sec')) {
@@ -415,15 +407,7 @@ describe('FileBackend', () => {
       // We mock fs at a low level to inject real encrypted data.
       const crypto = await import('node:crypto')
       const key = crypto.randomBytes(32)
-      const iv = crypto.randomBytes(12)
-      const cipher = crypto.createCipheriv('aes-256-gcm', key, iv, { authTagLength: 16 })
-      const encrypted = Buffer.concat([cipher.update('my-secret-value', 'utf8'), cipher.final()])
-      const authTag = cipher.getAuthTag()
-      const encoded = [
-        iv.toString('base64'),
-        authTag.toString('base64'),
-        encrypted.toString('base64'),
-      ].join(':')
+      const encoded = encryptEntry(key, 'my-secret', 'my-secret-value')
 
       mockFs.mkdir.mockResolvedValue(undefined)
       mockFiles((filePath) => {
@@ -512,19 +496,21 @@ describe('FileBackend', () => {
     /** An authenticated established entry wherever `present` holds. */
     function mockExistingSecret(present: (filePath: string) => boolean = () => true): void {
       const key = Buffer.alloc(32, 0x7c)
-      const encoded = encryptGcm(key, 'stored')
       mockFiles((filePath) => {
         if (!present(filePath)) return undefined
-        if (filePath.endsWith('.enc')) return encoded
+        if (filePath.endsWith('.enc')) {
+          return encryptEntry(key, entryIdFromPath(filePath), 'stored')
+        }
         return filePath.endsWith('.key') ? Buffer.from(key) : undefined
       })
     }
 
     it('should unlink the encrypted file', async () => {
       const key = Buffer.alloc(32, 0x7a)
-      const encoded = encryptGcm(key, 'delete-me')
       mockFiles((filePath) => {
-        if (filePath.endsWith('.enc')) return encoded
+        if (filePath.endsWith('.enc')) {
+          return encryptEntry(key, entryIdFromPath(filePath), 'delete-me')
+        }
         return filePath.endsWith('.key') ? Buffer.from(key) : undefined
       })
 
@@ -664,14 +650,15 @@ describe('FileBackend', () => {
       const id1Hex = Buffer.from('secret-1', 'utf8').toString('hex')
       const id2Hex = Buffer.from('secret-2', 'utf8').toString('hex')
       const key = Buffer.alloc(32, 0x7b)
-      const encoded = encryptGcm(key, 'listed-value')
       mockFs.readdir.mockResolvedValue([
         `${id1Hex}.enc`,
         `${id2Hex}.enc`,
         '.key', // should be filtered out
       ])
       mockFiles((filePath) => {
-        if (filePath.endsWith('.enc')) return encoded
+        if (filePath.endsWith('.enc')) {
+          return encryptEntry(key, entryIdFromPath(filePath), 'listed-value')
+        }
         return filePath.endsWith('.key') ? Buffer.from(key) : undefined
       })
 

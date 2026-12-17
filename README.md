@@ -439,6 +439,10 @@ For development only, `VAULTKEEPER_DEV_PLAIN_KEY=1` permits a plain key file. `d
 it is set. A plain key left by an earlier version needs that flag until the store is re-created
 under a passphrase.
 
+Each stored entry is bound to its own id, so an entry copied under another name does not open.
+Stores written by an earlier version are upgraded by a migrate command that follows in a later
+release; until then reading an older entry fails and says so.
+
 ## Platforms
 
 The **zero-config default is the `file` backend on every platform** — a bare `VaultKeeper.init()` or `vaultkeeper config init` (no `--backend`) never silently writes to your real OS credential store. Each platform additionally offers a native credential store you can **opt into** explicitly (`--backend <type>`, or an explicit config):

@@ -5,7 +5,8 @@
 //! by default. A protected 32-byte key in that directory encrypts the entries.
 //!
 //! Encrypted file format (all parts base64-encoded, colon-separated):
-//!   `<iv>:<authTag>:<ciphertext>`
+//!   `v2:<iv>:<authTag>:<ciphertext>`, with the entry id as associated data.
+//! The first format, `<iv>:<authTag>:<ciphertext>`, is read only by `migrate`.
 
 use crate::backend::signing_store;
 use crate::backend::types::{
@@ -17,13 +18,13 @@ use crate::util::persistent_key::{
     self, ForeignRecords, KEY_FILE_MAX_BYTES, Links, Publication, RECORD_MAX_BYTES, SealedDir,
     SealedRecords, open_key_for_write_unless_sealed, read_key_with,
 };
-use aes_gcm::aead::Aead;
-use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+#[cfg(test)]
 use base64ct::{Base64, Encoding};
 use std::collections::HashSet;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use vaultkeeper_store_format as store_format;
 use zeroize::Zeroizing;
 
 const KEY_FILE: &str = ".key";
@@ -100,6 +101,250 @@ impl StorageLayout {
         let safe_id = hex_encode(id.as_bytes());
         self.directory.join(format!("{safe_id}{suffix}"))
     }
+}
+
+/// What [`FileBackend::migrate`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+// Not public until the migrate command lands (follow-up).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct MigrationReport {
+    /// Entries rewritten into the current format.
+    pub(crate) migrated: usize,
+    /// Entries that were already in the current format.
+    pub(crate) already_current: usize,
+}
+
+/// Written once a store has been migrated. Afterwards `migrate` refuses
+/// older entries instead of binding them to whatever name they sit under.
+const FORMAT_MARKER: &str = ".format";
+const FORMAT_MARKER_CONTENT: &[u8] = b"vaultkeeper-file-store:2\n";
+
+impl FileBackend {
+    /// Upgrade every secret in the store to the current entry format.
+    ///
+    /// The store key is read once (the host's [`KeyUnlock`](crate::backend::KeyUnlock)
+    /// must be able to open it). The entries go through the pure, forward-only
+    /// migrator in `vaultkeeper-store-format`; this method does the file IO:
+    /// it copies the old entries into a `.backup-v1` directory inside the
+    /// store first, replaces each entry atomically (checking first that the
+    /// file still holds what was read), then trial-decrypts every entry from
+    /// disk under its id. Any failure restores the copies and keeps them;
+    /// success deletes them and writes a `.format` marker, after which older
+    /// entries are refused. Entries already in the current format are left
+    /// untouched, so an interrupted migration can simply be run again. Whole
+    /// directory replacement is not atomic: individual entries are, and the
+    /// store is not safe to write to while this runs.
+    ///
+    /// # Errors
+    ///
+    /// Any key, filesystem or authentication failure. A failed verification
+    /// restores the pre-migration entries before returning.
+    // Not public until the migrate command lands (follow-up).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn migrate(&self) -> Result<MigrationReport, VaultError> {
+        let layout = self.storage_layout().await?;
+        let ids = self.list().await?;
+        let mut entries = Vec::new();
+        let mut originals = Vec::new();
+        let mut key: Option<Zeroizing<Vec<u8>>> = None;
+        for id in ids {
+            let path = self.entry_path(&id).await?;
+            let Some(bytes) = self.read_if_present(&path).await? else {
+                continue;
+            };
+            let envelope =
+                String::from_utf8(bytes.clone()).map_err(|e| VaultError::Decryption {
+                    message: format!("Encrypted file is not valid UTF-8: {e}"),
+                    path: path.display().to_string(),
+                })?;
+            if key.is_none() {
+                key = Some(self.read_store_key(&path).await?);
+            }
+            originals.push((path, bytes));
+            entries.push(store_format::VaultEntry { id, envelope });
+        }
+        let Some(key) = key else {
+            return Ok(MigrationReport {
+                migrated: 0,
+                already_current: 0,
+            });
+        };
+        let mut stale = Vec::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let parsed =
+                EncryptedEntry::parse(&entry.envelope).map_err(|e| VaultError::Decryption {
+                    message: format!("Entry cannot be migrated: {e}"),
+                    path: originals
+                        .get(index)
+                        .map(|(p, _)| p.display().to_string())
+                        .unwrap_or_default(),
+                })?;
+            if parsed.version() < 2 {
+                stale.push(index);
+            }
+        }
+        let already_current = entries.len() - stale.len();
+        let marker = layout.directory.join(FORMAT_MARKER);
+        if stale.is_empty() {
+            self.host
+                .write_file(&marker, FORMAT_MARKER_CONTENT, 0o600)
+                .await?;
+            return Ok(MigrationReport {
+                migrated: 0,
+                already_current,
+            });
+        }
+        if self.host.file_exists(&marker).await.unwrap_or(false) {
+            return Err(VaultError::Decryption {
+                message: "This store was already migrated, so older entries are not trusted; \
+                          remove them or restore the entry from the current format"
+                    .to_string(),
+                path: layout.directory.display().to_string(),
+            });
+        }
+
+        let vault = store_format::Vault {
+            version: 1,
+            entries,
+        };
+        let vault_json = serde_json::to_string(&vault)
+            .map_err(|e| VaultError::Other(format!("Failed to encode vault: {e}")))?;
+        let migrated_json = store_format::migrate(&key, &vault_json, &mut |buf: &mut [u8]| {
+            getrandom::fill(buf).is_ok()
+        })
+        .map_err(|e| VaultError::Other(format!("Migration failed: {e}")))?;
+        store_format::verify_vault(&key, &migrated_json)
+            .map_err(|e| VaultError::Other(format!("Migration verification failed: {e}")))?;
+        let migrated: store_format::Vault = serde_json::from_str(&migrated_json)
+            .map_err(|e| VaultError::Other(format!("Failed to decode vault: {e}")))?;
+
+        // Keep the old entries until the new ones have been read back.
+        let backup_dir = backup_directory(&layout.directory);
+        for (path, bytes) in &originals {
+            let name = path.file_name().unwrap_or_default();
+            self.host
+                .write_file(&backup_dir.join(name), bytes, 0o600)
+                .await?;
+        }
+        let mut written = Vec::new();
+        let outcome: Result<(), VaultError> = async {
+            for (index, ((path, original), entry)) in
+                originals.iter().zip(&migrated.entries).enumerate()
+            {
+                if !stale.contains(&index) {
+                    continue;
+                }
+                // Another writer must not lose an update to this one.
+                if self.read_if_present(path).await?.as_deref() != Some(original.as_slice()) {
+                    return Err(VaultError::Decryption {
+                        message: "Entry changed during migration".to_string(),
+                        path: path.display().to_string(),
+                    });
+                }
+                self.publish_file(path, entry.envelope.as_bytes()).await?;
+                written.push(index);
+            }
+            // Trial-decrypt everything from disk, under each entry's id.
+            for ((path, _), entry) in originals.iter().zip(&migrated.entries) {
+                let on_disk = self
+                    .read_if_present(path)
+                    .await?
+                    .ok_or_else(|| secret_not_found(&entry.id))?;
+                let text = std::str::from_utf8(&on_disk).map_err(|_| VaultError::Decryption {
+                    message: "Migrated entry is not valid UTF-8".to_string(),
+                    path: path.display().to_string(),
+                })?;
+                store_format::verify_entry(&key, &entry.id, text).map_err(|e| {
+                    VaultError::Decryption {
+                        message: format!("Migrated entry failed verification: {e}"),
+                        path: path.display().to_string(),
+                    }
+                })?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = outcome {
+            return Err(self
+                .restore_entries(&originals, &written, &backup_dir, error)
+                .await);
+        }
+        // The new entries read back: the old copies must not linger.
+        for (path, _) in &originals {
+            let name = path.file_name().unwrap_or_default();
+            let _ = self.host.delete_file(&backup_dir.join(name)).await;
+        }
+        self.host
+            .write_file(&marker, FORMAT_MARKER_CONTENT, 0o600)
+            .await?;
+        Ok(MigrationReport {
+            migrated: stale.len(),
+            already_current,
+        })
+    }
+
+    /// Put back the entries a failed migration had already replaced. The
+    /// error returned says where the originals are if any could not be put back.
+    async fn restore_entries(
+        &self,
+        originals: &[(PathBuf, Vec<u8>)],
+        written: &[usize],
+        backup_dir: &Path,
+        error: VaultError,
+    ) -> VaultError {
+        let mut unrestored = 0usize;
+        for index in written {
+            if let Some((path, bytes)) = originals.get(*index)
+                && self.publish_file(path, bytes).await.is_err()
+            {
+                unrestored += 1;
+            }
+        }
+        if unrestored == 0 {
+            error
+        } else {
+            VaultError::Other(format!(
+                "Migration failed ({error}) and {unrestored} entries could not be restored; \
+                 the originals are in {}",
+                backup_dir.display()
+            ))
+        }
+    }
+
+    /// Check that every secret in the store decrypts under its id, returning
+    /// nothing. This reads each entry and discards the plaintext, so it proves
+    /// the store opens without anything consuming the secrets.
+    ///
+    /// # Errors
+    ///
+    /// The first entry that is missing, malformed, in an older format, or that
+    /// fails authentication.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn verify_all(&self) -> Result<usize, VaultError> {
+        let ids = self.list().await?;
+        for id in &ids {
+            let path = self.entry_path(id).await?;
+            let bytes = self
+                .read_if_present(&path)
+                .await?
+                .ok_or_else(|| secret_not_found(id))?;
+            let key = self.read_store_key(&path).await?;
+            let text = std::str::from_utf8(&bytes).map_err(|_| VaultError::Decryption {
+                message: "Encrypted file is not valid UTF-8".to_string(),
+                path: path.display().to_string(),
+            })?;
+            store_format::verify_entry(&key, id, text).map_err(|e| VaultError::Decryption {
+                message: format!("Entry failed verification: {e}"),
+                path: path.display().to_string(),
+            })?;
+        }
+        Ok(ids.len())
+    }
+}
+
+/// The directory, inside the store, that keeps pre-migration entries.
+fn backup_directory(directory: &Path) -> PathBuf {
+    directory.join(".backup-v1")
 }
 
 impl FileBackend {
@@ -539,7 +784,11 @@ impl FileBackend {
         let Some(key) = read_proving_key(self.host.as_ref(), &key_path).await? else {
             return Ok(false);
         };
-        Ok(entry.decrypt(&key).is_ok())
+        // An entry bound to an id cannot be proven under a name that carries none.
+        let Some(id) = entry_id_from_path(path) else {
+            return Ok(entry.version() < 2 && entry.decrypt(&key, "").is_ok());
+        };
+        Ok(entry.decrypt(&key, &id).is_ok())
     }
 
     /// Verify that an override can be resolved before creating its directory.
@@ -1039,7 +1288,11 @@ pub(crate) async fn authenticates_secret_envelope(
     if key.len() != GCM_KEY_BYTES {
         return Ok(false);
     }
-    Ok(entry.decrypt(&key).is_ok())
+    // An entry bound to an id cannot be proven under a name that carries none.
+    let Some(id) = entry_id_from_path(path) else {
+        return Ok(entry.version() < 2 && entry.decrypt(&key, "").is_ok());
+    };
+    Ok(entry.decrypt(&key, &id).is_ok())
 }
 
 /// Read a store `.key` only to prove an entry's ownership, never through a
@@ -1082,98 +1335,60 @@ fn has_fs_code(err: &VaultError, code: &str) -> bool {
 // would silently omit every entry from `list`.
 use persistent_key::is_unsupported_read;
 
-fn encrypt_gcm(key: &[u8], plaintext: &str) -> Result<String, VaultError> {
-    let cipher = Aes256Gcm::new_from_slice(key)
-        .map_err(|e| VaultError::Other(format!("Invalid key: {e}")))?;
-
+fn encrypt_gcm(key: &[u8], id: &str, plaintext: &str) -> Result<String, VaultError> {
     let mut iv = [0u8; GCM_IV_BYTES];
     getrandom::fill(&mut iv)
         .map_err(|e| VaultError::Other(format!("Failed to generate IV: {e}")))?;
-    let nonce = Nonce::from_slice(&iv);
-
-    let ciphertext_with_tag = cipher
-        .encrypt(nonce, plaintext.as_bytes())
-        .map_err(|e| VaultError::Other(format!("Encryption failed: {e}")))?;
-
-    // aes-gcm appends the 16-byte auth tag to the ciphertext
-    let tag_start = ciphertext_with_tag.len() - 16;
-    let ciphertext = &ciphertext_with_tag[..tag_start];
-    let auth_tag = &ciphertext_with_tag[tag_start..];
-
-    Ok(format!(
-        "{}:{}:{}",
-        Base64::encode_string(&iv),
-        Base64::encode_string(auth_tag),
-        Base64::encode_string(ciphertext),
-    ))
+    store_format::encrypt_entry(key, id, plaintext.as_bytes(), iv)
+        .map_err(|e| VaultError::Other(format!("Encryption failed: {e}")))
 }
 
-/// A structurally valid AES-GCM envelope with the tag appended for `aes-gcm`.
-/// Format validation needs no keys and does not establish ownership.
-struct EncryptedEntry {
-    iv: Vec<u8>,
-    ciphertext_with_tag: Vec<u8>,
-}
+/// A structurally valid entry envelope (version 1 or 2). Format validation
+/// needs no keys and does not establish ownership.
+struct EncryptedEntry(store_format::Envelope);
 
 impl EncryptedEntry {
     /// Decode and validate the on-disk representation before consulting key state.
     fn parse(encoded: &str) -> Result<Self, VaultError> {
-        let mut parts = encoded.split(':');
-        let (Some(iv), Some(auth_tag), Some(ciphertext), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            return Err(VaultError::Other(
-                "Invalid encrypted file format: expected iv:authTag:ciphertext".to_string(),
-            ));
-        };
-
-        let iv = Base64::decode_vec(iv)
-            .map_err(|e| VaultError::Other(format!("Invalid IV base64: {e}")))?;
-        if iv.len() != GCM_IV_BYTES {
-            return Err(VaultError::Other(format!(
-                "AES-GCM IV must be {} bytes, got {}",
-                GCM_IV_BYTES,
-                iv.len()
-            )));
-        }
-        let auth_tag = Base64::decode_vec(auth_tag)
-            .map_err(|e| VaultError::Other(format!("Invalid auth tag base64: {e}")))?;
-        if auth_tag.len() != 16 {
-            return Err(VaultError::Other(format!(
-                "AES-GCM auth tag must be 16 bytes, got {}",
-                auth_tag.len()
-            )));
-        }
-        let mut ciphertext_with_tag = Base64::decode_vec(ciphertext)
-            .map_err(|e| VaultError::Other(format!("Invalid ciphertext base64: {e}")))?;
-        ciphertext_with_tag.extend_from_slice(&auth_tag);
-        Ok(Self {
-            iv,
-            ciphertext_with_tag,
-        })
+        store_format::Envelope::parse(encoded)
+            .map(Self)
+            .map_err(|e| match e {
+                store_format::FormatError::Malformed(why) => {
+                    VaultError::Other(format!("Invalid encrypted file format: {why}"))
+                }
+                other => VaultError::Other(other.to_string()),
+            })
     }
 
-    /// Authenticate and decrypt, clearing plaintext even for ownership probes
-    /// that only use the authentication result.
-    fn decrypt(&self, key: &[u8]) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-        let cipher = Aes256Gcm::new_from_slice(key)
-            .map_err(|e| VaultError::Other(format!("Invalid key: {e}")))?;
-        cipher
-            .decrypt(
-                Nonce::from_slice(&self.iv),
-                self.ciphertext_with_tag.as_slice(),
-            )
-            .map(Zeroizing::new)
+    /// The format version of this entry.
+    fn version(&self) -> u32 {
+        self.0.version()
+    }
+
+    /// Authenticate and decrypt as the entry stored under `id`, clearing
+    /// plaintext even for ownership probes that only use the result.
+    fn decrypt(&self, key: &[u8], id: &str) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+        self.0
+            .decrypt(key, id)
             .map_err(|e| VaultError::Other(format!("Decryption failed: {e}")))
     }
 }
 
-/// Decrypt an entry after validating its envelope.
-fn decrypt_gcm(key: &[u8], encoded: &str) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-    EncryptedEntry::parse(encoded)?.decrypt(key)
+/// Decrypt an entry stored under `id` after validating its envelope.
+#[cfg(test)]
+fn decrypt_gcm(key: &[u8], id: &str, encoded: &str) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    EncryptedEntry::parse(encoded)?.decrypt(key, id)
 }
 
-/// Whether `data` is a well-formed `iv:authTag:ciphertext` envelope. Anything
+/// The secret id an entry file is stored under: the hex-encoded id before the
+/// first `.` of its file name. `None` when the name is not an entry name.
+fn entry_id_from_path(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let (stem, _) = name.split_once('.')?;
+    String::from_utf8(hex_decode(stem).ok()?).ok()
+}
+
+/// Whether `data` is a well-formed entry envelope (version 1 or 2). Anything
 /// else cannot be sealed under any key.
 pub(crate) fn is_encrypted_entry(data: &[u8]) -> bool {
     std::str::from_utf8(data).is_ok_and(|encoded| EncryptedEntry::parse(encoded).is_ok())
@@ -1228,7 +1443,7 @@ impl SecretBackend for FileBackend {
         let entry_path = self.select_entry(&layout, id).await?;
         self.check_record_links(&entry_path).await?;
         let key = self.open_key_for_store(&layout, &entry_path).await?;
-        let encrypted = encrypt_gcm(&key, secret)?;
+        let encrypted = encrypt_gcm(&key, id, secret)?;
         self.publish_file(&entry_path, encrypted.as_bytes()).await
     }
 
@@ -1249,10 +1464,24 @@ impl SecretBackend for FileBackend {
         })?;
 
         let key = self.read_store_key(&entry_path).await?;
-        let plaintext = decrypt_gcm(&key, &encoded).map_err(|e| VaultError::Decryption {
-            message: format!("Failed to decrypt secret: {e}"),
+        let entry = EncryptedEntry::parse(&encoded).map_err(|e| VaultError::Decryption {
+            message: format!("Failed to read secret: {e}"),
             path: entry_path.display().to_string(),
         })?;
+        if entry.version() < store_format::CURRENT_VERSION {
+            return Err(VaultError::Decryption {
+                message: "The secret is stored in an older file store format. Migrate the store \
+                          before reading it"
+                    .to_string(),
+                path: entry_path.display().to_string(),
+            });
+        }
+        let plaintext = entry
+            .decrypt(&key, id)
+            .map_err(|e| VaultError::Decryption {
+                message: format!("Failed to decrypt secret: {e}"),
+                path: entry_path.display().to_string(),
+            })?;
         std::str::from_utf8(&plaintext)
             .map(str::to_owned)
             .map_err(|e| VaultError::Decryption {
@@ -1500,12 +1729,31 @@ impl ListableBackend for FileBackend {
 mod tests {
     use super::*;
 
+    /// A pre-versioning envelope (`iv:tag:ciphertext`, no associated data), as
+    /// signing identities and older secrets are stored.
+    fn encrypt_legacy_envelope(key: &[u8], plaintext: &str) -> String {
+        use aes_gcm::aead::Aead;
+        use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+        let iv = [9u8; GCM_IV_BYTES];
+        let sealed = Aes256Gcm::new_from_slice(key)
+            .unwrap()
+            .encrypt(Nonce::from_slice(&iv), plaintext.as_bytes())
+            .unwrap();
+        let (ciphertext, tag) = sealed.split_at(sealed.len() - 16);
+        format!(
+            "{}:{}:{}",
+            Base64::encode_string(&iv),
+            Base64::encode_string(tag),
+            Base64::encode_string(ciphertext)
+        )
+    }
+
     #[test]
     fn encrypt_decrypt_round_trip() {
         let mut key = [0u8; 32];
         getrandom::fill(&mut key).unwrap();
-        let encrypted = encrypt_gcm(&key, "hello secret").unwrap();
-        let decrypted = decrypt_gcm(&key, &encrypted).unwrap();
+        let encrypted = encrypt_gcm(&key, "test-id", "hello secret").unwrap();
+        let decrypted = decrypt_gcm(&key, "test-id", &encrypted).unwrap();
         assert_eq!(decrypted.as_slice(), b"hello secret");
     }
 
@@ -1515,15 +1763,15 @@ mod tests {
         let mut key2 = [0u8; 32];
         getrandom::fill(&mut key1).unwrap();
         getrandom::fill(&mut key2).unwrap();
-        let encrypted = encrypt_gcm(&key1, "secret").unwrap();
-        assert!(decrypt_gcm(&key2, &encrypted).is_err());
+        let encrypted = encrypt_gcm(&key1, "test-id", "secret").unwrap();
+        assert!(decrypt_gcm(&key2, "test-id", &encrypted).is_err());
     }
 
     #[test]
     fn decrypt_invalid_format_fails() {
         let key = [0u8; 32];
-        assert!(decrypt_gcm(&key, "not:enough").is_err());
-        assert!(decrypt_gcm(&key, "single").is_err());
+        assert!(decrypt_gcm(&key, "test-id", "not:enough").is_err());
+        assert!(decrypt_gcm(&key, "test-id", "single").is_err());
     }
 
     #[test]
@@ -1534,7 +1782,7 @@ mod tests {
         let tag = Base64::encode_string(&[0u8; 16]);
         let ct = Base64::encode_string(b"data");
         let encoded = format!("{short_iv}:{tag}:{ct}");
-        let err = decrypt_gcm(&key, &encoded).unwrap_err();
+        let err = decrypt_gcm(&key, "test-id", &encoded).unwrap_err();
         assert!(err.to_string().contains("IV must be"));
     }
 
@@ -1546,7 +1794,7 @@ mod tests {
         let short_tag = Base64::encode_string(&[0u8; 8]);
         let ct = Base64::encode_string(b"data");
         let encoded = format!("{iv}:{short_tag}:{ct}");
-        let err = decrypt_gcm(&key, &encoded).unwrap_err();
+        let err = decrypt_gcm(&key, "test-id", &encoded).unwrap_err();
         assert!(err.to_string().contains("auth tag must be 16 bytes"));
     }
 
@@ -2087,6 +2335,147 @@ mod tests {
         host.legacy_file_store_dir = Some(PathBuf::from("/test/.vaultkeeper/file"));
         Arc::new(host)
     }
+    /// Rewrite a stored entry into the pre-versioning shape.
+    async fn downgrade_to_legacy(
+        host: &Arc<TestHost>,
+        backend: &FileBackend,
+        id: &str,
+        plain: &str,
+    ) {
+        let key = host
+            .read_file(&backend.storage_dir().join(KEY_FILE))
+            .await
+            .unwrap();
+        let path = backend.entry_path(id).await.unwrap();
+        host.files
+            .lock()
+            .unwrap()
+            .insert(path, encrypt_legacy_envelope(&key, plain).into_bytes());
+    }
+
+    #[tokio::test]
+    async fn swapped_entries_fail_to_open() {
+        let host = make_test_host();
+        let backend = FileBackend::new(host.clone());
+        backend.store("alpha", "one").await.unwrap();
+        backend.store("beta", "two").await.unwrap();
+        let a = backend.entry_path("alpha").await.unwrap();
+        let b = backend.entry_path("beta").await.unwrap();
+        {
+            let mut files = host.files.lock().unwrap();
+            let fa = files.get(&a).unwrap().clone();
+            let fb = files.get(&b).unwrap().clone();
+            files.insert(a, fb);
+            files.insert(b, fa);
+        }
+        assert!(backend.retrieve("alpha").await.is_err());
+        assert!(backend.retrieve("beta").await.is_err());
+        assert!(backend.verify_all().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn legacy_entry_is_refused_with_a_migrate_hint() {
+        let host = make_test_host();
+        let backend = FileBackend::new(host.clone());
+        backend.store("alpha", "one").await.unwrap();
+        downgrade_to_legacy(&host, &backend, "alpha", "one").await;
+        let err = backend.retrieve("alpha").await.unwrap_err();
+        assert!(err.to_string().to_lowercase().contains("migrate"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn migrate_upgrades_legacy_entries_and_marks_the_store() {
+        let host = make_test_host();
+        let backend = FileBackend::new(host.clone());
+        backend.store("alpha", "one").await.unwrap();
+        backend.store("beta", "two").await.unwrap();
+        backend.store("gamma", "three").await.unwrap();
+        downgrade_to_legacy(&host, &backend, "alpha", "one").await;
+        downgrade_to_legacy(&host, &backend, "beta", "two").await;
+        assert!(backend.verify_all().await.is_err());
+
+        let report = backend.migrate().await.unwrap();
+        assert_eq!(report.migrated, 2);
+        assert_eq!(report.already_current, 1);
+        assert_eq!(backend.retrieve("alpha").await.unwrap(), "one");
+        assert_eq!(backend.retrieve("beta").await.unwrap(), "two");
+        assert_eq!(backend.retrieve("gamma").await.unwrap(), "three");
+        assert_eq!(backend.verify_all().await.unwrap(), 3);
+        // The old copies do not outlive a verified migration.
+        let backup = backup_directory(&backend.storage_dir());
+        assert!(
+            !host
+                .files
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|p| p.starts_with(&backup))
+        );
+
+        let again = backend.migrate().await.unwrap();
+        assert_eq!(again.migrated, 0);
+        assert_eq!(again.already_current, 3);
+    }
+
+    #[tokio::test]
+    async fn migrate_refuses_older_entries_once_the_store_is_marked() {
+        let host = make_test_host();
+        let backend = FileBackend::new(host.clone());
+        backend.store("alpha", "one").await.unwrap();
+        backend.migrate().await.unwrap();
+        // An older envelope turning up afterwards is not rebound to its name.
+        downgrade_to_legacy(&host, &backend, "alpha", "one").await;
+        let err = backend.migrate().await.unwrap_err();
+        assert!(err.to_string().contains("already migrated"), "{err}");
+        assert!(backend.retrieve("alpha").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn migrate_leaves_originals_when_an_entry_does_not_authenticate() {
+        let host = make_test_host();
+        let backend = FileBackend::new(host.clone());
+        backend.store("alpha", "one").await.unwrap();
+        downgrade_to_legacy(&host, &backend, "alpha", "one").await;
+        let path = backend.entry_path("alpha").await.unwrap();
+        let before = host.files.lock().unwrap().get(&path).unwrap().clone();
+        backend.store("beta", "two").await.unwrap();
+        let beta = backend.entry_path("beta").await.unwrap();
+        let key = host
+            .read_file(&backend.storage_dir().join(KEY_FILE))
+            .await
+            .unwrap();
+        let other = encrypt_gcm(&key, "other", "two").unwrap();
+        host.files.lock().unwrap().insert(beta, other.into_bytes());
+
+        assert!(backend.migrate().await.is_err());
+        assert_eq!(host.files.lock().unwrap().get(&path).unwrap(), &before);
+    }
+
+    #[tokio::test]
+    async fn restore_puts_replaced_entries_back() {
+        let host = make_test_host();
+        let backend = FileBackend::new(host.clone());
+        backend.store("alpha", "one").await.unwrap();
+        downgrade_to_legacy(&host, &backend, "alpha", "one").await;
+        let path = backend.entry_path("alpha").await.unwrap();
+        let bytes = host.files.lock().unwrap().get(&path).unwrap().clone();
+        // The entry was replaced by a damaged migrated copy.
+        host.files
+            .lock()
+            .unwrap()
+            .insert(path.clone(), b"damaged".to_vec());
+
+        let error = backend
+            .restore_entries(
+                &[(path.clone(), bytes.clone())],
+                &[0],
+                &backup_directory(&backend.storage_dir()),
+                VaultError::Other("verification failed".to_string()),
+            )
+            .await;
+        assert!(error.to_string().contains("verification failed"));
+        assert_eq!(host.files.lock().unwrap().get(&path).unwrap(), &bytes);
+    }
 
     /// Seed an identity at the legacy `.enc` name without making enrollment
     /// write there. This keeps compatibility tests explicit about exercising
@@ -2202,7 +2591,9 @@ mod tests {
         // authenticates it.
         let mut lost = [0u8; GCM_KEY_BYTES];
         getrandom::fill(&mut lost).unwrap();
-        let sealed = encrypt_gcm(&lost, "sealed").unwrap().into_bytes();
+        let sealed = encrypt_gcm(&lost, "test-id", "sealed")
+            .unwrap()
+            .into_bytes();
         for record in [
             "existing.enc",
             "existing.sec",
@@ -2574,7 +2965,7 @@ mod tests {
             backend.delete("warm-up").await.unwrap();
         }
         let key = host.files.lock().unwrap().get(&key_path).unwrap().clone();
-        encrypt_gcm(&key, secret).unwrap().into_bytes()
+        encrypt_gcm(&key, "rotated", secret).unwrap().into_bytes()
     }
 
     /// Deletion must cover every lookup location shared with the TypeScript
@@ -2972,7 +3363,7 @@ mod tests {
         let legacy_entry = legacy_path(&host, "rotated", SECRET_SUFFIX);
         let legacy_secret_only = legacy_path(&host, "rotated", SECRET_ONLY_SUFFIX);
         // Well-formed envelope shape under no key this host knows.
-        let foreign = encrypt_gcm(&[7u8; 32], "not this store's secret").unwrap();
+        let foreign = encrypt_gcm(&[7u8; 32], "test-id", "not this store's secret").unwrap();
         for path in [&legacy_entry, &legacy_secret_only] {
             host.files
                 .lock()
@@ -3709,7 +4100,7 @@ mod tests {
         let backend = FileBackend::from_config(host.clone(), &config).unwrap();
         backend.store("shared", "replacement").await.unwrap();
         let established = signing.join("736861726564.enc");
-        let identity = encrypt_gcm(&[3; 32], "identity").unwrap();
+        let identity = encrypt_legacy_envelope(&[3; 32], "identity");
         host.write_file(&established, identity.as_bytes(), 0o600)
             .await
             .unwrap();
@@ -3746,6 +4137,7 @@ mod tests {
             let entry = signing.join("736861726564.enc");
             let secret = encrypt_gcm(
                 &host.read_file(&signing.join(KEY_FILE)).await.unwrap(),
+                "shared",
                 "old",
             )
             .unwrap();
@@ -3804,7 +4196,7 @@ mod tests {
         let backend = FileBackend::from_config(host.clone(), &config).unwrap();
         backend.store("shared", "replacement").await.unwrap();
         let entry = signing.join("736861726564.enc");
-        let envelope = encrypt_gcm(&[3; 32], "unknown").unwrap();
+        let envelope = encrypt_legacy_envelope(&[3; 32], "unknown");
         host.write_file(&entry, envelope.as_bytes(), 0o600)
             .await
             .unwrap();
@@ -3901,7 +4293,7 @@ mod tests {
         host.write_file(&key_path, old_key.as_ref(), 0o600)
             .await
             .unwrap();
-        let stale = encrypt_gcm(old_key.as_ref(), "old value").unwrap();
+        let stale = encrypt_gcm(old_key.as_ref(), "shared", "old value").unwrap();
         host.write_file(&established, stale.as_bytes(), 0o600)
             .await
             .unwrap();
@@ -4022,7 +4414,7 @@ mod tests {
     async fn unauthenticated_established_entry_blocks_key_creation_in_every_layout() {
         let mut unknown_key = [0u8; GCM_KEY_BYTES];
         getrandom::fill(&mut unknown_key).unwrap();
-        let envelope = encrypt_gcm(&unknown_key, "unknown-owner").unwrap();
+        let envelope = encrypt_gcm(&unknown_key, "test-id", "unknown-owner").unwrap();
         for (directory, refused) in [("/custom/file", true), ("/test/config/signing", true)] {
             let host = make_test_host();
             let mut config = crate::config::default_config();
@@ -4124,7 +4516,7 @@ mod tests {
         let legacy = directory.join(format!("{}{SECRET_SUFFIX}", hex_encode(b"legacy")));
         host.write_file(
             &legacy,
-            encrypt_gcm(&key, "secret").unwrap().as_bytes(),
+            encrypt_gcm(&key, "legacy", "secret").unwrap().as_bytes(),
             0o600,
         )
         .await
@@ -4169,7 +4561,7 @@ mod tests {
         use crate::util::persistent_key::{FileStoreSecrets, ForeignRecords};
         let mut key = [0u8; GCM_KEY_BYTES];
         getrandom::fill(&mut key).unwrap();
-        let envelope = encrypt_gcm(&key, "secret").unwrap();
+        let envelope = encrypt_gcm(&key, "record", "secret").unwrap();
         let host = make_test_host();
         let signing = host.config_dir.join("signing");
         let enc = signing.join(format!("{}{SECRET_SUFFIX}", hex_encode(b"record")));
@@ -4409,7 +4801,9 @@ mod tests {
         let secret_only = signing.join("736861726564.sec");
         host.write_file(
             &secret_only,
-            encrypt_gcm(&secret_key, "secret").unwrap().as_bytes(),
+            encrypt_gcm(&secret_key, "shared", "secret")
+                .unwrap()
+                .as_bytes(),
             0o600,
         )
         .await
@@ -4461,7 +4855,9 @@ mod tests {
         let established = signing.join("736861726564.enc");
         host.write_file(
             &established,
-            encrypt_gcm(&secret_key, "old secret").unwrap().as_bytes(),
+            encrypt_gcm(&secret_key, "shared", "old secret")
+                .unwrap()
+                .as_bytes(),
             0o600,
         )
         .await
@@ -4512,7 +4908,9 @@ mod tests {
         let legacy = signing.join("6c6567616379.enc");
         host.write_file(
             &legacy,
-            encrypt_gcm(key.as_ref(), "value").unwrap().as_bytes(),
+            encrypt_gcm(key.as_ref(), "legacy", "value")
+                .unwrap()
+                .as_bytes(),
             0o600,
         )
         .await
@@ -4605,9 +5003,7 @@ mod tests {
                 v1_key.as_mut(),
             )
             .unwrap();
-        let envelope = encrypt_gcm(v1_key.as_ref(), ED25519_PKCS8_PEM)
-            .unwrap()
-            .into_bytes();
+        let envelope = encrypt_legacy_envelope(v1_key.as_ref(), ED25519_PKCS8_PEM).into_bytes();
         let storage = host.config_dir.join("isolated");
         let detached_entry = storage.join("736861726564.enc");
         host.write_file(&detached_entry, &envelope, 0o600)
@@ -4804,7 +5200,9 @@ mod tests {
         let wrong_key = Zeroizing::new([42; GCM_KEY_BYTES]);
         host.write_file(
             &established,
-            encrypt_gcm(wrong_key.as_ref(), "stale").unwrap().as_bytes(),
+            encrypt_gcm(wrong_key.as_ref(), "test-id", "stale")
+                .unwrap()
+                .as_bytes(),
             0o600,
         )
         .await
@@ -4850,7 +5248,7 @@ mod tests {
         let wrong_key = Zeroizing::new([42; GCM_KEY_BYTES]);
         host.write_file(
             &foreign,
-            encrypt_gcm(wrong_key.as_ref(), "unknown")
+            encrypt_gcm(wrong_key.as_ref(), "test-id", "unknown")
                 .unwrap()
                 .as_bytes(),
             0o600,
@@ -4907,7 +5305,7 @@ mod tests {
         let wrong_key = Zeroizing::new([42; GCM_KEY_BYTES]);
         host.write_file(
             &entry,
-            encrypt_gcm(wrong_key.as_ref(), "corruption")
+            encrypt_gcm(wrong_key.as_ref(), "test-id", "corruption")
                 .unwrap()
                 .as_bytes(),
             0o600,
@@ -4974,7 +5372,7 @@ mod tests {
             backend.store("damaged", "value").await.unwrap();
             let damaged = storage.join(format!("{}.enc", hex_encode(b"damaged")));
             let other_key = [7u8; GCM_KEY_BYTES];
-            let foreign = encrypt_gcm(&other_key, "x").unwrap();
+            let foreign = encrypt_gcm(&other_key, "test-id", "x").unwrap();
             host.write_file(&damaged, foreign.as_bytes(), 0o600)
                 .await
                 .unwrap();

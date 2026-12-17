@@ -42,6 +42,9 @@ import {
 import {
   encryptGcm,
   decryptGcm,
+  encryptEntry,
+  decryptEntry,
+  entryIdFromPath,
   authenticateGcm,
   isGcmEnvelope,
   mayDecryptAsGcmEnvelope,
@@ -523,7 +526,7 @@ export class FileBackend implements ListableBackend, SigningBackend {
     )
     let encrypted: string
     try {
-      encrypted = encryptGcm(key, secret)
+      encrypted = encryptEntry(key, id, secret)
     } finally {
       key.fill(0)
     }
@@ -557,7 +560,7 @@ export class FileBackend implements ListableBackend, SigningBackend {
       // Reading never creates or repairs the key the entry was sealed under.
       const key = await readStoreKey(storageDir)
       try {
-        return decryptGcm(key, encoded, entryPath)
+        return decryptEntry(key, id, encoded, entryPath)
       } catch (err) {
         throw new DecryptionError(
           `Failed to decrypt secret: ${err instanceof Error ? err.message : String(err)}`,
@@ -936,7 +939,7 @@ export class FileBackend implements ListableBackend, SigningBackend {
       const opened = decodeKeyFileForProof(key, keyPath)
       if (opened === undefined) return false
       try {
-        return authenticateGcm(opened, encoded, entryPath)
+        return authenticateGcm(opened, encoded, entryPath, entryIdFromPath(entryPath))
       } finally {
         opened.fill(0)
       }

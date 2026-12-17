@@ -64,6 +64,7 @@ libc = "0.2"
 
 # Internal
 vaultkeeper-core = { path = "crates/vaultkeeper-core", version = "0.7.0" }
+vaultkeeper-store-format = { path = "crates/vaultkeeper-store-format", version = "0.7.0" }
 
 # Security
 zeroize = "1"

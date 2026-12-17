@@ -48,7 +48,7 @@ vi.mock('../../../src/util/at-rest.js', async (importOriginal) => {
 })
 
 import { FileBackend } from '../../../src/backend/file-backend.js'
-import { decryptGcm, encryptGcm } from '../../../src/util/at-rest.js'
+import { decryptGcm, encryptEntry, encryptGcm } from '../../../src/util/at-rest.js'
 import { encodeKeyFile } from '../../../src/util/key-unlock.js'
 import { withPublicationLock } from '../../../src/util/publication-lock.js'
 import { DecryptionError, FilesystemError, SecretNotFoundError } from '../../../src/errors.js'
@@ -370,7 +370,7 @@ describe('FileBackend ownership mirrors the Rust layout rules', () => {
         const key = await fs.readFile(path.join(signingDir, '.key'))
         const old =
           kind === 'secret'
-            ? Buffer.from(encryptGcm(key, 'old'))
+            ? Buffer.from(encryptEntry(key, 'shared', 'old'))
             : kind === 'malformed'
               ? Buffer.from('not an envelope')
               : Buffer.from([0xff, 0xfe])
@@ -470,7 +470,7 @@ describe('FileBackend ownership mirrors the Rust layout rules', () => {
       await fs.mkdir(signingDir)
       await fs.writeFile(path.join(configDir, '.keys.wrap'), crypto.randomBytes(32))
       await fs.writeFile(keyPath, oldKey, { mode: 0o600 })
-      const stale = encryptGcm(oldKey, 'old value')
+      const stale = encryptEntry(oldKey, 'shared', 'old value')
       await fs.writeFile(`${prefix}.enc`, stale, { mode: 0o600 })
       await expect(backend.retrieve('shared')).resolves.toBe('old value')
 

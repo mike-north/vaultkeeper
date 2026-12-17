@@ -306,3 +306,29 @@ export function createVaultKeeper(host: any, options: any): Promise<WasmVaultKee
  * Initialize the WASM module. Called once on load.
  */
 export function init(): void;
+
+/**
+ * Upgrade a store's still-encrypted entries to the current format.
+ *
+ * A pure function: `vault_json` is a serialized vault of encrypted entries
+ * (no file IO happens here), `key` is the store key the host unlocked, and
+ * the result is the same vault in the current format. The host owns all file
+ * work: load the whole vault, stage the result beside the store, swap it in
+ * atomically, keep the old entries until `verifyStoreVault` passes.
+ *
+ * # Errors
+ *
+ * A malformed vault, an entry that does not authenticate, or a format
+ * version this build does not know.
+ */
+export function migrateStoreVault(key: Uint8Array, vault_json: string): string;
+
+/**
+ * Check that every entry of a vault decrypts under its id, returning nothing.
+ *
+ * # Errors
+ *
+ * The first entry that is malformed, in an older format, or that fails
+ * authentication.
+ */
+export function verifyStoreVault(key: Uint8Array, vault_json: string): void;
