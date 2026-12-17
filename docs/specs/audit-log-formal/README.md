@@ -2,8 +2,9 @@
 
 `AuditLog.tla` models the acknowledgement boundary for secret release, the
 native `keeper-audit.jsonl` writer, concurrent appenders, ordinary I/O errors,
-and process and storage crashes. All code references on this page are pinned to
-commit `267c9ede1e06a02eb786800e199de08a4dfa0b07`.
+and process and storage crashes. Code references on this page are pinned to
+commit `267c9ede1e06a02eb786800e199de08a4dfa0b07`, except for the current
+sink described under incomplete-tail behavior.
 
 At that revision, Vaultkeeper has no audit-log rotator, rotation command, or
 promise to provide one. Replacing or rewriting the file from outside
@@ -111,16 +112,16 @@ the pinned revision finds only native `ProfileAudit`.
 
 ### Incomplete-tail behavior
 
-The concrete sink locks the file, reads its final byte, and returns
-`InvalidData` when a nonempty file does not end in a newline
-(`crates/vaultkeeper-cli/src/profile_audit.rs:106-133`). It does not truncate,
-complete, or otherwise repair that tail. Consequently, after a process dies
-mid-append, every later append sees the same incomplete final line and refuses
-it. Because every profile secret read must acknowledge its decision and
-release records, profile launches remain unavailable until the file is
-manually repaired. The model has the same behavior: a process crash preserves
-partial `bytes`, `RejectIncompleteTail` fails each later attempt, and there is
-no repair action.
+The native sink locks the file and inspects its final byte. If the tail is
+unterminated, it appends a newline before the next record, preserving the
+fragment and keeping each acknowledged record on a line of its own
+(`crates/vaultkeeper-cli/src/native_audit.rs`). Readers must skip incomplete
+JSON lines. A torn tail alone therefore does not prevent later appends.
+
+The model still represents the previous refusal behavior: a process crash
+preserves partial `bytes` and `RejectIncompleteTail` fails later attempts.
+It does not model the separator or establish recovery from a torn tail; the
+concrete sink's regression test covers that behavior.
 
 This is distinct from the storage-crash abstraction. `StorageCrash` restores
 only `durableBytes`; it does not preserve an unsynchronized fragment as a torn
@@ -129,8 +130,9 @@ storage tear behavior.
 
 ## Actions and properties
 
-The modeled order follows the concrete sink: encode; open the audit file;
-acquire its advisory lock; inspect the tail; append fragments; synchronize;
+Except for incomplete-tail recovery described above, the modeled order follows
+the concrete sink: encode; open the audit file; acquire its advisory lock;
+inspect the tail; append fragments; synchronize;
 acknowledge and release the lock; then release material. Ordinary errors and
 process crashes may occur at every audit I/O phase. One storage crash may
 restore only modeled durable bytes.

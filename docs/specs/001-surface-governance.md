@@ -257,7 +257,9 @@ by appending and syncing `keeper-audit.jsonl` in the vault configuration directo
 Each line carries a schema version, request digest, decision, reason and outcome,
 with asset version and evidence when available. The file is owner-only. If the CLI cannot use it
 safely or save a record, the launch fails. The child starts only after every
-entry resolves. Dry runs do not access the file.
+entry resolves. Under the append lock, an unterminated tail is preserved and
+separated by a newline before the next record; readers MUST skip incomplete
+JSON lines. Dry runs do not access the file.
 
 Native `run --token` and its `exec` alias authenticate the JWE before checking
 overlay collisions. The keeper records the decision, calls the native durable
