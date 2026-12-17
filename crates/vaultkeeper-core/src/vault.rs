@@ -364,7 +364,20 @@ impl VaultKeeper {
                 }
             }
         } else {
-            key_manager.init()?;
+            key_manager = with_key_admission(
+                key_audit.as_deref(),
+                host,
+                VaultKeyOperation::Initialize,
+                |_, operation| async move {
+                    let VaultKeyOperation::Initialize = operation else {
+                        unreachable!("initial key creation requires initialization authority");
+                    };
+                    let mut manager = KeyManager::new();
+                    manager.init()?;
+                    Ok(manager)
+                },
+            )
+            .await?;
         }
 
         Ok(Self {

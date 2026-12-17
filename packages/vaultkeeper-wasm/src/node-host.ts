@@ -714,7 +714,9 @@ export function createNodeHost(
 
   const host: WasmHostPlatform = {
     recordAudit(line) {
-      return appendKeeperAudit(configDir, line)
+      // The receiver is the active host, including hosts composed by spreading
+      // this one and overriding configDir.
+      return appendKeeperAudit(this.configDir(), line)
     },
 
     async exec(

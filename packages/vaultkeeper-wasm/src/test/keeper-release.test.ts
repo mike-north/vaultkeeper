@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { promisify } from 'node:util'
-import { appendKeeperAudit } from '../node-audit.js'
+import { appendKeeperAudit, auditDirectory } from '../node-audit.js'
 import type { TestContext } from 'node:test'
 import {
   createNodeHost,
@@ -35,6 +35,27 @@ async function fixture(t: TestContext) {
   })
   return { dir, vault, path }
 }
+
+await test('inherited Node audit follows the active host config directory', async (t) => {
+  const original = await auditFixture(t)
+  const active = await auditFixture(t)
+  const host = { ...createNodeHost(original.dir), configDir: () => active.dir }
+  const vault = await createVaultKeeper(host, { skipDoctor: true })
+  try {
+    assert.ok((await stat(join(active.dir, 'keys.enc'))).isFile())
+    assert.deepEqual(events(await readFile(active.path, 'utf8')), [
+      ['allow', 'decision', 'allowed'],
+    ])
+    await assert.rejects(stat(original.path), { code: 'ENOENT' })
+  } finally {
+    vault.free()
+  }
+})
+
+await test('audit directory uses Windows drive-relative resolution and preserves POSIX parent segments', () => {
+  assert.equal(auditDirectory('C:relative', 'win32', 'C:\\base'), 'C:\\base\\relative')
+  assert.equal(auditDirectory('link/../vault', 'posix', '/base'), '/base/link/../vault')
+})
 
 await test('a new config directory can receive the audit record before key publication', async (t) => {
   const { dir } = await auditFixture(t)

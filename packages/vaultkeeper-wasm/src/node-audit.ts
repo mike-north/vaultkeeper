@@ -16,7 +16,7 @@ import {
   rmSync,
   writeSync,
 } from 'node:fs'
-import { dirname, isAbsolute, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, resolve, sep, win32 } from 'node:path'
 import { AuthorizationDeniedError } from './errors.js'
 
 /** Separate from the native CLI so concurrent writers need no shared lock. */
@@ -134,11 +134,28 @@ function refusal(path: string): AuthorizationDeniedError {
   )
 }
 
+/** @internal Resolve the audit directory using the host platform's path semantics. */
+export function auditDirectory(
+  configDir: string,
+  platform: 'win32' | 'posix',
+  cwd: string,
+): string {
+  // Drive-relative paths use Windows' per-drive working directory semantics.
+  if (platform === 'win32' && /^[a-zA-Z]:(?![\\/])/.test(configDir))
+    return win32.resolve(cwd, configDir)
+  const path = platform === 'win32' ? win32 : { isAbsolute, sep }
+  return path.isAbsolute(configDir) ? configDir : `${cwd}${path.sep}${configDir}`
+}
+
 /** @internal Append a complete record in one operation and acknowledge its sync. */
 export function appendKeeperAudit(configDir: string, line: string): true {
   // Preserve the kernel's meaning of a parent segment after a symlink.
   // Lexical normalization could send the decision to a different vault.
-  const dir = isAbsolute(configDir) ? configDir : `${process.cwd()}${sep}${configDir}`
+  const dir = auditDirectory(
+    configDir,
+    process.platform === 'win32' ? 'win32' : 'posix',
+    process.cwd(),
+  )
   let path = `${dir}${sep}${auditFile}`
   const bytes = Buffer.from(line)
   if (line.indexOf('\n') !== line.length - 1 || bytes.length < 2) throw refusal(path)
