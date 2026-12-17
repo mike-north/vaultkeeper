@@ -254,7 +254,7 @@ fn unreachable_file_alias(error: &std::io::Error) -> bool {
 
 /// Report the symbolic codes callers use to tell absence and impossible
 /// generated filenames apart from other I/O failures.
-fn io_error_code(error: &std::io::Error) -> Option<String> {
+pub(crate) fn io_error_code(error: &std::io::Error) -> Option<String> {
     if error.kind() == std::io::ErrorKind::NotFound {
         return Some("ENOENT".to_string());
     }

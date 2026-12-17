@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 use vaultkeeper_core::backend::FileStoreGuard;
 use vaultkeeper_core::errors::VaultError;
 
+use crate::host::io_error_code;
+
 const LOCK: &str = ".vkl";
 
 /// Wall-clock budget for acquiring the lock. Matches the revocation-state
@@ -190,7 +192,7 @@ impl FileStoreGuard for PublicationLock {
                 ),
                 path: path.display().to_string(),
                 permission: "lock".into(),
-                code: error.raw_os_error().map(|code| code.to_string()),
+                code: io_error_code(&error),
             })?;
         self.dir
             .remove(&self.name, true)
@@ -212,7 +214,7 @@ impl FileStoreGuard for PublicationLock {
                 ),
                 path: path.display().to_string(),
                 permission: "lock".into(),
-                code: error.raw_os_error().map(|code| code.to_string()),
+                code: io_error_code(&error),
             })?;
         Ok(())
     }
@@ -707,6 +709,19 @@ mod tests {
     /// Acquire with a short budget so a stuck-lock test fails fast.
     fn acquire_briefly(path: &Path) -> Result<PublicationLock, VaultError> {
         PublicationLock::acquire_within(path, Duration::from_millis(50), io_error)
+    }
+
+    /// A release failure reports a symbolic code, never a platform number.
+    #[tokio::test]
+    async fn a_release_failure_reports_a_symbolic_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = PublicationLock::acquire_file_store(dir.path(), true, io_error).unwrap();
+        fs::remove_file(dir.path().join(".vkg").join(&lock.owner)).unwrap();
+        let error = Box::new(lock).release().await.unwrap_err();
+        assert!(matches!(
+            error,
+            VaultError::Filesystem { code: Some(code), .. } if code == "ENOENT"
+        ));
     }
 
     /// Progress by other writers renews the wait for a store transaction.
