@@ -458,7 +458,8 @@ ReportSuccess(m) ==
          failedOnce, currentStoresDone, currentDeletesDone, oldStoresDone>>
 
 FinishFailure(m) ==
-  /\ pc[m] = "fail"
+  /\ \/ pc[m] = "fail"
+     \/ pc[m] = "restore" /\ restoreTodo[m] = {}   \* nothing was published
   /\ pc' = [pc EXCEPT ![m] = "failed"]
   /\ lockOwner' = IF lockOwner = {m} THEN {} ELSE lockOwner
   /\ UNCHANGED

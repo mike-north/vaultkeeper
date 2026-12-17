@@ -39,7 +39,7 @@ Excluding concurrent writers still leaves two current-code failures:
 
 - a failed or crashed run, or an ignored backup-cleanup error, can leave an old
   same-id backup; a later ordinary delete does not remove it, and an all-v2
-  rerun cleans only ids in that rerun's snapshot;
+  rerun writes `.format` and removes no backups;
 - best-effort `list()` can omit a v1 entry whose read or ownership
   classification fails, allowing migration to publish `.format` and return
   success while that v1 entry remains.
@@ -157,20 +157,20 @@ Every row below is an observed TLC result with one worker.
 | Configuration | Variation | Result |
 |---|---|---|
 | `crash_rerun` | one process crash, including interrupted backup or marker writes, then a second run over surviving state | passes P1–P4; 215 distinct states |
-| `failure_restore` | one injected I/O or verification failure, including a failed restore publication | passes P1–P4; 89 distinct states |
-| `post_failure_delete` | a failed run retains completed backups; an ordinary delete runs only after failure | fails P2; 51 distinct states reached before the counterexample |
+| `failure_restore` | one injected I/O or verification failure, including a failed restore publication | passes P1–P4; 93 distinct states |
+| `post_failure_delete` | a failed run retains completed backups; an ordinary delete runs only after failure | fails P2; 27 distinct states reached before the counterexample |
 | `cleanup_failure_delete` | one ignored backup-unlink error, migration success, then an ordinary delete | fails P2; 40 distinct states reached before the counterexample |
 | `cleanup_crash_rerun` | crash strictly between two cleanup steps, delete the id whose backup survived, then an all-v2 rerun that did not list that id | fails `P2AfterRerun`; 42 distinct states reached before the counterexample |
-| `fixed_post_run` | shared protocol plus same-id backup invalidation, with failures, ignored cleanup errors, a cleanup crash, delete, and rerun | passes P1–P4; 171 distinct states |
+| `fixed_post_run` | shared protocol plus same-id backup invalidation, with failures, ignored cleanup errors, a cleanup crash, delete, and rerun | passes P1–P4; 181 distinct states |
 | `listing_omission` | best-effort listing omits one v1 entry and migration returns success after marking the partially migrated store | fails P4; 12 distinct states reached before the counterexample |
 | `fixed_listing` | migration fails when that legacy entry cannot be classified | passes P1–P4; 4 distinct states |
-| `current_store` | one concurrent current-release store | fails P1; the counterexample state also falsifies P2; 48 distinct states reached |
+| `current_store` | one concurrent current-release store | fails P1; the counterexample state also falsifies P2; 50 distinct states reached |
 | `current_delete` | one concurrent current-release delete | fails P2; 25 distinct states reached before the counterexample |
-| `restore_race` | a current store after replacement, followed by failure restoration | fails P1; the counterexample state also falsifies P2; 74 distinct states reached |
-| `second_migrate` | two concurrent migrations, with an injected failure and restore | fails P4; 2,773 distinct states reached before the counterexample |
+| `restore_race` | a current store after replacement, followed by failure restoration | fails P1; the counterexample state also falsifies P2; 78 distinct states reached |
+| `second_migrate` | two concurrent migrations, with an injected failure and restore | fails P4; 2,954 distinct states reached before the counterexample |
 | `old_release` | a previous-release v1 write after marker publication but before success returns | fails P4; 28 distinct states reached before the counterexample |
-| `fixed_current` | coordinated current writers, deleters, two migrations, crashes, reruns, failures, strict listing, and backup invalidation | passes P1–P4; 590,369 distinct states |
-| `fixed_mixed_release` | the same protocol, also honored by a previous release that becomes marker-aware | passes P1–P4; 3,064,048 distinct states |
+| `fixed_current` | coordinated current writers, deleters, two migrations, crashes, reruns, failures, strict listing, and backup invalidation | passes P1–P4; 684,557 distinct states |
+| `fixed_mixed_release` | the same protocol, also honored by a previous release that becomes marker-aware | passes P1–P4; 3,588,576 distinct states |
 
 P1 was evaluated from the initial state onward in every passing configuration;
 `failure_restore` no longer passes through an unchecked P1 antecedent. P3 held
@@ -197,8 +197,8 @@ concurrently with migration:
 3. `cleanup_crash_rerun` deletes one backup, crashes before deleting the
    second, and then deletes the live id whose backup survived. The rerun lists
    only the remaining live v2 id, takes the all-current branch, writes the
-   marker, and returns success. Its cleanup set came from its own captured ids,
-   so it never removes the deleted id's old backup.
+   marker, and returns success. A run that finds nothing to migrate removes no
+   backups, so every surviving backup stays.
 
 These behaviors follow the backup, cleanup, and marker order at
 [`file.rs:221–283`](https://github.com/mike-north/vaultkeeper/blob/ae8a52b049e4ef43acc70e030a5f75ab29c6d5b5/crates/vaultkeeper-core/src/backend/file.rs#L221-L283)
