@@ -440,6 +440,16 @@ async fn repair_key(
     publication: Publication,
     links: Links,
 ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    // A copy-then-delete rename can expose a partially written active key.
+    // Refuse before publishing even the shared candidate on such hosts.
+    if !host.supports_atomic_rename() {
+        return Err(VaultError::Filesystem {
+            message: "Cannot repair key because this host does not support atomic rename; use a host with atomic rename support to repair it".to_string(),
+            path: path.display().to_string(),
+            permission: "write".to_string(),
+            code: Some("ENOTSUP".to_string()),
+        });
+    }
     let mut candidate = generate_key()?;
     if !publish(host, repair_path, &candidate, publication).await? {
         match read_key_with(host, repair_path, links).await {
@@ -503,6 +513,98 @@ mod tests {
     use crate::backend::{ExecOptions, ExecOutput, Platform};
     use std::path::PathBuf;
     use std::sync::Mutex;
+
+    /// A host with no atomic rename, recording every attempted mutation.
+    struct NonAtomicHost {
+        mutations: Mutex<Vec<&'static str>>,
+        config_dir: PathBuf,
+    }
+
+    #[async_trait::async_trait]
+    impl HostPlatform for NonAtomicHost {
+        fn key_unlock(&self) -> crate::backend::KeyUnlock {
+            crate::backend::KeyUnlock::development_plain_key()
+        }
+        async fn exec(
+            &self,
+            _: &str,
+            _: &[&str],
+            _: ExecOptions<'_>,
+        ) -> Result<ExecOutput, VaultError> {
+            unreachable!()
+        }
+        async fn read_file(&self, _: &Path) -> Result<Vec<u8>, VaultError> {
+            Ok(b"malformed".to_vec())
+        }
+        async fn read_regular_file(&self, path: &Path, _: u64) -> Result<Vec<u8>, VaultError> {
+            self.read_file(path).await
+        }
+        async fn list_dir(&self, _: &Path) -> Result<Vec<String>, VaultError> {
+            Ok(Vec::new())
+        }
+        async fn write_file(&self, _: &Path, _: &[u8], _: u32) -> Result<(), VaultError> {
+            self.mutations.lock().unwrap().push("write");
+            Ok(())
+        }
+        async fn publish_file_if_absent(&self, _: &Path, _: &[u8]) -> Result<bool, VaultError> {
+            self.mutations.lock().unwrap().push("publish");
+            Ok(true)
+        }
+        async fn write_file_if_absent(
+            &self,
+            _: &Path,
+            _: &[u8],
+            _: u32,
+        ) -> Result<bool, VaultError> {
+            self.mutations.lock().unwrap().push("publish");
+            Ok(true)
+        }
+        async fn file_exists(&self, _: &Path) -> Result<bool, VaultError> {
+            Ok(true)
+        }
+        async fn delete_file(&self, _: &Path) -> Result<(), VaultError> {
+            self.mutations.lock().unwrap().push("delete");
+            Ok(())
+        }
+        async fn rename_file(&self, _: &Path, _: &Path) -> Result<(), VaultError> {
+            self.mutations.lock().unwrap().push("rename");
+            Ok(())
+        }
+        fn platform(&self) -> Platform {
+            Platform::Linux
+        }
+        fn config_dir(&self) -> &Path {
+            &self.config_dir
+        }
+    }
+
+    /// Repair must refuse before creating a candidate or altering any key path.
+    #[tokio::test]
+    async fn repair_requires_atomic_rename_before_any_mutation() {
+        for publication in [Publication::Ordinary, Publication::Signing] {
+            let host = NonAtomicHost {
+                mutations: Mutex::new(Vec::new()),
+                config_dir: PathBuf::from("/vault"),
+            };
+            let err = open_key_for_write(
+                &host,
+                Path::new("/vault/.key"),
+                Some(Path::new("/vault/.k.r")),
+                publication,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(&err, VaultError::Filesystem { code: Some(code), .. } if code == "ENOTSUP"),
+                "{err:?}"
+            );
+            let message = err.to_string();
+            assert!(message.contains("Cannot repair"), "{message}");
+            assert!(message.contains("atomic rename"), "{message}");
+            assert!(message.contains("use a host"), "{message}");
+            assert!(host.mutations.lock().unwrap().is_empty());
+        }
+    }
 
     /// A key that is missing on the first read, beside an existing sealed
     /// record, then unreadable (EACCES) on the confirming re-read.

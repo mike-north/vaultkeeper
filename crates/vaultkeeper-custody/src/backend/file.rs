@@ -2245,9 +2245,11 @@ mod tests {
             if self.fail_rename.lock().unwrap().remove(to) {
                 return Err(VaultError::Other("Injected rename failure".into()));
             }
-            let data = self.read_file(from).await?;
-            self.write_file(to, &data, 0o600).await?;
-            self.delete_file(from).await?;
+            let mut files = self.files.lock().unwrap();
+            let data = files
+                .remove(from)
+                .ok_or_else(|| VaultError::Other(format!("Not found: {}", from.display())))?;
+            files.insert(to.to_path_buf(), data);
             Ok(())
         }
         async fn list_dir(&self, path: &Path) -> Result<Vec<String>, VaultError> {
