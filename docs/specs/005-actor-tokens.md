@@ -49,6 +49,11 @@ glossary rows to spec 001 §3.3.
   record can remove authority and cannot bring back a token that was ended. Someone who can rewrite the keeper's
   own storage is outside this (§5).
 
+**Supervision is a role, not a kind of actor (principle, stated by the owner).** An agent with high initiative
+and high agency is expected to supervise. Whether it may is a question of what scope it was given, never of
+whether it is an agent. In this design an actor comes to supervise by enrolling others (§4.3), so until
+`enroll` is in the set, only an owner supervises. §9 question 1 is whether that wait is acceptable.
+
 ## §2 Actor tokens and credential placeholders
 
 |                              | Credential placeholder or lease        | Actor token                                         |
