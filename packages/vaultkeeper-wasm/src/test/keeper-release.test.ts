@@ -48,6 +48,27 @@ await test('a backend may transfer the custody bytes after committing a write', 
   assert.deepEqual(stored, new Uint8Array([1, 2, 3]))
 })
 
+await test('capability inspection preserves the backend report and its extensions', async (t) => {
+  const { dir } = await auditFixture(t)
+  const report = {
+    presencePerUse: true,
+    presenceEnforcedOperations: ['store'] as const,
+    vendor: { mode: 'touch' },
+  }
+  const custody = new HostCustody(
+    {
+      type: 'test',
+      displayName: 'Test',
+      store: () => Promise.resolve(),
+      delete: () => Promise.resolve(),
+      exists: () => Promise.resolve(false),
+      getCapabilities: () => Promise.resolve(report),
+    },
+    dir,
+  )
+  assert.strictEqual(await custody.getCapabilities(), report)
+})
+
 /** Each test owns its vault so both the audit file and the admission ledger are isolated. */
 async function fixture(t: TestContext) {
   const { dir, path } = await auditFixture(t)

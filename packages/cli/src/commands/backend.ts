@@ -15,8 +15,10 @@ import {
   BackendRegistry,
   AuthorizationDeniedError,
   VaultKeeper,
+  getBackendCapabilities,
   loadConfig,
   type BackendConfig,
+  type PresenceCapableBackend,
   type SecretBackend,
 } from 'vaultkeeper'
 import { formatError } from '../output.js'
@@ -87,8 +89,28 @@ async function collectCapabilities(configDir: string): Promise<BackendCapability
         // not be probed for.
         return { type, displayName: type, presencePerUse: false }
       }
+      // Mark failures at their source, since backend authorization denials and
+      // keeper audit refusals share the same public error class.
+      const probe = { failed: false }
+      const probeBackend: PresenceCapableBackend = {
+        type: backend.type,
+        displayName: backend.displayName,
+        isAvailable: () => backend.isAvailable(),
+        store: (id, value) => backend.store(id, value),
+        retrieve: (id) => backend.retrieve(id),
+        delete: (id) => backend.delete(id),
+        exists: (id) => backend.exists(id),
+        getCapabilities: async () => {
+          try {
+            return await getBackendCapabilities(backend)
+          } catch (error) {
+            probe.failed = true
+            throw error
+          }
+        },
+      }
       try {
-        const vault = await VaultKeeper.init({ backend, configDir, skipDoctor: true })
+        const vault = await VaultKeeper.init({ backend: probeBackend, configDir, skipDoctor: true })
         const capabilities = await vault.getActiveBackendCapabilities()
         return {
           type,
@@ -98,7 +120,7 @@ async function collectCapabilities(configDir: string): Promise<BackendCapability
       } catch (error) {
         // Audit refusal applies to the command itself. A failed backend probe
         // can still be rendered as an instance that claims no capabilities.
-        if (error instanceof AuthorizationDeniedError) throw error
+        if (!probe.failed && error instanceof AuthorizationDeniedError) throw error
         return { type, displayName: backend.displayName, presencePerUse: false }
       }
     }),

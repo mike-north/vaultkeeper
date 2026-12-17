@@ -262,11 +262,12 @@ export class HostCustody {
           () => this.backend.getCapabilities?.() ?? Promise.resolve({ presencePerUse: false }),
         )
         const { presencePerUse, presenceEnforcedOperations } = reported
-        capabilities =
-          presenceEnforcedOperations === undefined
-            ? { presencePerUse }
-            : { presencePerUse, presenceEnforcedOperations }
-        return capabilities
+        // The keeper validates only its known fields; callers receive the
+        // original report, including backend-specific extensions.
+        capabilities = reported
+        return presenceEnforcedOperations === undefined
+          ? { presencePerUse }
+          : { presencePerUse, presenceEnforcedOperations }
       },
     }
 
