@@ -252,6 +252,15 @@ persisted keys before issuing the lease, using the same clock as `setup`.
 - **Rust custody boundary.** `vaultkeeper-custody` provides secret and signing backends and their host
   interfaces independently of vault orchestration. `vaultkeeper-core` re-exports custody backends,
   host interfaces and shared types for consumers of the core crate.
+- **Rust keeper boundary.** `vaultkeeper-keeper` is an independently publishable library for trusted
+  embedders. Its current floor supports secret reads from an owned custody backend: it accepts only the
+  trusted embedder sink, a configured backend and a nonempty asset. It records the decision before custody
+  access and records the outcome before releasing zeroizing material. An unacknowledged audit record
+  prevents release. Records contain a request digest and decision metadata, never secret material. The
+  keeper exposes neither its backend nor its one-use authorization. This floor does not yet implement
+  leases or policy evaluation; embedders must prevent untrusted code from accessing custody separately.
+  Its public Rust surface is recorded in `crates/vaultkeeper-keeper/public-api.txt` and checked alongside
+  the custody and core listings under the surface-artifact gate (§3.5).
 - **Rust custody outcomes.** `SecretBackend::{retrieve_with_outcome,store_with_outcome,delete_with_outcome}`
   and `SigningBackend::sign_with_outcome` return `CustodyOutcome<T>` on success with the value and optional
   asset version and presence evidence. The default methods forward to the existing operations and leave

@@ -79,7 +79,7 @@ if ! grep -Fq "version = \"${VERSION}\"" Cargo.toml; then
 fi
 
 # 4b. Update each registry dependency version in [workspace.dependencies].
-for crate in vaultkeeper-custody vaultkeeper-core; do
+for crate in vaultkeeper-custody vaultkeeper-keeper vaultkeeper-core; do
   sed -i.bak "s/\(${crate} = {.*version = \"\)[^\"]*/\1${VERSION}/" Cargo.toml
   rm -f Cargo.toml.bak
   expected="${crate} = { path = \"crates/${crate}\", version = \"${VERSION}\" }"
