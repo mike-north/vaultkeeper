@@ -17,6 +17,7 @@ import {
   AccessorConsumedError,
   KeyRevokedError,
   HostCustody,
+  VaultError,
 } from '@vaultkeeper/wasm'
 import { createVaultKeeper } from '../../wasm/vaultkeeper_wasm.js'
 
@@ -586,4 +587,20 @@ await test('a record after a torn append starts on its own line', async (t) => {
   await writeFile(path, '{"torn":', { mode: 0o600 })
   assert.equal(appendKeeperAudit(dir, '{"next":true}\n'), true)
   assert.equal(await readFile(path, 'utf8'), '{"torn":\n{"next":true}\n')
+})
+
+void test('a backend with unreadable metadata fails with a typed error (regression)', async () => {
+  const custody = new HostCustody(
+    {
+      get type(): string {
+        throw new TypeError('unreadable')
+      },
+      displayName: 'broken',
+      store: () => Promise.resolve(),
+      delete: () => Promise.resolve(),
+      exists: () => Promise.resolve(false),
+    },
+    tmpdir(),
+  )
+  await assert.rejects(custody.exists('name'), VaultError)
 })

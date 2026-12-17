@@ -266,8 +266,9 @@ export class HostCustody {
       return id
     }
     const host = {
-      type: this.backend.type,
-      displayName: this.backend.displayName,
+      // Read under the guard below, so a malformed backend fails with a typed error.
+      type: '',
+      displayName: '',
       store: async (authorizedId: string, bytes: Uint8Array) => {
         try {
           await invoke(() => this.backend.store(originalId(authorizedId), bytes))
@@ -294,6 +295,8 @@ export class HostCustody {
     }
 
     try {
+      host.type = this.backend.type
+      host.displayName = this.backend.displayName
       const wasm = await loadWasm()
       const directory = auditDirectory(
         this.configDir,
