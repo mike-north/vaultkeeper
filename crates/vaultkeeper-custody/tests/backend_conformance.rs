@@ -4,7 +4,7 @@
 //! Runs the exact same [`vaultkeeper_conformance::backend_cases`] corpus the
 //! TS `InMemoryBackend` double runs in
 //! `packages/test-helpers/test/conformance/backend-cases.test.ts`, each case
-//! against a freshly constructed `vaultkeeper_core::backend::InMemoryBackend`
+//! against a freshly constructed `vaultkeeper_custody::backend::InMemoryBackend`
 //! — proving cross-language parity: the same data-driven scenarios pass
 //! against both languages' `InMemoryBackend`.
 //!
@@ -14,13 +14,13 @@
 use vaultkeeper_conformance::backend_cases::{
     BackendConformanceCase, BackendStep, all_backend_cases,
 };
-use vaultkeeper_core::InMemoryBackend;
-use vaultkeeper_core::backend::{
+use vaultkeeper_custody::InMemoryBackend;
+use vaultkeeper_custody::backend::{
     ListableBackend, PresenceCapableBackend, SecretBackend, SigningBackend,
 };
-use vaultkeeper_core::errors::VaultError;
-use vaultkeeper_core::signing::ml_dsa::{parse_public_key_pem, verify};
-use vaultkeeper_core::types::SigningAlgorithm;
+use vaultkeeper_custody::errors::VaultError;
+use vaultkeeper_custody::signing::ml_dsa::{parse_public_key_pem, verify};
+use vaultkeeper_custody::types::SigningAlgorithm;
 
 /// Run a single [`BackendConformanceCase`] against a fresh `InMemoryBackend`,
 /// returning `Err` with a description of the first failing step rather than
@@ -196,7 +196,7 @@ async fn run_case(case: &BackendConformanceCase) -> Result<(), String> {
 }
 
 #[tokio::test]
-async fn all_backend_conformance_cases_pass_against_core_in_memory_backend() {
+async fn all_backend_conformance_cases_pass_against_custody_in_memory_backend() {
     let cases = all_backend_cases();
     assert!(
         !cases.is_empty(),

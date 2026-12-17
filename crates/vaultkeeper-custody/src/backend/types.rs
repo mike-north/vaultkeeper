@@ -320,7 +320,7 @@ pub trait HostPlatform: Send + Sync {
     ///   filesystem has no such lock. This is the default.
     /// - Any other error for a genuine failure, which the caller propagates.
     ///
-    /// [`crate::keys::storage`] holds this lock on `keys.enc.oslock`, beside
+    /// Core's key-state storage holds this lock on `keys.enc.oslock`, beside
     /// `keys.enc`, for each whole read-modify-write of an existing
     /// `keys.enc`, outside the `keys.enc.lock` marker protocol (see
     /// [`HostPlatform::try_create_lock_file`]). The marker protocol alone has
@@ -383,7 +383,7 @@ pub trait HostPlatform: Send + Sync {
     /// the sole primitive an advisory cross-process lock is built on (issue
     /// #322): "holding the lock" *is* "having successfully created this
     /// file"; releasing it is an ordinary [`HostPlatform::delete_file`] call
-    /// on the same path. [`crate::keys::storage`] takes this lock for every
+    /// on the same path. Core's key-state storage takes this lock for every
     /// read-modify-write of an existing `keys.enc`: lease revocations
     /// (`mutate_revocation_state`) and token-key rotation/revocation
     /// (`VaultKeeper::rotate_key`/`revoke_key`). The lock file holds an
@@ -588,8 +588,7 @@ pub trait ListableBackend: SecretBackend {
 /// the token). `vaultkeeper-core`'s `VaultKeeper::setup()` does not — it mints
 /// a token directly from the caller-supplied secret value with no backend
 /// read, and its CLI `exec` gets the secret from the JWE claims rather than a
-/// live retrieve (see the seam note on
-/// [`crate::vault::enforce_presence_requirement`]). `Read` here names the
+/// live retrieve. `Read` here names the
 /// backend operation the capability model gates, independent of which
 /// caller-facing operation eventually performs it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -759,7 +758,7 @@ pub fn is_presence_capable_backend(backend: &dyn SecretBackend) -> bool {
 ///
 /// Propagates whatever error a capable backend's own `get_capabilities()`
 /// call returns, so a backend whose capability probe itself fails is refused
-/// by callers (see [`crate::vault::enforce_presence_requirement`]) rather
+/// by callers rather
 /// than silently treated as either capable or non-capable.
 pub async fn get_backend_capabilities(
     backend: &dyn SecretBackend,
@@ -777,8 +776,8 @@ pub async fn get_backend_capabilities(
 /// a capability token's claims. A signing backend generates the keypair,
 /// exposes only the public half, and performs the signature itself — the
 /// private key never leaves the backend. This is what keeps a key out of any
-/// JWE claims token, and it is what lets [`crate::signing::create_detached_jws`]
-/// assemble a JWS without ever seeing key material: it calls
+/// JWE claims token and lets callers assemble a detached JWS without seeing
+/// private key material. The caller invokes
 /// [`SigningBackend::sign_with_key`] and only ever handles the resulting
 /// signature bytes.
 ///

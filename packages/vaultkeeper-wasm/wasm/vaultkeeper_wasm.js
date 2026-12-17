@@ -353,7 +353,7 @@ exports.__testExec = __testExec;
  * Diagnostic-only export exercising `HostPlatform::http_fetch` directly
  * through the real `JsHostPlatform` bridge (issue #239 AC2 — "land the
  * primitive with direct tests"). No core consumer calls `http_fetch` yet
- * (see the trait default in `crates/vaultkeeper-core/src/backend/types.rs`),
+ * (see the trait default in `crates/vaultkeeper-custody/src/backend/types.rs`),
  * so this is the only way to exercise the bridge end-to-end today. Not part
  * of the SDK's public TypeScript API (`packages/vaultkeeper-wasm/src/index.ts`
  * does not re-export it).
@@ -851,7 +851,7 @@ function __wbg_get_imports() {
                     const a = state0.a;
                     state0.a = 0;
                     try {
-                        return wasm_bindgen__convert__closures_____invoke__h271ed91ec25ed0d5(a, state0.b, arg0, arg1);
+                        return wasm_bindgen__convert__closures_____invoke__h1d09f6aac4bd3d03(a, state0.b, arg0, arg1);
                     } finally {
                         state0.a = a;
                     }
@@ -873,7 +873,7 @@ function __wbg_get_imports() {
                     const a = state0.a;
                     state0.a = 0;
                     try {
-                        return wasm_bindgen__convert__closures_____invoke__h271ed91ec25ed0d5(a, state0.b, arg0, arg1);
+                        return wasm_bindgen__convert__closures_____invoke__h1d09f6aac4bd3d03(a, state0.b, arg0, arg1);
                     } finally {
                         state0.a = a;
                     }
@@ -966,12 +966,12 @@ function __wbg_get_imports() {
         },
         __wbindgen_cast_0000000000000001: function(arg0, arg1) {
             // Cast intrinsic for `Closure(Closure { dtor_idx: 11, function: Function { arguments: [Externref], shim_idx: 12, ret: Boolean, inner_ret: Some(Boolean) }, mutable: false }) -> Externref`.
-            const ret = makeClosure(arg0, arg1, wasm.wasm_bindgen__closure__destroy__he5f729133403373b, wasm_bindgen__convert__closures_____invoke__h07fc0396c2a99cdc);
+            const ret = makeClosure(arg0, arg1, wasm.wasm_bindgen__closure__destroy__h067f697f15121e39, wasm_bindgen__convert__closures_____invoke__hdcb5ab10f7ff628e);
             return ret;
         },
         __wbindgen_cast_0000000000000002: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { dtor_idx: 339, function: Function { arguments: [Externref], shim_idx: 340, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm.wasm_bindgen__closure__destroy__hde7db3f37276f53c, wasm_bindgen__convert__closures_____invoke__h7f0932f474648314);
+            // Cast intrinsic for `Closure(Closure { dtor_idx: 352, function: Function { arguments: [Externref], shim_idx: 353, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            const ret = makeMutClosure(arg0, arg1, wasm.wasm_bindgen__closure__destroy__h1722208547e491cb, wasm_bindgen__convert__closures_____invoke__h8760ba3086f56474);
             return ret;
         },
         __wbindgen_cast_0000000000000003: function(arg0) {
@@ -1017,20 +1017,20 @@ function __wbg_get_imports() {
     };
 }
 
-function wasm_bindgen__convert__closures_____invoke__h07fc0396c2a99cdc(arg0, arg1, arg2) {
-    const ret = wasm.wasm_bindgen__convert__closures_____invoke__h07fc0396c2a99cdc(arg0, arg1, arg2);
+function wasm_bindgen__convert__closures_____invoke__hdcb5ab10f7ff628e(arg0, arg1, arg2) {
+    const ret = wasm.wasm_bindgen__convert__closures_____invoke__hdcb5ab10f7ff628e(arg0, arg1, arg2);
     return ret !== 0;
 }
 
-function wasm_bindgen__convert__closures_____invoke__h7f0932f474648314(arg0, arg1, arg2) {
-    const ret = wasm.wasm_bindgen__convert__closures_____invoke__h7f0932f474648314(arg0, arg1, arg2);
+function wasm_bindgen__convert__closures_____invoke__h8760ba3086f56474(arg0, arg1, arg2) {
+    const ret = wasm.wasm_bindgen__convert__closures_____invoke__h8760ba3086f56474(arg0, arg1, arg2);
     if (ret[1]) {
         throw takeFromExternrefTable0(ret[0]);
     }
 }
 
-function wasm_bindgen__convert__closures_____invoke__h271ed91ec25ed0d5(arg0, arg1, arg2, arg3) {
-    wasm.wasm_bindgen__convert__closures_____invoke__h271ed91ec25ed0d5(arg0, arg1, arg2, arg3);
+function wasm_bindgen__convert__closures_____invoke__h1d09f6aac4bd3d03(arg0, arg1, arg2, arg3) {
+    wasm.wasm_bindgen__convert__closures_____invoke__h1d09f6aac4bd3d03(arg0, arg1, arg2, arg3);
 }
 
 const WasmAuthorizationFinalization = (typeof FinalizationRegistry === 'undefined')

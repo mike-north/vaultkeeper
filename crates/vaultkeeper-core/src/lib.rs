@@ -1,10 +1,11 @@
 //! vaultkeeper-core: unified, policy-enforced secret storage.
 //!
-//! This crate contains all business logic for vaultkeeper. It is platform-agnostic —
-//! OS interactions go through the [`HostPlatform`] trait injected by the caller.
+//! This crate handles vault orchestration and policy. It re-exports the
+//! custody backends and their [`backend::HostPlatform`] port so the caller
+//! can supply a host for both layers.
 
 pub mod access;
-pub mod backend;
+pub use vaultkeeper_custody::backend;
 pub mod config;
 pub mod doctor;
 pub mod errors;

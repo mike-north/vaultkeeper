@@ -106,7 +106,7 @@ jobs:
     # Keychain, via an ephemeral `create-keychain` (issue #290 AC5). The
     # `rust` job above only runs on ubuntu-latest, where this test detects
     # the missing macOS prerequisite and skips itself (see
-    # crates/vaultkeeper-core/tests/keychain_conformance.rs), so it needs its
+    # crates/vaultkeeper-custody/tests/keychain_conformance.rs), so it needs its
     # own macOS runner to actually execute.
     runs-on: macos-latest
     # macOS runner minutes bill at ~10x Linux minutes — cap this well below
@@ -122,7 +122,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Run keychain conformance test
-        run: cargo test -p vaultkeeper-core --test keychain_conformance -- --nocapture
+        run: cargo test -p vaultkeeper-custody --test keychain_conformance -- --nocapture
 
   wasm-guards:
     name: WASM Build Guards (drift + size)
@@ -257,7 +257,7 @@ jobs:
           exit $status
 
   rust-public-api:
-    name: Rust Public API Snapshot (vaultkeeper-core)
+    name: Rust Public API Snapshot
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -289,7 +289,7 @@ jobs:
         # AC2: mirrors the check:api-report regeneration-diff pattern —
         # scripts/rust-public-api.sh regenerates the listing with the pinned
         # toolchain/version and diffs it against the committed
-        # crates/vaultkeeper-core/public-api.txt, failing on any drift. Per
+        # the core and custody public-api.txt files, failing on any drift. Per
         # docs/specs/001 §3.5, a diff touching this listing is a surface
         # change requiring a spec update in the same PR.
         run: bash scripts/rust-public-api.sh check

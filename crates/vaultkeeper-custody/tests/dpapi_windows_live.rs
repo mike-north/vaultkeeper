@@ -10,7 +10,7 @@
 //!
 //! This intentionally does **not** validate against a *committed* fixture
 //! blob the way `keys::storage`'s `ts-written-keystate` fixtures do
-//! (`crates/vaultkeeper-core/tests/fixtures/ts-written-keystate/`): that
+//! (`crates/vaultkeeper-custody/tests/fixtures/ts-written-keystate/`): that
 //! fixture's AES-256-GCM envelope is keyed by a portable `.keys.wrap`
 //! secret, but DPAPI's `CurrentUser` scope derives its protection key from
 //! the invoking Windows account's own credentials/SID — a blob produced by
@@ -19,7 +19,7 @@
 //! this test exercises a live round trip within a single run (proving the
 //! real `ProtectedData` envelope + entry-path scheme this port shares with
 //! the TS backend actually works end-to-end), and the mocked-`exec` unit
-//! tests in `crates/vaultkeeper-core/src/backend/dpapi.rs` separately pin
+//! tests in `crates/vaultkeeper-custody/src/backend/dpapi.rs` separately pin
 //! down that the constructed PowerShell script and stdin payload have the
 //! same shape as the TS reference implementation.
 
@@ -27,10 +27,10 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use vaultkeeper_core::backend::{
+use vaultkeeper_custody::backend::{
     DpapiBackend, ExecOptions, ExecOutput, HostPlatform, Platform, SecretBackend,
 };
-use vaultkeeper_core::errors::VaultError;
+use vaultkeeper_custody::errors::VaultError;
 
 /// Minimal native host: real subprocess exec via `std::process::Command`,
 /// real filesystem I/O via `std::fs`, scoped to a temp directory per test.
@@ -40,8 +40,8 @@ struct WindowsNativeHost {
 
 #[async_trait::async_trait]
 impl HostPlatform for WindowsNativeHost {
-    fn key_unlock(&self) -> vaultkeeper_core::backend::KeyUnlock {
-        vaultkeeper_core::backend::KeyUnlock::development_plain_key()
+    fn key_unlock(&self) -> vaultkeeper_custody::backend::KeyUnlock {
+        vaultkeeper_custody::backend::KeyUnlock::development_plain_key()
     }
     async fn exec(
         &self,
@@ -170,7 +170,7 @@ impl HostPlatform for WindowsNativeHost {
 /// thread of the same process by default, so `std::process::id()` alone is
 /// not unique enough to keep two tests' (or two runs') temp directories from
 /// colliding on the same path. Mirrors the ephemeral-keychain harness's
-/// atomic-sequence pattern (`crates/vaultkeeper-core/tests/keychain_conformance.rs`,
+/// atomic-sequence pattern (`crates/vaultkeeper-custody/tests/keychain_conformance.rs`,
 /// `EPHEMERAL_KEYCHAIN_SEQ`, #304).
 static TEMP_DIR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 

@@ -1085,7 +1085,7 @@ impl HostPlatform for JsHostPlatform {
     /// Bridges to the JS host's required `httpFetch(request)` method over
     /// the global `fetch` (issue #239). No core consumer calls this yet —
     /// see the trait default's doc comment
-    /// (`crates/vaultkeeper-core/src/backend/types.rs`) — this override just
+    /// (`crates/vaultkeeper-custody/src/backend/types.rs`) — this override just
     /// makes the primitive real end-to-end for direct testing
     /// (`__testHttpFetch` below) ahead of a later consumer.
     async fn http_fetch(&self, request: HttpRequest) -> Result<HttpResponse, VaultError> {
@@ -1118,7 +1118,7 @@ impl HostPlatform for JsHostPlatform {
     /// Bridges to the JS host's *optional* `promptApproval(context)` method
     /// (issue #239). A JS host that omits the method — the common case, since
     /// no consumer wires this up yet — fails closed (`Ok(false)`), matching
-    /// the trait default in `crates/vaultkeeper-core/src/backend/types.rs`
+    /// the trait default in `crates/vaultkeeper-custody/src/backend/types.rs`
     /// exactly rather than surfacing a "missing method" error.
     async fn prompt_approval(&self, context: ApprovalContext<'_>) -> Result<bool, VaultError> {
         let Ok(prompt_fn) = get_method(&self.host, "promptApproval") else {
@@ -1738,7 +1738,7 @@ pub fn __test_validate_claims(claims_json: &str, used_count: u64) -> Result<(), 
 /// Diagnostic-only export exercising `HostPlatform::http_fetch` directly
 /// through the real `JsHostPlatform` bridge (issue #239 AC2 — "land the
 /// primitive with direct tests"). No core consumer calls `http_fetch` yet
-/// (see the trait default in `crates/vaultkeeper-core/src/backend/types.rs`),
+/// (see the trait default in `crates/vaultkeeper-custody/src/backend/types.rs`),
 /// so this is the only way to exercise the bridge end-to-end today. Not part
 /// of the SDK's public TypeScript API (`packages/vaultkeeper-wasm/src/index.ts`
 /// does not re-export it).

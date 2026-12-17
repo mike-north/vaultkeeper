@@ -1120,7 +1120,7 @@ export function createNodeHost(
      * Issue #239: bridges `HostPlatform::http_fetch` to Node's global
      * `fetch` (stable since Node 20, this package's minimum supported
      * version). No core consumer calls this yet — see the trait default's
-     * doc comment (`crates/vaultkeeper-core/src/backend/types.rs`).
+     * doc comment (`crates/vaultkeeper-custody/src/backend/types.rs`).
      */
     async httpFetch(request: HttpFetchRequest): Promise<HttpFetchResponse> {
       // `exactOptionalPropertyTypes` forbids assigning `body: undefined`

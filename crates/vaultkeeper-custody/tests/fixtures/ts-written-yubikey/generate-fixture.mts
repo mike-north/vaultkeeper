@@ -1,7 +1,7 @@
 /**
  * Generates the `metadata.json` + `<hex-id>.enc` pair consumed by the Rust
  * core's TS-fixture-compat test for `YubikeyBackend`
- * (`crates/vaultkeeper-core/src/backend/yubikey.rs`, issue #293 AC3).
+ * (`crates/vaultkeeper-custody/src/backend/yubikey.rs`, issue #293 AC3).
  *
  * This runs the REAL production TypeScript module
  * (`packages/vaultkeeper/src/backend/yubikey-backend.ts`) end-to-end via its
@@ -10,7 +10,7 @@
  * output. No real YubiKey is involved: a tiny stub `ykman` shell script is
  * placed on `PATH` for the duration of the run — this offline fixture
  * generator is the only place in the repo that uses a stub `ykman` binary;
- * the Rust tests in `crates/vaultkeeper-core/src/backend/yubikey.rs` instead
+ * the Rust tests in `crates/vaultkeeper-custody/src/backend/yubikey.rs` instead
  * exercise a mocked `HostPlatform`, never a real or stubbed subprocess. The
  * stub always answers the slot-2 challenge-response with
  * `FAKE_HMAC_RESPONSE` below, regardless of the challenge — mirroring
@@ -21,7 +21,7 @@
  * Usage (regenerates `metadata.json` and the `.enc` entry; safe to re-run —
  * the IV is fresh each time but the plaintext/id/HMAC response are fixed):
  *
- *   pnpm exec tsx crates/vaultkeeper-core/tests/fixtures/ts-written-yubikey/generate-fixture.mts
+ *   pnpm exec tsx crates/vaultkeeper-custody/tests/fixtures/ts-written-yubikey/generate-fixture.mts
  *
  * Fixture parameters (also asserted by the Rust compat test):
  *   - id:              "yubikey-ts-fixture-id"
@@ -43,7 +43,7 @@ const FIXTURE_PLAINTEXT = 'ts-core-compat-secret-\u{1F510}'
 
 const FAKE_YKMAN_SCRIPT = `#!/bin/sh
 # Stub ykman used only to generate a byte-for-byte real TS-backend fixture.
-# See crates/vaultkeeper-core/tests/fixtures/ts-written-yubikey/generate-fixture.mts
+# See crates/vaultkeeper-custody/tests/fixtures/ts-written-yubikey/generate-fixture.mts
 case "$1" in
   --version)
     echo "YubiKey Manager (ykman) version: 5.4.0"

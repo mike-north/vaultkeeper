@@ -13,11 +13,11 @@
  * `backend_cases` module doc for why those two corpora are separate).
  *
  * The identical corpus also runs against the Rust core `InMemoryBackend` in
- * `crates/vaultkeeper-core/tests/backend_conformance.rs`, proving
+ * `crates/vaultkeeper-custody/tests/backend_conformance.rs`, proving
  * cross-language parity (issue #312 AC4).
  *
  * @see crates/vaultkeeper-conformance/src/backend_cases.rs — case definitions
- * @see crates/vaultkeeper-core/tests/backend_conformance.rs — Rust-side runner
+ * @see crates/vaultkeeper-custody/tests/backend_conformance.rs — Rust-side runner
  */
 
 import * as crypto from 'node:crypto'

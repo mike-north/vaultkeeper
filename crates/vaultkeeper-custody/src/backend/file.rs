@@ -12,8 +12,9 @@ use crate::backend::signing_store;
 use crate::backend::types::{
     HostPlatform, ListableBackend, Platform, SecretBackend, SigningBackend,
 };
+use crate::config::{ValidatedBackendConfigs, validate_backend_configs};
 use crate::errors::VaultError;
-use crate::types::{SigningAlgorithm, SigningPublicKey};
+use crate::types::{BackendConfig, SigningAlgorithm, SigningPublicKey};
 use crate::util::persistent_key::{
     self, ForeignRecords, KEY_FILE_MAX_BYTES, Links, Publication, RECORD_MAX_BYTES, SealedDir,
     SealedRecords, open_key_for_write_unless_sealed, read_key_with,
@@ -22,6 +23,7 @@ use crate::util::persistent_key::{
 use base64ct::{Base64, Encoding};
 use std::collections::HashSet;
 use std::fmt::Write;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use vaultkeeper_store_format as store_format;
@@ -44,6 +46,31 @@ const DELETED_ENTRY_SUFFIX: &str = ".del";
 const DELETED_ENTRY_MARKER: &[u8] = b"vaultkeeper:file-deleted:v1\n";
 const GCM_IV_BYTES: usize = 12;
 const GCM_KEY_BYTES: usize = 32;
+
+/// Validates the configuration supplied to the file backend and exposes its
+/// ordered backend entries. Configs embedded in a larger schema can enforce
+/// that schema before returning entries. Standalone callers can pass a slice
+/// directly to [`FileBackend::from_backend_configs`].
+pub trait FileBackendConfig {
+    /// Return the ordered entries after checking the input's invariants.
+    fn file_backend_entries(&self) -> Result<ValidatedBackendConfigs<'_>, VaultError>;
+}
+
+impl FileBackendConfig for ValidatedBackendConfigs<'_> {
+    fn file_backend_entries(&self) -> Result<ValidatedBackendConfigs<'_>, VaultError> {
+        Ok(*self)
+    }
+}
+
+/// Configs held by a reference or smart pointer have the same validation as their target.
+impl<T: Deref + ?Sized> FileBackendConfig for T
+where
+    T::Target: FileBackendConfig,
+{
+    fn file_backend_entries(&self) -> Result<ValidatedBackendConfigs<'_>, VaultError> {
+        self.deref().file_backend_entries()
+    }
+}
 
 /// Encrypted file fallback backend.
 ///
@@ -360,25 +387,38 @@ impl FileBackend {
     ///
     /// The first enabled file entry supplies the secret storage directory;
     /// without one, the ordinary default directory is used. Signing keys have
-    /// their own separate storage and are not affected by this setting. This
-    /// validates the complete configuration so direct library callers cannot
-    /// bypass the invariants enforced by config loading.
+    /// separate storage unaffected by this setting. The configuration source
+    /// validates its schema before the backend selects a directory.
     ///
     /// # Errors
     ///
     /// Returns [`VaultError`] when `config` violates a configuration invariant.
     pub fn from_config(
         host: Arc<dyn HostPlatform>,
-        config: &crate::types::VaultConfig,
+        config: &(impl FileBackendConfig + ?Sized),
     ) -> Result<Self, VaultError> {
-        crate::config::validate_config(config)?;
         let storage_dir = config
-            .backends
+            .file_backend_entries()?
+            .entries
             .iter()
             .find(|backend| backend.enabled && backend.backend_type == "file")
             .and_then(|backend| backend.path.as_ref())
             .map(PathBuf::from);
         Ok(Self { host, storage_dir })
+    }
+
+    /// Configure a file backend from ordered backend entries alone. The first
+    /// enabled file entry supplies the directory, with the host default when
+    /// that entry has no path or no file entry is enabled.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError`] if the list or any entry is structurally invalid.
+    pub fn from_backend_configs(
+        host: Arc<dyn HostPlatform>,
+        backends: &[BackendConfig],
+    ) -> Result<Self, VaultError> {
+        Self::from_config(host, &validate_backend_configs(backends)?)
     }
 
     fn storage_dir(&self) -> PathBuf {
@@ -1748,6 +1788,17 @@ mod tests {
         )
     }
 
+    /// An enabled file store with no explicit directory uses the host config directory.
+    fn default_backend_entries() -> [BackendConfig; 1] {
+        [BackendConfig {
+            backend_type: "file".into(),
+            enabled: true,
+            plugin: None,
+            path: None,
+            options: None,
+        }]
+    }
+
     #[test]
     fn encrypt_decrypt_round_trip() {
         let mut key = [0u8; 32];
@@ -2652,16 +2703,16 @@ mod tests {
     }
 
     /// A public constructor must preserve the same nonblank configured-path
-    /// invariant as config loading, because library callers can construct a
-    /// [`VaultConfig`] directly without passing through the parser.
+    /// invariant as config loading, because library callers can construct
+    /// backend entries directly without passing through the parser.
     #[test]
-    fn from_config_rejects_blank_file_storage_paths() {
+    fn from_backend_configs_rejects_blank_file_storage_paths() {
         for invalid_path in ["", " \t "] {
             let host = make_test_host();
-            let mut config = crate::config::default_config();
-            config.backends[0].path = Some(invalid_path.to_string());
+            let mut config = default_backend_entries();
+            config[0].path = Some(invalid_path.to_string());
 
-            match FileBackend::from_config(host, &config) {
+            match FileBackend::from_backend_configs(host, &config[..]) {
                 Ok(_) => panic!("blank configured file path must be rejected"),
                 Err(error) => assert_eq!(
                     error.to_string(),
@@ -3151,9 +3202,9 @@ mod tests {
     #[tokio::test]
     async fn configured_store_delete_never_touches_legacy_store() {
         let host = make_test_host_with_legacy_store();
-        let mut config = crate::config::default_config();
-        config.backends[0].path = Some(host.config_dir.join("isolated").display().to_string());
-        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        let mut config = default_backend_entries();
+        config[0].path = Some(host.config_dir.join("isolated").display().to_string());
+        let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
         let legacy_entry = legacy_path(&host, "rotated", SECRET_SUFFIX);
         host.files
             .lock()
@@ -3864,9 +3915,9 @@ mod tests {
     async fn file_backend_list_ignores_non_ascii_filenames() {
         let host = make_test_host();
         let storage = host.config_dir.join("isolated");
-        let mut config = crate::config::default_config();
-        config.backends[0].path = Some(storage.display().to_string());
-        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        let mut config = default_backend_entries();
+        config[0].path = Some(storage.display().to_string());
+        let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
         backend.store("alpha", "value").await.unwrap();
         host.write_file(&storage.join("aéb.sec"), b"unrelated", 0o600)
             .await
@@ -3881,9 +3932,9 @@ mod tests {
     async fn file_backend_list_omits_dangling_secret_only_entry() {
         let host = make_test_host();
         let storage = host.config_dir.join("isolated");
-        let mut config = crate::config::default_config();
-        config.backends[0].path = Some(storage.display().to_string());
-        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        let mut config = default_backend_entries();
+        config[0].path = Some(storage.display().to_string());
+        let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
         backend.store("alpha", "value").await.unwrap();
         let dangling = storage.join(format!("{}.sec", hex_encode(b"ghost")));
         host.write_file(&dangling, b"", 0o600).await.unwrap();
@@ -3899,9 +3950,9 @@ mod tests {
     async fn file_backend_list_reports_unreadable_secret_only_entry() {
         let host = make_test_host();
         let storage = host.config_dir.join("isolated");
-        let mut config = crate::config::default_config();
-        config.backends[0].path = Some(storage.display().to_string());
-        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        let mut config = default_backend_entries();
+        config[0].path = Some(storage.display().to_string());
+        let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
         backend.store("alpha", "value").await.unwrap();
         let locked = storage.join(format!("{}.sec", hex_encode(b"locked")));
         host.write_file(&locked, b"opaque", 0o600).await.unwrap();
@@ -3919,9 +3970,9 @@ mod tests {
     async fn list_propagates_an_unsupported_regular_file_read_for_established_entries() {
         let host = make_test_host();
         let storage = host.config_dir.join("isolated");
-        let mut config = crate::config::default_config();
-        config.backends[0].path = Some(storage.display().to_string());
-        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        let mut config = default_backend_entries();
+        config[0].path = Some(storage.display().to_string());
+        let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
         backend.store("alpha", "value").await.unwrap();
         assert!(
             host.files
@@ -3944,9 +3995,9 @@ mod tests {
     async fn list_propagates_an_unsupported_regular_file_read_for_secret_only_entries() {
         let host = make_test_host();
         let storage = host.config_dir.join("isolated");
-        let mut config = crate::config::default_config();
-        config.backends[0].path = Some(storage.display().to_string());
-        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        let mut config = default_backend_entries();
+        config[0].path = Some(storage.display().to_string());
+        let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
         backend.store("alpha", "value").await.unwrap();
         let only = storage.join(format!("{}{SECRET_ONLY_SUFFIX}", hex_encode(b"only")));
         host.write_file(&only, b"opaque", 0o600).await.unwrap();
@@ -3966,9 +4017,9 @@ mod tests {
     async fn list_checks_secret_only_entries_without_reading_them() {
         let host = make_test_host();
         let storage = host.config_dir.join("isolated");
-        let mut config = crate::config::default_config();
-        config.backends[0].path = Some(storage.display().to_string());
-        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        let mut config = default_backend_entries();
+        config[0].path = Some(storage.display().to_string());
+        let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
         backend.store("alpha", "value").await.unwrap();
         let only = storage.join(format!("{}{SECRET_ONLY_SUFFIX}", hex_encode(b"only")));
         host.write_file(&only, b"opaque", 0o600).await.unwrap();
@@ -3994,9 +4045,9 @@ mod tests {
     async fn retrieve_refuses_an_entry_larger_than_the_read_cap() {
         let host = make_test_host();
         let storage = host.config_dir.join("isolated");
-        let mut config = crate::config::default_config();
-        config.backends[0].path = Some(storage.display().to_string());
-        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        let mut config = default_backend_entries();
+        config[0].path = Some(storage.display().to_string());
+        let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
         backend.store("alpha", "value").await.unwrap();
         let entry = storage.join(format!("{}{SECRET_SUFFIX}", hex_encode(b"alpha")));
         let oversized = vec![b'x'; usize::try_from(RECORD_MAX_BYTES).unwrap() + 1];
@@ -4019,9 +4070,9 @@ mod tests {
     async fn configured_signing_directory_preserves_enrolled_key() {
         let host = make_test_host();
         let signing = host.config_dir.join("signing");
-        let mut config = crate::config::default_config();
-        config.backends[0].path = Some(signing.display().to_string());
-        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        let mut config = default_backend_entries();
+        config[0].path = Some(signing.display().to_string());
+        let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
         backend
             .generate_signing_key("shared", SigningAlgorithm::MlDsa87)
             .await
@@ -4059,9 +4110,9 @@ mod tests {
         ] {
             let host = make_test_host();
             let signing = host.config_dir.join("signing");
-            let mut config = crate::config::default_config();
-            config.backends[0].path = Some(signing.display().to_string());
-            let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+            let mut config = default_backend_entries();
+            config[0].path = Some(signing.display().to_string());
+            let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
             let before = seed_legacy_signing_identity(&backend, host.as_ref(), "shared").await;
             backend.store("shared", "replacement").await.unwrap();
             let wrap = host.config_dir.join(".keys.wrap");
@@ -4095,9 +4146,9 @@ mod tests {
     async fn shared_store_delete_refuses_unreadable_signing_key() {
         let host = make_test_host();
         let signing = host.config_dir.join("signing");
-        let mut config = crate::config::default_config();
-        config.backends[0].path = Some(signing.display().to_string());
-        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        let mut config = default_backend_entries();
+        config[0].path = Some(signing.display().to_string());
+        let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
         backend.store("shared", "replacement").await.unwrap();
         let established = signing.join("736861726564.enc");
         let identity = encrypt_legacy_envelope(&[3; 32], "identity");
@@ -4130,9 +4181,9 @@ mod tests {
         ] {
             let host = make_test_host();
             let signing = host.config_dir.join("signing");
-            let mut config = crate::config::default_config();
-            config.backends[0].path = Some(signing.display().to_string());
-            let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+            let mut config = default_backend_entries();
+            config[0].path = Some(signing.display().to_string());
+            let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
             backend.store("shared", "replacement").await.unwrap();
             let entry = signing.join("736861726564.enc");
             let secret = encrypt_gcm(
@@ -4164,9 +4215,9 @@ mod tests {
     async fn shared_store_delete_preserves_identity_proven_by_repair_key() {
         let host = make_test_host();
         let signing = host.config_dir.join("signing");
-        let mut config = crate::config::default_config();
-        config.backends[0].path = Some(signing.display().to_string());
-        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        let mut config = default_backend_entries();
+        config[0].path = Some(signing.display().to_string());
+        let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
         seed_legacy_signing_identity(&backend, host.as_ref(), "shared").await;
         backend.store("shared", "replacement").await.unwrap();
         let active = host.config_dir.join(".keys.wrap");
@@ -4191,9 +4242,9 @@ mod tests {
     async fn shared_store_delete_reports_invalid_repair_key() {
         let host = make_test_host();
         let signing = host.config_dir.join("signing");
-        let mut config = crate::config::default_config();
-        config.backends[0].path = Some(signing.display().to_string());
-        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        let mut config = default_backend_entries();
+        config[0].path = Some(signing.display().to_string());
+        let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
         backend.store("shared", "replacement").await.unwrap();
         let entry = signing.join("736861726564.enc");
         let envelope = encrypt_legacy_envelope(&[3; 32], "unknown");
@@ -4218,9 +4269,9 @@ mod tests {
     async fn shared_store_delete_unlocks_wrapped_signing_key() {
         let host = make_test_host();
         let signing = host.config_dir.join("signing");
-        let mut config = crate::config::default_config();
-        config.backends[0].path = Some(signing.display().to_string());
-        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        let mut config = default_backend_entries();
+        config[0].path = Some(signing.display().to_string());
+        let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
         let unlock =
             crate::backend::KeyUnlock::with_passphrase("correct".to_string()).with_cost(8, 1);
         *host.unlock.lock().unwrap() = unlock.clone();
@@ -4258,9 +4309,9 @@ mod tests {
     async fn shared_store_delete_without_older_entry_skips_signing_key() {
         let host = make_test_host();
         let signing = host.config_dir.join("signing");
-        let mut config = crate::config::default_config();
-        config.backends[0].path = Some(signing.display().to_string());
-        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        let mut config = default_backend_entries();
+        config[0].path = Some(signing.display().to_string());
+        let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
         backend.store("shared", "replacement").await.unwrap();
         let wrap = host.config_dir.join(".keys.wrap");
         host.write_file(&wrap, &[9; 32], 0o600).await.unwrap();
@@ -4280,9 +4331,9 @@ mod tests {
     async fn shared_store_delete_cannot_revive_legacy_secret_after_key_restore() {
         let host = make_test_host();
         let signing = host.config_dir.join("signing");
-        let mut config = crate::config::default_config();
-        config.backends[0].path = Some(signing.display().to_string());
-        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        let mut config = default_backend_entries();
+        config[0].path = Some(signing.display().to_string());
+        let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
         let key_path = signing.join(KEY_FILE);
         host.write_file(&host.config_dir.join(".keys.wrap"), &[9; 32], 0o600)
             .await
@@ -4332,9 +4383,9 @@ mod tests {
     async fn shared_store_delete_removes_only_the_matching_damaged_entry() {
         let host = make_test_host();
         let signing = host.config_dir.join("signing");
-        let mut config = crate::config::default_config();
-        config.backends[0].path = Some(signing.display().to_string());
-        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        let mut config = default_backend_entries();
+        config[0].path = Some(signing.display().to_string());
+        let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
         backend.store("shared", "replacement").await.unwrap();
         let established = signing.join("736861726564.enc");
         let unrelated = signing.join("73686172656432.enc");
@@ -4372,9 +4423,9 @@ mod tests {
     async fn configured_store_refuses_to_recreate_a_key_under_existing_records() {
         for directory in ["/custom/file", "/test/config/signing"] {
             let host = make_test_host();
-            let mut config = crate::config::default_config();
-            config.backends[0].path = Some(directory.to_string());
-            let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+            let mut config = default_backend_entries();
+            config[0].path = Some(directory.to_string());
+            let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
             backend.store("record", "secret").await.unwrap();
             let suffix = if directory.ends_with("signing") {
                 SECRET_ONLY_SUFFIX
@@ -4417,9 +4468,9 @@ mod tests {
         let envelope = encrypt_gcm(&unknown_key, "test-id", "unknown-owner").unwrap();
         for (directory, refused) in [("/custom/file", true), ("/test/config/signing", true)] {
             let host = make_test_host();
-            let mut config = crate::config::default_config();
-            config.backends[0].path = Some(directory.to_string());
-            let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+            let mut config = default_backend_entries();
+            config[0].path = Some(directory.to_string());
+            let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
             let unknown = Path::new(directory).join(format!("{}.enc", hex_encode(b"unknown")));
             host.files
                 .lock()
@@ -4460,9 +4511,9 @@ mod tests {
                 let backend = match configured {
                     None => FileBackend::new(host.clone()),
                     Some(directory) => {
-                        let mut config = crate::config::default_config();
-                        config.backends[0].path = Some(directory.to_string());
-                        FileBackend::from_config(host.clone(), &config).unwrap()
+                        let mut config = default_backend_entries();
+                        config[0].path = Some(directory.to_string());
+                        FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap()
                     }
                 };
                 backend.store("record", "secret").await.unwrap();
@@ -4521,9 +4572,9 @@ mod tests {
         )
         .await
         .unwrap();
-        let mut config = crate::config::default_config();
-        config.backends[0].path = Some(directory.display().to_string());
-        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        let mut config = default_backend_entries();
+        config[0].path = Some(directory.display().to_string());
+        let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
 
         let err = backend.store("fresh", "value").await.unwrap_err();
         assert!(
@@ -4540,9 +4591,9 @@ mod tests {
     #[tokio::test]
     async fn proven_signing_identity_does_not_block_key_creation() {
         let host = make_test_host();
-        let mut config = crate::config::default_config();
-        config.backends[0].path = Some(host.config_dir.join("signing").display().to_string());
-        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        let mut config = default_backend_entries();
+        config[0].path = Some(host.config_dir.join("signing").display().to_string());
+        let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
         backend
             .generate_signing_key("identity", SigningAlgorithm::MlDsa87)
             .await
@@ -4605,9 +4656,9 @@ mod tests {
                     PathBuf::from(r"C:\cfg\signing"),
                 ),
             ]);
-            let mut config = crate::config::default_config();
-            config.backends[0].path = Some(configured.to_string());
-            let backend = FileBackend::from_config(host, &config).unwrap();
+            let mut config = default_backend_entries();
+            config[0].path = Some(configured.to_string());
+            let backend = FileBackend::from_backend_configs(host, &config[..]).unwrap();
             let layout = backend.storage_layout().await.unwrap();
             assert!(
                 layout.signing == SigningOverlap::Shared,
@@ -4616,9 +4667,9 @@ mod tests {
         }
 
         let host = make_host_on(Platform::Windows, r"C:\cfg");
-        let mut config = crate::config::default_config();
-        config.backends[0].path = Some(r"C:\cfg\secrets".to_string());
-        let backend = FileBackend::from_config(host, &config).unwrap();
+        let mut config = default_backend_entries();
+        config[0].path = Some(r"C:\cfg\secrets".to_string());
+        let backend = FileBackend::from_backend_configs(host, &config[..]).unwrap();
         let layout = backend.storage_layout().await.unwrap();
         assert!(layout.signing == SigningOverlap::Separate);
     }
@@ -4639,9 +4690,9 @@ mod tests {
                 PathBuf::from(r"C:\cfg\.keys.wrap"),
             ),
         ]);
-        let mut config = crate::config::default_config();
-        config.backends[0].path = Some(r"c:\CFG\secrets".to_string());
-        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        let mut config = default_backend_entries();
+        config[0].path = Some(r"c:\CFG\secrets".to_string());
+        let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
         backend
             .ensure_unaliased(Path::new(r"c:\CFG\secrets/missing.enc"))
             .await
@@ -4671,9 +4722,10 @@ mod tests {
         let host = make_test_host();
         let isolated = host.config_dir.join("isolated");
         let signing = host.config_dir.join("signing");
-        let mut isolated_config = crate::config::default_config();
-        isolated_config.backends[0].path = Some(isolated.display().to_string());
-        let isolated_backend = FileBackend::from_config(host.clone(), &isolated_config).unwrap();
+        let mut isolated_config = default_backend_entries();
+        isolated_config[0].path = Some(isolated.display().to_string());
+        let isolated_backend =
+            FileBackend::from_backend_configs(host.clone(), &isolated_config[..]).unwrap();
         isolated_backend
             .store("shared", "secret-value")
             .await
@@ -4692,9 +4744,10 @@ mod tests {
             }
         }
 
-        let mut shared_config = crate::config::default_config();
-        shared_config.backends[0].path = Some(signing.display().to_string());
-        let shared_backend = FileBackend::from_config(host.clone(), &shared_config).unwrap();
+        let mut shared_config = default_backend_entries();
+        shared_config[0].path = Some(signing.display().to_string());
+        let shared_backend =
+            FileBackend::from_backend_configs(host.clone(), &shared_config[..]).unwrap();
         shared_backend
             .generate_signing_key("shared", SigningAlgorithm::MlDsa87)
             .await
@@ -4739,9 +4792,10 @@ mod tests {
         let host = make_test_host();
         let isolated = host.config_dir.join("isolated");
         let signing = host.config_dir.join("signing");
-        let mut isolated_config = crate::config::default_config();
-        isolated_config.backends[0].path = Some(isolated.display().to_string());
-        let isolated_backend = FileBackend::from_config(host.clone(), &isolated_config).unwrap();
+        let mut isolated_config = default_backend_entries();
+        isolated_config[0].path = Some(isolated.display().to_string());
+        let isolated_backend =
+            FileBackend::from_backend_configs(host.clone(), &isolated_config[..]).unwrap();
         isolated_backend
             .store("shared", "secret-value")
             .await
@@ -4757,9 +4811,10 @@ mod tests {
             }
         }
 
-        let mut shared_config = crate::config::default_config();
-        shared_config.backends[0].path = Some(signing.display().to_string());
-        let shared_backend = FileBackend::from_config(host.clone(), &shared_config).unwrap();
+        let mut shared_config = default_backend_entries();
+        shared_config[0].path = Some(signing.display().to_string());
+        let shared_backend =
+            FileBackend::from_backend_configs(host.clone(), &shared_config[..]).unwrap();
         let error = shared_backend.get_public_key("shared").await.unwrap_err();
 
         assert!(matches!(error, VaultError::SigningKeyNotFound { .. }));
@@ -4784,9 +4839,9 @@ mod tests {
     async fn issue_517_delete_race_preserves_successfully_enrolled_identity() {
         let host = make_test_host();
         let signing = host.config_dir.join("signing");
-        let mut config = crate::config::default_config();
-        config.backends[0].path = Some(signing.display().to_string());
-        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        let mut config = default_backend_entries();
+        config[0].path = Some(signing.display().to_string());
+        let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
 
         // Publish wrapping state before the race, as a real installation with
         // existing signing identities would already have done.
@@ -4845,9 +4900,9 @@ mod tests {
     async fn issue_517_store_race_preserves_successfully_enrolled_identity() {
         let host = make_test_host();
         let signing = host.config_dir.join("signing");
-        let mut config = crate::config::default_config();
-        config.backends[0].path = Some(signing.display().to_string());
-        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        let mut config = default_backend_entries();
+        config[0].path = Some(signing.display().to_string());
+        let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
         let secret_key = [42; GCM_KEY_BYTES];
         host.write_file(&signing.join(KEY_FILE), &secret_key, 0o600)
             .await
@@ -4894,9 +4949,9 @@ mod tests {
     async fn shared_store_lists_and_removes_only_authenticated_secrets() {
         let host = make_test_host();
         let signing = host.config_dir.join("signing");
-        let mut config = crate::config::default_config();
-        config.backends[0].path = Some(signing.display().to_string());
-        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        let mut config = default_backend_entries();
+        config[0].path = Some(signing.display().to_string());
+        let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
         backend
             .generate_signing_key("identity", SigningAlgorithm::MlDsa87)
             .await
@@ -4951,9 +5006,9 @@ mod tests {
         host.write_file(&detached_entry, &envelope, 0o600)
             .await
             .unwrap();
-        let mut config = crate::config::default_config();
-        config.backends[0].path = Some(storage.display().to_string());
-        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        let mut config = default_backend_entries();
+        config[0].path = Some(storage.display().to_string());
+        let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
 
         assert!(!backend.exists("shared").await.unwrap());
         assert!(backend.list().await.unwrap().is_empty());
@@ -5009,9 +5064,9 @@ mod tests {
         host.write_file(&detached_entry, &envelope, 0o600)
             .await
             .unwrap();
-        let mut config = crate::config::default_config();
-        config.backends[0].path = Some(storage.display().to_string());
-        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        let mut config = default_backend_entries();
+        config[0].path = Some(storage.display().to_string());
+        let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
 
         assert!(!backend.exists("shared").await.unwrap());
         assert!(backend.list().await.unwrap().is_empty());
@@ -5047,9 +5102,9 @@ mod tests {
     async fn non_signing_store_classifies_without_secret_key_and_skips_unreadable_entries() {
         let host = make_test_host();
         let storage = host.config_dir.join("isolated");
-        let mut config = crate::config::default_config();
-        config.backends[0].path = Some(storage.display().to_string());
-        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        let mut config = default_backend_entries();
+        config[0].path = Some(storage.display().to_string());
+        let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
         // Active wrapping state requires per-entry authentication.
         backend
             .generate_signing_key("identity", SigningAlgorithm::MlDsa87)
@@ -5191,9 +5246,9 @@ mod tests {
     async fn configured_store_delete_preserves_replacement_while_older_copy_is_reserved() {
         let host = make_test_host();
         let storage = host.config_dir.join("isolated");
-        let mut config = crate::config::default_config();
-        config.backends[0].path = Some(storage.display().to_string());
-        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        let mut config = default_backend_entries();
+        config[0].path = Some(storage.display().to_string());
+        let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
         backend.store("shared", "original").await.unwrap();
 
         let established = storage.join("736861726564.enc");
@@ -5235,9 +5290,9 @@ mod tests {
     async fn configured_list_reserves_entries_when_wrap_key_is_unreadable() {
         let host = make_test_host();
         let storage = host.config_dir.join("isolated");
-        let mut config = crate::config::default_config();
-        config.backends[0].path = Some(storage.display().to_string());
-        let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+        let mut config = default_backend_entries();
+        config[0].path = Some(storage.display().to_string());
+        let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
         backend.store("kept", "value").await.unwrap();
         // A secret-only entry needs no ownership decision and stays listed.
         host.rename_file(&storage.join("6b657074.enc"), &storage.join("6b657074.sec"))
@@ -5363,11 +5418,11 @@ mod tests {
             let storage = host
                 .config_dir
                 .join(if configured { "isolated" } else { "file" });
-            let mut config = crate::config::default_config();
+            let mut config = default_backend_entries();
             if configured {
-                config.backends[0].path = Some(storage.display().to_string());
+                config[0].path = Some(storage.display().to_string());
             }
-            let backend = FileBackend::from_config(host.clone(), &config).unwrap();
+            let backend = FileBackend::from_backend_configs(host.clone(), &config[..]).unwrap();
             backend.store("healthy", "value").await.unwrap();
             backend.store("damaged", "value").await.unwrap();
             let damaged = storage.join(format!("{}.enc", hex_encode(b"damaged")));

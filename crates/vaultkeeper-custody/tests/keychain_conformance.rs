@@ -1,4 +1,4 @@
-//! macOS conformance test for [`vaultkeeper_core::backend::KeychainBackend`]
+//! macOS conformance test for [`vaultkeeper_custody::backend::KeychainBackend`]
 //! against the *real* `security(1)` binary and a real Keychain, using an
 //! ephemeral `create-keychain` so this test never touches the developer's or
 //! CI runner's real login keychain (issue #290, AC5).
@@ -53,11 +53,11 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use vaultkeeper_core::backend::{
+use vaultkeeper_custody::backend::{
     ExecOptions, ExecOutput, HostPlatform, KeychainBackend, ListableBackend, Platform,
     SecretBackend,
 };
-use vaultkeeper_core::errors::VaultError;
+use vaultkeeper_custody::errors::VaultError;
 
 /// Minimal real `HostPlatform` sufficient for `KeychainBackend`, which never
 /// touches the filesystem. File methods are unreachable in practice — they
@@ -69,8 +69,8 @@ struct RealMacHost {
 
 #[async_trait::async_trait]
 impl HostPlatform for RealMacHost {
-    fn key_unlock(&self) -> vaultkeeper_core::backend::KeyUnlock {
-        vaultkeeper_core::backend::KeyUnlock::development_plain_key()
+    fn key_unlock(&self) -> vaultkeeper_custody::backend::KeyUnlock {
+        vaultkeeper_custody::backend::KeyUnlock::development_plain_key()
     }
     async fn exec(
         &self,

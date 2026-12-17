@@ -44,8 +44,9 @@ import {
 } from '../../../../../packages/vaultkeeper/src/access/jws.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
-const privateKeyPath = join(here, 'ml-dsa-87-test-key.pkcs8.pem')
-const publicKeyPath = join(here, 'ml-dsa-87-test-key.spki.pem')
+const keyFixturesDir = join(here, '../../../../vaultkeeper-custody/tests/fixtures/signing')
+const privateKeyPath = join(keyFixturesDir, 'ml-dsa-87-test-key.pkcs8.pem')
+const publicKeyPath = join(keyFixturesDir, 'ml-dsa-87-test-key.spki.pem')
 const vectorsPath = join(here, 'vectors.json')
 
 /**
