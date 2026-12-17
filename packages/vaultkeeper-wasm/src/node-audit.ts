@@ -4,6 +4,7 @@ import {
   chmodSync,
   closeSync,
   constants,
+  copyFileSync,
   fchmodSync,
   fstatSync,
   fsyncSync,
@@ -52,7 +53,19 @@ function publishEmpty(path: string): void {
       try {
         linkSync(source, path)
       } catch (error) {
-        if (!errno(error, 'EEXIST')) throw error
+        if (errno(error, 'EEXIST')) return
+        // An exclusive copy of the empty, ACL-free stage is safe to race
+        // with another publisher and does not overwrite an existing entry.
+        if (
+          ['ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EPERM'].some((code) => errno(error, code)) ||
+          (process.platform === 'win32' && errno(error, 'EISDIR'))
+        ) {
+          try {
+            copyFileSync(source, path, constants.COPYFILE_EXCL)
+          } catch (copyError) {
+            if (!errno(copyError, 'EEXIST')) throw copyError
+          }
+        } else throw error
       }
     } finally {
       closeSync(fd)
@@ -75,15 +88,7 @@ function sync(fd: number): void {
 /** Make publication durable where directory descriptors are available. */
 function syncDirectory(dir: string): void {
   if (process.platform === 'win32') return
-  let fd: number
-  try {
-    fd = openSync(dir, constants.O_RDONLY)
-  } catch (error) {
-    // A search-only directory cannot be opened for reading, but can contain
-    // a usable audit file, as with the host's existing publication paths.
-    if (errno(error, 'EACCES')) return
-    throw error
-  }
+  const fd = openSync(dir, constants.O_RDONLY)
   try {
     sync(fd)
   } finally {

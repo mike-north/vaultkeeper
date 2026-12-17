@@ -2171,9 +2171,16 @@ impl Drop for WasmAuthorization {
     fn drop(&mut self) {
         if let Some(pending) = self.pending.take()
             && let Some(vault) = self.vault.upgrade()
-            && let Some(mut vault) = vault.try_lock()
         {
-            vault.release_handle(pending.handle_id());
+            if let Some(mut guard) = vault.try_lock() {
+                guard.release_handle(pending.handle_id());
+            } else {
+                // A token operation may hold the lock across an await. Keep the
+                // cancellation alive until that operation relinquishes custody.
+                wasm_bindgen_futures::spawn_local(async move {
+                    vault.lock().await.release_handle(pending.handle_id());
+                });
+            }
         }
     }
 }

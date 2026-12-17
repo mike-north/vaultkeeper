@@ -134,6 +134,80 @@ await test('explicit handle cancellation withholds pending plaintext', async (t)
   }
 })
 
+await test('freeing an accessor during a vault operation eventually releases its handle', async (t) => {
+  const { dir, vault } = await fixture(t)
+  const token = await vault.setup('sealed', 'pending plaintext', { skipTrust: true })
+  const host = createNodeHost(dir)
+  const original = host.tryCreateLockFile?.bind(host)
+  assert.ok(original)
+  let unblock!: () => void
+  let entered!: () => void
+  const blocked = new Promise<void>((resolve) => {
+    unblock = resolve
+  })
+  const started = new Promise<void>((resolve) => {
+    entered = resolve
+  })
+  let pause = false
+  host.tryCreateLockFile = async (path, content) => {
+    if (pause) {
+      pause = false
+      entered()
+      await blocked
+    }
+    return original(path, content)
+  }
+  const raw = await createVaultKeeper(host, { skipDoctor: true })
+  try {
+    const auth = await raw.authorize(token)
+    const id = auth.handleId
+    pause = true
+    const operation = raw.rotateKey()
+    await started
+    auth.free()
+    unblock()
+    await operation
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    assert.throws(() => raw.resolveSecretClaims(id), { vaultErrorCode: 'authorization-denied' })
+  } finally {
+    unblock()
+    raw.free()
+  }
+})
+
+await test('audit creation works when hard links are unsupported', async (t) => {
+  const { dir, path } = await fixture(t)
+  if (process.platform === 'darwin')
+    execFileSync('/bin/chmod', ['+a', 'everyone allow read,file_inherit,directory_inherit', dir])
+  const moduleUrl = new URL('../node-audit.js', import.meta.url).href
+  const code = `
+    import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module';
+    fs.linkSync = () => { throw Object.assign(new Error('unsupported'), { code: 'ENOTSUP' }) };
+    syncBuiltinESMExports();
+    const { appendKeeperAudit } = await import(${JSON.stringify(moduleUrl)});
+    appendKeeperAudit(process.argv[1], '{}\\n');
+  `
+  await promisify(execFile)(process.execPath, ['--input-type=module', '-e', code, dir])
+  assert.equal(await readFile(path, 'utf8'), '{}\n')
+  if (process.platform !== 'win32') assert.equal((await stat(path)).mode & 0o777, 0o600)
+  if (process.platform === 'darwin')
+    assert.doesNotMatch(execFileSync('/bin/ls', ['-led', path], { encoding: 'utf8' }), /\n\s*\d+:/)
+})
+
+await test('audit refuses acknowledgement if the directory cannot be opened for sync', async (t) => {
+  const { dir } = await fixture(t)
+  const moduleUrl = new URL('../node-audit.js', import.meta.url).href
+  const code = `
+    import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module';
+    const original = fs.openSync;
+    fs.openSync = (path, ...args) => { if (path === process.argv[1]) throw Object.assign(new Error('denied'), { code: 'EACCES' }); return original(path, ...args) };
+    syncBuiltinESMExports();
+    const { appendKeeperAudit } = await import(${JSON.stringify(moduleUrl)});
+    try { appendKeeperAudit(process.argv[1], '{}\\n'); process.exitCode = 1 } catch (error) { if (error.name !== 'AuthorizationDeniedError') throw error }
+  `
+  await promisify(execFile)(process.execPath, ['--input-type=module', '-e', code, dir])
+})
+
 await test('audit failures and false acknowledgements withhold the value', async (t) => {
   const { dir, vault } = await fixture(t)
   await vault.store('present', 'withhold-this')
@@ -331,18 +405,17 @@ await test('concurrent processes append whole independent records', async (t) =>
 })
 
 await test(
-  'a search-only directory permits an existing audit file',
+  'a search-only directory refuses an audit acknowledgement',
   { skip: process.platform === 'win32' },
   async (t) => {
-    const { dir, path } = await fixture(t)
+    const { dir } = await fixture(t)
+    assert.equal(appendKeeperAudit(dir, '{}\n'), true)
     await chmod(dir, 0o300)
     try {
-      assert.equal(appendKeeperAudit(dir, '{}\n'), true)
-      assert.equal(appendKeeperAudit(dir, '{"second":true}\n'), true)
+      assert.throws(() => appendKeeperAudit(dir, '{"second":true}\n'), AuthorizationDeniedError)
     } finally {
       await chmod(dir, 0o700)
     }
-    assert.equal(await readFile(path, 'utf8'), '{}\n{"second":true}\n')
   },
 )
 

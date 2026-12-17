@@ -291,7 +291,11 @@ bearer token. The callback returns literal `true` synchronously after durable ac
 A missing callback prevents vault creation with `AuthorizationDeniedError`. A sink that
 throws or fails to acknowledge prevents release with the same error type. The Node host
 uses its own owner-only `keeper-audit-node.jsonl`, separate from the native CLI's audit file
-and lock. Each record is appended in one write and synced before acknowledgement. On macOS
+and lock. Each record is appended in one write and synced before acknowledgement. On POSIX,
+the directory is also opened and synced; inability to open it refuses acknowledgement.
+Node's permission model disables fsync, so in that mode the host relies on synchronous file
+writes and cannot guarantee directory-entry durability. On Windows directory sync is unavailable.
+On macOS
 the sink removes ACLs with `/bin/chmod`; on Windows it relies on the vault directory's
 protection, as do the host's other private files. Unsafe files are refused.
 A write cut short leaves an unterminated fragment; the next record starts on a new line, and

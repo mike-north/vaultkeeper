@@ -133,6 +133,11 @@ filesystem-only grants on macOS, those writes fail with `FilesystemError`. Node'
 also disables `fsync`, so under `--permission` staged files are published without being flushed to
 disk first. The same applies on filesystems that reject `fsync` (`EINVAL`, `ENOSYS`, `ENOTSUP`).
 
+Keeper audit acknowledgement requires syncing the record and, on POSIX, opening and syncing its
+directory. A directory that cannot be opened causes an `AuthorizationDeniedError`. Node's
+permission model disables `fsync`, so directory-entry durability is not guaranteed under it;
+Windows does not sync directories.
+
 ## Doctor / preflight checks
 
 `vault.doctor()` runs the same preflight pass as the `vaultkeeper` library and CLI, returning a
