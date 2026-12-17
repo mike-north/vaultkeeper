@@ -111,19 +111,19 @@ does not make a large set reviewable, and the caller remains responsible for sho
 The statement is a JSON object with exactly these members, serialised under RFC 8785. It is the payload of a
 detached compact JWS.
 
-| Member      | Holds                                                                                                                                                                                                                                                                                                |
-| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `v`         | `1`. A verifier that does not know the version refuses (§5.2).                                                                                                                                                                                                                                       |
-| `typ`       | `vk.change-set`.                                                                                                                                                                                                                                                                                     |
-| `setId`     | At least 128 random bits, base64url, chosen by the keeper at prepare.                                                                                                                                                                                                                                |
-| `scope`     | `user`. The value `project` is reserved. A verifier accepts only the scopes its configuration lists for this key.                                                                                                                                                                                    |
-| `root`      | The tree root, unpadded base64url.                                                                                                                                                                                                                                                                   |
-| `count`     | The number of subjects, 1 to 4,096.                                                                                                                                                                                                                                                                  |
-| `issuedAt`  | The keeper's clock at prepare, in whole seconds since the Unix epoch, UTC.                                                                                                                                                                                                                           |
-| `notAfter`  | Optional. Whole seconds since the epoch. A verifier refuses the statement at or after it.                                                                                                                                                                                                            |
-| `kid`       | The signing key's identifier, as spec 001 defines it.                                                                                                                                                                                                                                                |
-| `caller`    | Optional. The executable hash of the caller as the keeper established it (spec 003 §5.5.2). A verifier may require a value.                                                                                                                                                                          |
-| `assurance` | Optional. The assurance object of spec 002 for this signature (`perApprovalAction`, `vouchedBy`, evidence). The keeper computes it at prepare from the key's enrollment facts and the presence setting in force, and refuses to sign if the use then fails to produce the evidence it claims (§4.2). |
+| Member      | Holds                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `v`         | `1`. A verifier that does not know the version refuses (§5.2).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `typ`       | `vk.change-set`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `setId`     | At least 128 random bits, base64url, chosen by the keeper at prepare.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `scope`     | `user`. The value `project` is reserved. A verifier accepts only the scopes its configuration lists for this key.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `root`      | The tree root, unpadded base64url.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `count`     | The number of subjects, 1 to 4,096.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `issuedAt`  | The keeper's clock at prepare, in whole seconds since the Unix epoch, UTC.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `notAfter`  | Optional. Whole seconds since the epoch. A verifier refuses the statement at or after it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `kid`       | The signing key's identifier, as spec 001 defines it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `caller`    | Optional. The executable hash of the caller as the keeper established it (spec 003 §5.5.2). A verifier may require a value.                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `assurance` | Present on every keeper-signed statement. The assurance object of spec 002 §5 for this signature (`perApprovalAction`, `vouchedBy`, `mechanism`, `enrollmentVerification`, evidence). Its evidence is enrollment evidence only. Evidence specific to one signature, such as the R2 assertion, goes in the seal envelope outside the signed payload, because the assertion is bound to this payload's digest. The keeper computes it at prepare from the key's enrollment facts and the presence setting in force, and refuses to sign if the use then fails to produce the evidence it claims (§4.2). |
 
 The statement does not list the subjects. They are recoverable only by whoever was given them, and each seal
 proves only its own.
@@ -157,18 +157,19 @@ RFC 8785, with the JWS `typ` `vk.revocation+jws`.
 
 ### 4.1 Prepare and sign
 
-Signing a change set is a `sign` use (spec 003 §5) in two calls. **Prepare** takes the subjects and the scope,
-checks §3.1, and returns the statement payload, its digest and a prepare handle. It records nothing a verifier can
+Signing a change set is a `sign` use (spec 003 §5) in two calls. **Prepare** takes the subjects, the scope and an
+optional `notAfter`, checks §3.1, and returns the statement payload, its digest and a prepare handle. It records nothing a verifier can
 rely on, and the handle expires after ten minutes or on first use. **Sign** takes the handle and runs the use
-flow. The approval at step 4 is bound to the digest of the prepared payload (spec 003 A1), and the keeper signs
+flow, which establishes the caller again and refuses with `caller-changed` if it differs from the one recorded at
+prepare. The approval at step 4 is bound to the digest of the prepared payload (spec 003 A1), and the keeper signs
 those bytes and no others.
 
-The attempt context gets two additive fields. Per spec 003 §5.5.2 they need no new `contextVersion`.
+The attempt context gets one additive field, `sign.changeSet`, which per spec 003 §5.5.2 needs no new
+`contextVersion`. The existing `sign.payloadFormat` takes the value `vk.change-set.v1`.
 
-| Field                | Holds                                                    |
-| -------------------- | -------------------------------------------------------- |
-| `sign.payloadFormat` | `vk.change-set.v1`.                                      |
-| `sign.changeSet`     | `scope`, `count`, `setId`. Never subject ids or digests. |
+| Field            | Holds                                                                |
+| ---------------- | -------------------------------------------------------------------- |
+| `sign.changeSet` | `scope`, `count`, `setId`, `notAfter`. Never subject ids or digests. |
 
 `sign.payloadDigest` is the SHA-384 of the canonical statement payload. A policy can say things such as: the format
 is a change set, the scope is `user`, the count is at most 200, `caller.exeHash` is a known value. A policy answers
@@ -186,8 +187,10 @@ the use flow, and a failure is `approval-unavailable`, `approval-refused` or `ap
 The setting is not part of a policy expression, because spec 003 §5.5.1 keeps step-up out of the expression.
 
 The `assurance` member (§3.2) is computed from the enrollment facts of the key and the setting in force when the
-statement is prepared. It is never copied from a stale record, and it is omitted when presence is off. A statement
-whose use then lacks the evidence its `assurance` claims is not signed.
+statement is prepared. It is never copied from a stale record. When presence is off it says so, with `perApprovalAction: false` as spec 002 §1 defines for an automation signer, and it is not omitted. If the
+evidence its `assurance` claims is not produced (it arrives at step 4 for R2 and at step 6 for R1), the signature is
+withheld and zeroed and never released at step 8. The use stays spent (spec 003 §5.2 rule 3) and fails with
+`presence-not-proven` for R1 or the `approval-*` code for R2.
 
 A change set is signed with no lease. A lease would let a second approval ride on the first one's presence, and
 the point of this flow is that each approval is its own act. Operation-bound leases for signing (#349) are not
@@ -210,6 +213,10 @@ The caller shows the same short form. Three limits are part of the contract:
   touch for a legitimate request signs it instead, or can call a PIV or Secure Enclave key directly and skip the
   keeper's rules. The keeper verifies the signature a backend returns over its own payload before releasing it,
   which stops a wrong or forged result and does not stop either attack.
+- In the embedded shape a compromised caller can also sign through custody directly, with any `caller` value and
+  any `vouchedBy: vaultkeeper` claim, so those two are only claims there. The toolfab integration needs a keeper
+  outside the caller's process for them to carry weight. An R1 claim is unaffected, because step 8 checks it
+  against the pinned key.
 - **The caller's display is therefore a trusted component of the approval,** and so is the account the keeper and
   the pin live in. This spec does not remove those assumptions.
 
@@ -229,7 +236,7 @@ pinned keys (each with its `kid`, public key, suite, role, the scopes it accepts
 and assurance. It does these in order and stops at the first refusal. The reason code for each step is in §5.2.
 
 1. Parse strictly. The seal has every member §3.3 requires. The statement bytes parse as JSON with no duplicate
-   member and no member outside §3.2, they equal their own RFC 8785 form, and `v` and `typ` are known. The JWS
+   member and no member outside §3.2, they equal their own RFC 8785 form, `v` is known, and `typ` is exactly `vk.change-set`. The JWS
    header has no parameter outside §3.2.
 2. Select the pinned key whose `kid` equals the header `kid`. It must hold the `approve` role. The header `alg`
    must equal its pinned suite, the header `typ` must be `vk.change-set+jws`, and the payload `kid` must equal the
@@ -237,14 +244,15 @@ and assurance. It does these in order and stops at the first refusal. The reason
 3. The JWS verifies over the statement bytes under that key's public key.
 4. `scope` is one the pin accepts. `issuedAt` is not later than the verifier's clock plus 300 seconds. `notAfter`,
    if present, is later than the clock, and if a maximum age is set the clock minus `issuedAt` is within it.
-5. The subject `id` matches the rules of §3.1 and equals the expected `id`. `count` is 1 to 4,096, the leaf index
-   is below `count`, and the proof has exactly the length the pair (index, `count`) dictates. The proof, checked by
+5. The subject `id` matches the rules of §3.1 and equals the expected `id`. `count` is 1 to 4,096, the tree size in the
+   proof equals `count`, the leaf index is below `count`, and the proof has exactly the length the pair (index, `count`) dictates. The proof, checked by
    the algorithm of RFC 9162 §2.1.3.2 from the leaf hash of the canonical subject, leads to `root`.
 6. The subject digest, as decoded bytes, equals the digest the verifier computed for the tool now.
-7. Nothing in the revocation set names this seal: not its `setId`, not (`setId`, `id`), not its digest (§5.3).
+7. Nothing in the revocation set names this seal. Only revocations whose `target` equals the seal's `kid` count,
+   and they name it by `setId`, by (`setId`, `id`) or by digest (§5.3).
 8. If the verifier requires a `caller`, the statement's `caller` equals it. If it requires an assurance, the
    statement carries one that meets it under spec 002: an absent or unknown `assurance`, or a `vouchedBy` the
-   verifier does not recognise, is refused, as is any assurance marked as a test artifact (spec 002). Where the
+   verifier does not recognise, is refused. An assurance marked as a test artifact is refused whether or not one is required (spec 002). Where the
    evidence names a party the verifier can check without vaultkeeper, such as a device attestation chain to a
    pinned root, it checks that the attested key is the pinned key.
 
@@ -260,7 +268,7 @@ The closed set, each with the step that yields it:
 | `seal-malformed`         | 1    | Missing, duplicate or unknown member, non-canonical bytes, bad header.           |
 | `unsupported-version`    | 1    | `v` or `typ` not known.                                                          |
 | `signer-unknown`         | 2    | No pinned key for the `kid`, or it lacks the `approve` role, or the kids differ. |
-| `suite-mismatch`         | 2    | `alg` or `typ` differs from the pin.                                             |
+| `suite-mismatch`         | 2    | `alg` differs from the pin, or the header `typ` is wrong.                        |
 | `signature-invalid`      | 3    | The JWS does not verify.                                                         |
 | `scope-not-accepted`     | 4    | The pin does not accept this scope.                                              |
 | `expired`                | 4    | `notAfter` passed, older than the maximum age, or `issuedAt` in the future.      |
@@ -278,7 +286,9 @@ with the mapping.
 
 A revocation is the statement of §3.4. A verifier holds a **revocation set** in its configuration and accepts a
 revocation only if it verifies under a pinned key holding the `revoke` role that is authorised for the `target`,
-with the header `typ` `vk.revocation+jws` and the same strict parsing as step 1. The `revoke` key may be different
+with the header `typ` `vk.revocation+jws`, the same strict parsing as step 1, a payload `kid` equal to the header
+`kid`, and an `alg` equal to the pinned suite. Two revocations with the same `target` and `seq` and different bytes are
+a load error. The `revoke` key may be different
 from the approval key, so a revoke key can live in an automated setting that no one approves from, and because it
 has the `revoke` role and not `approve`, stealing it cannot mint seals.
 
@@ -302,7 +312,8 @@ has the `revoke` role and not `approve`, stealing it cannot mint seals.
 The procedure in §5.1 is implemented once, as a pure function, in its own crate and npm package. It depends on no
 other vaultkeeper crate or package, so a caller that only verifies, such as toolfab or attest-it, needs neither a
 keeper nor custody. The Rust and TypeScript implementations share the test vectors that go with the conformance
-cases in §11.
+cases in §11. Step 8 uses the assurance model of spec 002, which ships in this crate when §8 step 4 lands. Until
+then the verifier has no step 8 and refuses any seal when a requirement is configured.
 
 ## §6 Pinning and presence routes
 
@@ -316,7 +327,7 @@ attest-it cannot give (§7).
 ### 6.2 When presence is wanted: two honest routes to "touch once"
 
 This section applies only to a key that is configured to require presence (§4.2). A key that is not simply signs,
-and its seal carries no presence claim. A post-quantum signature cannot be forced by a touch in most hardware
+and its seal reports `perApprovalAction: false`. A post-quantum signature cannot be forced by a touch in most hardware
 today, so this spec names two routes and does not blur them. As of 2026-12-17 Yubico offers ML-DSA for FIDO2 and
 PIV only in a beta that its own page says is not for production use, and Apple documents ML-DSA in CryptoKit
 without saying whether a Secure Enclave key can hold it. Both facts should be rechecked when the work starts.
@@ -327,7 +338,7 @@ without saying whether a Secure Enclave key can hold it. Both facts should be re
 | **R2. Keeper-gated**    | A post-quantum key held in custody.                                                                                                                                                                                                                                  | A local authenticator assertion collected at step 4, bound to the request digest (spec 003 A1, A2). | `vouchedBy: vaultkeeper` and that the keeper required an assertion for this signature. The key itself was not locked behind the touch, so malware that can read the backend can sign without one. |
 
 R1 is the stronger claim and uses a classical suite for that key. R2 keeps the post-quantum default and claims
-less.
+less. The same ruling applies to a `revoke` key.
 
 Post-quantum suites are the default and the recommendation, and nothing here removes a classical suite. The
 owner's ruling (2026-12-17) is that the product is not limited to post-quantum until pre-quantum cryptography is
@@ -367,7 +378,7 @@ Recorded here so that the contract is complete. attest-it's own spec governs how
 
 Steps 1, 2 and 6 give a working flow before the keeper exists, with presence enforced by the backend where the key
 has it. **That interim carries no CS2 or CS7 guarantee,** since there is no keeper to build the payload or restrict
-the key. Step 3 moves the same flow under policy without changing the statement or the seals.
+the key, and interim statements omit `assurance` and `caller`, which nobody there can vouch for. Step 3 moves the same flow under policy without changing the statement or the seals.
 
 ### 8.1 Edits owed to other specs
 
@@ -416,8 +427,8 @@ statement bytes:
 - A `revoke` key refuses to sign a change set, an `approve` key refuses to sign a revocation, and a seal signed by
   a key holding only `revoke` is refused with `signer-unknown` (CS7, §5.1 step 2).
 - A verifier with no network and no keeper verifies a seal (CS4).
-- An approval key with no presence setting signs a change set with no human present, and its seal carries no
-  presence claim (CS8).
+- An approval key with no presence setting signs a change set with no human present, and its seal reports
+  `perApprovalAction: false` (CS8).
 - An approval key with presence on is refused without presence, with the code of its route (§4.2). A revocation
   that does not verify, or that skips a `seq`, is a load error (§5.3).
 - A statement claiming an assurance its use did not produce is not signed (§4.2). A verifier that requires an
