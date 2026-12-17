@@ -969,6 +969,9 @@ edits and ratifies each line.** Tensions are flagged **⚠ OWNER-DECIDES**, not 
 | **signing key** | The ML-DSA-87 key a signing lease authorizes use of (private half never leaves the backend). | `createSigningKey`, `authorizeSigningKey`, `SigningBackend`; `signingKey` (profile entry) | Distinct from vault key; keep separate. |
 | **presence** | A human-in-the-loop approval at the moment of an operation. | `--require-presence-per-use` (CLI, see B5); `PresenceOperation`, `PresenceCapableBackend`; `pres` claim | ⚠ OWNER-DECIDES: **presence vs `perApprovalAction`** (the assurance-claim field). *Rec:* "presence" is the user/product term; `perApprovalAction` is the assurance wire field — document them as the same concept at two layers. |
 | **backend** | A storage adapter for a specific OS/store. | `backend` (CLI noun); `SecretBackend`, `BackendRegistry` | Stable. |
+| **custody** | The layer that holds material in a backend and operates on it. Returns material to whoever calls it; makes no decision. | (layer name; crate and package names per spec 003 §8.1 when they land) | Ratified §3.3.3 r.1. Spec 003 §2. |
+| **keeper** | The layer, and the single point, that decides, remembers and records every use. | (layer name; crate and package names per spec 003 §8.1 when they land) | Ratified §3.3.3 r.1, r.2. Spec 003 §3. |
+| **delivery** | The layer that puts material into a sink for a caller that never receives it. | (layer name; crate and package names per spec 003 §8.1 when they land) | Ratified §3.3.3 r.1. Spec 003 §4. |
 | **profile** | The named, committable **policy contract** for a launched context (var → source → materialization → policy). | `profile` (CLI noun); profile YAML (`.json` accepted, §G9) | Ratified §3.3.1 r.8. Defines an environment; never the reverse. |
 | **environment** | The **resolved output** a profile produces at launch — the materialized var set. **Not** an artifact name. | (none — banned as an artifact name, §3.3.1 r.8) | "A profile defines an environment," one-directional. |
 | **entry** | One binding within a profile. | `--entry` (CLI); profile `entries` map | Stable. |
@@ -1028,6 +1031,26 @@ The ratified vocabulary, shown in ordinary sentences — the register docs and h
 > lease revoke --key release-signer kills every outstanding lease under that key, instantly.
 
 > trust status ./deploy.sh reports whether trust is intact — the script still hashes to what you approved.
+
+#### 3.3.3 Adjudicated rulings (owner, 2026-12-14 and 2026-12-15) — layers, leases, signing suites
+
+These rulings are recorded from the owner's decisions on the layer-split design. The design itself is
+`docs/specs/003-layer-split.md`.
+
+1. **`custody` / `keeper` / `delivery` — RATIFIED (2026-12-15)** as the names of the three layers. Each
+   names the promise the layer makes about who receives protected material: custody returns it to whoever
+   calls, the keeper returns it to trusted embedding code after a recorded decision, and delivery puts it
+   into a sink and returns it to nobody. The dependency direction is delivery → keeper → custody.
+2. **"keeper" standing alone** now has a meaning, which answers the ⚠ on the **vaultkeeper** row: it is the
+   layer in r.1 and nothing else. "vault" remains adjectival only.
+3. **One kind of lease (2026-12-14).** A lease is a record held by the running keeper, and its token is an
+   opaque reference to that record. Sealed JWE leases and the **vault key** are retired. This supersedes
+   "encrypted" in §3.3.1 r.1, the **token** row's "compact JWE", and §3.3.1 r.4, **from the change that
+   implements spec 003 §6** and not before. Until that change lands, those rows describe the shipped
+   behaviour and stand as written.
+4. **Signing suite per key (2026-12-14).** A signing key declares its suite, the default is post-quantum,
+   and a verifier pins the key and its suite together (spec 003 §7). This supersedes "the ML-DSA-87 key" in
+   the **signing key** row from the change that implements it.
 
 ### 3.4 Vocabulary as lintable surface (SHOULD BE)
 
