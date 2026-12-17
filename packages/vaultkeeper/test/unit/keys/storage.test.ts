@@ -21,6 +21,7 @@ import {
   loadKeyState,
   mutateKeyManager,
   saveKeyState,
+  statKeyState,
 } from '../../../src/keys/storage.js'
 import { KeyManager } from '../../../src/keys/manager.js'
 import { encryptGcm } from '../../../src/util/at-rest.js'
@@ -141,6 +142,22 @@ afterEach(async () => {
   stageFault.path = ''
   pathLimit.enabled = false
   await fs.rm(dir, { recursive: true, force: true })
+})
+
+it('refuses to reuse a fingerprint once another name points to the token state inode', async () => {
+  const state = path.join(dir, 'keys.enc')
+  const alias = path.join(dir, 'keys.enc.alias')
+  await fs.writeFile(state, 'key state')
+  const fingerprint = await statKeyState(dir)
+  await fs.link(state, alias)
+  const error: unknown = await statKeyState(dir).catch((err: unknown) => err)
+  expect(error).toBeInstanceOf(FilesystemError)
+  expect(error).toMatchObject({ code: 'EMLINK' })
+  expect(error instanceof Error ? error.message : '').toMatch(
+    /keys\.enc.*hard link.*remove the extra/,
+  )
+  await fs.unlink(alias)
+  await expect(statKeyState(dir)).resolves.toEqual(fingerprint)
 })
 
 describe('saveKeyState / loadKeyState round-trip', () => {

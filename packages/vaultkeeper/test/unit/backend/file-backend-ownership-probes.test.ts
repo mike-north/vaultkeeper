@@ -942,18 +942,23 @@ describe.skipIf(process.platform === 'win32')('FileBackend refuses linked entrie
     }
   })
 
-  it('replaces a hard-linked entry instead of writing through it', async () => {
+  it('refuses to read or overwrite a hard-linked established entry', async () => {
     const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-hardlinked-'))
     const storageDir = path.join(configDir, 'custom')
     await fs.mkdir(storageDir, { recursive: true })
     const outside = path.join(configDir, 'victim-target')
     await fs.writeFile(outside, 'not a secret envelope')
-    await fs.link(outside, path.join(storageDir, `${hexId('victim')}.enc`))
+    const entry = path.join(storageDir, `${hexId('victim')}.enc`)
+    await fs.link(outside, entry)
     const backend = new FileBackend(storageDir, configDir)
 
     try {
-      await backend.store('victim', 'value')
+      await expect(backend.retrieve('victim')).rejects.toMatchObject({ code: 'EMLINK' })
+      await expect(backend.store('victim', 'value')).rejects.toMatchObject({ code: 'EMLINK' })
+      await expect(fs.stat(entry)).resolves.toMatchObject({ nlink: 2 })
       await expect(fs.readFile(outside, 'utf8')).resolves.toBe('not a secret envelope')
+      await fs.unlink(entry)
+      await backend.store('victim', 'value')
       await expect(backend.retrieve('victim')).resolves.toBe('value')
     } finally {
       await fs.rm(configDir, { recursive: true, force: true })

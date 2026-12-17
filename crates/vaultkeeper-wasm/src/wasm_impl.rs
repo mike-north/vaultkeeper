@@ -106,13 +106,14 @@ fn is_uint8_array(value: &JsValue) -> bool {
 /// # Regular-file reads (issues #467, #471)
 ///
 /// `HostPlatform::read_regular_file` forwards to the optional JS
-/// `readRegularFile(path, maxBytes)`, which must open `path` once without
+/// `readRegularFile(path, maxBytes)`, which must open `path` once per attempt without
 /// following a link at its final component and without blocking (`O_NOFOLLOW
 /// | O_NONBLOCK | O_NOCTTY`; on Windows, require the opened handle to be the
-/// file `lstat` inspected), check that the opened handle is a regular file of
-/// at most `maxBytes` bytes, and read it through that handle. It rejects with
+/// file `lstat` inspected), check that the opened handle is a regular file with
+/// at most one hard link and at most `maxBytes` bytes, and read through that handle. It rejects with
 /// `code: 'ENOENT'` for a missing path, `code: 'ELOOP'` for a link or any
-/// non-regular file, and `code: 'EFBIG'` for a file over `maxBytes`. The file store
+/// non-regular file, `code: 'EMLINK'` for multiple hard links after publication
+/// settles, and `code: 'EFBIG'` for a file over `maxBytes`. The file store
 /// reads every entry and its `.key` this way. A host without it gets a
 /// `FilesystemError` with code `ENOTSUP` from those reads rather than a read
 /// that follows links. `createNodeHost()` implements it.

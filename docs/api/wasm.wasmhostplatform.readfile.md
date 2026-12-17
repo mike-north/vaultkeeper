@@ -4,6 +4,8 @@
 
 ## WasmHostPlatform.readFile() method
 
+Read bytes, following symbolic links. Persistent key reads must refuse `EMLINK` when the opened inode still has multiple names after publication settles.
+
 **Signature:**
 
 ```typescript

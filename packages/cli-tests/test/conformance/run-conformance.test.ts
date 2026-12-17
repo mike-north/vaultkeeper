@@ -1,5 +1,5 @@
 /**
- * Conformance test runner for the native Rust CLI.
+ * Conformance test runner for the native CLI and shared filesystem cases.
  *
  * Loads data-driven test cases exported from `vaultkeeper-conformance` (Rust crate)
  * and runs each one against the compiled Rust binary. This ensures the native CLI
@@ -29,8 +29,8 @@ interface ConformanceCase {
   expectedStdout: OutputMatcher
   expectedStderr: OutputMatcher
   expectedConfigFile: OutputMatcher | null
-  /** [path relative to the config dir, content] pairs, written before running. */
-  extraFiles: [string, string][]
+  /** Relative paths and their file contents or hard-link sources, installed in order. */
+  extraFiles: [string, string | { hardLinkTo: string }][]
 }
 
 // ─── Load cases ──────────────────────────────────────────────────
@@ -43,6 +43,7 @@ const cases: ConformanceCase[] = JSON.parse(await fs.readFile(casesPath, 'utf8')
 // ─── Find the native Rust CLI binary ─────────────────────────────
 
 const RUST_BIN = findRustBinary()
+const TS_BIN = fileURLToPath(new URL('../../../cli/dist/bin.js', import.meta.url))
 
 // ─── Default test config ─────────────────────────────────────────
 
@@ -90,7 +91,12 @@ interface RunResult {
   configFileContent: string | null
 }
 
-async function runCase(testCase: ConformanceCase): Promise<RunResult> {
+async function runCase(
+  testCase: ConformanceCase,
+  bin: string | null,
+  entrypoint?: string,
+): Promise<RunResult> {
+  if (bin === null) throw new Error('Native CLI binary not found')
   const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-conformance-'))
   const configPath = path.join(configDir, 'config.json')
 
@@ -105,16 +111,19 @@ async function runCase(testCase: ConformanceCase): Promise<RunResult> {
       validateExtraFilePath(relPath)
       const filePath = path.join(configDir, relPath)
       await fs.mkdir(path.dirname(filePath), { recursive: true })
-      await fs.writeFile(filePath, content)
+      if (typeof content === 'string') {
+        await fs.writeFile(filePath, content)
+      } else {
+        validateExtraFilePath(content.hardLinkTo)
+        await fs.link(path.join(configDir, content.hardLinkTo), filePath)
+      }
     }
 
     const { stdout, stderr, exitCode } = await new Promise<Omit<RunResult, 'configFileContent'>>(
       (resolve) => {
-        const bin = RUST_BIN
-        if (!bin) throw new Error('Rust binary not found')
-
         // Substitute __SELF_BINARY__ with the actual vaultkeeper binary path
         const args = testCase.command.map((arg) => (arg === '__SELF_BINARY__' ? bin : arg))
+        if (entrypoint !== undefined) args.unshift(entrypoint)
 
         const child = execFile(
           bin,
@@ -216,52 +225,67 @@ describe('validateExtraFilePath', () => {
   })
 })
 
-// Local TypeScript-only runs may omit the native binary.
-describe.skipIf(RUST_BIN === null)('Rust CLI conformance', () => {
-  it.each(cases.map((c): [string, ConformanceCase] => [c.name, c]))(
-    '%s',
-    async (_name, testCase) => {
-      const result = await runCase(testCase)
-      const errors: string[] = []
+const runners = [
+  { name: 'Rust', bin: RUST_BIN, cases },
+  {
+    name: 'TypeScript',
+    bin: process.execPath,
+    entrypoint: TS_BIN,
+    // The native corpus also has CLI-specific cases. The hard-link rule is shared.
+    cases: cases.filter((fixture) =>
+      fixture.extraFiles.some(([, content]) => typeof content !== 'string'),
+    ),
+  },
+]
 
-      // Check exit code (-1 means don't check)
-      if (testCase.expectedExitCode !== -1 && result.exitCode !== testCase.expectedExitCode) {
-        errors.push(
-          `exit code: expected ${String(testCase.expectedExitCode)}, got ${String(result.exitCode)}`,
-        )
-      }
+for (const runner of runners) {
+  // Local TypeScript-only runs may omit the native binary.
+  describe.skipIf(runner.bin === null)(`${runner.name} CLI conformance`, () => {
+    it.each(runner.cases.map((c): [string, ConformanceCase] => [c.name, c]))(
+      '%s',
+      async (_name, testCase) => {
+        const result = await runCase(testCase, runner.bin, runner.entrypoint)
+        const errors: string[] = []
 
-      if (!matchesOutput(testCase.expectedStdout, result.stdout)) {
-        errors.push(
-          `stdout mismatch: expected ${JSON.stringify(testCase.expectedStdout)}, got ${JSON.stringify(result.stdout.slice(0, 200))}`,
-        )
-      }
-
-      if (!matchesOutput(testCase.expectedStderr, result.stderr)) {
-        errors.push(
-          `stderr mismatch: expected ${JSON.stringify(testCase.expectedStderr)}, got ${JSON.stringify(result.stderr.slice(0, 200))}`,
-        )
-      }
-
-      if (testCase.expectedConfigFile !== null) {
-        if (result.configFileContent === null) {
-          errors.push('config file mismatch: expected config.json to exist, but it was not found')
-        } else if (!matchesOutput(testCase.expectedConfigFile, result.configFileContent)) {
+        // Check exit code (-1 means don't check)
+        if (testCase.expectedExitCode !== -1 && result.exitCode !== testCase.expectedExitCode) {
           errors.push(
-            `config file mismatch: expected ${JSON.stringify(testCase.expectedConfigFile)}, got ${JSON.stringify(result.configFileContent.slice(0, 300))}`,
+            `exit code: expected ${String(testCase.expectedExitCode)}, got ${String(result.exitCode)}`,
           )
         }
-      }
 
-      if (errors.length > 0) {
-        const detail = [
-          `stdout: ${JSON.stringify(result.stdout.slice(0, 300))}`,
-          `stderr: ${JSON.stringify(result.stderr.slice(0, 300))}`,
-          `exit: ${String(result.exitCode)}`,
-        ].join('\n  ')
+        if (!matchesOutput(testCase.expectedStdout, result.stdout)) {
+          errors.push(
+            `stdout mismatch: expected ${JSON.stringify(testCase.expectedStdout)}, got ${JSON.stringify(result.stdout.slice(0, 200))}`,
+          )
+        }
 
-        expect.fail(`${errors.join('\n')}\n  ${detail}`)
-      }
-    },
-  )
-})
+        if (!matchesOutput(testCase.expectedStderr, result.stderr)) {
+          errors.push(
+            `stderr mismatch: expected ${JSON.stringify(testCase.expectedStderr)}, got ${JSON.stringify(result.stderr.slice(0, 200))}`,
+          )
+        }
+
+        if (testCase.expectedConfigFile !== null) {
+          if (result.configFileContent === null) {
+            errors.push('config file mismatch: expected config.json to exist, but it was not found')
+          } else if (!matchesOutput(testCase.expectedConfigFile, result.configFileContent)) {
+            errors.push(
+              `config file mismatch: expected ${JSON.stringify(testCase.expectedConfigFile)}, got ${JSON.stringify(result.configFileContent.slice(0, 300))}`,
+            )
+          }
+        }
+
+        if (errors.length > 0) {
+          const detail = [
+            `stdout: ${JSON.stringify(result.stdout.slice(0, 300))}`,
+            `stderr: ${JSON.stringify(result.stderr.slice(0, 300))}`,
+            `exit: ${String(result.exitCode)}`,
+          ].join('\n  ')
+
+          expect.fail(`${errors.join('\n')}\n  ${detail}`)
+        }
+      },
+    )
+  })
+}

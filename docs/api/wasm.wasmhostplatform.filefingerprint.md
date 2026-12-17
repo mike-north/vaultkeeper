@@ -4,7 +4,7 @@
 
 ## WasmHostPlatform.fileFingerprint() method
 
-Sample the target's device, inode, byte length and nanosecond mtime in one metadata query, following links like [WasmHostPlatform.readFile()](./wasm.wasmhostplatform.readfile.md)<!-- -->. Resolve to undefined only when the target is absent. The result uses the same fields as a Node stat with bigint enabled. [createNodeHost()](./wasm.createnodehost.md) supplies this method for persisted token authorization and issuance.
+Sample the target's device, inode, byte length and nanosecond mtime in one metadata query, following links like [WasmHostPlatform.readFile()](./wasm.wasmhostplatform.readfile.md)<!-- -->. Reject with `EMLINK` if token state still has multiple hard links after publication settles so cached token keys cannot be reused for that inode. Resolve to undefined only when the target is absent. The result uses the same fields as a Node stat with bigint enabled. [createNodeHost()](./wasm.createnodehost.md) supplies this method for persisted token authorization and issuance.
 
 **Signature:**
 

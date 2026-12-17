@@ -4,6 +4,7 @@ import {
   chmod,
   chown,
   lchown,
+  link,
   lstat,
   mkdir,
   mkdtemp,
@@ -15,6 +16,7 @@ import {
   stat,
   symlink,
   truncate,
+  unlink,
   writeFile,
 } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
@@ -22,9 +24,11 @@ import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { mock, test } from 'node:test'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { createNodeHost, readBounded } from '../node-host.js'
 import type { BoundedReadSource } from '../node-host.js'
+import { withPublicationLock } from '../publication-lock.js'
 
 const unixOnly = { skip: process.platform === 'win32' }
 
@@ -53,6 +57,24 @@ await test('legacy descriptors see only old bytes', unixOnly, async () => {
     } finally {
       await previous.close()
     }
+  })
+})
+
+await test('fileFingerprint refuses a second name for the cached token state', async () => {
+  await withStorage(async (dir) => {
+    const host = createNodeHost(dir)
+    const file = join(dir, 'keys.enc')
+    const alias = join(dir, 'keys.enc.alias')
+    const fingerprint = host.fileFingerprint.bind(host)
+    await writeFile(file, 'key state')
+    const previous = await fingerprint(file)
+    await link(file, alias)
+    await assert.rejects(fingerprint(file), {
+      code: 'EMLINK',
+      message: /keys\.enc.*hard link.*remove the extra/,
+    })
+    await unlink(alias)
+    assert.deepEqual(await fingerprint(file), previous)
   })
 })
 
@@ -751,6 +773,51 @@ await test(
     })
   },
 )
+
+await test('checked reads wait for publication cleanup and refuse a leftover stage', async () => {
+  await withStorage(async (dir) => {
+    const host = createNodeHost(dir)
+    const key = join(dir, '.keys.wrap')
+    const stage = join(dir, '.interrupted-stage')
+    const readRegular = host.readRegularFile?.bind(host)
+    assert.ok(readRegular)
+    await writeFile(stage, Buffer.alloc(32, 7))
+    const reads = await withPublicationLock(dir, async () => {
+      await link(stage, key)
+      const regular = readRegular(key, 32)
+      const following = host.readFile(key)
+      const beforeCleanup = await Promise.race([
+        regular.then(
+          () => 'returned',
+          () => 'refused',
+        ),
+        following.then(
+          () => 'returned',
+          () => 'refused',
+        ),
+        sleep(100, 'waiting'),
+      ])
+      await unlink(stage)
+      return { regular, following, beforeCleanup }
+    })
+    assert.equal(reads.beforeCleanup, 'waiting')
+    assert.deepEqual(Buffer.from(await reads.regular), Buffer.alloc(32, 7))
+    assert.deepEqual(Buffer.from(await reads.following), Buffer.alloc(32, 7))
+
+    // The writer disappeared before cleanup. Retrying cannot trust either name.
+    await link(key, stage)
+    const error = {
+      name: 'HostFilesystemError',
+      code: 'EMLINK',
+      message: /\.keys\.wrap.*hard link.*remove the extra/,
+    }
+    await assert.rejects(readRegular(key, 32), error)
+    await assert.rejects(host.readFile(key), error)
+    assert.equal((await stat(stage)).nlink, 2)
+    await unlink(stage)
+    assert.deepEqual(Buffer.from(await readRegular(key, 32)), Buffer.alloc(32, 7))
+  })
+})
 
 await test('readBounded returns exactly the bytes read when reads come back short', async () => {
   const content = Buffer.from(Array.from({ length: 200 * 1024 + 7 }, (_, i) => (i * 31 + 7) % 251))

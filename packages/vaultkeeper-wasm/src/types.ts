@@ -108,6 +108,9 @@ export interface WasmHostPlatform {
     args: string[],
     options?: ExecOptions,
   ): Promise<{ stdout: Uint8Array; stderr: Uint8Array; exitCode: number }>
+  /** Read bytes, following symbolic links. Persistent key reads must refuse
+   * `EMLINK` when the opened inode still has multiple names after publication settles.
+   */
   readFile(path: string): Promise<Uint8Array>
   /**
    * Read a regular file of at most `maxBytes` bytes through one handle,
@@ -115,15 +118,16 @@ export interface WasmHostPlatform {
    * blocking on a special file.
    *
    * @remarks
-   * Open `path` once with `O_NOFOLLOW | O_NONBLOCK | O_NOCTTY` (on Windows,
+   * Each attempt opens `path` once with `O_NOFOLLOW | O_NONBLOCK | O_NOCTTY` (on Windows,
    * which lacks them, require the opened handle to have the `dev`/`ino`
    * identity an `lstat` of the path reported for a regular file), check that
-   * the opened handle is a regular file no larger than `maxBytes` with
+   * the opened handle is a regular file with at most one hard link and no larger than `maxBytes` with
    * `fstat`, and read it through that handle, reading no more than
    * `maxBytes + 1` bytes. Reject with an error whose `code` is `ENOENT` for a
    * missing path, `ELOOP` for a link (dangling or not), directory, FIFO,
-   * socket, device or other non-regular file, and `EFBIG` for a file larger
-   * than `maxBytes`.
+   * socket, device or other non-regular file, `EMLINK` for a file with multiple
+   * hard links, and `EFBIG` for a file larger than `maxBytes`. If publication
+   * temporarily adds a staging link, wait for publication to settle before retrying.
    *
    * The file backend reads each of its entries and its `.key` with this
    * method, so that a writer of a configured storage directory cannot swap a
@@ -215,6 +219,8 @@ export interface WasmHostPlatform {
   /**
    * Sample the target's device, inode, byte length and nanosecond mtime in one
    * metadata query, following links like {@link WasmHostPlatform.readFile}.
+   * Reject with `EMLINK` if token state still has multiple hard links after
+   * publication settles so cached token keys cannot be reused for that inode.
    * Resolve to undefined only when the target is absent. The result uses the
    * same fields as a Node stat with bigint enabled. {@link createNodeHost}
    * supplies this method for persisted token authorization and issuance.

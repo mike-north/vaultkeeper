@@ -342,8 +342,10 @@ describe('BackendConfig.path plumbing (file backend)', () => {
     const storeCanFinish = new Promise<void>((resolve) => {
       resumeStore = resolve
     })
-    vi.mocked(fs.rename).mockImplementationOnce(async (oldPath, newPath) => {
+    vi.mocked(fs.rename).mockImplementation(async (oldPath, newPath) => {
       await actualFs.rename(oldPath, newPath)
+      // Ignore the lock reservation and wait for the actual entry publication.
+      if (path.basename(String(newPath)) !== entryFile('key')) return
       observePublication?.()
       await storeCanFinish
     })

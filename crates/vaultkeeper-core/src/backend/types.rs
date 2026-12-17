@@ -171,6 +171,8 @@ pub trait HostPlatform: Send + Sync {
     /// other read method added for them) must honour it the same way. A
     /// `.vkl` that is never released and cannot be reclaimed therefore makes
     /// key reads fail after the wait, not only writes.
+    /// Refuse those key files with code `EMLINK` if the opened inode still
+    /// has more than one name after publication settles.
     async fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError>;
 
     /// Read a regular file of at most `max_len` bytes through one handle,
@@ -190,15 +192,17 @@ pub trait HostPlatform: Send + Sync {
     /// - never block while opening (POSIX `O_NONBLOCK`), so a FIFO is
     ///   reported rather than waited on, and never acquire a controlling
     ///   terminal (`O_NOCTTY`);
-    /// - check that the **opened handle** is a regular file no larger than
-    ///   `max_len` bytes, and read the contents through that same handle,
+    /// - check that the **opened handle** is a regular file with at most one
+    ///   hard link and no larger than `max_len` bytes. Read through that same handle,
     ///   reading no more than `max_len + 1` bytes so a file that grows past
     ///   the cap after the check is still refused without being buffered.
     ///
     /// Report a missing path as [`VaultError::Filesystem`] with code
     /// `ENOENT`; a link, directory, FIFO, socket, device or other non-regular
-    /// file as [`VaultError::Filesystem`] with code `ELOOP`; and a file
-    /// larger than `max_len` as [`VaultError::Filesystem`] with code `EFBIG`.
+    /// file as [`VaultError::Filesystem`] with code `ELOOP`; a file with
+    /// multiple hard links with code `EMLINK`; and a file larger than
+    /// `max_len` with code `EFBIG`. When publication temporarily adds a
+    /// staging link, settle the publication before retrying the check.
     /// Any other failure is a [`VaultError::Filesystem`] carrying the host's
     /// code.
     ///
@@ -455,7 +459,9 @@ pub trait HostPlatform: Send + Sync {
     }
 
     /// Sample one file's metadata without reading its contents, following
-    /// links like [`HostPlatform::read_file`]. The default reports
+    /// symbolic links like [`HostPlatform::read_file`]. A token-state file
+    /// with multiple hard links must report `EMLINK` after publication settles
+    /// so its fingerprint cannot authorize reuse of cached keys. The default reports
     /// [`FileFingerprintStatus::NotImplemented`]. An implemented metadata
     /// read reports filesystem errors through `Err`, including `ENOTSUP`
     /// from a filesystem that does not support the operation.

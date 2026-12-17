@@ -1,10 +1,10 @@
-/** The `.vkl` lock that serializes the rename fallback on filesystems without hard links. */
+/** The `.vkl` lock coordinates link cleanup and the guarded rename fallback. */
 import { execFile } from 'node:child_process'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { promisify } from 'node:util'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { KeyManager } from '../../../src/keys/manager.js'
 import { loadKeyState, mutateKeyManager, saveKeyState } from '../../../src/keys/storage.js'
 import { openWrapKeyUnlessSealed } from '../../../src/util/at-rest.js'
@@ -110,22 +110,26 @@ describe('publication lock', () => {
     },
   )
 
-  it('publishes by hard link without waiting on a stuck lock', async () => {
+  it('refuses publication before exposing a file when the lock is stuck', async () => {
     await fs.writeFile(path.join(dir, '.vkl'), 'planted')
-    const started = Date.now()
-    await expect(publishFile(path.join(dir, '.key'), 'first', 'key', 'ordinary')).resolves.toBe(
-      true,
-    )
-    await expect(publishFile(path.join(dir, '.key'), 'second', 'key', 'atomic')).resolves.toBe(
-      false,
-    )
-    expect(Date.now() - started).toBeLessThan(5_000)
-    expect(await fs.readFile(path.join(dir, '.key'), 'utf8')).toBe('first')
+    const key = path.join(dir, '.key')
+    // Skip the wait budget without changing filesystem or process ownership.
+    let now = Date.now()
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => (now += 10_001))
+    try {
+      await expect(publishFile(key, 'first', 'key', 'ordinary')).rejects.toMatchObject({
+        name: 'FilesystemError',
+        code: 'EEXIST',
+        path: path.join(dir, '.vkl'),
+      })
+      await expect(fs.lstat(key)).rejects.toMatchObject({ code: 'ENOENT' })
+    } finally {
+      clock.mockRestore()
+    }
   })
 
-  // A renamer that found the destination absent under `.vkl` will still rename
-  // over a file a lock-free linker publishes meanwhile. The linker must wait
-  // for the lock and then defer to whatever the destination finally holds.
+  // The linker waits before exposing the destination, so the renamer's
+  // earlier decision to publish into the vacant name remains valid.
   it('a linker that races a renamer inside the lock adopts the renamer as winner', async () => {
     const destination = path.join(dir, '.key')
     let checkedAbsent = (): void => undefined
@@ -140,8 +144,9 @@ describe('publication lock', () => {
       await expect(fs.lstat(destination)).rejects.toMatchObject({ code: 'ENOENT' })
       checkedAbsent()
       await linkerStarted
-      // Give the linker time to link and reach its lock check.
+      // Give the linker time to reach publication while the lock is held.
       await new Promise((resolve) => setTimeout(resolve, 100))
+      await expect(fs.lstat(destination)).rejects.toMatchObject({ code: 'ENOENT' })
       await fs.writeFile(path.join(dir, 'renamed'), 'renamer')
       await fs.rename(path.join(dir, 'renamed'), destination)
       return true

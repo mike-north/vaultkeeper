@@ -9,10 +9,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { FileBackend } from '../../../src/backend/file-backend.js'
 import { FilesystemError } from '../../../src/errors.js'
 import { openWrapKeyUnlessSealed } from '../../../src/util/at-rest.js'
-import {
-  canonicalProcessIdentityEnvironment,
-  withPublicationLock,
-} from '../../../src/util/publication-lock.js'
+import { canonicalProcessIdentityEnvironment } from '../../../src/util/publication-lock.js'
 import { publishFile } from '../../../src/util/publish-file.js'
 
 vi.mock('node:fs/promises', async (importOriginal) => ({
@@ -271,61 +268,91 @@ describe('file backend without hard links', () => {
       await fs.rm(dir, { recursive: true, force: true })
     }
   })
+})
 
-  // A renamer that checked the destination absent under `.vkl` before the
-  // link can rename over the linked file and release the lock before the
-  // linker looks at `.vkl`. The linker must still see that it was displaced.
-  it('a linker displaced by a renamer that already released the lock does not also win', async () => {
-    const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'vk-link-race-')))
+describe('file backend publication aliases', () => {
+  it('waits for an active publisher to drop the key stage before reading', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-linked-publisher-'))
+    const key = path.join(dir, '.key')
+    const actual = await vi.importActual<typeof fs>('node:fs/promises')
+    let linked = (): void => undefined
+    let resume = (): void => undefined
+    const didLink = new Promise<void>((resolve) => {
+      linked = resolve
+    })
+    const canFinish = new Promise<void>((resolve) => {
+      resume = resolve
+    })
+    vi.mocked(fs.link).mockImplementation(async (stage, target) => {
+      await actual.link(stage, target)
+      if (target !== key) return
+      linked()
+      await canFinish
+    })
+    const writing = publishFile(key, Buffer.alloc(32, 7), 'key', 'ordinary')
     try {
-      const actual = await vi.importActual<typeof fs>('node:fs/promises')
-      const destination = path.join(dir, '.key')
-      vi.mocked(fs.link).mockImplementationOnce(async (stage, target) => {
-        await withPublicationLock(dir, async () => {
-          await expect(actual.lstat(destination)).rejects.toMatchObject({ code: 'ENOENT' })
-          await actual.link(stage, target)
-          await actual.writeFile(path.join(dir, 'renamed'), 'renamer')
-          await actual.rename(path.join(dir, 'renamed'), destination)
-        })
-        await expect(actual.lstat(path.join(dir, '.vkl'))).rejects.toMatchObject({
-          code: 'ENOENT',
-        })
-      })
-      await expect(publishFile(destination, 'linker', 'key', 'atomic')).resolves.toBe(false)
-      expect(await fs.readFile(destination, 'utf8')).toBe('renamer')
+      await Promise.race([didLink, writing])
+      expect((await fs.stat(key)).nlink).toBe(2)
+      const reading = openWrapKeyUnlessSealed(key, 'ordinary', path.join(dir, '.k.r'), {})
+      const beforeCleanup = await Promise.race([
+        reading.then(
+          () => 'returned',
+          () => 'refused',
+        ),
+        sleep(100, 'waiting'),
+      ])
+      resume()
+      expect(await writing).toBe(true)
+      expect(await reading).toEqual(Buffer.alloc(32, 7))
+      expect(beforeCleanup).toBe('waiting')
+      expect((await fs.stat(key)).nlink).toBe(1)
     } finally {
+      resume()
+      await writing.catch(() => undefined)
       await fs.rm(dir, { recursive: true, force: true })
     }
   })
 
-  // A linker L links its repair candidate to `.key.r`. Before L confirms the
-  // link, a peer adopts that candidate, installs it as `.key`, and deletes
-  // `.key.r`. L must not fail on the vanished candidate: it adopts the
-  // installed key like any other loser.
-  it('a repair linker whose candidate a peer installed and removed adopts the installed key', async () => {
-    const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'vk-repair-race-')))
-    try {
-      const actual = await vi.importActual<typeof fs>('node:fs/promises')
-      const keyPath = path.join(dir, '.key')
-      const repairPath = `${keyPath}.r`
-      await fs.writeFile(keyPath, Buffer.alloc(1))
-      let peer: Promise<Buffer> | undefined
-      vi.mocked(fs.link)
-        .mockImplementationOnce(async (stage, target) => {
-          await actual.link(stage, target)
-          peer = openWrapKeyUnlessSealed(keyPath, 'ordinary', repairPath, {})
-          await peer
-          await expect(actual.lstat(repairPath)).rejects.toMatchObject({ code: 'ENOENT' })
-        })
-        .mockImplementation(actual.link)
-      const linker = await openWrapKeyUnlessSealed(keyPath, 'ordinary', repairPath, {})
-      expect(peer).toBeDefined()
-      const installed = await fs.readFile(keyPath)
-      expect(installed).toHaveLength(32)
-      expect(linker).toEqual(installed)
-      expect(await peer).toEqual(installed)
-    } finally {
-      await fs.rm(dir, { recursive: true, force: true })
-    }
-  })
+  it.each(['.key', `${Buffer.from('example').toString('hex')}.enc`])(
+    'refuses a persistent alias on %s and resumes when the alias is removed',
+    async (filename) => {
+      const root = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-linked-file-'))
+      const dir = path.join(root, 'store')
+      try {
+        const actual = await vi.importActual<typeof fs>('node:fs/promises')
+        vi.mocked(fs.link).mockImplementation(actual.link)
+        const backend = new FileBackend(dir)
+        await backend.store('example', 'value')
+        const file = path.join(dir, filename)
+        // Reproduce a crashed publisher for the key and an outside alias for the entry.
+        const stage = filename === '.key' ? path.join(dir, '.stage') : path.join(root, 'extra-name')
+        await actual.link(file, stage)
+        if (
+          filename === '.key' &&
+          (process.platform === 'darwin' || process.platform === 'linux')
+        ) {
+          const lock = path.join(dir, '.vkl')
+          await fs.mkdir(lock)
+          await fs.writeFile(
+            path.join(lock, 'priorOwnerMarker'),
+            `2147483647\n${await localPublicationScope()}`,
+          )
+        }
+        const result: unknown = await new FileBackend(dir)
+          .retrieve('example')
+          .catch((error: unknown) => error)
+        expect(result).toBeInstanceOf(FilesystemError)
+        expect(result).toMatchObject({ code: 'EMLINK', permission: 'read' })
+        const message = result instanceof Error ? result.message : ''
+        expect(message).toContain(filename)
+        expect(message).toContain('hard link')
+        expect(message).toContain('remove the extra')
+        expect((await fs.stat(file)).nlink).toBe(2)
+        await fs.unlink(stage)
+        await expect(new FileBackend(dir).retrieve('example')).resolves.toBe('value')
+      } finally {
+        await fs.rm(root, { recursive: true, force: true })
+      }
+    },
+  )
 })

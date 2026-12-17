@@ -311,6 +311,9 @@ function classifyFilesystemError(err: FilesystemError): 'missing' | 'denied' | '
  * config-error and identity-mismatch messages.
  */
 function formatFilesystemError(err: FilesystemError, configDir: string): string {
+  // This refusal carries recovery instructions from the store, including how
+  // to recognize an interrupted publication without losing the original key.
+  if (err.code === 'EMLINK') return `${err.name}: ${err.message}`
   const quotedPath = `\`${err.path}\``
   const kind = classifyFilesystemError(err)
   // Directory-creation failures (`config init` / first `store` creating the
