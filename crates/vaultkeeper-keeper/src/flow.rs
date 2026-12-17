@@ -37,6 +37,17 @@ struct Authorization {
     _sink: Sink,
 }
 
+// The build fails if `Authorization` becomes `Clone` (and so also if it becomes
+// `Copy`), which keeps each authorization usable exactly once.
+const _: fn() = || {
+    trait AmbiguousIfClone<A> {
+        fn check() {}
+    }
+    impl<T: ?Sized> AmbiguousIfClone<()> for T {}
+    impl<T: ?Sized + Clone> AmbiguousIfClone<u8> for T {}
+    let _ = <Authorization as AmbiguousIfClone<_>>::check;
+};
+
 /// Owns a custody backend and audit sink for trusted embedding code.
 ///
 /// ```compile_fail
@@ -134,40 +145,4 @@ fn digest(request: &ReadRequest) -> [u8; 32] {
 
 fn audit_error() -> VaultError {
     VaultError::Other("Secret read could not complete because its audit record was not acknowledged; restore the audit sink and retry.".into())
-}
-
-#[cfg(test)]
-mod tests {
-    //! Check the actual authority declaration cannot be used after a move.
-    use std::{fs, process::Command};
-
-    #[test]
-    fn authorization_cannot_be_reused_after_move() {
-        let source = include_str!("flow.rs");
-        let declaration = source
-            .split("struct Authorization {")
-            .nth(1)
-            .unwrap()
-            .split('}')
-            .next()
-            .unwrap();
-        let path = std::env::temp_dir().join(format!("keeper-move-{}.rs", std::process::id()));
-        let program = format!(
-            "enum Operation {{ Reveal }}\nenum Sink {{ TrustedEmbedder }}\nstruct Authorization {{{declaration}}}\nfn consume(_: Authorization) {{}}\nfn main() {{ let a = Authorization {{ asset: String::new(), _operation: Operation::Reveal, _sink: Sink::TrustedEmbedder }}; consume(a); consume(a); }}"
-        );
-        fs::write(&path, program).unwrap();
-        let output = Command::new("rustc")
-            .arg("--crate-name")
-            .arg("keeper_move_check")
-            .arg("--emit=metadata")
-            .arg("-o")
-            .arg(path.with_extension("rmeta"))
-            .arg(&path)
-            .output()
-            .unwrap();
-        fs::remove_file(path).unwrap();
-        let diagnostics = String::from_utf8(output.stderr).unwrap();
-        assert!(!output.status.success());
-        assert!(diagnostics.contains("E0382"), "{diagnostics}");
-    }
 }
