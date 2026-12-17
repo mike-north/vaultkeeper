@@ -1,4 +1,4 @@
-//! A local append sink for native profile reads. An acknowledgement means a
+//! A local append sink for native keeper uses. An acknowledgement means a
 //! complete record has been appended and synced before the keeper can proceed.
 use std::path::{Path, PathBuf};
 use vaultkeeper_core::VaultError;
@@ -13,13 +13,13 @@ use windows::open_private_append;
 /// or a migration of older records when a field is added.
 const AUDIT_FILE: &str = "keeper-audit.jsonl";
 
-/// Holds the configured audit path. Dry runs and empty profiles never call
-/// the sink, so they need neither an audit file nor write access to one.
-pub(crate) struct ProfileAudit {
+/// Holds the audit path shared by both native launch modes. Planning never
+/// calls the sink and needs no write access to the file.
+pub(crate) struct NativeAudit {
     path: PathBuf,
 }
 
-impl ProfileAudit {
+impl NativeAudit {
     pub(crate) fn new(config_dir: &Path) -> Self {
         Self {
             path: config_dir.join(AUDIT_FILE),
@@ -28,14 +28,14 @@ impl ProfileAudit {
 }
 
 #[async_trait::async_trait]
-impl AuditSink for ProfileAudit {
+impl AuditSink for NativeAudit {
     async fn record(&self, record: &AuditRecord) -> Result<(), VaultError> {
         let bytes = encode(record)?;
         append(&self.path, &bytes)
             .await
             .map_err(|_| VaultError::Filesystem {
                 message: format!(
-                    "Could not save a profile audit record to {}. Check that it is a writable, \
+                    "Could not save a keeper audit record to {}. Check that it is a writable, \
                  owner-only regular file with complete records, then retry.",
                     self.path.display()
                 ),
@@ -53,7 +53,7 @@ fn encode(record: &AuditRecord) -> Result<Vec<u8>, VaultError> {
 
     let unsupported = || {
         VaultError::Other(
-            "Could not record this profile read because its audit event is unsupported. Update \
+            "Could not record this keeper use because its audit event is unsupported. Update \
          the native CLI and retry."
                 .into(),
         )
@@ -88,7 +88,7 @@ fn encode(record: &AuditRecord) -> Result<Vec<u8>, VaultError> {
             "perApprovalAction": evidence.per_approval_action(),
         })
     });
-    let mut line = serde_json::to_vec(&serde_json::json!({
+    let mut fields = serde_json::json!({
         "schemaVersion": 1,
         "requestDigest": hex(record.request_digest.as_bytes()),
         "decision": decision,
@@ -97,8 +97,11 @@ fn encode(record: &AuditRecord) -> Result<Vec<u8>, VaultError> {
         "policyHash": record.policy_hash.as_ref().map(|value| hex(value)),
         "assetVersion": record.version,
         "evidence": evidence,
-    }))
-    .map_err(|_| unsupported())?;
+    });
+    if let Some(attempt_id) = record.attempt_id.as_ref() {
+        fields["attemptId"] = serde_json::Value::String(hex(attempt_id));
+    }
+    let mut line = serde_json::to_vec(&fields).map_err(|_| unsupported())?;
     line.push(b'\n');
     Ok(line)
 }
@@ -278,7 +281,7 @@ mod tests {
     #[tokio::test]
     async fn only_owner_only_windows_files_receive_records() {
         let dir = tempfile::tempdir().unwrap();
-        let audit = ProfileAudit::new(dir.path());
+        let audit = NativeAudit::new(dir.path());
         let request = ReadRequest::new(
             "test".into(),
             "test".into(),
@@ -308,7 +311,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
-        let audit = ProfileAudit::new(dir.path());
+        let audit = NativeAudit::new(dir.path());
         let request = ReadRequest::new(
             "test".into(),
             "test".into(),

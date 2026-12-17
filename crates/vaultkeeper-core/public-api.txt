@@ -522,6 +522,9 @@ pub vaultkeeper_core::vault::MintLeaseOptions::source: &'a vaultkeeper_core::pro
 pub vaultkeeper_core::vault::MintLeaseOptions::trust_tier: vaultkeeper_core::types::TrustTier
 pub vaultkeeper_core::vault::MintLeaseOptions::ttl_seconds: u64
 pub vaultkeeper_core::vault::MintLeaseOptions::use_limit: core::option::Option<u64>
+pub struct vaultkeeper_core::vault::NativeToken<'a>
+impl vaultkeeper_core::vault::NativeToken<'_>
+pub async fn vaultkeeper_core::vault::NativeToken<'_>::release(self, &impl vaultkeeper_keeper::audit::AuditSink, &impl vaultkeeper_core::vault::NativeTokenAdmission) -> core::result::Result<vaultkeeper_custody::types::SecretValue, vaultkeeper_custody::errors::VaultError>
 pub struct vaultkeeper_core::vault::SetupOptions
 pub vaultkeeper_core::vault::SetupOptions::backend_type: core::option::Option<alloc::string::String>
 pub vaultkeeper_core::vault::SetupOptions::executable_path: core::option::Option<alloc::string::String>
@@ -550,9 +553,14 @@ pub async fn vaultkeeper_core::vault::VaultKeeper::rotate_key(&mut self, &dyn va
 pub async fn vaultkeeper_core::vault::VaultKeeper::setup(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform, &str, &str, core::option::Option<&vaultkeeper_core::vault::SetupOptions>) -> core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>
 pub fn vaultkeeper_core::vault::VaultKeeper::sweep_expired_handles(&mut self) -> usize
 pub async fn vaultkeeper_core::vault::VaultKeeper::validate_lease_revocation(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform, &vaultkeeper_core::types::VaultClaims) -> core::result::Result<(), vaultkeeper_custody::errors::VaultError>
+impl vaultkeeper_core::vault::VaultKeeper
+pub async fn vaultkeeper_core::vault::VaultKeeper::authorize_native_token<'a>(&'a mut self, &'a dyn vaultkeeper_custody::backend::types::HostPlatform, &'a str, &str) -> core::result::Result<vaultkeeper_core::vault::NativeToken<'a>, vaultkeeper_custody::errors::VaultError>
 pub struct vaultkeeper_core::vault::VaultKeeperOptions
 pub vaultkeeper_core::vault::VaultKeeperOptions::config: core::option::Option<vaultkeeper_core::types::VaultConfig>
 pub vaultkeeper_core::vault::VaultKeeperOptions::skip_doctor: bool
+pub trait vaultkeeper_core::vault::NativeTokenAdmission: core::marker::Sync
+pub fn vaultkeeper_core::vault::NativeTokenAdmission::recheck_key<'life0, 'life1, 'life2, 'life3, 'async_trait>(&'life0 self, &'life1 dyn vaultkeeper_custody::backend::types::HostPlatform, &'life2 str, &'life3 mut vaultkeeper_core::keys::KeyManager) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait, 'life3: 'async_trait
+pub fn vaultkeeper_core::vault::NativeTokenAdmission::reserve<'life0, 'life1, 'life2, 'life3, 'life4, 'async_trait>(&'life0 self, &'life1 dyn vaultkeeper_custody::backend::types::HostPlatform, &'life2 str, &'life3 vaultkeeper_core::types::VaultClaims, &'life4 mut vaultkeeper_core::keys::KeyManager) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait, 'life3: 'async_trait, 'life4: 'async_trait
 pub async fn vaultkeeper_core::vault::enforce_presence_requirement(&dyn vaultkeeper_custody::backend::types::SecretBackend, vaultkeeper_custody::backend::types::PresenceOperation, core::option::Option<bool>) -> core::result::Result<(), vaultkeeper_custody::errors::VaultError>
 pub enum vaultkeeper_core::ClaimsKind
 pub vaultkeeper_core::ClaimsKind::Secret
@@ -695,6 +703,8 @@ pub async fn vaultkeeper_core::vault::VaultKeeper::rotate_key(&mut self, &dyn va
 pub async fn vaultkeeper_core::vault::VaultKeeper::setup(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform, &str, &str, core::option::Option<&vaultkeeper_core::vault::SetupOptions>) -> core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>
 pub fn vaultkeeper_core::vault::VaultKeeper::sweep_expired_handles(&mut self) -> usize
 pub async fn vaultkeeper_core::vault::VaultKeeper::validate_lease_revocation(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform, &vaultkeeper_core::types::VaultClaims) -> core::result::Result<(), vaultkeeper_custody::errors::VaultError>
+impl vaultkeeper_core::vault::VaultKeeper
+pub async fn vaultkeeper_core::vault::VaultKeeper::authorize_native_token<'a>(&'a mut self, &'a dyn vaultkeeper_custody::backend::types::HostPlatform, &'a str, &str) -> core::result::Result<vaultkeeper_core::vault::NativeToken<'a>, vaultkeeper_custody::errors::VaultError>
 pub struct vaultkeeper_core::VaultResponse
 pub vaultkeeper_core::VaultResponse::key_status: vaultkeeper_core::types::KeyStatus
 pub vaultkeeper_core::VaultResponse::rotated_jwt: core::option::Option<alloc::string::String>

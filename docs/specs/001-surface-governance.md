@@ -252,13 +252,26 @@ an allow before retrieval and a release before handing bytes to the resolver.
 The vault checks the persisted keys after that handoff and before sealing a
 secret-backed lease. The profile resolves to a complete environment or an error.
 
-Native profile and overlay reads acknowledge records by appending and syncing
-`keeper-audit.jsonl` in the vault configuration directory. Each line carries a
-schema version, request digest, decision, reason and outcome, with asset version
-and evidence when available. The file is owner-only. If the CLI cannot use it
-safely or save a record, the launch fails. A release records the handoff to the
-resolver. The child starts only after every entry resolves. Dry runs do not
-access the file.
+Native profile reads, overlay reads and sealed-token releases acknowledge records
+by appending and syncing `keeper-audit.jsonl` in the vault configuration directory.
+Each line carries a schema version, request digest, decision, reason and outcome,
+with asset version and evidence when available. The file is owner-only. If the CLI cannot use it
+safely or save a record, the launch fails. The child starts only after every
+entry resolves. Dry runs do not access the file.
+
+Native `run --token` and its `exec` alias authenticate the JWE before checking
+overlay collisions. The keeper records the decision, calls the native durable
+admission ledger for a finite use, and requires an acknowledged release record.
+The existing key checks inside admission retain their order. After the release
+record is acknowledged, the keeper rechecks the authenticating key against
+published state and checks expiry before handing the value to the launcher.
+A failed final check withholds the value and voids that release. An `attemptId`
+correlates the decision, release and any void for one presentation, even
+when multiple processes present the same token. The last outcome record for an
+`attemptId` is the one that counts: a void supersedes an earlier release, so a
+reader MUST NOT count releases without grouping by `attemptId`. A release records handoff to
+the launcher. The ledger keeps an admitted use spent if handoff or launch fails.
+Unlimited-use tokens have no ledger entry and still require audit and key checks.
 
 ### 2.1 Organizing principles (SHOULD BE, normative)
 
@@ -275,6 +288,12 @@ access the file.
   The profile adapter exposes the backend type for sealed claims and accepts verified trust from the
   resolver. The audit digest includes the presence requirement when set; `presence-unavailable` denies
   before retrieval and `presence-not-proven` voids the read before release.
+  For native sealed-token release, core's `VaultKeeper::authorize_native_token` gives delivery a
+  move-only `NativeToken` with no readable handle. `NativeToken::release` binds the authenticated
+  claims, vault and host to a trusted `NativeTokenAdmission` port and consumes the keeper's
+  `SealedToken`. The keeper's request digest length-frames the domain `vaultkeeper-sealed-env-v1`,
+  compact JWE and destination variable using big-endian 64-bit byte lengths. The file stores only
+  the digest and attempt metadata. `lease-ended` voids the release on key revocation or expiry.
   Its public Rust surface is recorded in `crates/vaultkeeper-keeper/public-api.txt` and checked alongside
   the custody and core listings under the surface-artifact gate (§3.5).
 - **Rust custody outcomes.** `SecretBackend::{retrieve_with_outcome,store_with_outcome,delete_with_outcome}`

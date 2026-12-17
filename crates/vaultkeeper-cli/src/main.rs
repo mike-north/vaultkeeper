@@ -3,7 +3,7 @@
 //! Matches the command surface and output format of the TypeScript CLI.
 
 mod host;
-mod profile_audit;
+mod native_audit;
 mod publication_lock;
 mod usage;
 
@@ -740,11 +740,11 @@ async fn cmd_run_profile(
 fn profile_keeper(
     host: &Arc<NativeHostPlatform>,
     cfg: &vaultkeeper_core::VaultConfig,
-) -> Result<Keeper<profile_audit::ProfileAudit>, VaultError> {
+) -> Result<Keeper<native_audit::NativeAudit>, VaultError> {
     let backend = FileBackend::from_config(host.clone(), cfg)?;
     Ok(Keeper::new(
         Box::new(backend),
-        profile_audit::ProfileAudit::new(host.config_dir()),
+        native_audit::NativeAudit::new(host.config_dir()),
     ))
 }
 
@@ -828,23 +828,17 @@ async fn cmd_run_token(
         }
     };
 
-    // Decrypt and validate the JWE token.
-    let (handle, claims, _response) = match vault.authorize(host.as_ref(), token).await {
+    // Authenticate the JWE without creating a handle that delivery can read.
+    let pending = match vault
+        .authorize_native_token(host.as_ref(), token, as_var)
+        .await
+    {
         Ok(r) => r,
         Err(e) => {
             stderr_diag(&format!("Error: Failed to authorize token: {e}"));
             return 1;
         }
     };
-
-    // A signing-key lease carries no secret value to inject (see
-    // `cmd_exec`'s identical historical check — `authorize` itself already
-    // rejects a signing-key JWE before returning, so this is defense in
-    // depth, not the only guard).
-    if claims.kty == Some(vaultkeeper_core::ClaimsKind::SigningKey) {
-        stderr_diag("Error: token does not authorize a secret value");
-        return 1;
-    }
 
     // Validate the --set overlay before spending a use: a deterministic
     // user error (an unreadable config or an --as/--set collision) must not
@@ -854,7 +848,6 @@ async fn cmd_run_token(
         let cfg = match vaultkeeper_core::config::load_config(host.as_ref()).await {
             Ok(c) => c,
             Err(e) => {
-                vault.release_handle(&handle);
                 stderr_diag(&format!("Error: {e}"));
                 return 1;
             }
@@ -868,24 +861,16 @@ async fn cmd_run_token(
         };
         let plan = apply_set_overlay(empty_profile, &set_entries, &defaults);
         if let Err(e) = vaultkeeper_core::run::check_as_var_collision(as_var, &plan) {
-            vault.release_handle(&handle);
             stderr_diag(&format!("Error: {e}"));
             return 1;
         }
     }
 
-    // Reserve the durable budget before the process-local handle can expose
-    // its secret.
-    if let Err(e) = usage::reserve(host.as_ref(), token, &claims, vault.key_manager_mut()).await {
-        vault.release_handle(&handle);
-        stderr_diag(&format!("Error: Failed to authorize token: {e}"));
-        return 1;
-    }
-
-    let secret = match vault.read_secret(&handle) {
+    let audit = native_audit::NativeAudit::new(host.config_dir());
+    let secret = match pending.release(&audit, &usage::NativeAdmission).await {
         Ok(s) => s,
         Err(e) => {
-            stderr_diag(&format!("Error: Failed to read secret: {e}"));
+            stderr_diag(&format!("Error: Failed to authorize token: {e}"));
             return 1;
         }
     };
@@ -897,7 +882,9 @@ async fn cmd_run_token(
     // that reaches `launch_and_wait` (see that function's doc comment for
     // why the wrapper is needed at all).
     let mut env = Zeroizing::new(ResolvedEnvMap(std::collections::HashMap::new()));
-    env.insert(as_var.to_string(), secret.to_string());
+    let value = std::str::from_utf8(secret.as_bytes()).expect("JWE claims carry UTF-8 text");
+    env.insert(as_var.to_string(), value.to_owned());
+    drop(secret);
 
     if !set_entries.is_empty() {
         let cfg = match vaultkeeper_core::config::load_config(host.as_ref()).await {

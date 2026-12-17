@@ -18,6 +18,7 @@ pub vaultkeeper_keeper::Outcome::Released
 pub vaultkeeper_keeper::Outcome::Voided
 #[non_exhaustive] pub enum vaultkeeper_keeper::Reason
 pub vaultkeeper_keeper::Reason::Allowed
+pub vaultkeeper_keeper::Reason::LeaseEnded
 pub vaultkeeper_keeper::Reason::NotConfigured
 pub vaultkeeper_keeper::Reason::PolicyError
 pub vaultkeeper_keeper::Reason::PresenceNotProven
@@ -29,6 +30,7 @@ pub fn vaultkeeper_keeper::Reason::as_str(self) -> &'static str
 pub vaultkeeper_keeper::Sink::Other
 pub vaultkeeper_keeper::Sink::TrustedEmbedder
 #[non_exhaustive] pub struct vaultkeeper_keeper::AuditRecord
+pub vaultkeeper_keeper::AuditRecord::attempt_id: core::option::Option<[u8; 16]>
 pub vaultkeeper_keeper::AuditRecord::decision: vaultkeeper_keeper::Decision
 pub vaultkeeper_keeper::AuditRecord::evidence: core::option::Option<vaultkeeper_custody::backend::outcome::PresenceEvidence>
 pub vaultkeeper_keeper::AuditRecord::outcome: vaultkeeper_keeper::Outcome
@@ -55,5 +57,12 @@ pub struct vaultkeeper_keeper::RequestDigest(_)
 impl vaultkeeper_keeper::RequestDigest
 pub fn vaultkeeper_keeper::RequestDigest::as_bytes(&self) -> &[u8; 48]
 pub fn vaultkeeper_keeper::RequestDigest::for_request(&vaultkeeper_keeper::ReadRequest) -> Self
+pub struct vaultkeeper_keeper::SealedToken
+impl vaultkeeper_keeper::SealedToken
+pub fn vaultkeeper_keeper::SealedToken::new(&str, &str, [u8; 16], vaultkeeper_custody::types::SecretValue) -> Self
+pub async fn vaultkeeper_keeper::SealedToken::release(self, &mut impl vaultkeeper_keeper::SealedTokenAdmission, &impl vaultkeeper_keeper::AuditSink) -> core::result::Result<vaultkeeper_custody::types::SecretValue, vaultkeeper_custody::errors::VaultError>
 pub trait vaultkeeper_keeper::AuditSink: core::marker::Send + core::marker::Sync
 pub fn vaultkeeper_keeper::AuditSink::record<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 vaultkeeper_keeper::AuditRecord) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub trait vaultkeeper_keeper::SealedTokenAdmission: core::marker::Send
+pub fn vaultkeeper_keeper::SealedTokenAdmission::admit<'life0, 'async_trait>(&'life0 mut self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+pub fn vaultkeeper_keeper::SealedTokenAdmission::recheck<'life0, 'async_trait>(&'life0 mut self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
