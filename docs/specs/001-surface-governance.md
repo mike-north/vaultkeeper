@@ -774,6 +774,13 @@ needs metadata access and does not read the ciphertext. Legacy retirement
 checks each record before unlinking it. Mutations that encounter a transient
 staging link wait for the publisher to finish before checking again.
 
+Vaultkeeper refuses to read, replace, or delete a trusted file if the hard-link
+check finds another name for it. The check is separate from any write, rename,
+or unlink that follows. A hard link added in that interval by a process running
+as the store owner or with administrator rights can escape the check. Such a
+process can generally read the files directly even in an owner-only store
+directory.
+
 When an interrupted publication leaves two names, stop vaultkeeper writers
 for the storage directory. Compare the file identity (device and inode, or
 volume and file ID on Windows) of the reported path and suspect staging file.
