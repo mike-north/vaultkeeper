@@ -9,7 +9,9 @@ Prepare the synchronous engine and resolve the audit directory.
 **Signature:**
 
 ```typescript
-static prepare(configDir: string, jwe: string, sealed: string, key: KeyObject, asset: string, deadline: number): Promise<HostSealedSecret>;
+static prepare(configDir: string, jwe: string, sealed: string, key: {
+        export(): Uint8Array;
+    }, asset: string, deadline: number): Promise<HostSealedSecret>;
 ```
 
 ## Parameters
@@ -79,7 +81,7 @@ key
 
 </td><td>
 
-KeyObject
+{ export(): Uint8Array; }
 
 
 </td><td>
