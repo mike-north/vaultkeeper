@@ -584,7 +584,8 @@ Proposed by this spec:
   ending or expiring never widens what the keeper enforces.** The policy is data the keeper holds; the token only
   gave the right to change it. Proposed: an accepted policy is applied, after a restart too, until the owner
   removes it, which the owner can always do, or another actor with `policy:write` over the same targets replaces
-  it. The signature chain is checked when it is applied.
+  it. The signature chain is checked when it is applied. At a later load the keeper checks the record's
+  signature, type, keeper, signer and hash, and not whether the author's token is still unexpired or unended.
 - It applies to every attempt whose token chain includes a token of one of those actors, so a key enrolled
   under a covered actor is covered too. A policy carried in a token (spec 005 §4.4) still applies as well: both
   must allow. An actor that presents no token is
