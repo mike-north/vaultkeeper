@@ -580,8 +580,9 @@ Proposed by this spec:
   permits, such as the any-reader mark of §4.4, counts only in the owner's policy for that asset. In a
   delegated policy it is an error and the policy is refused.
 - A change to a delegated policy ends every lease held by the actors it covers.
-- **A delegated policy stays when its author's token ends** (decided 2026-12-17). The property sought: **a token
-  ending or expiring never widens what the keeper enforces.** The policy is data the keeper holds; the token only
+- **A delegated policy stays when its author's token ends** (decided 2026-12-17). The property sought: **the ending or expiry of its author's
+  token never removes a delegated policy, so that event widens nothing.** An actor that no longer presents a
+  token is a separate case, covered below. The policy is data the keeper holds; the token only
   gave the right to change it. Proposed: an accepted policy is applied, after a restart too, until the owner
   removes it, which the owner can always do, or another actor with `policy:write` over the same targets replaces
   it. The signature chain is checked when it is applied. At a later load the keeper checks the record's
