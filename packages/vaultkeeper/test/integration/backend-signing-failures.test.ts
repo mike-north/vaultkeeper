@@ -27,6 +27,32 @@ const failures = [
   new Error('SECRET-HOST-DETAIL'),
 ]
 
+it.each(['lookalike', 'throwing proxy'] as const)('redacts a %s signing failure', async (kind) => {
+  const dir = await mkdtemp(join(tmpdir(), 'vk-sign-hostile-'))
+  try {
+    const backend = new FileBackend(dir)
+    const vault = await VaultKeeper.init({ skipDoctor: true, backend, configDir: dir })
+    const failure: unknown =
+      kind === 'lookalike'
+        ? Object.create(SigningKeyNotFoundError.prototype, { message: { value: 'SECRET-S1' } })
+        : new Proxy(
+            {},
+            {
+              getPrototypeOf() {
+                throw Object.assign(new VaultError('SECRET-S2'), { cause: new Error('private') })
+              },
+            },
+          )
+    vi.spyOn(backend, 'generateSigningKey').mockRejectedValue(failure)
+    const error: unknown = await vault.createSigningKey('key', 'ML-DSA-87').catch((e: unknown) => e)
+    expect(String(error)).not.toMatch(/SECRET-S[12]/)
+    if (!(error instanceof Error)) throw new Error('Expected a redacted failure')
+    expect(error.cause).toBeUndefined()
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 it.each(['create', 'export', 'authorize', 'sign'] as const)(
   '%s preserves typed failures and redacts foreign failures',
   async (entry) => {

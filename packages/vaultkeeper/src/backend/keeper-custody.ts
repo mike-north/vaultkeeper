@@ -10,6 +10,7 @@ import {
   NotCapableError,
   SecretNotFoundError,
   VaultError,
+  isSdkError,
 } from '../errors.js'
 import { getBackendCapabilities, isSigningBackend, type SecretBackend } from './types.js'
 
@@ -33,13 +34,15 @@ export async function useKeeperCustody<T>(
   // The SDK owns this UTF-16 copy until the engine finishes the read.
   let readBytes: Buffer | undefined
   let backendType = 'custom'
-  /** Keep only SDK errors as causes; foreign failures never cross the boundary. */
+  // Only this adapter can associate a fresh rejection identity with a verified SDK error.
+  let typedFailure: { rejection: object; error: VaultError } | undefined
+  /** Retain the SDK error here while the keeper handles the callback failure. */
   const bridgeFailure = (error: unknown): never => {
-    const wrapped = new engine.VaultError(
-      'The host custody call failed. Check the backend and retry.',
-    )
-    if (error instanceof VaultError) wrapped.cause = error
-    throw wrapped
+    const rejection = new Error('The host custody call failed. Check the backend and retry.')
+    if (isSdkError(error)) {
+      typedFailure = { rejection, error }
+    }
+    throw rejection
   }
   /** Transfer only SDK-owned errors across the host boundary. */
   const preserveTypedFailure = async <T>(callback: () => Promise<T>): Promise<T> => {
@@ -59,14 +62,15 @@ export async function useKeeperCustody<T>(
       get displayName() {
         return backend.displayName
       },
-      store: async (id, value) => {
-        // Use the same JS code units as the public string API, including isolated
-        // surrogates. The backend remains responsible for its storage encoding.
-        const bytes = Buffer.from(value.buffer, value.byteOffset, value.byteLength)
-        await backend.store(id, bytes.toString('utf16le'))
-      },
-      delete: (id) => backend.delete(id),
-      exists: (id) => backend.exists(id),
+      store: (id, value) =>
+        preserveTypedFailure(async () => {
+          // Use the same JS code units as the public string API, including isolated
+          // surrogates. The backend remains responsible for its storage encoding.
+          const bytes = Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+          await backend.store(id, bytes.toString('utf16le'))
+        }),
+      delete: (id) => preserveTypedFailure(() => backend.delete(id)),
+      exists: (id) => preserveTypedFailure(() => backend.exists(id)),
       retrieve: (id) =>
         preserveTypedFailure(async () => {
           const value = await backend.retrieve(id)
@@ -106,6 +110,12 @@ export async function useKeeperCustody<T>(
   try {
     return await operation(custody, () => backendType)
   } catch (error) {
+    if (
+      typedFailure !== undefined &&
+      engine._matchesCustodyFailure(error, typedFailure.rejection)
+    ) {
+      throw typedFailure.error
+    }
     if (error instanceof engine.AuthorizationDeniedError) {
       throw new AuthorizationDeniedError(error.message)
     }
@@ -144,9 +154,6 @@ export async function useKeeperCustody<T>(
       )
     }
     if (error instanceof engine.VaultError) {
-      if (error.cause instanceof VaultError) {
-        throw error.cause
-      }
       throw new VaultError(error.message)
     }
     throw new VaultError(
