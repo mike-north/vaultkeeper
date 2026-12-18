@@ -75,12 +75,12 @@ describe('PresenceSimulatorBackend — negative path via VaultKeeper.sign (AC2, 
     await keeper.createSigningKey('doc-signer', 'ML-DSA-87')
     const token = await keeper.authorizeSigningKey('doc-signer')
 
-    const signWithKeySpy = vi.spyOn(backend, 'signWithKey')
+    const signForKeySpy = vi.spyOn(backend, 'signForKey')
 
     await expect(
       keeper.sign(token, { payload: 'agent-authored payload' }, { requirePresencePerUse: true }),
     ).rejects.toBeInstanceOf(NotCapableError)
-    expect(signWithKeySpy).not.toHaveBeenCalled()
+    expect(signForKeySpy).not.toHaveBeenCalled()
   })
 })
 

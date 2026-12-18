@@ -197,7 +197,12 @@ describe('InMemoryBackend fault injection', () => {
       expect(await backend.retrieve('x')).toBe('secret-value')
       const publicKey = await backend.getPublicKey('x')
       expect(publicKey.algorithm).toBe('ML-DSA-87')
-      const signature = await backend.signWithKey('x', Buffer.from('payload'))
+      const { signature } = await backend.signForKey(
+        'x',
+        publicKey.kid,
+        publicKey.algorithm,
+        Buffer.from('payload'),
+      )
       expect(signature.byteLength).toBeGreaterThan(0)
 
       await backend.delete('x')

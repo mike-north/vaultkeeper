@@ -116,29 +116,7 @@ Description
 </td></tr>
 <tr><td>
 
-[generateSigningKey(name, algorithm)?](./wasm.hostsecretbackend.generatesigningkey.md)
-
-
-</td><td>
-
-_(Optional)_
-
-
-</td></tr>
-<tr><td>
-
 [getCapabilities()?](./wasm.hostsecretbackend.getcapabilities.md)
-
-
-</td><td>
-
-_(Optional)_
-
-
-</td></tr>
-<tr><td>
-
-[getPublicKey(name)?](./wasm.hostsecretbackend.getpublickey.md)
 
 
 </td><td>
@@ -175,17 +153,6 @@ _(Optional)_
 </td><td>
 
 Retrieve the secret stored under `id`<!-- -->, encoded the same way `store` was called — UTF-8 bytes, not arbitrary binary. A non-UTF-8 result surfaces as an error rather than producing corrupted text.
-
-
-</td></tr>
-<tr><td>
-
-[signWithKey(name, data)?](./wasm.hostsecretbackend.signwithkey.md)
-
-
-</td><td>
-
-_(Optional)_
 
 
 </td></tr>

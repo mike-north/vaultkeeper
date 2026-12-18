@@ -397,9 +397,6 @@ export interface HostSecretBackend {
   exists(id: string): Promise<boolean>
   list?(): Promise<string[]>
   getCapabilities?(): Promise<HostBackendCapabilities>
-  generateSigningKey?(name: string, algorithm: string): Promise<void>
-  getPublicKey?(name: string): Promise<Uint8Array>
-  signWithKey?(name: string, data: Uint8Array): Promise<Uint8Array>
 }
 
 /**

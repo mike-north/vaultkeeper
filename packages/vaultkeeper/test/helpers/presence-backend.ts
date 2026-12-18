@@ -4,7 +4,7 @@
  *
  * @remarks
  * Models a touch/biometric device: the configured instance is presence-per-use
- * capable, and every *keyed* operation (`store`/`retrieve`/`delete`/`signWithKey`)
+ * capable, and every *keyed* operation (`store`/`retrieve`/`delete`/`signForKey`)
  * demands a **distinct, fresh** human action that must be primed with
  * {@link MockPresenceBackend.arm} beforehand. An unprimed demand raises a
  * {@link PresenceTimeoutError} (the device was ready, no action happened); a
@@ -16,7 +16,7 @@
  * `exists` is a probe (no keyed material), so it does not demand presence — this
  * mirrors real backends and lets precondition checks run without a touch.
  * `generateSigningKey`/`getPublicKey` are enrollment/inspection, not the gated
- * operation, so they also do not demand presence; only `signWithKey` does.
+ * operation, so they also do not demand presence; only `signForKey` does.
  */
 
 import * as crypto from 'node:crypto'
@@ -28,6 +28,7 @@ import type {
 } from '../../src/backend/types.js'
 import type { SigningAlgorithm, SigningPublicKey } from '../../src/types.js'
 import {
+  AuthorizationDeniedError,
   PresenceDeclinedError,
   PresenceTimeoutError,
   SecretNotFoundError,
@@ -198,14 +199,36 @@ export class MockPresenceBackend implements SigningBackend, PresenceCapableBacke
     })
   }
 
-  signWithKey(id: string, data: Buffer): Promise<Buffer> {
+  /** Suites the simulated device can enroll and use. */
+  signingSuites(): Promise<readonly SigningAlgorithm[]> {
+    return Promise.resolve([...SUPPORTED_SIGNING_ALGORITHMS])
+  }
+
+  /** A successful call uses one key and consumes a fresh simulated action. */
+  signForKey(
+    id: string,
+    kid: string,
+    algorithm: SigningAlgorithm,
+    data: Buffer,
+  ): Promise<import('../../src/backend/types.js').SigningOutcome> {
     const privateKey = this.#signingKeys.get(id)
     if (privateKey === undefined) {
       return Promise.reject(new SigningKeyNotFoundError(`Signing key not found: ${id}`, id))
     }
+    const spki = crypto.createPublicKey(privateKey).export({ type: 'spki', format: 'der' })
+    if (!SUPPORTED_SIGNING_ALGORITHMS.includes(algorithm) || computeKid(spki) !== kid) {
+      return Promise.reject(
+        new AuthorizationDeniedError(
+          'The signing key does not match the authorized key and suite.',
+        ),
+      )
+    }
     // The fresh human action is demanded as part of the sign round-trip itself,
     // exactly as a touch device taps per signature (issue #122 AC7).
     this.#demandPresence()
-    return Promise.resolve(crypto.sign(null, data, privateKey))
+    return Promise.resolve({
+      signature: crypto.sign(null, data, privateKey),
+      evidence: { mechanism: 'simulated-presence', at: Math.floor(Date.now() / 1000) },
+    })
   }
 }

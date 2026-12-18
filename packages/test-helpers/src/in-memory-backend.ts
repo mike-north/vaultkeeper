@@ -11,6 +11,7 @@ import type {
   BackendCapabilities,
   SigningAlgorithm,
   SigningPublicKey,
+  SigningOutcome,
 } from 'vaultkeeper'
 import {
   SecretNotFoundError,
@@ -53,7 +54,7 @@ export type InMemoryBackendFaultOperation =
   | 'list'
   | 'generateSigningKey'
   | 'getPublicKey'
-  | 'signWithKey'
+  | 'signForKey'
 
 const KEY_ABSENT_INCOMPATIBLE_OPERATIONS: ReadonlySet<InMemoryBackendFaultOperation> = new Set([
   'generateSigningKey',
@@ -64,7 +65,7 @@ const KEY_ABSENT_INCOMPATIBLE_OPERATIONS: ReadonlySet<InMemoryBackendFaultOperat
 const SIGNING_OPERATIONS: ReadonlySet<InMemoryBackendFaultOperation> = new Set([
   'generateSigningKey',
   'getPublicKey',
-  'signWithKey',
+  'signForKey',
 ])
 
 /**
@@ -239,15 +240,31 @@ export class InMemoryBackend implements ListableBackend, SigningBackend, Presenc
     }
   }
 
-  /** @public */
+  /** Suites available in this test backend. @public */
+  signingSuites(): Promise<readonly SigningAlgorithm[]> {
+    return Promise.resolve([...SUPPORTED_SIGNING_ALGORITHMS])
+  }
+
+  /** Bind the fingerprint and signature to the same saved key record. @public */
   // The try block covers crypto.sign, so a synchronous signing failure
   // rejects instead of throwing.
-  signWithKey(id: string, data: Buffer): Promise<Buffer> {
+  signForKey(
+    id: string,
+    kid: string,
+    algorithm: SigningAlgorithm,
+    data: Buffer,
+  ): Promise<SigningOutcome> {
     try {
-      this.#maybeThrowFault('signWithKey', id)
+      this.#maybeThrowFault('signForKey', id)
       const record = this.#requireSigningKey(id)
+      const spki = record.publicKey.export({ type: 'spki', format: 'der' })
+      if (!SUPPORTED_SIGNING_ALGORITHMS.includes(algorithm) || computeKid(spki) !== kid) {
+        throw new AuthorizationDeniedError(
+          'The signing key does not match the authorized key and suite.',
+        )
+      }
       // ML-DSA: the algorithm is implicit in the key, so pass null.
-      return Promise.resolve(crypto.sign(null, data, record.privateKey))
+      return Promise.resolve({ signature: crypto.sign(null, data, record.privateKey) })
     } catch (err) {
       return Promise.reject(err instanceof Error ? err : new Error(String(err)))
     }
@@ -278,7 +295,7 @@ export class InMemoryBackend implements ListableBackend, SigningBackend, Presenc
    * - `'backend-unavailable'` → `BackendUnavailableError` — the backend
    *   itself cannot be reached for this call.
    * - `'key-absent'` → `SigningKeyNotFoundError` for a signing operation that
-   *   reads an existing key (`getPublicKey`, `signWithKey`), or
+   *   reads an existing key (`getPublicKey`, `signForKey`), or
    *   `SecretNotFoundError` for a plain secret operation (`retrieve`,
    *   `delete`, `exists`) — signing keys and secrets are distinct namespaces
    *   with distinct "not found" types in the real hierarchy, so which one
@@ -320,7 +337,7 @@ export class InMemoryBackend implements ListableBackend, SigningBackend, Presenc
       throw new TypeError(
         `Cannot inject 'key-absent' against '${operation}': the mode is only meaningful for ` +
           "operations that read an existing secret ('retrieve', 'delete', 'exists') or an " +
-          "existing signing key ('getPublicKey', 'signWithKey'). Use a different fault mode " +
+          "existing signing key ('getPublicKey', 'signForKey'). Use a different fault mode " +
           "(e.g. 'backend-unavailable') for this operation.",
       )
     }

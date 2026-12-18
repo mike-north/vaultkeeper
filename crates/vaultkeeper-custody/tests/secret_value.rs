@@ -42,8 +42,9 @@ async fn memory_custody_reports_success_without_presence() {
         .generate_signing_key("sample", SigningAlgorithm::MlDsa87)
         .await
         .unwrap();
+    let public = signing.get_public_key("sample").await.unwrap();
     let signed = signing
-        .sign_with_outcome("sample", b"payload")
+        .sign_for_key("sample", &public.kid, public.algorithm, b"payload")
         .await
         .unwrap();
     assert!(!signed.value.is_empty());

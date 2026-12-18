@@ -498,7 +498,7 @@ export interface SigningClaims {
   kid: string
   /** The algorithm the key signs with; becomes the JWS `alg` header. */
   algorithm: SigningAlgorithm
-  /** The backend key identifier used to invoke `signWithKey` (never the key). */
+  /** The backend key identifier used to invoke `signForKey` (never the key). */
   backendRef: string
 }
 

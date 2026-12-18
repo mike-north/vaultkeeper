@@ -13,6 +13,52 @@ export interface HostCustodyBackend extends Pick<HostSecretBackend, 'type' | 'di
 ```
 **Extends:** Pick&lt;[HostSecretBackend](./wasm.hostsecretbackend.md)<!-- -->, 'type' \| 'displayName' \| 'delete' \| 'exists'&gt;
 
+## Properties
+
+<table><thead><tr><th>
+
+Property
+
+
+</th><th>
+
+Modifiers
+
+
+</th><th>
+
+Type
+
+
+</th><th>
+
+Description
+
+
+</th></tr></thead>
+<tbody><tr><td>
+
+[signing?](./wasm.hostcustodybackend.signing.md)
+
+
+</td><td>
+
+`readonly`
+
+
+</td><td>
+
+[HostSigningBackend](./wasm.hostsigningbackend.md)
+
+
+</td><td>
+
+_(Optional)_ Signing custody for this configured backend, when supported.
+
+
+</td></tr>
+</tbody></table>
+
 ## Methods
 
 <table><thead><tr><th>

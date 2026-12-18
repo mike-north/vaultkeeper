@@ -8,16 +8,10 @@ import { VaultKeeper } from '../../src/index.js'
 import { NotCapableError } from '../../src/errors.js'
 import { MockPresenceBackend } from '../helpers/presence-backend.js'
 
-/** Reproduce the documented length-framed administrative digest. */
-function digest(target: string, operation: string): string {
+/** Reproduce the keeper's length framing for exact request assertions. */
+function digest(...fields: string[]): string {
   const hash = createHash('sha384')
-  for (const field of [
-    'vaultkeeper-secret-administration-v1',
-    'mock-presence',
-    'probe-capabilities',
-    target,
-    operation,
-  ]) {
+  for (const field of fields) {
     const bytes = Buffer.from(field)
     const length = Buffer.alloc(8)
     length.writeBigUInt64BE(BigInt(bytes.length))
@@ -45,10 +39,21 @@ it('binds setup and signing probes to their targets while leaving inspection uns
       .split('\n')
       // eslint-disable-next-line @typescript-eslint/consistent-type-assertions -- The keeper owns this record shape.
       .map((line) => JSON.parse(line) as { requestDigest: string })
-    expect(records.map((record) => record.requestDigest)).toEqual([
-      digest('', ''),
-      digest('secret', 'read'),
-      digest('signing-key:approval', 'sign'),
+    const administrative = [
+      'vaultkeeper-secret-administration-v1',
+      'mock-presence',
+      'probe-capabilities',
+    ]
+    const target = 'signing-key:approval'
+    const digests = records.map((record) => record.requestDigest)
+    expect(digests).toEqual([
+      digest('vaultkeeper-signing-key-enrollment-v1', 'mock-presence', target, 'ML-DSA-87'),
+      digest('vaultkeeper-signing-key-lookup-v1', 'mock-presence', target),
+      digest(...administrative, '', ''),
+      digest(...administrative, 'secret', 'read'),
+      expect.any(String),
+      digest('vaultkeeper-sign-presence-probe-v1', 'mock-presence', target),
+      digests[4],
     ])
   } finally {
     await rm(dir, { recursive: true, force: true })

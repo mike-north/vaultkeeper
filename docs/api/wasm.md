@@ -605,6 +605,39 @@ Mirrors the Rust custody `SecretBackend` trait (`crates/vaultkeeper-custody/src/
 </td></tr>
 <tr><td>
 
+[HostSigningBackend](./wasm.hostsigningbackend.md)
+
+
+</td><td>
+
+Byte-oriented signing port for the configured host backend.
+
+
+</td></tr>
+<tr><td>
+
+[HostSigningOutcome](./wasm.hostsigningoutcome.md)
+
+
+</td><td>
+
+Raw signature and optional facts established by the call that produced it.
+
+
+</td></tr>
+<tr><td>
+
+[HostSigningPublicKey](./wasm.hostsigningpublickey.md)
+
+
+</td><td>
+
+Public SPKI and the fingerprint and suite committed to by signing.
+
+
+</td></tr>
+<tr><td>
+
 [HttpFetchRequest](./wasm.httpfetchrequest.md)
 
 

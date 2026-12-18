@@ -696,20 +696,6 @@ pub(crate) async fn get_public_key(
     })
 }
 
-/// Sign `data` with the private key stored under `id`. The private key never
-/// leaves this module — only the resulting signature bytes are returned.
-///
-/// # Errors
-/// [`VaultError::SigningKeyNotFound`] if no signing key exists under `id`.
-pub(crate) async fn sign_with_key(
-    host: &dyn HostPlatform,
-    id: &str,
-    data: &[u8],
-) -> Result<Vec<u8>, VaultError> {
-    let signing_key = load_signing_key(host, id).await?;
-    Ok(ml_dsa::sign(&signing_key, data))
-}
-
 /// Use the same loaded key for both checks and signing, even if the file is
 /// replaced while the operation is in flight.
 pub(crate) async fn sign_for_key(
@@ -968,7 +954,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // AC1 — sign_with_key round-trips through the public key; wrong/absent
+    // AC1 — sign_for_key round-trips through the public key; wrong/absent
     // signing-key id returns a typed error, not a panic.
     // -----------------------------------------------------------------
 
@@ -987,7 +973,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sign_with_key_produces_a_signature_verifiable_against_the_public_key() {
+    async fn sign_for_key_produces_a_signature_verifiable_against_the_public_key() {
         let host = TestHost::new();
         generate_signing_key(&host, "my-key", SigningAlgorithm::MlDsa87)
             .await
@@ -995,7 +981,15 @@ mod tests {
 
         let public_key = get_public_key(&host, "my-key").await.unwrap();
         let message = b"vaultkeeper issue #289";
-        let signature = sign_with_key(&host, "my-key", message).await.unwrap();
+        let signature = sign_for_key(
+            &host,
+            "my-key",
+            &public_key.kid,
+            public_key.algorithm,
+            message,
+        )
+        .await
+        .unwrap();
 
         let verifying_key =
             crate::signing::ml_dsa::parse_public_key_pem(&public_key.public_key_pem).unwrap();
@@ -1008,11 +1002,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sign_with_key_absent_id_returns_typed_error_not_panic() {
+    async fn sign_for_key_absent_id_returns_typed_error_not_panic() {
         let host = TestHost::new();
-        let err = sign_with_key(&host, "no-such-key", b"data")
-            .await
-            .unwrap_err();
+        let err = sign_for_key(
+            &host,
+            "no-such-key",
+            "unavailable",
+            SigningAlgorithm::MlDsa87,
+            b"data",
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, VaultError::SigningKeyNotFound { id, .. } if id == "no-such-key"));
     }
 
@@ -1074,7 +1074,7 @@ mod tests {
     // AC2 — the private key is stored only under signing/, never in
     // keys.enc, never retrievable via SecretBackend::retrieve, never in a
     // token claim (the return types here structurally guarantee the latter:
-    // sign_with_key returns Vec<u8> signature bytes, get_public_key returns
+    // sign_for_key returns Vec<u8> signature bytes, get_public_key returns
     // only the public half).
     // -----------------------------------------------------------------
 
@@ -1186,7 +1186,14 @@ mod tests {
         for id in ["via-sig", "via-enc"] {
             let result = get_public_key(&host, id).await;
             assert!(is_not_regular(&result), "{id}: {result:?}");
-            let result = sign_with_key(&host, id, b"payload").await;
+            let result = sign_for_key(
+                &host,
+                id,
+                "unavailable",
+                SigningAlgorithm::MlDsa87,
+                b"payload",
+            )
+            .await;
             assert!(is_not_regular(&result), "{id}: {result:?}");
         }
         // Enrollment reads the established name to decide ownership.
@@ -1438,10 +1445,16 @@ mod tests {
         let secret = backend.retrieve("shared-name").await.unwrap();
         assert_eq!(secret.as_bytes(), b"the-secret-value");
 
-        let signature = sign_with_key(host.as_ref(), "shared-name", b"msg")
-            .await
-            .unwrap();
         let public_key = get_public_key(host.as_ref(), "shared-name").await.unwrap();
+        let signature = sign_for_key(
+            host.as_ref(),
+            "shared-name",
+            &public_key.kid,
+            public_key.algorithm,
+            b"msg",
+        )
+        .await
+        .unwrap();
         let verifying_key =
             crate::signing::ml_dsa::parse_public_key_pem(&public_key.public_key_pem).unwrap();
         assert!(crate::signing::ml_dsa::verify(
@@ -1457,9 +1470,15 @@ mod tests {
         backend.delete("shared-name").await.unwrap();
         assert!(!backend.exists("shared-name").await.unwrap());
 
-        let signature_after_delete = sign_with_key(host.as_ref(), "shared-name", b"msg")
-            .await
-            .unwrap();
+        let signature_after_delete = sign_for_key(
+            host.as_ref(),
+            "shared-name",
+            &public_key.kid,
+            public_key.algorithm,
+            b"msg",
+        )
+        .await
+        .unwrap();
         let public_key_after_delete = get_public_key(host.as_ref(), "shared-name").await.unwrap();
         assert_eq!(
             public_key_after_delete.public_key_pem, public_key.public_key_pem,
@@ -1538,9 +1557,15 @@ mod tests {
             "expected VaultError::Decryption, got {err:?}"
         );
 
-        let err = sign_with_key(&host, "tamper-me", b"data")
-            .await
-            .unwrap_err();
+        let err = sign_for_key(
+            &host,
+            "tamper-me",
+            "unavailable",
+            SigningAlgorithm::MlDsa87,
+            b"data",
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, VaultError::Decryption { .. }));
     }
 
@@ -1568,7 +1593,15 @@ mod tests {
 
         for err in [
             get_public_key(&host, "legacy").await.unwrap_err(),
-            sign_with_key(&host, "legacy", b"data").await.unwrap_err(),
+            sign_for_key(
+                &host,
+                "legacy",
+                "unavailable",
+                SigningAlgorithm::MlDsa87,
+                b"data",
+            )
+            .await
+            .unwrap_err(),
         ] {
             match err {
                 VaultError::InvalidKeyMaterial { message } => {

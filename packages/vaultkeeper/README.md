@@ -400,6 +400,17 @@ signature that does not check out (tampered payload, wrong key, malformed JWS) a
 fails with a typed `SigningNotSupportedError` naming the backends that can — never a silent
 emulation.
 
+The keeper acknowledges enrollment before the backend generates a key and checks that the
+backend advertises the requested suite. For each signature it verifies the result against the
+authorized public key and suite and acknowledges release in the keeper audit log before returning
+the JWS.
+
+Custom signing backends implement `signingSuites()`, `generateSigningKey()`, `getPublicKey()`,
+and `signForKey(id, kid, algorithm, data)`. Use the same key instance to check the fingerprint and
+suite and produce the signature. Return a `SigningOutcome` with the raw signature. Include
+presence evidence only when the call required and observed a fresh action. A required-presence
+request needs both a live signing capability report and evidence from its signature.
+
 ## Backends
 
 The first enabled backend in the configuration is used. With no config file, that is the safe

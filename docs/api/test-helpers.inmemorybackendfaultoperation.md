@@ -9,5 +9,5 @@ The operations [InMemoryBackend.injectFault()](./test-helpers.inmemorybackend.in
 **Signature:**
 
 ```typescript
-type InMemoryBackendFaultOperation = 'store' | 'retrieve' | 'delete' | 'exists' | 'list' | 'generateSigningKey' | 'getPublicKey' | 'signWithKey';
+type InMemoryBackendFaultOperation = 'store' | 'retrieve' | 'delete' | 'exists' | 'list' | 'generateSigningKey' | 'getPublicKey' | 'signForKey';
 ```

@@ -57,7 +57,7 @@ import {
 import { delegatedFetch } from './access/delegated-fetch.js'
 import { delegatedExec } from './access/delegated-exec.js'
 import { createSecretAccessor } from './access/controlled-direct.js'
-import { createDetachedJws, verifyDetachedJws } from './access/jws.js'
+import { verifyDetachedJws } from './access/jws.js'
 import { runDoctor } from './doctor/runner.js'
 import type { RunDoctorOptions } from './doctor/runner.js'
 import {
@@ -1055,7 +1055,7 @@ export class VaultKeeper {
    * @returns The public half of the newly enrolled key.
    * @throws {SigningNotSupportedError} If the active backend cannot sign.
    * @throws {InvalidAlgorithmError} If `algorithm` is not supported.
-   * @throws {SigningKeyAlreadyExistsError} If a signing key already exists under `name`.
+   * @throws {AuthorizationDeniedError} If a signing key already exists under `name`.
    * @throws {VaultError} If `name` is empty or contains `':'`.
    * @public
    */
@@ -1063,10 +1063,9 @@ export class VaultKeeper {
     VaultKeeper.#validateName(name, 'signing key')
     const backend = this.#requireSigningBackend()
     const id = VaultKeeper.#signingKeyId(name)
-    // The backend validates the algorithm (throws InvalidAlgorithmError) — it is
-    // the authority on which algorithms it can generate keys for.
-    await backend.generateSigningKey(id, algorithm)
-    return backend.getPublicKey(id)
+    return useKeeperCustody(backend, this.#configDir, (custody) =>
+      custody.enrollSigningKey(id, algorithm),
+    )
   }
 
   /**
@@ -1075,14 +1074,16 @@ export class VaultKeeper {
    * @param name - Caller-facing signing key name. Must not contain `':'`.
    * @returns The public key material (SPKI PEM, algorithm, kid).
    * @throws {SigningNotSupportedError} If the active backend cannot sign.
-   * @throws {SigningKeyNotFoundError} If no signing key exists under `name`.
+   * @throws {AuthorizationDeniedError} If no signing key exists under `name`.
    * @throws {VaultError} If `name` is empty or contains `':'`.
    * @public
    */
   async exportPublicKey(name: string): Promise<SigningPublicKey> {
     VaultKeeper.#validateName(name, 'signing key')
     const backend = this.#requireSigningBackend()
-    return backend.getPublicKey(VaultKeeper.#signingKeyId(name))
+    return useKeeperCustody(backend, this.#configDir, (custody) =>
+      custody.getSigningPublicKey(VaultKeeper.#signingKeyId(name)),
+    )
   }
 
   /**
@@ -1097,7 +1098,9 @@ export class VaultKeeper {
    * @param name - Caller-facing signing key name. Must not contain `':'`.
    * @returns An opaque {@link CapabilityToken} usable with `sign()` on this instance.
    * @throws {SigningNotSupportedError} If the active backend cannot sign.
-   * @throws {SigningKeyNotFoundError} If no signing key exists under `name`.
+   * @throws {AuthorizationDeniedError} If the backend cannot complete the
+   *   authorized key lookup, for example because no signing key exists under
+   *   `name`. The backend's own error text is not exposed.
    * @throws {VaultError} If `name` is empty or contains `':'`.
    * @public
    */
@@ -1105,8 +1108,9 @@ export class VaultKeeper {
     VaultKeeper.#validateName(name, 'signing key')
     const backend = this.#requireSigningBackend()
     const id = VaultKeeper.#signingKeyId(name)
-    // getPublicKey validates the key exists (throws SigningKeyNotFoundError).
-    const pub = await backend.getPublicKey(id)
+    const pub = await useKeeperCustody(backend, this.#configDir, (custody) =>
+      custody.getSigningPublicKey(id),
+    )
     return createSigningCapabilityToken(
       { keyType: 'signing-key', kid: pub.kid, algorithm: pub.algorithm, backendRef: id },
       this.#capabilityOwner,
@@ -1116,9 +1120,9 @@ export class VaultKeeper {
   /**
    * Sign a caller-supplied payload with a signing-key capability token.
    *
-   * The signature is produced backend-side via {@link SigningBackend.signWithKey}
-   * — the private key never leaves the backend and never appears in the token,
-   * the claims, or this process. The result is a detached-payload Compact JWS
+   * The backend signs with the authorized key and suite via {@link SigningBackend.signForKey}.
+   * The keeper verifies the signature against that public identity and records
+   * release before returning it. The result is a detached-payload Compact JWS
    * (RFC 7515 §7.2.2 + RFC 7797 `b64:false`, `crit:["b64"]`, `alg:ML-DSA-87`) that
    * any standards-compliant JOSE library can verify given the payload and the
    * public key.
@@ -1128,16 +1132,16 @@ export class VaultKeeper {
    * @param request - The payload to sign.
    * @param options - Optional {@link PresenceRequirementOptions}. When
    *   `requirePresencePerUse` is set, the signature is refused with a
-   *   {@link NotCapableError} before the backend is touched unless the active
-   *   backend forces a fresh per-use human action. When capable, a fresh
-   *   backend `signWithKey` round-trip is performed for this call — no cached
-   *   key material can satisfy it (the private key never leaves the backend).
+   *   {@link NotCapableError} unless the backend can enforce fresh presence
+   *   and returns evidence that this signature required a fresh action.
    * @returns The detached compact JWS and vault metadata.
    * @throws {AuthorizationDeniedError} If `token` is invalid, was issued by
    *   another vault instance, or is the wrong kind of capability. This check
    *   runs before selecting or invoking a signing backend.
-   * @throws {SigningNotSupportedError} If the active backend cannot sign.
-   * @throws {SigningKeyNotFoundError} If the referenced key no longer exists.
+   * @throws {AuthorizationDeniedError} If the backend cannot complete the
+   *   authorized operation, for example because the referenced key no longer
+   *   exists or the backend cannot sign. The failure is audited and the
+   *   backend's own error text is not exposed.
    * @throws {@link NotCapableError} If `options.requirePresencePerUse` is set
    *   and the active backend is not presence-per-use capable.
    * @public
@@ -1148,15 +1152,15 @@ export class VaultKeeper {
     options?: PresenceRequirementOptions,
   ): Promise<{ result: SignResult; vaultResponse: VaultResponse }> {
     const claims = requireSigningCapabilityClaims(token, this.#capabilityOwner)
-    const backend = this.#requireSigningBackend()
-    await this.#enforcePresenceRequirement(
-      backend,
-      claims.backendRef,
-      'sign',
-      options?.requirePresencePerUse,
-    )
-    const jws = await createDetachedJws(claims, request.payload, (data) =>
-      backend.signWithKey(claims.backendRef, data),
+    const backend = this.#requireBackend()
+    // Capture the caller's bytes before custody or the audit path can yield.
+    const payload =
+      typeof request.payload === 'string'
+        ? Buffer.from(request.payload, 'utf8')
+        : Buffer.from(request.payload)
+    const requirePresence = options?.requirePresencePerUse ?? false
+    const jws = await useKeeperCustody(backend, this.#configDir, (custody) =>
+      custody.sign(claims.backendRef, claims.kid, claims.algorithm, payload, requirePresence),
     )
     return {
       result: { jws },
@@ -1206,8 +1210,7 @@ export class VaultKeeper {
   }
 
   /**
-   * Enforce a presence-per-use requirement on token setup and signing.
-   * The keeper checks presence obligations for secret writes and deletes.
+   * Enforce a presence-per-use requirement on token setup.
    *
    * @remarks
    * When `require` is not `true` this is a no-op.
@@ -1236,7 +1239,7 @@ export class VaultKeeper {
   async #enforcePresenceRequirement(
     backend: SecretBackend,
     target: string,
-    operation: Extract<PresenceOperation, 'read' | 'sign'>,
+    operation: Extract<PresenceOperation, 'read'>,
     require: boolean | undefined,
   ): Promise<void> {
     if (require !== true) {

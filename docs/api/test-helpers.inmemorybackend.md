@@ -282,7 +282,7 @@ Arm a deterministic fault for the next matching call to `operation`<!-- -->.
 </td></tr>
 <tr><td>
 
-[signWithKey(id, data)](./test-helpers.inmemorybackend.signwithkey.md)
+[signForKey(id, kid, algorithm, data)](./test-helpers.inmemorybackend.signforkey.md)
 
 
 </td><td>
@@ -290,6 +290,21 @@ Arm a deterministic fault for the next matching call to `operation`<!-- -->.
 
 </td><td>
 
+Bind the fingerprint and signature to the same saved key record.
+
+
+</td></tr>
+<tr><td>
+
+[signingSuites()](./test-helpers.inmemorybackend.signingsuites.md)
+
+
+</td><td>
+
+
+</td><td>
+
+Suites available in this test backend.
 
 
 </td></tr>

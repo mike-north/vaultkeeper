@@ -4,9 +4,7 @@
  *
  * The default `file` backend is not presence-per-use capable, so every
  * backend-touching command run with `--require-presence-per-use` must fail with
- * a `NotCapableError` (exit 1) whose message names qualifying backends — before
- * any credential is touched. The enforcement lives in the shared VaultKeeper
- * access path, so all commands behave identically.
+ * a `NotCapableError` (exit 1) that describes the needed capability.
  *
  * @see https://github.com/mike-north/vaultkeeper/issues/122
  */
@@ -82,7 +80,9 @@ describe('--require-presence-per-use against a non-qualifying backend', () => {
       'gate:token:123',
     )
     expect(result.exitCode).toBe(1)
-    expectNotCapable(result.stderr)
+    expect(result.stderr).toContain('NotCapableError')
+    expect(result.stderr).toContain("active backend ('file')")
+    expect(result.stderr).toContain('fresh action for each signature')
   })
 
   it('exec refuses with NotCapableError (exit 1) before spawning the command', async () => {

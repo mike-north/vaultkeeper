@@ -133,19 +133,25 @@ async fn run_case(case: &BackendConformanceCase) -> Result<(), String> {
                     .await
                     .map_err(|e| format!("get_public_key({id:?}) failed: {e}"))?;
                 let signature = backend
-                    .sign_with_key(id, message.as_bytes())
+                    .sign_for_key(
+                        id,
+                        &public_key.kid,
+                        public_key.algorithm,
+                        message.as_bytes(),
+                    )
                     .await
-                    .map_err(|e| format!("sign_with_key({id:?}) failed: {e}"))?;
+                    .map_err(|e| format!("sign_for_key({id:?}) failed: {e}"))?
+                    .value;
                 let verifying_key = parse_public_key_pem(&public_key.public_key_pem)
                     .map_err(|e| format!("parse_public_key_pem({id:?}) failed: {e}"))?;
                 if !verify(&verifying_key, message.as_bytes(), &signature) {
                     return Err(format!(
-                        "sign_with_key({id:?}) signature did not verify against its own public key"
+                        "sign_for_key({id:?}) signature did not verify against its own public key"
                     ));
                 }
                 if verify(&verifying_key, b"a tampered payload", &signature) {
                     return Err(format!(
-                        "sign_with_key({id:?}) signature verified against a tampered payload"
+                        "sign_for_key({id:?}) signature verified against a tampered payload"
                     ));
                 }
             }
@@ -165,16 +171,19 @@ async fn run_case(case: &BackendConformanceCase) -> Result<(), String> {
                 }
             }
             BackendStep::ExpectSignNotFound { id } => {
-                match backend.sign_with_key(id, b"data").await {
+                match backend
+                    .sign_for_key(id, "missing", SigningAlgorithm::MlDsa87, b"data")
+                    .await
+                {
                     Err(VaultError::SigningKeyNotFound { .. }) => {}
                     Err(e) => {
                         return Err(format!(
-                            "sign_with_key({id:?}) expected SigningKeyNotFound, got {e}"
+                            "sign_for_key({id:?}) expected SigningKeyNotFound, got {e}"
                         ));
                     }
                     Ok(_) => {
                         return Err(format!(
-                            "sign_with_key({id:?}) expected SigningKeyNotFound, got Ok(_)"
+                            "sign_for_key({id:?}) expected SigningKeyNotFound, got Ok(_)"
                         ));
                     }
                 }

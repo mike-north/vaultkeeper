@@ -95,6 +95,7 @@ pub vaultkeeper_keeper::SignRequest::suite: &'a str
 pub struct vaultkeeper_keeper::SigningKeeper<A>
 impl<A: vaultkeeper_keeper::AuditSink> vaultkeeper_keeper::SigningKeeper<A>
 pub fn vaultkeeper_keeper::SigningKeeper<A>::backend_type(&self) -> &str
+pub async fn vaultkeeper_keeper::SigningKeeper<A>::enroll_key(&self, &str, &str) -> core::result::Result<vaultkeeper_custody::types::SigningPublicKey, vaultkeeper_custody::errors::VaultError>
 pub fn vaultkeeper_keeper::SigningKeeper<A>::new(alloc::boxed::Box<dyn vaultkeeper_custody::backend::types::SigningBackend>, A) -> Self
 pub async fn vaultkeeper_keeper::SigningKeeper<A>::probe_sign_presence(&self, &str) -> core::result::Result<bool, vaultkeeper_custody::errors::VaultError>
 pub async fn vaultkeeper_keeper::SigningKeeper<A>::public_key_for_lease(&self, &str) -> core::result::Result<vaultkeeper_custody::types::SigningPublicKey, vaultkeeper_custody::errors::VaultError>

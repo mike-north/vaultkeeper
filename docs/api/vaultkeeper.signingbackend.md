@@ -39,7 +39,7 @@ Description
 
 </td><td>
 
-Enroll a new signing keypair under `id`<!-- -->.
+Enroll a new signing keypair under `id`<!-- -->. Refuse an unadvertised suite before generating or writing key material.
 
 
 </td></tr>
@@ -56,12 +56,23 @@ Return the public half of the signing key stored under `id`<!-- -->.
 </td></tr>
 <tr><td>
 
-[signWithKey(id, data)](./vaultkeeper.signingbackend.signwithkey.md)
+[signForKey(id, kid, algorithm, data)](./vaultkeeper.signingbackend.signforkey.md)
 
 
 </td><td>
 
-Sign `data` with the private key stored under `id`<!-- -->, returning the raw signature bytes. The private key never leaves the backend.
+Sign only when the key at `id` has the requested fingerprint and suite. Check and sign using the same key instance, even during key replacement.
+
+
+</td></tr>
+<tr><td>
+
+[signingSuites()](./vaultkeeper.signingbackend.signingsuites.md)
+
+
+</td><td>
+
+Suites currently available for enrollment on this instance.
 
 
 </td></tr>

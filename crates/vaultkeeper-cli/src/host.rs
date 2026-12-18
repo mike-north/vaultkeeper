@@ -6988,7 +6988,10 @@ mod tests {
         let sign = |id: &'static str| {
             let backend = backend.clone();
             run(Box::pin(async move {
-                backend().sign_with_key(id, b"payload").await.map(drop)
+                backend()
+                    .sign_for_key(id, "unavailable", SigningAlgorithm::MlDsa87, b"payload")
+                    .await
+                    .map(drop)
             }))
         };
         let assert_refused = |result: Result<(), VaultError>, what: &str| {

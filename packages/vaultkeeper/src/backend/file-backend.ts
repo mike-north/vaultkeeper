@@ -38,6 +38,7 @@ import {
   SigningKeyAlreadyExistsError,
   InvalidAlgorithmError,
   InvalidKeyMaterialError,
+  AuthorizationDeniedError,
 } from '../errors.js'
 import {
   encryptGcm,
@@ -1367,10 +1368,27 @@ export class FileBackend implements ListableBackend, SigningBackend {
     }
   }
 
-  async signWithKey(id: string, data: Buffer): Promise<Buffer> {
+  /** Report a copy so callers cannot mutate the instance's suite policy. */
+  signingSuites(): Promise<readonly SigningAlgorithm[]> {
+    return Promise.resolve([...SUPPORTED_SIGNING_ALGORITHMS])
+  }
+
+  /** Bind the signature to the private key loaded for this call. */
+  async signForKey(
+    id: string,
+    kid: string,
+    algorithm: SigningAlgorithm,
+    data: Buffer,
+  ): Promise<import('./types.js').SigningOutcome> {
     const privateKey = await this.#loadSigningKeyObject(id)
+    const spki = crypto.createPublicKey(privateKey).export({ type: 'spki', format: 'der' })
+    if (!SUPPORTED_SIGNING_ALGORITHMS.includes(algorithm) || computeKid(spki) !== kid) {
+      throw new AuthorizationDeniedError(
+        'The signing key does not match the authorized key and suite.',
+      )
+    }
     // ML-DSA: the algorithm is implicit in the key, so pass null. Node signs
     // with the FIPS 204 hedged variant and an empty context, as JOSE requires.
-    return crypto.sign(null, data, privateKey)
+    return { signature: crypto.sign(null, data, privateKey) }
   }
 }

@@ -160,7 +160,58 @@ export interface HostCustodyBackend extends Pick<
   store(id: string, value: Uint8Array): Promise<void>
   /** Probe live capabilities. An omitted callback advertises no presence support. */
   getCapabilities?(): Promise<HostCustodyCapabilities>
+  /** Signing custody for this configured backend, when supported. */
+  readonly signing?: HostSigningBackend
 }
+
+/** Public SPKI and the fingerprint and suite committed to by signing.
+ * @public
+ */
+export interface HostSigningPublicKey {
+  /** SPKI PEM encoding of the public half. */
+  readonly publicKeyPem: string
+  /** Fully specified JOSE algorithm of the enrolled key. */
+  readonly algorithm: 'ML-DSA-87'
+  /** Base64url SHA-384 fingerprint of the SPKI DER. */
+  readonly kid: string
+}
+
+/** Raw signature and optional facts established by the call that produced it.
+ * @public
+ */
+export interface HostSigningOutcome {
+  /** Signature over the exact bytes passed to the signing callback. */
+  readonly signature: Uint8Array
+  /** Custody-assigned asset version for this signature. */
+  readonly version?: string
+  /** Fresh action required and observed during this signature, with Unix seconds. */
+  readonly evidence?: { readonly mechanism: string; readonly at: number }
+}
+
+/** Byte-oriented signing port for the configured host backend.
+ * @public
+ */
+export interface HostSigningBackend {
+  /** Suites currently available for enrollment. */
+  signingSuites(): Promise<readonly HostSigningPublicKey['algorithm'][]>
+  /** Generate a key within custody, refusing a suite the backend cannot enroll. */
+  generateSigningKey(id: string, algorithm: HostSigningPublicKey['algorithm']): Promise<void>
+  /** Inspect the public identity of a named signing key. */
+  getPublicKey(id: string): Promise<HostSigningPublicKey>
+  /** Check fingerprint and suite and sign with the same key instance. */
+  signForKey(
+    id: string,
+    kid: string,
+    algorithm: HostSigningPublicKey['algorithm'],
+    data: Uint8Array,
+  ): Promise<HostSigningOutcome>
+}
+
+/** Commands sent to the keeper's signing port with an independently bound name. */
+type SigningCommand =
+  | { readonly operation: 'enroll'; readonly suite: string }
+  | { readonly operation: 'publicKey' }
+  | { readonly operation: 'sign'; readonly kid: string; readonly suite: string }
 
 /**
  * A configured host custody adapter driven by the Rust keeper. Each backend
@@ -202,6 +253,75 @@ export class HostCustody {
     return result
   }
 
+  /** Enroll a key after the keeper records the decision and checks the suite. */
+  async enrollSigningKey(id: string, suite: string): Promise<HostSigningPublicKey> {
+    // Invalid UTF-16 and non-string values must still reach the audited refusal.
+    const safeSuite = typeof suite === 'string' ? Buffer.from(suite).toString('utf8') : ''
+    const { result } = await this.#run({ operation: 'enroll', suite: safeSuite }, id)
+    return this.#decodePublicKey(result)
+  }
+
+  /** Inspect the public key after the keeper records the lookup decision. */
+  async getSigningPublicKey(id: string): Promise<HostSigningPublicKey> {
+    const { result } = await this.#run({ operation: 'publicKey' }, id)
+    return this.#decodePublicKey(result)
+  }
+
+  /**
+   * Release a verified detached JWS to the trusted adapter after audit acknowledgement.
+   * The adapter supplies the key reference, key id and suite, and no capability is checked here:
+   * any holder of this `HostCustody` can sign with any enrolled key.
+   */
+  async sign(
+    id: string,
+    kid: string,
+    suite: string,
+    payload: Uint8Array,
+    requirePresence = false,
+  ): Promise<string> {
+    if (!types.isUint8Array(payload) || typeof kid !== 'string') {
+      throw new VaultError('Signing requires a key fingerprint, suite and Uint8Array payload.')
+    }
+    // Bind the signed and audited bytes before custody dispatch can yield.
+    const snapshot = new Uint8Array(payload)
+    try {
+      const { result } = await this.#run(
+        {
+          operation: 'sign',
+          kid,
+          suite: typeof suite === 'string' ? Buffer.from(suite).toString('utf8') : '',
+        },
+        id,
+        snapshot,
+        requirePresence,
+      )
+      if (typeof result !== 'string') {
+        throw new VaultError('The keeper returned an invalid signing result.')
+      }
+      return result
+    } finally {
+      snapshot.fill(0)
+    }
+  }
+
+  /** Decode only the validated public metadata published by the keeper. */
+  #decodePublicKey(result: unknown): HostSigningPublicKey {
+    const key: unknown = typeof result === 'string' ? JSON.parse(result) : undefined
+    if (
+      typeof key === 'object' &&
+      key !== null &&
+      'publicKeyPem' in key &&
+      typeof key.publicKeyPem === 'string' &&
+      'kid' in key &&
+      typeof key.kid === 'string' &&
+      'algorithm' in key &&
+      key.algorithm === 'ML-DSA-87'
+    ) {
+      return { publicKeyPem: key.publicKeyPem, kid: key.kid, algorithm: key.algorithm }
+    }
+    throw new VaultError('The keeper returned invalid signing key metadata.')
+  }
+
   /** Inspect the live instance after the keeper acknowledges the capability probe. */
   async getCapabilities(): Promise<HostCustodyCapabilities> {
     const { capabilities } = await this.#run((operations) => operations.Capabilities, '')
@@ -237,7 +357,9 @@ export class HostCustody {
 
   /** Keep backend failure details scoped to this request and outside the WASM audit boundary. */
   async #run(
-    select: (operations: WasmBindings['HostCustodyOperation']) => HostCustodyOperation,
+    select:
+      | ((operations: WasmBindings['HostCustodyOperation']) => HostCustodyOperation)
+      | SigningCommand,
     id: string,
     value: Uint8Array = new Uint8Array(),
     requirePresence = false,
@@ -302,17 +424,57 @@ export class HostCustody {
     }
 
     try {
-      host.type = this.backend.type
-      host.displayName = this.backend.displayName
+      try {
+        host.type = this.backend.type
+        host.displayName = this.backend.displayName
+      } catch {
+        throw new VaultError(
+          'The host backend metadata is unavailable. Check the backend and retry.',
+        )
+      }
       const wasm = await loadWasm()
       const directory = auditDirectory(
         this.configDir,
         process.platform === 'win32' ? 'win32' : 'posix',
         process.cwd(),
       )
+      const audit = { recordAudit: (line: string) => appendKeeperAudit(directory, line) }
+      if (typeof select !== 'function') {
+        // Resolve the port only during an audited keeper callback: even a lazy
+        // backend property can fail and must follow the callback failure path.
+        const signing = (): HostSigningBackend => {
+          const port = this.backend.signing
+          if (port === undefined)
+            throw new VaultError('The host backend does not support signing custody.')
+          return port
+        }
+        const signingHost = {
+          ...host,
+          signingSuites: () => invoke(() => signing().signingSuites()),
+          generateSigningKey: (authorizedId: string, suite: HostSigningPublicKey['algorithm']) =>
+            invoke(() => signing().generateSigningKey(originalId(authorizedId), suite)),
+          getPublicKey: (authorizedId: string) =>
+            invoke(() => signing().getPublicKey(originalId(authorizedId))),
+          signForKey: (
+            authorizedId: string,
+            kid: string,
+            suite: HostSigningPublicKey['algorithm'],
+            input: Uint8Array,
+          ) => invoke(() => signing().signForKey(originalId(authorizedId), kid, suite, input)),
+        }
+        const result: unknown = await wasm.runHostSigning(
+          signingHost,
+          audit,
+          boundId,
+          JSON.stringify(select),
+          value,
+          requirePresence,
+        )
+        return { result, capabilities }
+      }
       const result: unknown = await wasm.runHostCustody(
         host,
-        { recordAudit: (line: string) => appendKeeperAudit(directory, line) },
+        audit,
         select(wasm.HostCustodyOperation),
         boundId,
         value,
@@ -320,7 +482,7 @@ export class HostCustody {
       )
       return { result, capabilities }
     } catch (error) {
-      if (failure !== undefined) {
+      if (failure !== undefined && typeof select === 'function') {
         const wrapped = new VaultError('The host custody call failed. Check the backend and retry.')
         wrapped.cause = failure.cause
         throw wrapped

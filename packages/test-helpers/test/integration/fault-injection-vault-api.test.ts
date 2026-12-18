@@ -3,7 +3,6 @@ import { TestVault } from '../../src/index.js'
 import {
   BackendUnavailableError,
   SecretNotFoundError,
-  SigningKeyNotFoundError,
   AuthorizationDeniedError,
   BackendLockedError,
 } from 'vaultkeeper'
@@ -37,11 +36,11 @@ describe('fault injection surfaces through the real VaultKeeper API', () => {
     await expect(vault.setup('never-stored')).rejects.toBeInstanceOf(SecretNotFoundError)
   })
 
-  it('key-absent (signing key): VaultKeeper.exportPublicKey() throws SigningKeyNotFoundError', async () => {
+  it('key-absent (signing key): VaultKeeper.exportPublicKey() returns a keeper refusal', async () => {
     await vault.keeper.createSigningKey('doc-signer', 'ML-DSA-87')
     vault.backend.injectFault('getPublicKey', 'key-absent')
     await expect(vault.keeper.exportPublicKey('doc-signer')).rejects.toBeInstanceOf(
-      SigningKeyNotFoundError,
+      AuthorizationDeniedError,
     )
   })
 

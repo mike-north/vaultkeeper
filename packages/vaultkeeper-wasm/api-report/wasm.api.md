@@ -129,15 +129,19 @@ export type HostBackendCapabilities = Record<string, unknown>;
 export class HostCustody {
     constructor(backend: HostCustodyBackend, configDir: string);
     delete(id: string, requirePresence?: boolean): Promise<void>;
+    enrollSigningKey(id: string, suite: string): Promise<HostSigningPublicKey>;
     exists(id: string): Promise<boolean>;
     getCapabilities(): Promise<HostCustodyCapabilities>;
     getCapabilitiesFor(id: string, operation: 'read' | 'sign'): Promise<HostCustodyCapabilities>;
+    getSigningPublicKey(id: string): Promise<HostSigningPublicKey>;
+    sign(id: string, kid: string, suite: string, payload: Uint8Array, requirePresence?: boolean): Promise<string>;
     store(id: string, value: Uint8Array, requirePresence?: boolean): Promise<void>;
 }
 
 // @public
 export interface HostCustodyBackend extends Pick<HostSecretBackend, 'type' | 'displayName' | 'delete' | 'exists'> {
     getCapabilities?(): Promise<HostCustodyCapabilities>;
+    readonly signing?: HostSigningBackend;
     store(id: string, value: Uint8Array): Promise<void>;
 }
 
@@ -156,21 +160,40 @@ export interface HostSecretBackend {
     // (undocumented)
     exists(id: string): Promise<boolean>;
     // (undocumented)
-    generateSigningKey?(name: string, algorithm: string): Promise<void>;
-    // (undocumented)
     getCapabilities?(): Promise<HostBackendCapabilities>;
-    // (undocumented)
-    getPublicKey?(name: string): Promise<Uint8Array>;
     // (undocumented)
     isAvailable(): Promise<boolean>;
     // (undocumented)
     list?(): Promise<string[]>;
     retrieve(id: string): Promise<Uint8Array>;
-    // (undocumented)
-    signWithKey?(name: string, data: Uint8Array): Promise<Uint8Array>;
     store(id: string, secret: Uint8Array): Promise<void>;
     // (undocumented)
     readonly type: string;
+}
+
+// @public
+export interface HostSigningBackend {
+    generateSigningKey(id: string, algorithm: HostSigningPublicKey['algorithm']): Promise<void>;
+    getPublicKey(id: string): Promise<HostSigningPublicKey>;
+    signForKey(id: string, kid: string, algorithm: HostSigningPublicKey['algorithm'], data: Uint8Array): Promise<HostSigningOutcome>;
+    signingSuites(): Promise<readonly HostSigningPublicKey['algorithm'][]>;
+}
+
+// @public
+export interface HostSigningOutcome {
+    readonly evidence?: {
+        readonly mechanism: string;
+        readonly at: number;
+    };
+    readonly signature: Uint8Array;
+    readonly version?: string;
+}
+
+// @public
+export interface HostSigningPublicKey {
+    readonly algorithm: 'ML-DSA-87';
+    readonly kid: string;
+    readonly publicKeyPem: string;
 }
 
 // @public

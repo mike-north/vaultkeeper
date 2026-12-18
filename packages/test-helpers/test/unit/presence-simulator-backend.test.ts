@@ -79,8 +79,11 @@ describe('PresenceSimulatorBackend — capability vocabulary (AC1)', () => {
   it("'sign' outcome is scriptable independently of secret operations", async () => {
     const backend = PresenceSimulatorBackend.forTesting({ operations: { sign: 'refuse' } })
     await backend.generateSigningKey('key-a', 'ML-DSA-87')
+    const { kid, algorithm } = await backend.getPublicKey('key-a')
     const data = Buffer.from('payload')
-    await expect(backend.signWithKey('key-a', data)).rejects.toBeInstanceOf(PresenceDeclinedError)
+    await expect(backend.signForKey('key-a', kid, algorithm, data)).rejects.toBeInstanceOf(
+      PresenceDeclinedError,
+    )
   })
 })
 
@@ -157,18 +160,23 @@ describe('PresenceSimulatorBackend — arm-per-call queue mode', () => {
     const backend = PresenceSimulatorBackend.forTesting()
     backend.armPresence('sign', 'grant')
     await backend.generateSigningKey('key-a', 'ML-DSA-87')
+    const { kid, algorithm } = await backend.getPublicKey('key-a')
     const data = Buffer.from('payload')
-    await expect(backend.signWithKey('key-a', data)).resolves.toBeInstanceOf(Buffer)
-    await expect(backend.signWithKey('key-a', data)).rejects.toBeInstanceOf(PresenceTimeoutError)
+    const signed = await backend.signForKey('key-a', kid, algorithm, data)
+    expect(signed.signature).toBeInstanceOf(Buffer)
+    expect(signed.evidence?.mechanism).toBe('simulated-presence')
+    await expect(backend.signForKey('key-a', kid, algorithm, data)).rejects.toBeInstanceOf(
+      PresenceTimeoutError,
+    )
   })
 
-  it('an armed \'timeout\' outcome throws PresenceTimeoutError for that call', async () => {
+  it("an armed 'timeout' outcome throws PresenceTimeoutError for that call", async () => {
     const backend = PresenceSimulatorBackend.forTesting()
     backend.armPresence('delete', 'timeout')
     await expect(backend.delete('never-stored')).rejects.toBeInstanceOf(PresenceTimeoutError)
   })
 
-  it('a static \'timeout\' script throws PresenceTimeoutError on every call', async () => {
+  it("a static 'timeout' script throws PresenceTimeoutError on every call", async () => {
     const backend = PresenceSimulatorBackend.forTesting({ operations: { read: 'timeout' } })
     await expect(backend.retrieve('id')).rejects.toBeInstanceOf(PresenceTimeoutError)
     await expect(backend.retrieve('id')).rejects.toBeInstanceOf(PresenceTimeoutError)

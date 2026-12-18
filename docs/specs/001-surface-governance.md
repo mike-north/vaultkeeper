@@ -25,7 +25,7 @@ surface change.
 | `exec` _(deprecated → `run --token`; hidden from `--help`, still works until 1.0)_                                                  | Legacy alias for single-token launching; folds into `run` and retires at 1.0 (B9). Landed: emits a stderr-only deprecation notice, delegates entirely to `run --token`'s launch path.                                                                                                                          |
 | `secret store`                                                                                                                      | Save a secret into the active backend (value read from stdin — never from arguments). _(was `store`, deprecated alias until 1.0)_                                                                                                                                                                              |
 | `secret delete`                                                                                                                     | Remove a secret from the active backend. _(was `delete`)_                                                                                                                                                                                                                                                      |
-| `migrate` | Upgrade the file store to the current format. |
+| `migrate`                                                                                                                           | Upgrade the file store to the current format.                                                                                                                                                                                                                                                                  |
 | `doctor`                                                                                                                            | Run preflight checks and report whether vaultkeeper is ready to use on this machine.                                                                                                                                                                                                                           |
 | `trust approve`                                                                                                                     | Trust an executable: record its hash in the trust manifest. _(was `approve`; PATH positional)_                                                                                                                                                                                                                 |
 | `trust dev-mode`                                                                                                                    | Enable or disable relaxed identity verification for a script during development. _(was `dev-mode`)_                                                                                                                                                                                                            |
@@ -298,8 +298,8 @@ and authenticating vault key ID internally. `VaultKeeper::sign_with_handle` cons
 the handle for one attempt, using the trusted embedder as the JWS destination.
 Redeem again for another attempt. The Rust raw-backend JWS helper and public
 signing-handle claims resolution are removed. `verify_detached_jws` remains an
-offline verification operation. The native CLI and `@vaultkeeper/wasm` expose no
-signature-producing command or method.
+offline verification operation. The native CLI exposes no signature-producing
+command. The `@vaultkeeper/wasm` `HostCustody.sign` method returns a detached JWS.
 
 `SigningKeeper::sign` binds the authorization to the configured backend, key
 reference, public-key fingerprint, suite, SHA-384 payload digest, sink and
@@ -321,8 +321,9 @@ capability probe. A probe establishes no presence evidence, and a failed or
 insufficient probe prevents the requested operation.
 
 The root `@vaultkeeper/wasm` export `HostCustody` takes a configured
-`HostCustodyBackend` and a Node audit directory. It drives only store, delete,
-existence and capability inspection. It opens no sealed-token state. Capability
+`HostCustodyBackend` and a Node audit directory. It drives store, delete,
+existence, capability inspection, signing-key enrollment, public-key lookup and
+signing. It opens no sealed-token state. Capability
 inspection can be instance-wide or scoped to a named read or signing operation;
 scoped inspection records the target and operation in its digest. Store accepts
 bytes in the host backend's encoding, and the callback may use those
@@ -414,8 +415,8 @@ failures. `AuditRecord::to_json_line` defines the shared native and WASM record 
   Its public Rust surface is recorded in `crates/vaultkeeper-keeper/public-api.txt` and checked alongside
   the custody and core listings under the surface-artifact gate (§3.5).
 - **Rust custody outcomes.** `SecretBackend::{retrieve_with_outcome,store_with_outcome,delete_with_outcome}`
-  and `SigningBackend::sign_with_outcome` return `CustodyOutcome<T>` on success with the value and optional
-  asset version and presence evidence. The default methods forward to the existing operations and leave
+  and `SigningBackend::sign_for_key` return `CustodyOutcome<T>` on success with the value and optional
+  asset version and presence evidence. The default secret methods forward to the existing operations and leave
   both fields empty. Existing capability checks continue to describe what an instance can enforce before
   the call. `PresenceEvidence` records the mechanism, Unix seconds of observation, and `vouched_by`, a
   `VouchingParty` from spec 002. The exhaustive custody enum currently permits only Vaultkeeper; other parties
@@ -426,10 +427,18 @@ failures. `AuditRecord::to_json_line` defines the shared native and WASM record 
   challenge-response reported waiting for a touch and `HostPlatform::unix_time_secs` supplied an observation
   time. Hosts that leave the clock at its default cannot supply this evidence. Asset versions describe revisions,
   so envelope format versions do not populate that field.
-  `SigningBackend::sign_for_key` is the keeper's custody entry point. It checks
-  the authorized suite and fingerprint against the same key instance used to
-  sign. Backends that cannot make that guarantee refuse by default. The file
-  and in-memory backends supply key-bound signatures without presence evidence.
+- **Signing custody.** Every Rust signing backend implements `sign_for_key` and every TypeScript signing
+  backend implements `signForKey`. The backend checks the authorized suite and SPKI fingerprint using
+  the same key instance that produces the signature. Its outcome may include a key version and fresh
+  presence evidence from that signature. The file and in-memory backends supply key-bound signatures
+  without presence evidence.
+- **Governed signing.** TypeScript uses the keeper to enroll keys, inspect their public identity, and
+  release detached JWS signatures. Enrollment requires an acknowledged decision before any custody call
+  and checks the requested suite against the backend's advertised suites before generation.
+  The keeper commits to the key fingerprint, suite, and payload in the attempt digest. It verifies the raw
+  signature using a public key whose fingerprint matches that commitment and acknowledges the release
+  record before yielding the JWS. A required-presence sign checks the configured backend's signing
+  capability before requesting the signature and requires fresh evidence in the signature's outcome.
 - **L1 — Everything through `index.ts`.** The public API is exactly the re-exports of `src/index.ts`; a
   symbol not re-exported is not public regardless of file visibility. API Extractor's report is the mechanical
   witness (§2.5).
@@ -947,8 +956,8 @@ no compatibility path:
   is `#[non_exhaustive]` and the TS union is documented as open, so further post-quantum algorithms can be
   added later. Classical algorithms (Ed25519, ECDSA, RSA) are not to be added.
 - Identifiers are fully-specified JOSE `alg` values (one value names one key type). The JWS `alg` header
-  names the key's algorithm. The Rust keeper binds the suite and `kid` before custody, and the TypeScript
-  `createDetachedJws` uses the key's `{ kid, algorithm }` for the protected header. The
+  names the key's algorithm. The Rust keeper binds the suite and `kid` before custody and uses them
+  to build the protected header. The
   verifier accepts only supported algorithms and parses the public key strictly for the header's
   algorithm; a classical `alg` (including the former `EdDSA`) is a non-verifying signature.
 - Keys are SPKI PEM (public) and RFC 9881 seed-only PKCS#8 PEM (private), as `node:crypto` and `jose`

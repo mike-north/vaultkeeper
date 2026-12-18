@@ -204,16 +204,21 @@ async function runCase(backend: InMemoryBackend, testCase: BackendConformanceCas
       case 'expectSignRoundTrips': {
         const publicKey = await backend.getPublicKey(step.id)
         const message = Buffer.from(step.message, 'utf8')
-        const signature = await backend.signWithKey(step.id, message)
+        const { signature } = await backend.signForKey(
+          step.id,
+          publicKey.kid,
+          publicKey.algorithm,
+          message,
+        )
         const verifyingKey = crypto.createPublicKey(publicKey.publicKeyPem)
         if (!crypto.verify(null, message, verifyingKey, signature)) {
           throw new Error(
-            `signWithKey(${step.id}) signature did not verify against its own public key`,
+            `signForKey(${step.id}) signature did not verify against its own public key`,
           )
         }
         const tampered = Buffer.from('a tampered payload', 'utf8')
         if (crypto.verify(null, tampered, verifyingKey, signature)) {
-          throw new Error(`signWithKey(${step.id}) signature verified against a tampered payload`)
+          throw new Error(`signForKey(${step.id}) signature verified against a tampered payload`)
         }
         break
       }
@@ -228,7 +233,7 @@ async function runCase(backend: InMemoryBackend, testCase: BackendConformanceCas
       }
       case 'expectSignNotFound': {
         await expectRejectsWithName(
-          backend.signWithKey(step.id, Buffer.from('data')),
+          backend.signForKey(step.id, 'missing', 'ML-DSA-87', Buffer.from('data')),
           'SigningKeyNotFoundError',
           step.op,
           step.id,

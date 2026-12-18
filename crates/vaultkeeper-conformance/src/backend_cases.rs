@@ -48,14 +48,14 @@ pub enum BackendStep {
     /// `generateSigningKey(id, 'ML-DSA-87')` must fail because `id` already has
     /// a signing key enrolled.
     ExpectGenerateSigningKeyAlreadyExists { id: String },
-    /// `signWithKey(id, message)` must succeed and the resulting signature
+    /// Bound signing with the enrolled key's fingerprint and suite must succeed and the resulting signature
     /// must verify against `getPublicKey(id)`'s public key, and must NOT
     /// verify against `message` mutated (a tampered check).
     ExpectSignRoundTrips { id: String, message: String },
     /// `getPublicKey(id)` must fail because no signing key exists under
     /// `id`.
     ExpectGetPublicKeyNotFound { id: String },
-    /// `signWithKey(id, ...)` must fail because no signing key exists under
+    /// Bound signing must fail because no signing key exists under
     /// `id`.
     ExpectSignNotFound { id: String },
     /// `getCapabilities().presencePerUse` must equal `value`.
