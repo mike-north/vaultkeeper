@@ -123,7 +123,7 @@ instance id (§4.4), and the keeper keys trusted to sign shares (§4.5). A token
 signing input, without the signature, so one id can never name two statements. Parent links, endings and accounting all rely on that.
 
 It is **not a bearer credential**. Every request is signed by the holder's key over the keeper's public key,
-the token id, the operation, its target and a fresh value from that keeper, so a copied token is useless without the private key.
+the token id, the operation, its target and a fresh value from that keeper, so a copied token is useless without the private key. For a gateway the signature covers a digest of the parsed request (PD2), body included. The fresh value is single-use, held in memory, and dies with the keeper's instance.
 
 A keeper allows an operation only when all of these hold: the chain verifies to a pinned owner key, the owner
 token at the root names this keeper, every link
@@ -212,7 +212,7 @@ and, later, money. An owner can say "up to 1,000,000 tokens, and come back for m
     and counts against the share instead of those links' limits. It counts each share once.
   - A share outlives a restart of the keeper that signed it, until the statement expires or is ended. Its amount
     was already set aside, so this refills nothing.
-  - A restarted pod keeper refuses the share, and the amount is not returned.
+  - A restarted pod keeper refuses the share, and the amount is not returned. A token issued again after its signer's restart ends the shares made for the old one, so the owner can see total exposure.
 - **No spending is recorded on disk.** A restarted keeper honors none of its limited tokens, enrollments or shares (§4.4), so there is no
   balance to recover.
 - **Metered units need proxied delivery**, where the keeper makes the call to the provider itself and reads the
@@ -237,26 +237,28 @@ and, later, money. An owner can say "up to 1,000,000 tokens, and come back for m
 ### 4.6 Proxied delivery to a service
 
 **Property.** An actor can use a service within the scope it was given and never holds a credential for that
-service. Ending its token ends its access, and the credential at the service stays valid and unseen. The one
-exception is an operation the scope itself names that issues a credential (PD8).
+service. Ending its token ends its access, and the credential at the service stays valid and unseen. This holds only
+where the actor cannot read the keeper's custody: a sidecar keeper or one under its own user (spec 003 §6.3). It has
+two exceptions, both made by what a scope names (PD8). This property is argued here and is not yet checked by a model (§10).
 
 A **provider grant** is the real credential a keeper holds for one account at one service: a static token, or an
 OAuth grant with its refresh token. It lives in custody like any other secret (spec 003). A **gateway** is the
 keeper-side endpoint that serves one grant. An actor sends it a request, the keeper checks the chain (§4), puts
 the credential into the request, forwards it, and returns the response. The actor sees only a placeholder and the
-gateway's base URL. This is the proxied delivery that metered budgets already need (§4.5). A grant is served by
-exactly one keeper (spec 003 §6.3), because two keepers refreshing one grant can trip a service's reuse detection.
+gateway's base URL. This is the proxied delivery that metered budgets already need (§4.5). A grant entry names its keeper's
+public key, and any other keeper refuses it. `vault-setup` never copies a grant: a second keeper signs in itself
+(PD7). Two keepers refreshing one grant can trip a service's reuse detection.
 
 - **PD1. The grant fixes the destination.** The hosts a credential may go to are named in the grant, never in
   the request. The keeper follows no redirect: it returns the redirect to the caller, and the next request is
   checked again as a new one. It puts the credential only in the header the service defines. It removes exact
-  matches of the credential from returned headers and reason phrases. It does not claim to redact a body (§7). It
-  ignores proxy environment variables, verifies TLS, and refuses a grant host that resolves to a private address.
+  matches of the credential from returned headers and reason phrases. It does not claim to redact a body (§7). It ignores proxy environment variables, verifies TLS, fixes scheme and port in the grant along with the hosts, and connects to the address it validated, refusing one that is private.
 - **PD2. The keeper forwards what it decided on.** It builds the outgoing request from what it parsed, never from
-  the caller's bytes. It reads the method, host, port and path after normalizing (decoding, dot segments, case), and
+  the caller's bytes. It reads the method, host, port and path after normalizing (decoding, dot segments, and case of the scheme and host only), and
   the names and values of query parameters and headers (spec 003 §5.5 `fetch` fields). It refuses method-override
   headers and parameters, an encoded `/` or `\`, double encoding, duplicate query parameters, and conflicting `Host`,
-  `Content-Length` or `Transfer-Encoding`. A request it cannot read unambiguously is a deny (spec 003 KP3).
+  `Content-Length` or `Transfer-Encoding`. It refuses upgrades and tunnels (`Upgrade`, `CONNECT`, h2c) unless a shape names
+  them, and forwards caller headers by allowlist only. A request it cannot read unambiguously is a deny (spec 003 KP3).
 - **PD3. A `use` scope for a gateway names request shapes.** A shape is a method with a path prefix and any
   required query parameter values, and for a tool server a tool name. A prefix matches whole path segments, so
   `/repos/o/r` does not match `/repos/o/r-x`, and a narrower shape extends its parent's segments. Narrowing (§4.2) is
@@ -267,21 +269,22 @@ exactly one keeper (spec 003 §6.3), because two keepers refreshing one grant ca
   the grant, and the owner signs in again. That fails closed.
 - **PD5. Ending is per actor and takes effect on open connections.** Ending an actor's token (§5) ends that actor's
   access. The keeper checks the chain again for each forwarded request and message, and closes the connections
-  served under a token when it ends. Revoking the grant at the service is a separate owner act. Neither needs the
+  served under a token when it ends or expires, or when any link above it ends or expires. Revoking the grant at the service is a separate owner act. Neither needs the
   actor's cooperation.
 - **PD6. Counts stay in memory.** Use limits and token budgets on a gateway are counted as in §4.4. A restarted
   keeper honors nothing limited until it is issued again, so a restart refuses and never refills.
 - **PD7. The keeper is the registered client.** It signs in as itself, with the owner present, through the
   service's documented flow. It never sits between a tool and the service's own sign-in or refresh to look unchanged.
-- **PD8. Operations that issue credentials are never ambient.** An operation that creates a credential (a key, a
-  token, a signed URL) or returns one in a redirect or cookie gives the actor something that outlives its token.
-  The keeper refuses operations known to do so unless a shape names them, and removes `Set-Cookie` from every
-  response.
+- **PD8. Operations that outlive the token are never ambient.** An operation that issues a credential (a key, a
+  token, a signed URL), returns one in a redirect or cookie, or registers a key, hook, member or integration gives
+  the actor access that outlives its token. A shape reaches such an operation only if it names it. The keeper
+  refuses the ones it knows by default and removes `Set-Cookie` from every response. A list of known operations
+  is a denylist and will miss some, so a grant should already be as narrow as the service allows (§7).
 
 **A tool that cannot sign.** Most CLIs and SDKs take a token from the environment and cannot sign each request as
 §4 asks. Such a tool is given a placeholder instead. The keeper resolves it as §4.4 describes, checks the whole
 chain again at use, and honors it only on the channel it was issued for (spec 003 §6). A placeholder with no
-channel binding is refused. Which binding works across platforms is open (§9).
+channel binding is refused. A binding must identify the actor's process tree, not its user. Where it cannot, all the actors of one user act as one actor (§7). Which binding works across platforms is open (§9).
 
 **Tool servers (MCP).** The keeper is the OAuth client of each upstream server, following the MCP authorization
 flow (OAuth 2.1 with PKCE, protected-resource metadata, client registration). The actor connects to one keeper
@@ -294,18 +297,20 @@ above, not the actor token itself.
   until the shape is issued again.
 - The keeper lists only the tools a shape names.
 - The keeper relays no server-initiated request (sampling, elicitation, roots) and refuses a JSON-RPC batch.
+- One upstream session per actor token. The keeper maps session and event ids itself and never accepts one from an actor.
+- `initialize` and `tools/list` pass only as the keeper's own calls to the upstream. The token endpoint is pinned at sign-in and never taken from metadata found later.
 - A tool server's descriptions are untrusted input and never widen a scope. They still reach the actor (§7).
 
 **First services.** Each is an example of the same rule, with its own shape of scope. Details are checked when
 each is built.
 
-| Service    | What a shape can name                                                                                 | Limit of the shape                                                                                   |
-| ---------- | ----------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| GitHub     | Method, path prefix and the `service` query value, which separates fetch from push in git over HTTPS. | A repository is also reachable by number and after a rename, so a path alone does not pin it.        |
-| Notion     | Method and path prefix, or a tool name through its tool server.                                       | Pages are named in bodies and paths mixed, so scopes are coarse.                                     |
-| Cloudflare | Method and path prefix. Account and zone ids are in the path.                                         | Fits well. The grant should already be the narrowest token Cloudflare allows. Token creation is PD8. |
-| Vercel     | Method, path prefix and a required `teamId` value.                                                    | A shape that omits the team names every team the grant reaches.                                      |
-| Fly.io     | Path prefix on its REST interface.                                                                    | Its GraphQL interface is one path, so a shape cannot narrow it (§9).                                 |
+| Service    | What a shape can name                                                                                                                                                                  | Limit of the shape                                                                                   |
+| ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| GitHub     | Method and path prefix. Git over HTTPS separates fetch from push by the `service` value on `info/refs` and by the path `git-upload-pack` or `git-receive-pack`, so a shape names both. | A repository is also reachable by number and after a rename, so a path alone does not pin it.        |
+| Notion     | Method and path prefix, or a tool name through its tool server.                                                                                                                        | Pages are named in bodies and paths mixed, so scopes are coarse.                                     |
+| Cloudflare | Method and path prefix. Account and zone ids are in the path.                                                                                                                          | Fits well. The grant should already be the narrowest token Cloudflare allows. Token creation is PD8. |
+| Vercel     | Method, path prefix and a required `teamId` value.                                                                                                                                     | A shape that omits the team names every team the grant reaches.                                      |
+| Fly.io     | Path prefix on its REST interface.                                                                                                                                                     | Its GraphQL interface is one path, so a shape cannot narrow it (§9).                                 |
 
 A shape is only as fine as the service's URL structure. Where a service puts the operation in the request body,
 as GraphQL and JSON-RPC do, a keeper that does not parse the body can scope the service as a whole and no finer.
@@ -329,19 +334,20 @@ list what stands beneath the caller, and show a token's remaining budget. A supe
 signs the statements. A supervisor sees only the tokens beneath it.
 
 **Whether an extension needs a person is policy.** The owner's token (§4.4) carries it, and it can differ per
-service. The forms are no check, a bound on lifetime, and an approval through the flow of spec 004. The default is
+service. The forms are no check, a bound on lifetime, and an approval through the flow of spec 004. Where policy requires
+approval, an enrollment is valid only with an approval statement over its id, checked at every use. The default is
 a bound with no person: an agent keeps its autonomy inside a limit the owner set.
 
 - **A bound on lifetime is a not-after time on the parent.** It needs no count, survives a restart, and rule 4 of
   §4.3 already enforces it. When it passes, the owner or the supervisor above issues again.
 - **A bound on the number of enrollments under one parent is a counted limit.** It is held in memory, and a restart
-  fails closed (§4.4, PD6). The supervisor issues again once it sees a refusal.
+  fails closed (§4.4, PD6). Counts are cumulative: ending an enrollment frees no slot. The owner issues the parent again after a restart, since only an owner key issues tokens (§4.2).
 
 ## §5 Ending a token
 
 The owner, or the token's supervisor, or a holder of `revoke` over its issuer, ends a token by id. A keeper
-records ended ids on disk until the token would have expired. An ending is acknowledged only once it is on
-disk. A keeper does not start if the record it expects is
+records ended ids on disk until the token would have expired. An ending is a typed statement signed by the ender's key (§3.2), and the control surface only carries it.
+An ending is acknowledged only once it is on disk. A keeper does not start if the record it expects is
 unreadable (AT7).
 
 That record does not protect against someone who can delete it or put an older copy back: an ended token that
@@ -367,6 +373,8 @@ A pod is the same shape: a keeper elsewhere, a vault of its own, and a token tha
   its own sign-in, and keeping agents away from it is the environment's job.
 - A service echoing the credential in a response body. The keeper redacts headers only, and a body is returned as the service sent it.
 - Untrusted tool descriptions reaching the actor's model. A scope limits what the actor can call, not what it reads.
+- Persistence the scope itself allows, such as a webhook or a deploy key a shape reaches. PD8 names the operations known to do this and cannot name all of them.
+- Actors of one user that cannot be told apart, where no channel binding identifies a process tree. They act as one actor.
 - A holder using its authority badly within its scope. Scope, expiry and policy limit the damage.
 - A compromised machine asking the owner to sign something other than what it shows. A signing device with no
   display cannot prevent this (spec 004 §4.3).
