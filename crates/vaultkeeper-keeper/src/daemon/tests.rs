@@ -1,5 +1,6 @@
 use super::*;
 use std::net::Shutdown;
+use std::os::unix::fs::PermissionsExt;
 use tempfile::{TempDir, tempdir_in};
 
 fn endpoint() -> (TempDir, PathBuf) {
@@ -158,4 +159,65 @@ fn rejects_unknown_request_including_shutdown() {
         exchange(&path, &Request::Status { version: 1 }).unwrap(),
         Response::Status { .. }
     ));
+}
+
+#[test]
+fn idle_connection_does_not_block_status_or_shutdown() {
+    let (_root, path) = endpoint();
+    let (accepted, seen) = std::sync::mpsc::channel();
+    let daemon = Daemon::start_with_checker(&path, move |_| {
+        let _ = accepted.send(());
+        Ok(effective_uid())
+    })
+    .unwrap();
+    let mut idle = UnixStream::connect(&path).unwrap();
+    seen.recv_timeout(TIMEOUT).unwrap();
+    assert!(matches!(
+        exchange(&path, &Request::Status { version: 1 }).unwrap(),
+        Response::Status { .. }
+    ));
+    daemon.stop().unwrap();
+    match idle.read(&mut [0]) {
+        Ok(0) => {}
+        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+        result => panic!("expected the idle connection to close, got {result:?}"),
+    }
+}
+
+#[test]
+fn shutdown_unlinks_socket_in_renamed_directory() {
+    let (root, path) = endpoint();
+    let daemon = Daemon::start(&path).unwrap();
+    let moved = root.path().join("moved");
+    fs::rename(path.parent().unwrap(), &moved).unwrap();
+    fs::create_dir(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"replacement").unwrap();
+
+    daemon.stop().unwrap();
+    assert!(!moved.join(path.file_name().unwrap()).exists());
+    assert_eq!(fs::read(&path).unwrap(), b"replacement");
+}
+
+#[test]
+fn shutdown_reports_unlink_failure() {
+    let (_root, path) = endpoint();
+    let daemon = Daemon::start(&path).unwrap();
+    let parent = path.parent().unwrap();
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o500)).unwrap();
+    let result = daemon.stop();
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
+    if effective_uid() != 0 {
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(path.exists());
+    }
+}
+
+#[test]
+fn retries_transient_accept_errors() {
+    for errno in [libc::EMFILE, libc::ECONNABORTED, libc::EINTR] {
+        assert!(transient_accept_error(&io::Error::from_raw_os_error(errno)));
+    }
+    assert!(!transient_accept_error(&io::Error::from_raw_os_error(
+        libc::EBADF
+    )));
 }
