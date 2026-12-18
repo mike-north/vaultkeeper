@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use socket2::{Domain, SockAddr, Socket, Type};
 use std::ffi::CString;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -112,7 +112,6 @@ impl Daemon {
         let worker = thread::Builder::new()
             .name("vaultkeeper-daemon".into())
             .spawn(move || {
-                let peer_uid = Arc::new(peer_uid);
                 let instance_id: Arc<str> = instance_id.into();
                 let mut connections = Vec::<(UnixStream, JoinHandle<()>)>::new();
                 let result = (|| {
@@ -130,6 +129,12 @@ impl Daemon {
                         connections.retain(|(_, worker)| !worker.is_finished());
                         match accept(&listener) {
                             Ok((mut stream, _)) => {
+                                // The owner check precedes the cap so a non-owner never
+                                // learns anything but `peerDenied`, even when full.
+                                if peer_uid(&stream).ok() != Some(uid) {
+                                    send_response(&mut stream, ErrorCode::PeerDenied.response());
+                                    continue;
+                                }
                                 if connections.len() >= MAX_CONNECTIONS {
                                     send_response(&mut stream, ErrorCode::Busy.response());
                                     continue;
@@ -143,14 +148,9 @@ impl Daemon {
                                         continue;
                                     }
                                 };
-                                let peer_uid = Arc::clone(&peer_uid);
                                 let instance_id = Arc::clone(&instance_id);
                                 match thread::Builder::new().spawn(move || {
-                                    let response = if peer_uid(&stream).ok() == Some(uid) {
-                                        respond(&mut stream, &instance_id, started)
-                                    } else {
-                                        ErrorCode::PeerDenied.response()
-                                    };
+                                    let response = respond(&mut stream, &instance_id, started);
                                     send_response(&mut stream, response);
                                 }) {
                                     Ok(worker) => connections.push((control, worker)),
@@ -592,7 +592,40 @@ fn write_frame(stream: &mut UnixStream, message: &impl Serialize) -> io::Result<
         return Err(io::ErrorKind::InvalidInput.into());
     }
     frame[..4].copy_from_slice(&(length as u32).to_be_bytes());
-    stream.write_all(&frame)
+    write_all_without_sigpipe(stream, &frame)
+}
+
+/// Writes every byte of `buffer`, reporting a closed peer as `BrokenPipe`
+/// instead of raising SIGPIPE. Vaultkeeper is embedded in hosts that may not
+/// ignore SIGPIPE, so a client that hangs up must never kill the host.
+fn write_all_without_sigpipe(stream: &UnixStream, mut buffer: &[u8]) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const FLAGS: libc::c_int = libc::MSG_NOSIGNAL;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    const FLAGS: libc::c_int = 0;
+    while !buffer.is_empty() {
+        // SAFETY: The descriptor is live and the pointer and length describe `buffer`.
+        let written = unsafe {
+            libc::send(
+                stream.as_raw_fd(),
+                buffer.as_ptr().cast(),
+                buffer.len(),
+                FLAGS,
+            )
+        };
+        if written < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if written == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        buffer = &buffer[written as usize..];
+    }
+    Ok(())
 }
 
 /// Send one request and read one reply.

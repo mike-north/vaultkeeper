@@ -280,26 +280,19 @@ fn rejects_incomplete_and_extra_request_fields() {
     }
 }
 
+/// Opens `MAX_CONNECTIONS` silent connections. Each holds a worker blocked on
+/// its read deadline, so the daemon is at its limit for about a second.
+fn fill_connections(path: &Path) -> Vec<UnixStream> {
+    (0..MAX_CONNECTIONS)
+        .map(|_| UnixStream::connect(path).unwrap())
+        .collect()
+}
+
 #[test]
 fn replies_busy_at_connection_limit() {
     let (_root, path) = endpoint();
-    let (accepted, seen) = std::sync::mpsc::channel();
-    let (release, released) = std::sync::mpsc::channel::<()>();
-    let released = std::sync::Mutex::new(released);
-    let daemon = Daemon::start_with_checker(&path, move |_| {
-        accepted.send(()).unwrap();
-        let _ = released.lock().unwrap().recv();
-        Ok(effective_uid())
-    })
-    .unwrap();
-    let release_on_drop = release;
-    let _clients: Vec<_> = (0..MAX_CONNECTIONS)
-        .map(|_| {
-            let client = UnixStream::connect(&path).unwrap();
-            seen.recv_timeout(TIMEOUT).unwrap();
-            client
-        })
-        .collect();
+    let daemon = Daemon::start(&path).unwrap();
+    let _clients = fill_connections(&path);
     assert_eq!(
         raw(&path, b""),
         serde_json::from_str(r#"{"op":"error","code":"busy"}"#).unwrap()
@@ -307,7 +300,25 @@ fn replies_busy_at_connection_limit() {
     let error = exchange(&path, &Request::Status { version: 1 }).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::Other);
     assert_eq!(error.to_string(), "Busy");
-    drop(release_on_drop);
+    daemon.stop().unwrap();
+}
+
+/// A non-owner must get `peerDenied` even at the connection limit, so capacity
+/// is not revealed to a caller that is not the owner.
+#[test]
+fn denies_non_owner_even_at_connection_limit() {
+    let (_root, path) = endpoint();
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let daemon = Daemon::start_with_checker(&path, move |_| {
+        // The first `MAX_CONNECTIONS` peers are the owner; the next is not.
+        if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= MAX_CONNECTIONS {
+            return Ok(effective_uid() ^ 1);
+        }
+        Ok(effective_uid())
+    })
+    .unwrap();
+    let _clients = fill_connections(&path);
+    assert_eq!(raw(&path, b""), ErrorCode::PeerDenied.response());
     daemon.stop().unwrap();
 }
 
@@ -370,4 +381,24 @@ fn rejects_overlong_descriptor_relative_path() {
     assert!(
         matches!(Daemon::start(&path), Err(error) if error.kind() == io::ErrorKind::InvalidInput && error.to_string() == "descriptor-relative socket path is too long")
     );
+}
+
+/// Writing to a peer that has hung up must fail with `BrokenPipe` and must not
+/// raise SIGPIPE, which would kill a host that does not ignore it.
+#[test]
+fn writing_to_a_closed_peer_does_not_raise_sigpipe() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static RAISED: AtomicBool = AtomicBool::new(false);
+    extern "C" fn note(_: libc::c_int) {
+        RAISED.store(true, Ordering::SeqCst);
+    }
+    // SAFETY: `note` only stores to an atomic, which is async-signal-safe.
+    let previous = unsafe { libc::signal(libc::SIGPIPE, note as libc::sighandler_t) };
+    let (mut ours, theirs) = UnixStream::pair().unwrap();
+    drop(theirs);
+    let error = write_frame(&mut ours, &Request::Status { version: 1 }).unwrap_err();
+    // SAFETY: Restores the handler this test replaced.
+    unsafe { libc::signal(libc::SIGPIPE, previous) };
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    assert!(!RAISED.load(Ordering::SeqCst), "SIGPIPE was raised");
 }
