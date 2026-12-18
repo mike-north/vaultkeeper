@@ -56,6 +56,9 @@ the model grow: a new kind of rule says how it joins, and nothing else changes.
 The floor is evaluated first, then the vault policy. A deny ends the evaluation. A requirement is not a
 condition: the CEL expression stays a yes-or-no answer, as spec 003 §5.5.1 has it.
 
+Conditions are authored in celscript, typed TypeScript that compiles to CEL and declares a non-null result
+type (decided 2026-12-17). The keeper evaluates the CEL, so everything here applies to the compiled form.
+
 A **default** (the lifetime used when a request names none) is not a limit. It is a convenience of the asset or
 vault policy and can never exceed a limit.
 
@@ -115,4 +118,3 @@ These are shapes, not features. None adds behaviour before the first version.
 | 2 | Does a request for longer than the limit get the limit, or a refusal? | The limit, with the granted expiry returned. |
 | 3 | Where may a policy require an approval, and who is asked? Spec 003 takes step-up only from the floor and the lease, and spec 005 names who may decide but not who is asked. | A requirement field (§3). Design routing with the approval work, not now. |
 | 4 | What bounds a secret after it is shared to a pod? Token-carried policies travel with the chain; the sending vault's file policies are not specified to. | Settle with pod vaults: the share carries the sender's effective limits. |
-| 5 | Is CEL still the condition language? Spec 003 decides CEL; nothing specifies a TypeScript function. | Stay with CEL: it evaluates the same in both engines, with a cost bound and no I/O. |
