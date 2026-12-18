@@ -102,3 +102,39 @@ test('accepts null-prototype verification config records', () => {
   const { id, digest } = vector.seal.subject
   assert.equal(verifySeal(vector.seal, id, Buffer.from(digest, 'base64url'), config), null)
 })
+
+test('reads each minimum sequence once and enforces the captured minimum', () => {
+  let reads = 0
+  const config = {
+    ...vector.config,
+    minimumSequences: {
+      get target() {
+        return ++reads === 1 ? 1 : NaN
+      },
+    },
+  }
+  const { id, digest } = vector.seal.subject
+  assert.throws(() => verifySeal(vector.seal, id, Buffer.from(digest, 'base64url'), config), {
+    name: 'TypeError',
+    message: /Revocation sequence below minimum/u,
+  })
+  assert.equal(reads, 1)
+})
+
+{
+  const { fields, subjects } = tree
+  const { v, typ, ...metadata } = JSON.parse(vector.revocations[0].payload)
+  for (const [name, build] of [
+    [
+      'assurance entries',
+      () => buildStatement({ ...fields, assurance: { x: Array(2) } }, subjects),
+    ],
+    [
+      'subjects with inherited entries',
+      () => buildStatement(fields, Object.setPrototypeOf(Array(1), [subjects[0]])),
+    ],
+    ['revocation entries', () => buildRevocation({ ...metadata, revokes: Array(1) })],
+  ]) {
+    test(`builder rejects sparse ${name}`, () => assert.throws(build, TypeError))
+  }
+}

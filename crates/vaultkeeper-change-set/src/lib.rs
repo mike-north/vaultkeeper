@@ -3,6 +3,7 @@ use base64ct::{Base64UrlUnpadded as B64, Encoding};
 use ml_dsa::{MlDsa87, Signature, VerifyingKey};
 use pkcs8::spki::{DecodePublicKey, EncodePublicKey};
 use serde::Deserialize;
+use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha384};
 use std::collections::BTreeMap;
@@ -308,20 +309,53 @@ struct VerificationConfigFields {
     caller: Option<String>,
     #[serde(default, deserialize_with = "non_null_option")]
     assurance: Option<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_revocations")]
     revocations: Vec<SignedStatement>,
     #[serde(default)]
     minimum_sequences: BTreeMap<String, i64>,
 }
 
+// Feed the original field stream to the derived deserializer while requiring
+// map input. Buffering into a JSON object would discard duplicate fields.
+macro_rules! deserialize_map {
+    ($deserializer:expr, $output:ty, $fields:path) => {{
+        struct MapVisitor;
+
+        impl<'de> Visitor<'de> for MapVisitor {
+            type Value = $output;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                $fields(MapAccessDeserializer::new(map))
+            }
+        }
+
+        $deserializer.deserialize_map(MapVisitor)
+    }};
+}
+
 impl<'de> Deserialize<'de> for Pin {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = Value::deserialize(deserializer)?;
-        if !value.is_object() {
-            return Err(serde::de::Error::custom("expected a pin object"));
-        }
-        PinFields::deserialize(value).map_err(serde::de::Error::custom)
+        deserialize_map!(deserializer, Pin, PinFields::deserialize)
     }
+}
+
+fn deserialize_revocations<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<SignedStatement>, D::Error> {
+    struct Revocation(SignedStatement);
+
+    impl<'de> Deserialize<'de> for Revocation {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserialize_map!(deserializer, SignedStatement, SignedStatement::deserialize).map(Self)
+        }
+    }
+
+    Vec::<Revocation>::deserialize(deserializer)
+        .map(|entries| entries.into_iter().map(|entry| entry.0).collect())
 }
 
 impl VerificationConfig {
@@ -337,20 +371,11 @@ impl VerificationConfig {
 
 impl<'de> Deserialize<'de> for VerificationConfig {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = Value::deserialize(deserializer)?;
-        if !value.is_object() {
-            return Err(serde::de::Error::custom(
-                "expected a verification config object",
-            ));
-        }
-        if value["revocations"]
-            .as_array()
-            .is_some_and(|entries| entries.iter().any(|entry| !entry.is_object()))
-        {
-            return Err(serde::de::Error::custom("expected revocation objects"));
-        }
-        let config =
-            VerificationConfigFields::deserialize(value).map_err(serde::de::Error::custom)?;
+        let config = deserialize_map!(
+            deserializer,
+            VerificationConfig,
+            VerificationConfigFields::deserialize
+        )?;
         if !config.valid_integers() {
             return Err(serde::de::Error::custom(
                 "invalid verification config integer",

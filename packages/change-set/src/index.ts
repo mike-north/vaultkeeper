@@ -92,13 +92,31 @@ function fields(value: unknown, required: string[], optional: string[] = []): va
   )
 }
 
+function mapDense<T>(
+  values: readonly unknown[],
+  map: (value: unknown) => T,
+  error = 'Sparse array',
+): T[] {
+  const result: T[] = []
+  const length = values.length
+  for (let index = 0; index < length; index++) {
+    if (!Object.hasOwn(values, index)) throw new TypeError(error)
+    result.push(map(values[index]))
+  }
+  return result
+}
+
+function copyRecord(value: RecordValue): RecordValue {
+  return Object.fromEntries(Object.getOwnPropertyNames(value).map((key) => [key, value[key]]))
+}
+
 const MAX_PAYLOAD_DEPTH = 127
 
 function canonical(value: unknown, remainingDepth = Infinity): string {
   if ((array(value) || object(value)) && remainingDepth === 0)
     throw new TypeError('JSON nesting limit exceeded')
   if (array(value)) {
-    return '[' + value.map((entry) => canonical(entry, remainingDepth - 1)).join(',') + ']'
+    return '[' + mapDense(value, (entry) => canonical(entry, remainingDepth - 1)).join(',') + ']'
   }
   if (object(value))
     return (
@@ -219,7 +237,7 @@ export function buildStatement(
     subjects.length > 4096
   )
     throw new TypeError('Invalid approval fields')
-  const sorted = Array.from(subjects, (value) => {
+  const sorted = mapDense(subjects, (value) => {
     if (!subject(value) || !validId(value.id)) throw new TypeError('Invalid subject')
     return { id: value.id, digest: value.digest }
   }).sort((a, b) => Buffer.compare(Buffer.from(a.id), Buffer.from(b.id)))
@@ -240,38 +258,55 @@ export function buildStatement(
 
 const revocation = ['kid', 'target', 'seq', 'issuedAt', 'revokes']
 
+function revocationEntries(value: unknown): value is unknown[] {
+  return array(value) && value.length >= 1 && value.length <= 1024
+}
+
 function revocationFields(body: RecordValue): boolean {
-  return (
-    decode(body.kid, 48) !== undefined &&
-    decode(body.target, 48) !== undefined &&
-    integer(body.issuedAt) &&
-    integer(body.seq) &&
-    body.seq >= 1 &&
-    array(body.revokes) &&
-    body.revokes.length >= 1 &&
-    body.revokes.length <= 1024 &&
-    body.revokes.every(
-      (entry) =>
+  const { revokes } = body
+  if (
+    decode(body.kid, 48) === undefined ||
+    decode(body.target, 48) === undefined ||
+    !integer(body.issuedAt) ||
+    !integer(body.seq) ||
+    body.seq < 1 ||
+    !revocationEntries(revokes)
+  )
+    return false
+
+  const length = revokes.length
+  for (let index = 0; index < length; index++) {
+    if (!Object.hasOwn(revokes, index)) return false
+    const entry = revokes[index]
+    if (
+      !(
         (fields(entry, ['digest']) && decode(entry.digest, 48) !== undefined) ||
         (fields(entry, ['setId'], ['id']) &&
           setId(entry.setId) &&
-          (!Object.hasOwn(entry, 'id') || validId(entry.id))),
+          (!Object.hasOwn(entry, 'id') || validId(entry.id)))
+      )
     )
-  )
+      return false
+  }
+  return true
 }
 
 /** Build the canonical payload for a revocation signature. @public */
 export function buildRevocation(metadata: unknown): string {
-  if (!fields(metadata, revocation) || !revocationFields(metadata)) {
-    throw new TypeError('Invalid revocation')
-  }
-  return canonical({ ...metadata, v: 1, typ: 'vk.revocation' }, MAX_PAYLOAD_DEPTH)
+  if (!fields(metadata, revocation)) throw new TypeError('Invalid revocation')
+  const body = copyRecord(metadata)
+  if (!revocationEntries(body.revokes)) throw new TypeError('Invalid revocation')
+  body.revokes = mapDense(body.revokes, (entry) => (object(entry) ? copyRecord(entry) : entry))
+  if (!revocationFields(body)) throw new TypeError('Invalid revocation')
+  return canonical({ ...body, v: 1, typ: 'vk.revocation' }, MAX_PAYLOAD_DEPTH)
 }
 
-function parse(statement: SignedStatement, revoke: boolean): Parsed | Refusal {
+function parse(statement: RecordValue, revoke: boolean): Parsed | Refusal {
+  const { payload, jws } = statement
+  if (typeof payload !== 'string' || typeof jws !== 'string') return 'seal-malformed'
   try {
-    const body: unknown = JSON.parse(statement.payload)
-    const parts = statement.jws.split('.')
+    const body: unknown = JSON.parse(payload)
+    const parts = jws.split('.')
     const [encoded, empty, sig] = parts
     const headerBytes = decode(encoded)
     const signature = decode(sig)
@@ -297,7 +332,7 @@ function parse(statement: SignedStatement, revoke: boolean): Parsed | Refusal {
       header.crit[0] !== 'b64' ||
       members.length !== 5 ||
       !object(body) ||
-      canonical(body, MAX_PAYLOAD_DEPTH) !== statement.payload
+      canonical(body, MAX_PAYLOAD_DEPTH) !== payload
     )
       return 'seal-malformed'
     if (
@@ -309,13 +344,19 @@ function parse(statement: SignedStatement, revoke: boolean): Parsed | Refusal {
       return 'seal-malformed'
     if (body.v !== 1 || body.typ !== (revoke ? 'vk.revocation' : 'vk.change-set'))
       return 'unsupported-version'
-    return { body, header, input: Buffer.from(`${encoded ?? ''}.${statement.payload}`), signature }
+    return { body, header, input: Buffer.from(`${encoded ?? ''}.${payload}`), signature }
   } catch {
     return 'seal-malformed'
   }
 }
 
-function authenticate(parsed: Parsed, pins: readonly Pin[], role: Pin['role']): Pin | Refusal {
+type PinSnapshot = Omit<Pin, 'role'> & { role: string }
+
+function authenticate(
+  parsed: Parsed,
+  pins: readonly PinSnapshot[],
+  role: Pin['role'],
+): PinSnapshot | Refusal {
   const { body, header, input, signature } = parsed
   const matching = pins.filter((pin) => pin.kid === header.kid)
   const pin = matching[0]
@@ -351,48 +392,87 @@ function authenticate(parsed: Parsed, pins: readonly Pin[], role: Pin['role']): 
   return 'signature-invalid'
 }
 
-function optionalStrings(value: unknown): boolean {
-  return (
-    value === undefined ||
-    (array(value) && Array.from(value).every((entry) => typeof entry === 'string'))
-  )
+type ConfigSnapshot = Omit<VerificationConfig, 'pins' | 'revocations'> & {
+  pins: PinSnapshot[]
+  revocations: RecordValue[]
 }
 
-function validateConfig(config: unknown): void {
+function snapshotConfig(input: unknown): ConfigSnapshot {
+  const error = 'Invalid verification config'
+  if (!plainObject(input)) throw new TypeError(error)
+  const config = copyRecord(input)
+  const { pins, now, maxAge, caller, assurance, revocations, minimumSequences } = config
   if (
-    !plainObject(config) ||
     !fields(
       config,
       ['pins', 'now'],
       ['maxAge', 'caller', 'assurance', 'revocations', 'minimumSequences'],
     ) ||
-    !array(config.pins) ||
-    !integer(config.now) ||
-    (config.maxAge !== undefined && !integer(config.maxAge)) ||
-    (config.caller !== undefined && typeof config.caller !== 'string') ||
-    config.assurance === null ||
-    (object(config.assurance) && !plainObject(config.assurance)) ||
-    (config.revocations !== undefined &&
-      (!array(config.revocations) || !Array.from(config.revocations).every(plainObject))) ||
-    (config.minimumSequences !== undefined &&
-      (!plainObject(config.minimumSequences) ||
-        !Object.values(config.minimumSequences).every((value) => integer(value) && value >= 0)))
+    !array(pins) ||
+    !integer(now) ||
+    (maxAge !== undefined && !integer(maxAge)) ||
+    (caller !== undefined && typeof caller !== 'string') ||
+    assurance === null ||
+    (object(assurance) && !plainObject(assurance)) ||
+    (revocations !== undefined && !array(revocations)) ||
+    (minimumSequences !== undefined && !plainObject(minimumSequences))
   ) {
-    throw new TypeError('Invalid verification config')
+    throw new TypeError(error)
   }
-  for (const [index, pin] of config.pins.entries()) {
-    if (
-      !plainObject(pin) ||
-      !fields(pin, ['kid', 'suite', 'publicKey', 'role'], ['scopes', 'targets']) ||
-      typeof pin.kid !== 'string' ||
-      typeof pin.suite !== 'string' ||
-      typeof pin.publicKey !== 'string' ||
-      typeof pin.role !== 'string' ||
-      !optionalStrings(pin.scopes) ||
-      !optionalStrings(pin.targets)
-    ) {
-      throw new TypeError(`Invalid verification config: invalid pin at index ${String(index)}`)
-    }
+
+  const sequences: [string, number][] = []
+  for (const [target, minimum] of Object.entries(minimumSequences ?? {})) {
+    if (!integer(minimum) || minimum < 0) throw new TypeError(error)
+    sequences.push([target, minimum])
+  }
+
+  const strings = (value: unknown): string[] => {
+    if (value === undefined) return []
+    if (!array(value)) throw new TypeError(error)
+    return mapDense(
+      value,
+      (entry) => {
+        if (typeof entry !== 'string') throw new TypeError(error)
+        return entry
+      },
+      error,
+    )
+  }
+  const pinSnapshots = mapDense(
+    pins,
+    (value) => {
+      if (!plainObject(value)) throw new TypeError(error)
+      const pin = copyRecord(value)
+      const { kid, suite, publicKey, role, scopes, targets } = pin
+      if (
+        !fields(pin, ['kid', 'suite', 'publicKey', 'role'], ['scopes', 'targets']) ||
+        typeof kid !== 'string' ||
+        typeof suite !== 'string' ||
+        typeof publicKey !== 'string' ||
+        typeof role !== 'string'
+      )
+        throw new TypeError(error)
+      return { kid, suite, publicKey, role, scopes: strings(scopes), targets: strings(targets) }
+    },
+    error,
+  )
+  return {
+    pins: pinSnapshots,
+    now,
+    ...(maxAge === undefined ? {} : { maxAge }),
+    ...(caller === undefined ? {} : { caller }),
+    // Verification only uses whether the caller supplied an assurance requirement.
+    assurance: assurance === undefined ? undefined : true,
+    minimumSequences: Object.fromEntries(sequences),
+    revocations: mapDense(
+      revocations ?? [],
+      (value) => {
+        if (!plainObject(value)) throw new TypeError(error)
+        const { payload, jws } = value
+        return { payload, jws }
+      },
+      error,
+    ),
   }
 }
 
@@ -400,9 +480,9 @@ function hasTestArtifact(claim: unknown): boolean {
   return object(claim) && Object.hasOwn(claim, 'testArtifact') && claim.testArtifact !== false
 }
 
-function loadRevocations(config: VerificationConfig): RecordValue[] {
-  const byTarget = new Map<string, Map<number, { signed: SignedStatement; body: RecordValue }>>()
-  for (const signed of config.revocations ?? []) {
+function loadRevocations(config: ConfigSnapshot): RecordValue[] {
+  const byTarget = new Map<string, Map<number, { signed: RecordValue; body: RecordValue }>>()
+  for (const signed of config.revocations) {
     const parsed = parse(signed, true)
     if (typeof parsed === 'string') throw new TypeError('Invalid revocation: ' + parsed)
     const pin = authenticate(parsed, config.pins, 'revoke')
@@ -416,7 +496,7 @@ function loadRevocations(config: VerificationConfig): RecordValue[] {
       throw new TypeError('Invalid revocation signer or target')
     }
     const entries =
-      byTarget.get(target) ?? new Map<number, { signed: SignedStatement; body: RecordValue }>()
+      byTarget.get(target) ?? new Map<number, { signed: RecordValue; body: RecordValue }>()
     const previous = entries.get(seq)
     if (
       previous &&
@@ -466,28 +546,29 @@ export function verifySeal(
   digest: Uint8Array,
   config: VerificationConfig,
 ): Refusal | null {
-  validateConfig(config)
-  const revocations = loadRevocations(config)
-  if (!subject(seal.subject) || !fields(seal.proof, ['index', 'size', 'siblings']))
+  const settings = snapshotConfig(config)
+  const revocations = loadRevocations(settings)
+  const { subject: rawSubject, proof, payload, jws } = seal
+  const verifiedSubject = object(rawSubject) ? copyRecord(rawSubject) : rawSubject
+  if (!subject(verifiedSubject) || !fields(proof, ['index', 'size', 'siblings']))
     return 'seal-malformed'
-  const parsed = parse(seal, false)
+  const parsed = parse({ payload, jws }, false)
   if (typeof parsed === 'string') return parsed
-  const pin = authenticate(parsed, config.pins, 'approve')
+  const pin = authenticate(parsed, settings.pins, 'approve')
   if (typeof pin === 'string') return pin
   const { body } = parsed
   if (typeof body.scope !== 'string' || !pin.scopes?.includes(body.scope))
     return 'scope-not-accepted'
   if (
-    !integer(config.now) ||
     !integer(body.issuedAt) ||
-    body.issuedAt - config.now > 300 ||
-    (integer(body.notAfter) && config.now >= body.notAfter) ||
-    (config.maxAge !== undefined &&
-      (!integer(config.maxAge) || config.maxAge < 0 || config.now - body.issuedAt > config.maxAge))
+    body.issuedAt - settings.now > 300 ||
+    (integer(body.notAfter) && settings.now >= body.notAfter) ||
+    (settings.maxAge !== undefined &&
+      (settings.maxAge < 0 || settings.now - body.issuedAt > settings.maxAge))
   )
     return 'expired'
-  if (!validId(seal.subject.id) || seal.subject.id !== id) return 'subject-mismatch'
-  const { index, size, siblings } = seal.proof
+  if (!validId(verifiedSubject.id) || verifiedSubject.id !== id) return 'subject-mismatch'
+  const { index, size, siblings } = proof
   if (
     !integer(body.count) ||
     body.count < 1 ||
@@ -496,22 +577,23 @@ export function verifySeal(
     !integer(index) ||
     index < 0 ||
     index >= body.count ||
-    !array(siblings) ||
-    siblings.length > 12
+    !array(siblings)
   ) {
     return 'proof-invalid'
   }
+  const siblingCount = siblings.length
+  if (siblingCount > 12) return 'proof-invalid'
   const hashes = []
-  for (const sibling of siblings) {
-    const bytes = decode(sibling, 48)
+  for (let position = 0; position < siblingCount; position++) {
+    if (!Object.hasOwn(siblings, position)) return 'proof-invalid'
+    const bytes = decode(siblings[position], 48)
     if (!bytes) return 'proof-invalid'
     hashes.push(bytes)
   }
-  const root = proofRoot(index, body.count, leaf(seal.subject), hashes)
+  const root = proofRoot(index, body.count, leaf(verifiedSubject), hashes)
   if (!root || root.toString('base64url') !== body.root || hashes.length !== 0)
     return 'proof-invalid'
-  if (Buffer.from(digest).toString('base64url') !== seal.subject.digest) return 'digest-mismatch'
-  const verifiedSubject = seal.subject
+  if (Buffer.from(digest).toString('base64url') !== verifiedSubject.digest) return 'digest-mismatch'
   for (const rev of revocations) {
     if (rev.target !== body.kid || !array(rev.revokes)) continue
     if (
@@ -524,9 +606,9 @@ export function verifySeal(
     )
       return 'revoked'
   }
-  if (config.caller !== undefined) return 'caller-mismatch'
+  if (settings.caller !== undefined) return 'caller-mismatch'
   if (
-    config.assurance !== undefined ||
+    settings.assurance !== undefined ||
     hasTestArtifact(body.assurance) ||
     (object(body.assurance) && hasTestArtifact(body.assurance.evidence))
   )

@@ -179,3 +179,18 @@ fn rejects_unsafe_clock_in_programmatic_config() {
         Err(VerificationError::InvalidConfig)
     );
 }
+
+#[test]
+fn rejects_duplicate_verification_config_fields() {
+    let input = r#"{"pins":[],"now":0,"minimumSequences":{"target":1},"minimumSequences":{}}"#;
+    assert!(serde_json::from_str::<vaultkeeper_change_set::VerificationConfig>(input).is_err());
+}
+
+#[test]
+fn rejects_duplicate_pin_fields() {
+    let input =
+        r#"{"kid":"key","suite":"suite","publicKey":"key","role":"revoke","role":"approve"}"#;
+    assert!(serde_json::from_str::<vaultkeeper_change_set::Pin>(input).is_err());
+    let config = format!(r#"{{"pins":[{input}],"now":0}}"#);
+    assert!(serde_json::from_str::<vaultkeeper_change_set::VerificationConfig>(&config).is_err());
+}
