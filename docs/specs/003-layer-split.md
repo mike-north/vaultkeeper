@@ -159,13 +159,13 @@ What seals do not do:
 - **They do not show that a file is the newest one.** An older file with a valid seal still verifies.
 - **They do not protect a keeper whose own executable the agent can replace.**
 
-The pinned policy key of §5.5.3 is held in the keeper's configuration, so by TA1 the configuration is sealed.
+The owner keys the keeper pins (spec 005 §3.3) are held in its configuration, so by TA1 the configuration is sealed.
 
 Not settled here:
 
 - How the pin set, which the keeper itself writes on a first use (§3.1), is sealed. The answer must not make
   an ordinary use wait for a person (AD4) and must not hand an agent a way to seal its own entries.
-- Whether the policy signing key may be the anchor itself, and how an anchor is rotated or revoked.
+- Whether the owner key may be the anchor itself, and how an anchor is rotated or revoked.
 - How an existing, unsealed configuration is adopted. A keeper that seals whatever it finds would seal an
   agent's edits too.
 
@@ -520,13 +520,18 @@ Rules this spec proposes:
   policy and its hash. An asset the record does not list is decided by the floor and narrowing.
 - **What is signed.** `policy apply` reads each file once, shows the change and signs the hash of exactly the
   bytes shown. The record names its type and the keeper it is for.
+- **Applying.** `policy apply` tells a running keeper, which checks the new record against the signature. The
+  keeper evaluates the same bytes it hashed, never a second read of the file.
 - **Failing closed.** A file that is missing or does not match the record is a configuration error when found
   at load and a deny when found while deciding (TA2). The keeper does not fall back to an older policy it
   cannot verify. A restarted daemon denies everything until the vault is unlocked and the record is checked.
 - **Effect.** A change takes effect only through `policy apply`, and it ends every lease on an asset whose
   policy changed.
 
-**What this does not do.** The hash record is only as protected as the vault that holds it. Someone who can
+**What this does not do.** Where the owner key signs without a person (spec 005 §3.2), any process that can run
+`policy apply` can approve a policy. The property is then only that the keeper enforces the policy last
+applied. It means approved by the owner only where the owner key demands presence, and a prompt or touch does
+not show what is signed (§2.5). The hash record is only as protected as the vault that holds it. Someone who can
 write the vault can put back an older record together with the older file, or delete the record and the files,
 which returns the keeper to first use. The signature stops a forged record, not an older one. Where a process
 of the same user can write the vault (the Default tier, §2.5), rollback is prevented only against someone who

@@ -322,7 +322,7 @@ This spec uses "issue" and does not use "grant" or "mint", which spec 001 §3.3 
 | 10  | Which units come first? Money needs a price table that goes stale.                                                                                                          | Uses and model tokens.                                               |
 | 11  | When a remote keeper's token ends, can its unspent share be issued again? It can keep spending until it expires.                                                            | Not until expiry, and only from a report it signed.                  |
 | 12  | What are the `noun:verb` names, if any, for `enroll`, `use`, approving change sets, asking for revocation statements and ending a token (§4.1, §5)?                         | Name each before the token API is built.                             |
-| 13  | Who holds a pod's store key, and how is `pod:unseal` decided while the pod's policy is inside the locked vault?                                                             | The sending keeper releases it as a use under its own policy.        |
+| 13  | Who holds a pod's store key, and how is `pod:unseal` decided while the pod's approved-policy record is in the locked vault?                                                 | The sending keeper releases it as a use under its own policy.        |
 
 ## §10 Verification
 
