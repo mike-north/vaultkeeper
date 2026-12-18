@@ -222,11 +222,11 @@ impl FileBackend {
     /// publication the backup has another name for the same inode.
     async fn remove_backup_stage(&self, path: &Path) -> Result<(), VaultError> {
         match self.host.read_regular_file_snapshot(path, 0, false).await {
-            Ok(_) => self.remove_migration_backup(path).await,
+            Ok(_) => self.unlink_backup_file(path).await,
             Err(error)
                 if super::has_fs_code(&error, "EFBIG") || super::has_fs_code(&error, "EMLINK") =>
             {
-                self.remove_migration_backup(path).await
+                self.unlink_backup_file(path).await
             }
             Err(error) if super::has_fs_code(&error, "ELOOP") => {
                 self.ensure_unaliased(path).await?;
@@ -239,7 +239,7 @@ impl FileBackend {
                     }
                     // No read is needed. The directory is unaliased and the
                     // unlink removes the stage's own directory entry.
-                    self.remove_migration_backup(&path.join(name)).await?;
+                    self.unlink_backup_file(&path.join(name)).await?;
                 }
                 Ok(())
             }
@@ -564,7 +564,15 @@ impl FileBackend {
     }
 
     /// Report cleanup failure before a mutation claims the old copy is gone.
+    /// A copy with another name would outlive the unlink, so it is refused
+    /// like a multiply linked entry.
     pub(super) async fn remove_migration_backup(&self, path: &Path) -> Result<(), VaultError> {
+        self.check_record_links(path).await?;
+        self.unlink_backup_file(path).await
+    }
+
+    /// Stages are linked to their published backup by design.
+    async fn unlink_backup_file(&self, path: &Path) -> Result<(), VaultError> {
         self.host.delete_file(path).await.map_err(|error| {
             migration_error(format!(
                 "Could not remove migration backup {}: {error}",

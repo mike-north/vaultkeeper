@@ -410,6 +410,15 @@ it('marks a store with no secrets so a restored older entry is refused', async (
   await expect(readFile(entry, 'utf8')).resolves.toBe(older)
 })
 
+it('does not report a delete while a linked backup copy would survive', async () => {
+  const backup = join(store, '.backup-v1', '61.enc')
+  await mkdir(join(store, '.backup-v1'))
+  await writeFile(backup, older)
+  await link(backup, join(configDir, 'alias'))
+  await expect(new FileBackend(undefined, configDir).delete('a')).rejects.toThrow('hard link')
+  await expect(readFile(backup, 'utf8')).resolves.toBe(older)
+})
+
 it('previews, upgrades, and refuses an older record in the marked store', async () => {
   const backend = new FileBackend(undefined, configDir)
   await expect(backend.retrieve('a')).rejects.toThrow('vaultkeeper migrate')

@@ -4,7 +4,7 @@ import * as fs from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { FilesystemError, VaultError, toFilesystemError } from '../errors.js'
 import { withMarkerLock } from '../keys/state-lock.js'
-import { readFileThroughHandle, readWrapKey, replaceFile } from '../util/at-rest.js'
+import { hardLinkedFile, readFileThroughHandle, readWrapKey, replaceFile } from '../util/at-rest.js'
 import { makeOwnerOnlyDir, publishKeyFile } from '../util/publish-file.js'
 import {
   acquirePublicationLock,
@@ -175,14 +175,14 @@ async function removeBackupStage(path: string): Promise<void> {
       throw toFilesystemError(error, 'migration stage', entry, 'read')
     })
   const metadata = await inspect(path)
-  if (metadata.isFile()) return removeMigrationBackup(path)
+  if (metadata.isFile()) return unlinkBackupFile(path)
   if (!metadata.isDirectory()) throw new VaultError(`Invalid migration stage at ${path}`)
   for (const name of await names(path)) {
     const entry = join(path, name)
     if (name !== 'c' || !(await inspect(entry)).isFile()) {
       throw new VaultError(`Invalid migration stage at ${entry}`)
     }
-    await removeMigrationBackup(entry)
+    await unlinkBackupFile(entry)
   }
   await fs.rmdir(path).catch((error: unknown) => {
     throw toFilesystemError(error, 'migration stage', path, 'delete')
@@ -208,6 +208,15 @@ export async function backupsForDeletion(
 
 /** Retire recovery copies before reporting a successful delete or migration. @internal */
 export async function removeMigrationBackup(path: string): Promise<void> {
+  // A copy with another name would outlive the unlink, so it is refused like a
+  // multiply linked entry. An absent or unreadable path is left for unlink to report.
+  const metadata = await fs.lstat(path).catch(() => undefined)
+  if (metadata?.isFile() && metadata.nlink > 1) throw hardLinkedFile(path, 'migration backup')
+  await unlinkBackupFile(path)
+}
+
+/** Stages are linked to their published backup by design. */
+async function unlinkBackupFile(path: string): Promise<void> {
   await fs.unlink(path).catch((error: unknown) => {
     throw toFilesystemError(error, 'migration backup', path, 'delete')
   })

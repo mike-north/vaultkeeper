@@ -48,6 +48,28 @@ fn cli_test_env_no_config() -> (Command, TempDir) {
     (cmd, dir)
 }
 
+/// A second name for a recovery copy would outlive its removal.
+#[test]
+fn delete_refuses_a_linked_recovery_copy() {
+    let (mut seed, dir) = cli_test_env();
+    seed.args(["store", "--name", "a"])
+        .write_stdin("value")
+        .assert()
+        .success();
+    let backup = dir.path().join("file/.backup-v1/61.enc");
+    fs::create_dir(backup.parent().unwrap()).unwrap();
+    fs::write(&backup, b"older").unwrap();
+    fs::hard_link(&backup, dir.path().join("alias")).unwrap();
+    Command::cargo_bin("vaultkeeper")
+        .unwrap()
+        .env("VAULTKEEPER_CONFIG_DIR", dir.path())
+        .args(["delete", "--name", "a"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("hard link"));
+    assert!(backup.exists());
+}
+
 /// A version-one record under a fixed development key. Keeping the fixture
 /// static gives both CLIs the same pre-upgrade bytes and expected counts.
 #[test]
