@@ -16,21 +16,21 @@ This spec states a target design. It changes no committed surface artifact. It b
 
 **Stated by the owner** (2026-12-16).
 
-| Direction                                                                                                          | Where |
-| ------------------------------------------------------------------------------------------------------------------ | ----- |
-| An actor token lets its holder perform operations through vaultkeeper. It is not a credential placeholder.         | §2    |
-| People, agents, pods and daemons are actors under one model. The only thing that separates them is who supervises. | §1    |
-| An agent can be in a supervisory role over other actors. What limits an actor is the scope it was given.           | §1    |
-| Authority starts at an owner key, which is a different key from the store key.                                     | §3    |
-| The owner's private key stays in a system made to hold it. vaultkeeper asks for a signature and never handles it.  | §3    |
-| Human presence is supported and configurable, and never required.                                                  | §3    |
-| Sharing limited access with another person works like a remote vault whose daemon holds authority over that vault. | §6    |
-| `enroll` is in the first set of scopes. A supervisor enrolls keys within its own permissions.                      | §4.3  |
-| That authority only narrows is to be demonstrated with a formal model.                                             | §10   |
-| Limits count uses and model tokens. Counts live in memory, and a restarted keeper honors nothing limited.          | §4.4  |
-| The keeper is a long-running background daemon, started once with the owner key (2026-12-17).                      | §3.2  |
-| Scopes are named `noun:verb` and each names its targets. Only an explicit wildcard reaches the vault (2026-12-17). | §4.1  |
-| Issuing tokens belongs to the owner key and is never a scope. No scope has a policy noun (2026-12-17).             | §4.1  |
+| Direction                                                                                                                       | Where |
+| ------------------------------------------------------------------------------------------------------------------------------- | ----- |
+| An actor token lets its holder perform operations through vaultkeeper. It is not a credential placeholder.                      | §2    |
+| People, agents, pods and daemons are actors under one model. The only thing that separates them is who supervises.              | §1    |
+| An agent can be in a supervisory role over other actors. What limits an actor is the scope it was given.                        | §1    |
+| Authority starts at an owner key, which is a different key from the store key.                                                  | §3    |
+| The owner's private key stays in a system made to hold it. vaultkeeper asks for a signature and never handles it.               | §3    |
+| Human presence is supported and configurable, and never required.                                                               | §3    |
+| Sharing limited access with another person works like a remote vault whose daemon holds authority over that vault.              | §6    |
+| `enroll` is in the first set of scopes. A supervisor enrolls keys within its own permissions.                                   | §4.3  |
+| That authority only narrows is to be demonstrated with a formal model.                                                          | §10   |
+| Limits count uses and model tokens. Counts live in memory, and a restarted keeper honors nothing limited.                       | §4.4  |
+| The keeper is a long-running background daemon, started once with the owner key (2026-12-17).                                   | §3.2  |
+| Scopes are named `noun:verb` and each names its targets. Only an explicit wildcard reaches the vault (2026-12-17).              | §4.1  |
+| Issuing tokens belongs to the owner key and is never a scope. `policy:write` only adds policy beneath the owner's (2026-12-17). | §4.1  |
 
 **Proposed by this spec, not ratified.** Everything else. In particular: what each agreed scope lets its holder do (§4.1),
 narrowing (§4.2), the enrollment rules (§4.3), the policy chain (§4.4), metered budgets (§4.5), a second owner key (§3.3), post-quantum as the default here
@@ -140,16 +140,17 @@ target reaches nothing.
 
 These scopes are agreed (2026-12-17). Which of them ship first is open (§9).
 
-| Scope                     | Lets the holder                       | Target                       |
-| ------------------------- | ------------------------------------- | ---------------------------- |
-| `approval-request:list`   | See pending approval requests         | Secrets or pods they concern |
-| `approval-request:decide` | Approve or refuse them                | Secrets or pods they concern |
-| `lease:revoke`            | End leases                            | Secrets leased, or pods      |
-| `lease:extend`            | Extend leases                         | Secrets leased, or pods      |
-| `pod:register`            | Enroll a pod keeper's key             | Named pods                   |
-| `pod:unseal`              | Unlock a pod keeper's vault           | Named pods                   |
-| `secret:share`            | Send named secrets to a named pod     | Named secrets and pods       |
-| `secret:read`             | Read named secrets, subject to policy | Named secrets                |
+| Scope                     | Lets the holder                                  | Target                       |
+| ------------------------- | ------------------------------------------------ | ---------------------------- |
+| `approval-request:list`   | See pending approval requests                    | Secrets or pods they concern |
+| `approval-request:decide` | Approve or refuse them                           | Secrets or pods they concern |
+| `lease:revoke`            | End leases                                       | Secrets leased, or pods      |
+| `lease:extend`            | Extend leases                                    | Secrets leased, or pods      |
+| `pod:register`            | Enroll a pod keeper's key                        | Named pods                   |
+| `pod:unseal`              | Unlock a pod keeper's vault                      | Named pods                   |
+| `secret:share`            | Send named secrets to a named pod                | Named secrets and pods       |
+| `secret:read`             | Read named secrets, subject to policy            | Named secrets                |
+| `policy:write`            | Set policy beneath the owner's (spec 003 §5.5.8) | Named secrets and actors     |
 
 Rules this spec proposes for them:
 
@@ -163,8 +164,9 @@ Rules this spec proposes for them:
 - `secret:read` and `secret:share` are uses through the use flow. The chain rules of §4.4 apply, and a metered
   link refuses them (§4.5).
 
-**Issuing tokens belongs to the owner key and is never a scope.** There is no policy noun, so no token lets
-its holder change the keeper's policy. That is the owner's `policy apply` (spec 003 §5.5.6).
+**Issuing tokens belongs to the owner key and is never a scope.** `policy:write` (decided later on 2026-12-17)
+lets its holder add policy beneath the owner's for the named secrets and the actors that report to it. It never
+changes the vault policy or a policy the owner signed. Those are the owner's `policy apply` (spec 003 §5.5.6).
 
 A scope never changes what a signing key may sign: an approval key and a revocation key keep their single
 roles (spec 004 CS7). Creating or removing a pod is not a vaultkeeper operation and no scope covers it.
@@ -323,6 +325,7 @@ This spec uses "issue" and does not use "grant" or "mint", which spec 001 §3.3 
 | 11  | When a remote keeper's token ends, can its unspent share be issued again? It can keep spending until it expires.                                                            | Not until expiry, and only from a report it signed.                  |
 | 12  | What are the `noun:verb` names, if any, for `enroll`, `use`, approving change sets, asking for revocation statements and ending a token (§4.1, §5)?                         | Name each before the token API is built.                             |
 | 13  | Who holds a pod's store key, and how is `pod:unseal` decided while the pod's approved-policy record is in the locked vault?                                                 | The sending keeper releases it as a use under its own policy.        |
+| 14  | When the token of a `policy:write` holder ends, do the policies it set stay? AT4 ends what was signed under a token, and removing them widens back to the owner's policies. | Keep them until the owner removes them.                              |
 
 ## §10 Verification
 

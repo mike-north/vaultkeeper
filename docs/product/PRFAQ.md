@@ -173,6 +173,10 @@ A policy is an ordinary file you can edit with any tool. It takes effect when yo
 match, so an edit made any other way is never enforced. If your owner key signs without asking you, any process
 running as you can also run that command; turn presence on for the key if approval has to mean you.
 
+The vault also has a policy of its own that is a ceiling, such as "no lease lasts longer than 10 minutes".
+No secret's policy can exceed it. You can let an orchestrating agent narrow policy for the agents under it,
+without you, and never past what you approved.
+
 ### I build tools or libraries — why would I integrate vaultkeeper directly?
 
 Because it makes someone else's secret store your feature instead of your problem. Integrate
