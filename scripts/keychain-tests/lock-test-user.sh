@@ -5,8 +5,9 @@
 # Run it from your own admin account. Safe to run again: each setting is checked
 # first and only changed if needed.
 #
-# Note: if Remote Login or Screen Sharing currently allows "all users", creating
-# its access group limits it to the group's members (you).
+# Note: this adds you to both access groups, even if you were not in them. If
+# Remote Login or Screen Sharing currently allows "all users", creating its
+# access group limits it to the group's members (you).
 set -euo pipefail
 
 USER_NAME=vktest
@@ -25,12 +26,18 @@ else
   echo "set  $USER_NAME is hidden from the login window"
 fi
 
+# A group this run created but has not yet added you to would refuse everyone,
+# so remove it if the script stops in between.
+empty_group=""
+trap '[[ -z "$empty_group" ]] || sudo dseditgroup -o delete "$empty_group"' EXIT
+
 for group in com.apple.access_ssh com.apple.access_screensharing; do
   if dseditgroup -o read "$group" >/dev/null 2>&1; then
     echo "ok   $group exists"
   else
+    empty_group="$group"
     sudo dseditgroup -o create "$group"
-    echo "set  created $group"
+    echo "set  created $group (only its members can now use this service)"
   fi
 
   # Add you before anything else, so you are never locked out.
@@ -40,6 +47,7 @@ for group in com.apple.access_ssh com.apple.access_screensharing; do
     sudo dseditgroup -o edit -a "$me" -t user "$group"
     echo "set  added $me to $group"
   fi
+  empty_group=""
 
   if is_member "$USER_NAME" "$group"; then
     sudo dseditgroup -o edit -d "$USER_NAME" -t user "$group"
