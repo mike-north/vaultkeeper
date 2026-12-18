@@ -31,6 +31,8 @@ three states.
 | The CLI has one mode, talking to the daemon. It installs and starts the daemon itself when needed. The goal is no ceremony, not no daemon. | 2026-12-17 | §1.1, §6.3 |
 | The daemon is long-lived as a user service, or short-lived when the CLI spawns it for a CI job. Both listen on a socket and speak one protocol. | 2026-12-17 | §6.3 |
 | A set of environment variables is only a grouping. Each variable has a readable name, an opaque placeholder and its own policy. There is no set-wide policy. | 2026-12-17 | §4.1 |
+| The vault has a policy that is a ceiling: defaults and hard limits that hold whatever a secret's policy says. It is consulted first, and if it denies, the secret's policy is not consulted. | 2026-12-17 | §5.5.7 |
+| Presence stays optional. An actor the owner gave `policy:write` may set and change policy beneath the owner's, and nothing enforced is wider than what the owner approved. | 2026-12-17 | §5.5.8 |
 | Counted limits (uses and token budgets) live only in the keeper's memory, and no usage count is persisted. A restart ends them and fails closed. | 2026-12-17 | §6.2 |
 | Policy is an ordinary file on disk. The vault holds only the owner-signed hash of the approved policy, and the keeper refuses a file that does not match. `vaultkeeper policy apply` signs and records a new one. Secrecy of policy is not a goal. | 2026-12-17 | §5.5.6 |
 | Both delivery modes are supported: delegated use, and real values in variables for programs that only read variables. | 2026-12-17 | §4.4 |
@@ -215,7 +217,7 @@ Notes on the tiers:
 |---|---|---|
 | Request | Value | Who asks, which asset and operation, which sink, the evidence offered, and the time. |
 | Decision | Value | Allow with obligations, deny, or step-up with the evidence it would accept. Always a reason code (§5.3). |
-| Policy | Value | Tiers joined by severity: the native floor, the baseline, and narrowing supplied with the request. The per-asset document of §5.5.6 is the baseline. A tier other than the floor is a CEL expression over the attempt context (§5.5). Each asset has its own policy, and there is none for a set of assets (§4.1). |
+| Policy | Value | Tiers joined by severity: the native floor, the baseline, and narrowing supplied with the request. The vault policy (§5.5.7) and the per-asset document of §5.5.6 are the baseline, and delegated policies (§5.5.8) join it. A tier other than the floor is a CEL expression over the attempt context (§5.5). Each asset has its own policy and the vault has one ceiling. There is none for a set of assets (§4.1). |
 | Lease | Aggregate | Scope, holder binding, expiry, budget (limit, reserved, spent), evidence at issue, status (§6). |
 | Pin set | Aggregate | Approved hashes for each executable. A first use is recorded only after the operation succeeds. |
 | Approval request | Aggregate | Nonce, request digest, expiry, status. |
@@ -518,9 +520,10 @@ not a goal.
 
 Rules this spec proposes:
 
-- **Scope.** Each asset has its own policy document, with the 4 KB limit of §5.5.3. A use is decided by joining
-  the floor, that asset's document and any narrowing (KP2). One signed record lists every asset that has a
-  policy and its hash. An asset the record does not list is decided by the floor and narrowing.
+- **Scope.** Each asset has its own policy document, with the 4 KB limit of §5.5.3. A use is decided by joining the floor, the vault policy (§5.5.7), that asset's document,
+  any delegated policy (§5.5.8) and any narrowing (KP2). One signed record holds the hash of the vault policy and
+  of every asset that has a policy. An asset the record does not list has no policy of its own, and is still
+  bounded by the floor, the vault policy and narrowing.
 - **What is signed.** `policy apply` reads each file once, shows the change and signs the hash of exactly the
   bytes shown. The record names its type and the keeper it is for.
 - **Applying.** `policy apply` tells a running keeper, which checks the new record against the signature. The
@@ -531,9 +534,63 @@ Rules this spec proposes:
 - **Effect.** A change takes effect only through `policy apply`, and it ends every lease on an asset whose
   policy changed.
 
+#### 5.5.7 The vault policy is a ceiling (DECIDED 2026-12-17)
+
+**Property.** No policy on a secret, and no actor the owner delegated to, can allow what the vault policy
+forbids. A secret with no policy of its own is still bounded by it.
+
+- The vault has one policy. It holds defaults and hard limits, such as "no lease lasts longer than 10 minutes"
+  or "nothing leaves this machine".
+- The keeper evaluates it first after the floor. If it denies, no other policy is consulted and the attempt is denied. If it
+  allows, the secret's policy must allow too.
+- Because both must allow, a secret's policy can only narrow. The keeper does not have to prove one expression
+  narrower than another. A lint may warn about a rule the ceiling already forbids.
+
+Proposed by this spec:
+
+- The vault policy is a policy document like any other, approved the same way (§5.5.6). Only the owner changes
+  it, and no scope covers it.
+- A limit, such as the longest lease, is a declared value in the document beside the expression. Limits are a
+  closed set of kinds, each with a fixed direction, here all upper bounds. The effective value is the strictest
+  one that any policy in force declares. An unknown kind is a configuration error (KP3). A default is the value
+  used when a secret's policy declares none, and it never exceeds the vault's limit.
+- A limit on lease length bounds the lease's whole life, counted from first issue. No extension passes it.
+- A change to the vault policy ends every lease. A redeem is always decided against the vault policy now in
+  force, never only a copy in the lease record.
+
+#### 5.5.8 Delegated policy (DECIDED 2026-12-17)
+
+**Property.** Nothing the keeper enforces is ever wider than what the owner approved, and changing policy
+within that needs no person.
+
+- The owner signs once to give an actor, such as an orchestrating agent, `policy:write` over named secrets and
+  the actors that report to it (spec 005 §4.1).
+- That actor then sets and changes policy for them with `policy apply`, signing with its own key.
+
+Proposed by this spec:
+
+- A delegated policy never replaces one of the owner's. It is one more policy that must allow, evaluated after
+  the owner's. Changing or removing it can widen what it narrowed before, and never past the owner's policies.
+  The same holds for an older delegated policy that is put back.
+- Applying it is a holder-signed request (spec 005 §4), bound to this keeper and a fresh value, so a covered
+  actor cannot put an older one back. The keeper accepts it only if the signature chains to an owner token whose
+  `policy:write` covers that secret and those actors, and records its hash in a record of its own that names its
+  type, its keeper and its signer. A missing or mismatched one is a deny for those actors.
+- A delegated policy can only limit. Its limits join the strictest-value rule of §5.5.7. A declaration that
+  permits, such as the any-reader mark of §4.4, counts only in the owner's policy for that asset. In a
+  delegated policy it is an error and the policy is refused.
+- A change to a delegated policy ends every lease held by the actors it covers.
+- It applies to every attempt whose token chain includes a token of one of those actors, so a key enrolled
+  under a covered actor is covered too. A policy carried in a token (spec 005 §4.4) still applies as well: both
+  must allow. An actor that presents no token is
+  bounded by the owner's policies only. An owner who needs delegated narrowing to be unavoidable writes a
+  policy that requires an actor.
+
 **What this does not do.** Where the owner key signs without a person (spec 005 §3.2), any process that can run
-`policy apply` can approve a policy. The property is then only that the keeper enforces the policy last
-applied. It means approved by the owner only where the owner key demands presence, and a prompt or touch does
+`policy apply` with the owner key can approve a policy. The property is then only that the keeper
+enforces the policy last applied, and the ceiling holds only as far as the owner's signature does. Delegation
+(§5.5.8) gives an agent a way to change policy without the owner key. It does not take the key's use away from
+processes that can already ask for a signature. It means approved by the owner only where the owner key demands presence, and a prompt or touch does
 not show what is signed (§2.5). The hash record is only as protected as the vault that holds it. Someone who can
 write the vault can put back an older record together with the older file, or delete the record and the files,
 which returns the keeper to first use. The signature stops a forged record, not an older one. Where a process
@@ -749,7 +806,7 @@ reference.
 | 8 | How are environments delivered on Windows, which has no such pipe or socket peer check? | Not before macOS and Linux work. | §4.4, §4.5 |
 | 9 | Are environments delivered by `run` over a socket, by a named pipe, or both (§4.5)? | `run`; the pipe only as an opt-in for programs it cannot start. | §4.4 |
 | 10 | What does an automatic restart of the daemon need from the owner key and for the vault unlock, and where does the installed service's binary live? A path under an `npx` cache can vanish or be replaced. | Nothing to start it; authority the daemon already holds stays valid until it expires. | §6.3 |
-| 11 | Where the owner key signs without a person, any process that can run `policy apply` can change the policy, so the hash shows only what was last applied. Is that acceptable as the default? A CI daemon also needs a way to get an owner token and unlock its vault. | Accept it in the Default tier and say so; presence on the owner key is the opt-in that makes approval mean the owner. Specify the CI path with the daemon. | §3.2 of spec 005, §5.5.6 |
+| 11 | How does a short-lived CI daemon get an owner token and unlock its vault? | Specify it with the daemon. | §6.3 |
 
 Not covered by this spec, and left to their own: approval of a change set with one signature (spec 004), policy named
 by reference and looked up (§5.5.4), and remote approval.

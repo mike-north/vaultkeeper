@@ -82,11 +82,14 @@ keeper's socket protocol opens it to any tool in any language (a 1.0 pillar, §9
 - **Lease** — a record in the running keeper's memory: who it was issued to, one asset and operation, expiry,
   use limit, state. The holder has only a random reference to it. A restart ends every lease and every counted
   limit, so a restart or crash removes authority and never restores it.
-- **Policy** — a CEL expression over what is known about one attempt, held in an ordinary file, one per asset.
+- **Policy** — a CEL expression over what is known about one attempt, held in an ordinary file, one per asset, beneath one vault-wide
+  ceiling that no asset's policy can exceed.
   `vaultkeeper policy apply` records an owner-signed hash of it, and the keeper refuses a file that does not
   match.
 - **Actor and owner key** — people, agents, pods and daemons act under tokens signed by an owner key that
-  vaultkeeper never holds. A token names `noun:verb` operations and their targets, and authority only narrows.
+  vaultkeeper never holds. An actor given `policy:write` can
+  narrow policy for the actors that report to it without a person
+  (it binds them when they present their tokens). A token names `noun:verb` operations and their targets, and authority only narrows.
 - **Trust tier** — classification of the calling executable: `sigstore` (cryptographic
   provenance) > `registry` (approved-hash manifest, TOFU) > `unverified`. Policy can require a minimum.
 - **Presence** — a backend's ability to force a *fresh physical human action* for a specific

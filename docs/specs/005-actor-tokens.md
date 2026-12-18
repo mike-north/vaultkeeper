@@ -30,7 +30,9 @@ This spec states a target design. It changes no committed surface artifact. It b
 | Limits count uses and model tokens. Counts live in memory, and a restarted keeper honors nothing limited.          | §4.4  |
 | The keeper is a long-running background daemon, started once with the owner key (2026-12-17).                      | §3.2  |
 | Scopes are named `noun:verb` and each names its targets. Only an explicit wildcard reaches the vault (2026-12-17). | §4.1  |
-| Issuing tokens belongs to the owner key and is never a scope. No scope has a policy noun (2026-12-17).             | §4.1  |
+| Issuing tokens belongs to the owner key and is never a scope (2026-12-17).                                         | §4.1  |
+| No scope had a policy noun (2026-12-17). Superseded later that day by the row below.                               | §4.1  |
+| `policy:write` lets its holder add policy beneath the owner's, and never widen it (2026-12-17).                    | §4.1  |
 
 **Proposed by this spec, not ratified.** Everything else. In particular: what each agreed scope lets its holder do (§4.1),
 narrowing (§4.2), the enrollment rules (§4.3), the policy chain (§4.4), metered budgets (§4.5), a second owner key (§3.3), post-quantum as the default here
@@ -134,37 +136,37 @@ and policy does not deny it. Anything unknown or unverifiable is a deny (spec 00
 
 ### 4.1 Scopes
 
-A scope is a `noun:verb` operation **and the targets it applies to** (decided 2026-12-17). A target names
-secrets or pods. A scope that reaches the whole vault says so with an explicit wildcard. An empty or missing
+A scope is a `noun:verb` operation **and the targets it applies to** (decided 2026-12-17). A target names secrets, pods or actors. A scope that reaches the whole vault says so with an explicit wildcard. An empty or missing
 target reaches nothing.
 
 These scopes are agreed (2026-12-17). Which of them ship first is open (§9).
 
-| Scope                     | Lets the holder                       | Target                       |
-| ------------------------- | ------------------------------------- | ---------------------------- |
-| `approval-request:list`   | See pending approval requests         | Secrets or pods they concern |
-| `approval-request:decide` | Approve or refuse them                | Secrets or pods they concern |
-| `lease:revoke`            | End leases                            | Secrets leased, or pods      |
-| `lease:extend`            | Extend leases                         | Secrets leased, or pods      |
-| `pod:register`            | Enroll a pod keeper's key             | Named pods                   |
-| `pod:unseal`              | Unlock a pod keeper's vault           | Named pods                   |
-| `secret:share`            | Send named secrets to a named pod     | Named secrets and pods       |
-| `secret:read`             | Read named secrets, subject to policy | Named secrets                |
+| Scope                     | Lets the holder                                  | Target                       |
+| ------------------------- | ------------------------------------------------ | ---------------------------- |
+| `approval-request:list`   | See pending approval requests                    | Secrets or pods they concern |
+| `approval-request:decide` | Approve or refuse them                           | Secrets or pods they concern |
+| `lease:revoke`            | End leases                                       | Secrets leased, or pods      |
+| `lease:extend`            | Extend leases                                    | Secrets leased, or pods      |
+| `pod:register`            | Enroll a pod keeper's key                        | Named pods                   |
+| `pod:unseal`              | Unlock a pod keeper's vault                      | Named pods                   |
+| `secret:share`            | Send named secrets to a named pod                | Named secrets and pods       |
+| `secret:read`             | Read named secrets, subject to policy            | Named secrets                |
+| `policy:write`            | Set policy beneath the owner's (spec 003 §5.5.8) | Named secrets and actors     |
 
 Rules this spec proposes for them:
 
 - `pod:register` is an enrollment under §4.3. It never adds a keeper to an owner token's keeper list or to the
   keys trusted to sign shares, which only the owner does (§4.5).
 - `lease:extend` is a new decision through the use flow under the keeper's current policy, with every
-  obligation of issue, presence included. It applies only to a live lease, never adds uses or budget, never
-  passes the extender's own token expiry, and is recorded (spec 003 KP4).
+  obligation of issue, presence included. It applies only to a live lease, never adds uses or budget, never passes the extender's own token expiry or a lease-length limit in force (spec 003 §5.5.7), and is recorded (spec 003 KP4).
 - `secret:share` sends only to a pod keeper whose key an owner token names as a keeper for that pod. A key added
   by `pod:register` alone never qualifies. The share has its own `sink` class, so policy can restrict it.
 - `secret:read` and `secret:share` are uses through the use flow. The chain rules of §4.4 apply, and a metered
   link refuses them (§4.5).
 
-**Issuing tokens belongs to the owner key and is never a scope.** There is no policy noun, so no token lets
-its holder change the keeper's policy. That is the owner's `policy apply` (spec 003 §5.5.6).
+**Issuing tokens belongs to the owner key and is never a scope.** `policy:write` (decided later on 2026-12-17)
+lets its holder add policy beneath the owner's for the named secrets and the actors that report to it. It never
+changes the vault policy or a policy the owner signed. Those are the owner's `policy apply` (spec 003 §5.5.6).
 
 A scope never changes what a signing key may sign: an approval key and a revocation key keep their single
 roles (spec 004 CS7). Creating or removing a pod is not a vaultkeeper operation and no scope covers it.
@@ -308,21 +310,22 @@ This spec uses "issue" and does not use "grant" or "mint", which spec 001 §3.3 
 
 ## §9 Open questions (owner)
 
-| #   | Question                                                                                                                                                                    | Recommendation                                                       |
-| --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
-| 1   | Which agreed scopes ship first (§4.1)?                                                                                                                                      | `enroll` (already in the first set), then `approval-request:*`.      |
-| 2   | May an enrolled key enroll further, with every other rule unchanged? A lead agent that runs workers which run their own helpers needs it.                                   | Yes. The model shows authority still only narrows.                   |
-| 3   | May either owner key remove the other? If so, one stolen key can lock out the real owner.                                                                                   | Removing an owner key needs a second owner key or the recovery path. |
-| 4   | Second owner key or recovery path?                                                                                                                                          | A second hardware key, kept elsewhere.                               |
-| 5   | Is a classical suite acceptable for an owner key where no ML-DSA holder exists yet?                                                                                         | Yes, when named at creation, as spec 004 allows for approval keys.   |
-| 6   | Should signing a daemon's token also unlock its store, so starting it is one act?                                                                                           | No. Keep authority and unlock apart.                                 |
-| 7   | How long may a token for a remote keeper live before renewal?                                                                                                               | Hours to days, set per token.                                        |
-| 8   | A policy document approved for a pod keeper (spec 003 §5.5.6) says what secrets may be used, and an actor token says what may be done. Is one owner key the signer of both? | Yes, as two statement types.                                         |
-| 9   | Must a keeper detect that its record of ended tokens was deleted or rolled back?                                                                                            | Not in the first build. Keep expiry short.                           |
-| 10  | Which units come first? Money needs a price table that goes stale.                                                                                                          | Uses and model tokens.                                               |
-| 11  | When a remote keeper's token ends, can its unspent share be issued again? It can keep spending until it expires.                                                            | Not until expiry, and only from a report it signed.                  |
-| 12  | What are the `noun:verb` names, if any, for `enroll`, `use`, approving change sets, asking for revocation statements and ending a token (§4.1, §5)?                         | Name each before the token API is built.                             |
-| 13  | Who holds a pod's store key, and how is `pod:unseal` decided while the pod's approved-policy record is in the locked vault?                                                 | The sending keeper releases it as a use under its own policy.        |
+| #   | Question                                                                                                                                                                    | Recommendation                                                                                                                                                      |
+| --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | Which agreed scopes ship first (§4.1)?                                                                                                                                      | `enroll` (already in the first set), then `approval-request:*`.                                                                                                     |
+| 2   | May an enrolled key enroll further, with every other rule unchanged? A lead agent that runs workers which run their own helpers needs it.                                   | Yes. The model shows authority still only narrows.                                                                                                                  |
+| 3   | May either owner key remove the other? If so, one stolen key can lock out the real owner.                                                                                   | Removing an owner key needs a second owner key or the recovery path.                                                                                                |
+| 4   | Second owner key or recovery path?                                                                                                                                          | A second hardware key, kept elsewhere.                                                                                                                              |
+| 5   | Is a classical suite acceptable for an owner key where no ML-DSA holder exists yet?                                                                                         | Yes, when named at creation, as spec 004 allows for approval keys.                                                                                                  |
+| 6   | Should signing a daemon's token also unlock its store, so starting it is one act?                                                                                           | No. Keep authority and unlock apart.                                                                                                                                |
+| 7   | How long may a token for a remote keeper live before renewal?                                                                                                               | Hours to days, set per token.                                                                                                                                       |
+| 8   | A policy document approved for a pod keeper (spec 003 §5.5.6) says what secrets may be used, and an actor token says what may be done. Is one owner key the signer of both? | Yes, as two statement types.                                                                                                                                        |
+| 9   | Must a keeper detect that its record of ended tokens was deleted or rolled back?                                                                                            | Not in the first build. Keep expiry short.                                                                                                                          |
+| 10  | Which units come first? Money needs a price table that goes stale.                                                                                                          | Uses and model tokens.                                                                                                                                              |
+| 11  | When a remote keeper's token ends, can its unspent share be issued again? It can keep spending until it expires.                                                            | Not until expiry, and only from a report it signed.                                                                                                                 |
+| 12  | What are the `noun:verb` names, if any, for `enroll`, `use`, approving change sets, asking for revocation statements and ending a token (§4.1, §5)?                         | Name each before the token API is built.                                                                                                                            |
+| 13  | Who holds a pod's store key, and how is `pod:unseal` decided while the pod's approved-policy record is in the locked vault?                                                 | The sending keeper releases it as a use under its own policy.                                                                                                       |
+| 14  | When the token of a `policy:write` holder ends, do the policies it set stay? AT4 ends what was signed under a token, and removing them widens back to the owner's policies. | Keep them, as a stated exception to AT4, since keeping only narrows: a keeper applies an accepted delegated policy until the owner removes it, after a restart too. |
 
 ## §10 Verification
 
