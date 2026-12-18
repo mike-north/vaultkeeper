@@ -132,8 +132,7 @@ the token id, the operation, its target and a fresh value from that keeper, so a
 
 A keeper allows an operation only when all of these hold: the chain verifies to a pinned owner key, the owner
 token at the root names this keeper, every link
-is unexpired and not ended, the scope names this operation and this target, the request is signed by the holder,
-and policy does not deny it. Anything unknown or unverifiable is a deny (spec 003 KP3).
+is unexpired and not ended, the scope names this operation and this target, the request is signed by the holder, or resolves a placeholder the holder asked for in a signed request that names the channel (§4.6), and policy does not deny it. Anything unknown or unverifiable is a deny (spec 003 KP3).
 
 ### 4.1 Scopes
 
@@ -159,10 +158,10 @@ Rules this spec proposes for them:
 - `pod:register` is an enrollment under §4.3. It never adds a keeper to an owner token's keeper list or to the
   keys trusted to sign shares, which only the owner does (§4.5).
 - `lease:extend` is a new decision through the use flow under the keeper's current policy, with every
-  obligation of issue, presence included. It applies only to a live lease, never adds uses or budget, never
-  passes the extender's own token expiry, and is recorded (spec 003 KP4).
+  obligation of issue, presence included. It applies only to a live lease, never adds uses or budget, never passes the extender's own token expiry nor the expiry of any link on the lease's own chain, and is recorded (spec 003 KP4).
 - `secret:share` sends only to a pod keeper whose key an owner token names as a keeper for that pod. A key added
   by `pod:register` alone never qualifies. The share has its own `sink` class, so policy can restrict it.
+- `secret:read` and `secret:share` never reach a provider grant (§4.6 PD0).
 - `secret:read` and `secret:share` are uses through the use flow. The chain rules of §4.4 apply, and a metered
   link refuses them (§4.5).
 
@@ -270,7 +269,7 @@ and, later, money. An owner can say "up to 1,000,000 tokens, and come back for m
 **Property.** An actor can use a service within the scope it was given and never holds a credential for that
 service. Ending its token ends its access, and the credential at the service stays valid and unseen. This holds only
 where the actor cannot read the keeper's custody: a sidecar keeper or one under its own user (spec 003 §6.3). It has
-two exceptions, both made by what a scope names (PD8). This property is argued here and is not yet checked by a model (§10).
+two exceptions: access a scope itself lets an actor leave behind (PD8), and a service that echoes the credential in a response body (§7). This property is argued here and is not yet checked by a model (§10).
 
 A **provider grant** is the real credential a keeper holds for one account at one service: a static token, or an
 OAuth grant with its refresh token. It lives in custody like any other secret (spec 003). A **gateway** is the
@@ -288,10 +287,10 @@ public key, and any other keeper refuses it. `vault-setup` never copies a grant:
   the caller's bytes. It reads the method, host, port and path after normalizing (decoding, dot segments, and case of the scheme and host only), and
   the names and values of query parameters and headers (spec 003 §5.5 `fetch` fields). It refuses method-override
   headers and parameters, an encoded `/` or `\`, double encoding, duplicate query parameters, and conflicting `Host`,
-  `Content-Length` or `Transfer-Encoding`. It refuses upgrades and tunnels (`Upgrade`, `CONNECT`, h2c) unless a shape names
+  `Content-Length` or `Transfer-Encoding`. It refuses empty path segments and `;` path parameters, and matches PD8 entries as the service routes (case-insensitively where it does). It refuses upgrades and tunnels (`Upgrade`, `CONNECT`, h2c) unless a shape names
   them, and forwards caller headers by allowlist only. A request it cannot read unambiguously is a deny (spec 003 KP3).
-- **PD3. A `use` scope for a gateway names request shapes.** A shape is a method with a path prefix and any
-  required query parameter values, and for a tool server a tool name. A prefix matches whole path segments, so
+- **PD0. A provider grant is released only into its gateway's outgoing request.** `secret:read`, `secret:share` (§4.1) and every other sink refuse it, and no wildcard names it. A `use` scope on a grant with no shape reaches nothing.
+- **PD3. A `use` scope for a gateway names request shapes.** A shape names one host of the grant (scheme and port come from the grant), a method and a path prefix, the query parameters it permits and the values it requires, and for a tool server a tool name. A shape with no host matches nothing, and a parameter it does not list is refused. A prefix matches whole path segments, so
   `/repos/o/r` does not match `/repos/o/r-x`, and a narrower shape extends its parent's segments. Narrowing (§4.2) is
   a subset of shapes. A policy (§4.4) can look at what a shape cannot, such as argument names.
 - **PD4. The keeper alone refreshes.** No actor receives a refresh token or an access token. The keeper refreshes
@@ -300,12 +299,12 @@ public key, and any other keeper refuses it. `vault-setup` never copies a grant:
   the grant, and the owner signs in again. That fails closed.
 - **PD5. Ending is per actor and takes effect on open connections.** Ending an actor's token (§5) ends that actor's
   access. The keeper checks the chain again for each forwarded request and message, and closes the connections
-  served under a token when it ends or expires, or when any link above it ends or expires. Revoking the grant at the service is a separate owner act. Neither needs the
+  served under a token when it ends or expires, or when any link above it ends or expires, when the placeholder's channel ends, or when `policy apply` ends leases on the grant (spec 003 §5.5.6). Revoking the grant at the service is a separate owner act. Neither needs the
   actor's cooperation.
 - **PD6. Counts stay in memory.** Use limits and token budgets on a gateway are counted as in §4.4. A restarted
   keeper honors nothing limited until it is issued again, so a restart refuses and never refills.
-- **PD7. The keeper is the registered client.** It signs in as itself, with the owner present, through the
-  service's documented flow. It never sits between a tool and the service's own sign-in or refresh to look unchanged.
+- **PD7. The keeper is the registered client.** It signs in as itself, through the
+  service's documented flow, as an owner act outside AT6: a person completes the sign-in the service requires. It never sits between a tool and the service's own sign-in or refresh to look unchanged.
 - **PD8. Operations that outlive the token are never ambient.** An operation that issues a credential (a key, a
   token, a signed URL), returns one in a redirect or cookie, or registers a key, hook, member or integration gives
   the actor access that outlives its token. A shape reaches such an operation only if it names it. The keeper
@@ -366,12 +365,12 @@ signs the statements. A supervisor sees only the tokens beneath it.
 
 **Whether an extension needs a person is policy.** The owner's token (§4.4) carries it, and it can differ per
 service. The forms are no check, a bound on lifetime, and an approval through the flow of spec 004. Where policy requires
-approval, an enrollment is valid only with an approval statement over its id, checked at every use. The default is
+approval, an enrollment is valid only with an approval statement over its id, checked at every use. The owner token names the approval key, and "needs a person" requires that key to have presence on every use (spec 004 CS8). A request to sign from the enroller, or from any key on its chain, is refused. `approval-request:decide` (§4.1) does not produce this statement. The default is
 a bound with no person: an agent keeps its autonomy inside a limit the owner set.
 
 - **A bound on lifetime is a not-after time on the parent.** It needs no count, survives a restart, and rule 4 of
   §4.3 already enforces it. When it passes, the owner or the supervisor above issues again.
-- **A bound on the number of enrollments under one parent is a counted limit.** It is held in memory, and a restart
+- **A bound on the number of enrollments under one parent is a counted limit,** counted over distinct enrollment ids first seen by this instance. It is held in memory, and a restart
   fails closed (§4.4, PD6). Counts are cumulative: ending an enrollment frees no slot. The owner issues the parent again after a restart, since only an owner key issues tokens (§4.2).
 
 ## §5 Ending a token
@@ -455,4 +454,4 @@ tokens and enrollments, however signed, gets a key an operation, target, policy 
 the owner issued. Configurations that break a keeper rule on purpose fail; the model's README lists them. The model
 checks bounded sizes; its README gives the argument for longer chains. It predates the `noun:verb` scopes of
 §4.1 and does not cover `lease:extend`, `secret:read` or `pod:unseal`. Loss of an owner key (§3.3) is not modeled yet, and neither is a provider's usage report being wrong. A second model in the same folder checks the accounting
-of §4.5: reserving, settling, set-aside shares, restart and the overshoot bound. The gateway rules of §4.6 are not modeled yet. An extension (§4.7) is an enrollment, but the model treats targets abstractly, so prefix containment and the lifetime bound are not modeled.
+of §4.5: reserving, settling, set-aside shares, restart and the overshoot bound. The gateway rules of §4.6 are not modeled yet. An extension (§4.7) is an enrollment, but the model treats targets abstractly, so prefix containment, the lifetime bound, a grant as a target and a shape's host are not modeled.
