@@ -18,16 +18,27 @@ import * as crypto from 'node:crypto'
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { decodeProtectedHeader, flattenedVerify } from 'jose'
 import { VaultKeeper } from '../../src/index.js'
-import { AuthorizationDeniedError } from '../../src/errors.js'
+import {
+  AuthorizationDeniedError,
+  InvalidAlgorithmError,
+  InvalidKeyMaterialError,
+  NotCapableError,
+  SigningNotSupportedError,
+} from '../../src/errors.js'
 import { FileBackend } from '../../src/backend/file-backend.js'
 import * as session from '../../src/identity/session.js'
 import * as backendTypes from '../../src/backend/types.js'
 import { BackendRegistry } from '../../src/backend/registry.js'
+import { MockPresenceBackend } from '../helpers/presence-backend.js'
 
 let storageDir: string
 
 async function createVault(): Promise<VaultKeeper> {
-  return VaultKeeper.init({ skipDoctor: true, backend: new FileBackend(storageDir) })
+  return VaultKeeper.init({
+    skipDoctor: true,
+    backend: new FileBackend(storageDir),
+    configDir: storageDir,
+  })
 }
 
 beforeEach(async () => {
@@ -40,6 +51,190 @@ afterEach(async () => {
 })
 
 describe('VaultKeeper signing integration', () => {
+  // Switch custody after the keeper has admitted the old fingerprint and loaded
+  // its public key. The bound call must refuse to sign with the replacement.
+  it('withholds a signature when a key is replaced at the signing call', async () => {
+    const file = new FileBackend(storageDir)
+    const replacement = new FileBackend(path.join(storageDir, 'replacement'))
+    const id = 'signing-key:approval'
+    await replacement.generateSigningKey(id, 'ML-DSA-87')
+    const sign = vi
+      .spyOn(file, 'signForKey')
+      .mockImplementation(replacement.signForKey.bind(replacement))
+    const vault = await VaultKeeper.init({ skipDoctor: true, backend: file, configDir: storageDir })
+    const key = await vault.createSigningKey('approval', 'ML-DSA-87')
+    const token = await vault.authorizeSigningKey('approval')
+    await expect(vault.sign(token, { payload: 'bound request' })).rejects.toBeInstanceOf(
+      AuthorizationDeniedError,
+    )
+    expect(sign).toHaveBeenCalledExactlyOnceWith(id, key.kid, key.algorithm, expect.any(Buffer))
+    const audit = await fs.readFile(path.join(storageDir, 'keeper-audit-node.jsonl'), 'utf8')
+    expect(audit).toContain('"outcome":"backend-failed"')
+    expect(audit).not.toContain('"outcome":"released"')
+  })
+
+  // Presence capabilities are a preflight report. Only the outcome of this
+  // signature can supply its evidence.
+  it('withholds a valid signature when a capable backend returns no presence evidence', async () => {
+    class ProbeOnlyBackend extends FileBackend {
+      getCapabilities() {
+        return Promise.resolve({
+          presencePerUse: true,
+          presenceEnforcedOperations: ['sign' as const],
+        })
+      }
+    }
+    const backend = new ProbeOnlyBackend(storageDir)
+    const sign = vi.spyOn(backend, 'signForKey')
+    const vault = await VaultKeeper.init({ skipDoctor: true, backend, configDir: storageDir })
+    await vault.createSigningKey('approval', 'ML-DSA-87')
+    const token = await vault.authorizeSigningKey('approval')
+    await expect(
+      vault.sign(token, { payload: 'presence' }, { requirePresencePerUse: true }),
+    ).rejects.toBeInstanceOf(NotCapableError)
+    expect(sign).toHaveBeenCalledTimes(1)
+    const audit = await fs.readFile(path.join(storageDir, 'keeper-audit-node.jsonl'), 'utf8')
+    expect(audit).toContain('"reason":"presence-not-proven"')
+    expect(audit).not.toContain('"outcome":"released"')
+  })
+
+  it('records fresh presence on the matching release and preserves binary payload bytes', async () => {
+    const backend = new MockPresenceBackend()
+    const vault = await VaultKeeper.init({ skipDoctor: true, backend, configDir: storageDir })
+    const key = await vault.createSigningKey('approval', 'ML-DSA-87')
+    const token = await vault.authorizeSigningKey('approval')
+    backend.arm('approve', 1)
+    const payload = Buffer.from([0, 255, 128, 46])
+    const { result } = await vault.sign(token, { payload }, { requirePresencePerUse: true })
+    await expect(
+      VaultKeeper.verify({ payload, jws: result.jws, publicKey: key.publicKeyPem }),
+    ).resolves.toBe(true)
+    const audit = await fs.readFile(path.join(storageDir, 'keeper-audit-node.jsonl'), 'utf8')
+    const records: unknown[] = audit
+      .trim()
+      .split('\n')
+      .map((line): unknown => JSON.parse(line))
+    const admission = records[2]
+    const anyString: unknown = expect.any(String)
+    const anyNumber: unknown = expect.any(Number)
+    expect(admission).toMatchObject({
+      outcome: 'decision',
+      evidence: null,
+      attemptId: anyString,
+    })
+    expect(records.at(-1)).toMatchObject({
+      ...(admission && typeof admission === 'object' ? admission : {}),
+      outcome: 'released',
+      evidence: {
+        mechanism: 'simulated-presence',
+        at: anyNumber,
+        perApprovalAction: true,
+      },
+    })
+  })
+
+  it('verifies the returned signature before recording release', async () => {
+    const backend = new FileBackend(storageDir)
+    vi.spyOn(backend, 'signForKey').mockResolvedValue({ signature: Buffer.alloc(4627) })
+    const vault = await VaultKeeper.init({ skipDoctor: true, backend, configDir: storageDir })
+    await vault.createSigningKey('approval', 'ML-DSA-87')
+    const token = await vault.authorizeSigningKey('approval')
+    await expect(vault.sign(token, { payload: 'verify before release' })).rejects.toBeInstanceOf(
+      AuthorizationDeniedError,
+    )
+    const audit = await fs.readFile(path.join(storageDir, 'keeper-audit-node.jsonl'), 'utf8')
+    expect(audit).toContain('"outcome":"backend-failed"')
+    expect(audit).not.toContain('"outcome":"released"')
+  })
+
+  it('requires the fingerprint to identify the exported SPKI before issuing authority', async () => {
+    const backend = new FileBackend(storageDir)
+    const vault = await VaultKeeper.init({ skipDoctor: true, backend, configDir: storageDir })
+    const enrolled = await vault.createSigningKey('approval', 'ML-DSA-87')
+    vi.spyOn(backend, 'getPublicKey').mockResolvedValue({
+      ...enrolled,
+      kid: 'different-fingerprint',
+    })
+    await expect(vault.authorizeSigningKey('approval')).rejects.toBeInstanceOf(
+      AuthorizationDeniedError,
+    )
+  })
+
+  it('reports unparseable signing key metadata as invalid key material', async () => {
+    const backend = new FileBackend(storageDir)
+    const vault = await VaultKeeper.init({ skipDoctor: true, backend, configDir: storageDir })
+    const enrolled = await vault.createSigningKey('approval', 'ML-DSA-87')
+    vi.spyOn(backend, 'getPublicKey').mockResolvedValue({
+      ...enrolled,
+      publicKeyPem: 'invalid SPKI',
+    })
+    await expect(vault.authorizeSigningKey('approval')).rejects.toBeInstanceOf(
+      InvalidKeyMaterialError,
+    )
+  })
+
+  it('does not accept a backend that supplies only name-based signing', async () => {
+    const file = new FileBackend(storageDir)
+    const legacy = {
+      type: 'legacy-signer',
+      displayName: 'Legacy signer',
+      isAvailable: file.isAvailable.bind(file),
+      store: file.store.bind(file),
+      retrieve: file.retrieve.bind(file),
+      delete: file.delete.bind(file),
+      exists: file.exists.bind(file),
+      generateSigningKey: vi.fn(file.generateSigningKey.bind(file)),
+      getPublicKey: file.getPublicKey.bind(file),
+      signWithKey: vi.fn(),
+    }
+    const vault = await VaultKeeper.init({
+      skipDoctor: true,
+      backend: legacy,
+      configDir: storageDir,
+    })
+    await expect(vault.createSigningKey('approval', 'ML-DSA-87')).rejects.toBeInstanceOf(
+      SigningNotSupportedError,
+    )
+    expect(legacy.generateSigningKey).not.toHaveBeenCalled()
+  })
+
+  it('refuses a supported suite when the configured backend does not advertise it', async () => {
+    const backend = new FileBackend(storageDir)
+    vi.spyOn(backend, 'signingSuites').mockResolvedValue([])
+    const generate = vi.spyOn(backend, 'generateSigningKey')
+    const vault = await VaultKeeper.init({ skipDoctor: true, backend, configDir: storageDir })
+    await expect(vault.createSigningKey('approval', 'ML-DSA-87')).rejects.toMatchObject({
+      algorithm: 'ML-DSA-87',
+      allowed: [],
+    })
+    expect(generate).not.toHaveBeenCalled()
+  })
+
+  it('refuses enrollment before generation when the decision cannot be recorded', async () => {
+    const backend = new FileBackend(storageDir)
+    const generate = vi.spyOn(backend, 'generateSigningKey')
+    const vault = await VaultKeeper.init({ skipDoctor: true, backend, configDir: storageDir })
+    await fs.mkdir(path.join(storageDir, 'keeper-audit-node.jsonl'))
+    await expect(vault.createSigningKey('approval', 'ML-DSA-87')).rejects.toBeInstanceOf(
+      AuthorizationDeniedError,
+    )
+    expect(generate).not.toHaveBeenCalled()
+  })
+
+  it.each(['Ed25519', 'ES256', 'ML-DSA-65'])(
+    'refuses unsupported suite %s before enrollment',
+    async (algorithm) => {
+      const backend = new FileBackend(storageDir)
+      const generate = vi.spyOn(backend, 'generateSigningKey')
+      const vault = await VaultKeeper.init({ skipDoctor: true, backend, configDir: storageDir })
+      // @ts-expect-error -- Runtime validation also protects untyped SDK callers.
+      await expect(vault.createSigningKey('approval', algorithm)).rejects.toBeInstanceOf(
+        InvalidAlgorithmError,
+      )
+      expect(generate).not.toHaveBeenCalled()
+    },
+  )
+
   it('full flow: create → export → sign → static verify', async () => {
     const vault = await createVault()
     const created = await vault.createSigningKey('approval', 'ML-DSA-87')
@@ -76,8 +271,8 @@ describe('VaultKeeper signing integration', () => {
       expect(firstPublicKey.kid).not.toBe(secondPublicKey.kid)
       const firstToken = await firstVault.authorizeSigningKey('overlapping')
       const secondToken = await secondVault.authorizeSigningKey('overlapping')
-      const firstSign = vi.spyOn(firstBackend, 'signWithKey')
-      const secondSign = vi.spyOn(secondBackend, 'signWithKey')
+      const firstSign = vi.spyOn(firstBackend, 'signForKey')
+      const secondSign = vi.spyOn(secondBackend, 'signForKey')
       const presenceProbe = vi.spyOn(backendTypes, 'getBackendCapabilities')
       const denial = new AuthorizationDeniedError(
         'Capability token was issued by another vault instance',
@@ -109,10 +304,14 @@ describe('VaultKeeper signing integration', () => {
       }
       expect(firstSign).toHaveBeenCalledExactlyOnceWith(
         'signing-key:overlapping',
+        firstPublicKey.kid,
+        firstPublicKey.algorithm,
         expect.any(Uint8Array),
       )
       expect(secondSign).toHaveBeenCalledExactlyOnceWith(
         'signing-key:overlapping',
+        secondPublicKey.kid,
+        secondPublicKey.algorithm,
         expect.any(Uint8Array),
       )
     } finally {

@@ -82,7 +82,7 @@ describe('TestVault.signCeremony', () => {
     const token = await vault.keeper.authorizeSigningKey('short-lived')
     // Simulate the key vanishing between authorize and sign (e.g. rotated
     // away) via fault injection targeting the sign-time backend call.
-    vault.backend.injectFault('signWithKey', 'key-absent')
+    vault.backend.injectFault('signForKey', 'key-absent')
     await expect(vault.keeper.sign(token, { payload: 'x' })).rejects.toBeInstanceOf(
       SigningKeyNotFoundError,
     )

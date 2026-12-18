@@ -217,20 +217,6 @@ impl SigningBackend for InMemoryBackend {
         })
     }
 
-    async fn sign_with_key(&self, id: &str, data: &[u8]) -> Result<Vec<u8>, VaultError> {
-        let signing_keys = self
-            .signing_keys
-            .lock()
-            .expect("signing key store lock poisoned");
-        let signing_key = signing_keys
-            .get(id)
-            .ok_or_else(|| VaultError::SigningKeyNotFound {
-                message: format!("Signing key not found: {id}"),
-                id: id.to_string(),
-            })?;
-        Ok(ml_dsa::sign(signing_key, data))
-    }
-
     async fn sign_for_key(
         &self,
         id: &str,
@@ -375,7 +361,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sign_with_key_produces_a_signature_verifiable_against_the_public_key() {
+    async fn sign_for_key_produces_a_signature_verifiable_against_the_public_key() {
         let backend = InMemoryBackend::new();
         backend
             .generate_signing_key("my-key", SigningAlgorithm::MlDsa87)
@@ -384,7 +370,11 @@ mod tests {
 
         let public_key = backend.get_public_key("my-key").await.unwrap();
         let message = b"vaultkeeper issue #312";
-        let signature = backend.sign_with_key("my-key", message).await.unwrap();
+        let signature = backend
+            .sign_for_key("my-key", &public_key.kid, public_key.algorithm, message)
+            .await
+            .unwrap()
+            .value;
 
         let verifying_key =
             crate::signing::ml_dsa::parse_public_key_pem(&public_key.public_key_pem).unwrap();
@@ -397,10 +387,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sign_with_key_absent_id_returns_typed_error_not_panic() {
+    async fn sign_for_key_absent_id_returns_typed_error_not_panic() {
         let backend = InMemoryBackend::new();
         let err = backend
-            .sign_with_key("no-such-key", b"data")
+            .sign_for_key("no-such-key", "missing", SigningAlgorithm::MlDsa87, b"data")
             .await
             .unwrap_err();
         assert!(matches!(err, VaultError::SigningKeyNotFound { id, .. } if id == "no-such-key"));
@@ -436,9 +426,15 @@ mod tests {
             .unwrap();
         let public_key = backend.get_public_key("tamper-me").await.unwrap();
         let mut signature = backend
-            .sign_with_key("tamper-me", b"original message")
+            .sign_for_key(
+                "tamper-me",
+                &public_key.kid,
+                public_key.algorithm,
+                b"original message",
+            )
             .await
-            .unwrap();
+            .unwrap()
+            .value;
         signature[0] ^= 0xff;
 
         let verifying_key =
@@ -477,8 +473,12 @@ mod tests {
         let secret = backend.retrieve("shared-name").await.unwrap();
         assert_eq!(secret.as_bytes(), b"the-secret-value");
 
-        let signature = backend.sign_with_key("shared-name", b"msg").await.unwrap();
         let public_key = backend.get_public_key("shared-name").await.unwrap();
+        let signature = backend
+            .sign_for_key("shared-name", &public_key.kid, public_key.algorithm, b"msg")
+            .await
+            .unwrap()
+            .value;
         let verifying_key =
             crate::signing::ml_dsa::parse_public_key_pem(&public_key.public_key_pem).unwrap();
         assert!(crate::signing::ml_dsa::verify(
@@ -490,7 +490,11 @@ mod tests {
         backend.delete("shared-name").await.unwrap();
         assert!(!backend.exists("shared-name").await.unwrap());
 
-        let signature_after_delete = backend.sign_with_key("shared-name", b"msg").await.unwrap();
+        let signature_after_delete = backend
+            .sign_for_key("shared-name", &public_key.kid, public_key.algorithm, b"msg")
+            .await
+            .unwrap()
+            .value;
         assert!(crate::signing::ml_dsa::verify(
             &verifying_key,
             b"msg",

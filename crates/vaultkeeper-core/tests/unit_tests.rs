@@ -2573,15 +2573,7 @@ mod signing {
             })
         }
 
-        async fn sign_with_key(&self, id: &str, data: &[u8]) -> Result<Vec<u8>, VaultError> {
-            let keys = self.keys.lock().expect("lock poisoned");
-            let signing_key = keys.get(id).ok_or_else(|| VaultError::SigningKeyNotFound {
-                message: format!("signing key not found: {id}"),
-                id: id.to_string(),
-            })?;
-            Ok(ml_dsa::sign(signing_key, data))
-        }
-
+        /// Hold the selected fixture key through validation and signing.
         async fn sign_for_key(
             &self,
             id: &str,
@@ -2594,8 +2586,14 @@ mod signing {
                 message: format!("signing key not found: {id}"),
                 id: id.to_owned(),
             })?;
-            assert_eq!(algorithm, SigningAlgorithm::MlDsa87);
-            assert_eq!(kid, kid_for_verifying_key(&ml_dsa::verifying_key(key)));
+            if algorithm != SigningAlgorithm::MlDsa87
+                || kid != kid_for_verifying_key(&ml_dsa::verifying_key(key))
+            {
+                return Err(VaultError::AuthorizationDenied {
+                    message: "Fixture key does not match the authorized fingerprint and suite."
+                        .into(),
+                });
+            }
             Ok(vaultkeeper_core::backend::CustodyOutcome::new(
                 ml_dsa::sign(key, data),
             ))
@@ -2912,9 +2910,7 @@ mod signing {
         let backend = FixtureSigningBackend::new();
         // "k1" is the backend's own (opaque) storage id for the key — NOT
         // the JWS `kid`, which is always the public key's derived value
-        // (mirrors `VaultKeeper.sign` calling
-        // `createDetachedJws(claims, payload, (data) =>
-        // backend.signWithKey(claims.backendRef, data))` in vault.ts).
+        // used by the keeper for key-bound signing.
         const BACKEND_KEY_ID: &str = "k1";
         backend
             .generate_signing_key(BACKEND_KEY_ID, SigningAlgorithm::MlDsa87)
@@ -2954,7 +2950,10 @@ mod signing {
     #[tokio::test]
     async fn signing_backend_sign_with_unknown_key_errors() {
         let backend = FixtureSigningBackend::new();
-        let err = backend.sign_with_key("missing", b"data").await.unwrap_err();
+        let err = backend
+            .sign_for_key("missing", "missing", SigningAlgorithm::MlDsa87, b"data")
+            .await
+            .unwrap_err();
         assert!(matches!(err, VaultError::SigningKeyNotFound { .. }));
     }
 

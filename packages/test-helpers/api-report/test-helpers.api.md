@@ -12,6 +12,7 @@ import { PresenceOperation } from 'vaultkeeper';
 import { SetupOptionsBase } from 'vaultkeeper';
 import { SigningAlgorithm } from 'vaultkeeper';
 import { SigningBackend } from 'vaultkeeper';
+import { SigningOutcome } from 'vaultkeeper';
 import { SigningPublicKey } from 'vaultkeeper';
 import { VaultKeeper } from 'vaultkeeper';
 
@@ -54,8 +55,8 @@ export class InMemoryBackend implements ListableBackend, SigningBackend, Presenc
     list(): Promise<string[]>;
     // (undocumented)
     retrieve(id: string): Promise<string>;
-    // (undocumented)
-    signWithKey(id: string, data: Buffer_2): Promise<Buffer_2>;
+    signForKey(id: string, kid: string, algorithm: SigningAlgorithm, data: Buffer_2): Promise<SigningOutcome>;
+    signingSuites(): Promise<readonly SigningAlgorithm[]>;
     get size(): number;
     // (undocumented)
     store(id: string, secret: string): Promise<void>;
@@ -64,7 +65,7 @@ export class InMemoryBackend implements ListableBackend, SigningBackend, Presenc
 }
 
 // @public
-export type InMemoryBackendFaultOperation = 'store' | 'retrieve' | 'delete' | 'exists' | 'list' | 'generateSigningKey' | 'getPublicKey' | 'signWithKey';
+export type InMemoryBackendFaultOperation = 'store' | 'retrieve' | 'delete' | 'exists' | 'list' | 'generateSigningKey' | 'getPublicKey' | 'signForKey';
 
 // @public
 export type PresenceSimulatorArmedOutcome = Exclude<PresenceSimulatorOutcome, 'not-capable'>;
@@ -90,8 +91,8 @@ export class PresenceSimulatorBackend implements ListableBackend, SigningBackend
     list(): Promise<string[]>;
     // (undocumented)
     retrieve(id: string): Promise<string>;
-    // (undocumented)
-    signWithKey(id: string, data: Buffer_2): Promise<Buffer_2>;
+    signForKey(id: string, kid: string, algorithm: SigningAlgorithm, data: Buffer_2): Promise<SigningOutcome>;
+    signingSuites(): Promise<readonly SigningAlgorithm[]>;
     // (undocumented)
     store(id: string, secret: string): Promise<void>;
     // (undocumented)

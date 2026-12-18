@@ -9,7 +9,7 @@ use base64ct::{Base64UrlUnpadded, Encoding};
 use serde::Serialize;
 use sha2::{Digest, Sha384};
 use vaultkeeper_custody::{
-    SigningAlgorithm, SigningPublicKey, VaultError, backend::SigningBackend,
+    SigningAlgorithm, SigningPublicKey, VaultError, backend::SigningBackend, signing::ml_dsa,
 };
 use zeroize::Zeroizing;
 
@@ -79,6 +79,12 @@ struct Authorized<T>(T);
 struct KeyLookup<'a>(&'a str);
 struct PresenceProbe;
 
+/// New custody state is authorized for a name and suite in its own audit domain.
+struct Enrollment<'a> {
+    key_ref: &'a str,
+    algorithm: SigningAlgorithm,
+}
+
 /// The complete bytes authorized for signing and the identity custody must check.
 struct Signature<'a> {
     request: SignRequest<'a>,
@@ -97,6 +103,54 @@ impl<A: AuditSink> SigningKeeper<A> {
     /// The configured backend type used to bind leases to their signing route.
     pub fn backend_type(&self) -> &str {
         self.custody.backend_type()
+    }
+
+    /// Enroll a key only after recording the decision and confirming the
+    /// configured backend advertises the suite. Return its checked public identity.
+    pub async fn enroll_key(
+        &self,
+        key_ref: &str,
+        suite: &str,
+    ) -> Result<SigningPublicKey, VaultError> {
+        let algorithm = SigningAlgorithm::from_jose_alg(suite);
+        let digest = RequestDigest::from_fields([
+            b"vaultkeeper-signing-key-enrollment-v1".as_slice(),
+            self.backend_type().as_bytes(),
+            key_ref.as_bytes(),
+            suite.as_bytes(),
+        ]);
+        let reason = if key_ref.is_empty() || algorithm.is_none() {
+            Reason::PolicyError
+        } else {
+            Reason::Allowed
+        };
+        let record = Self::decision(digest, reason);
+        self.acknowledge(&record).await?;
+        let algorithm = algorithm.ok_or_else(|| Self::unsupported_suite(suite))?;
+        if reason != Reason::Allowed {
+            return Err(VaultError::AuthorizationDenied {
+                message: KeeperError::Denied(reason).to_string(),
+            });
+        }
+        let result = self
+            .custody
+            .enroll(Authorized(Enrollment { key_ref, algorithm }))
+            .await;
+        self.finish_custody(record, result).await
+    }
+
+    /// Identify a suite this keeper build cannot authorize.
+    fn unsupported_suite(suite: &str) -> VaultError {
+        VaultError::InvalidAlgorithm {
+            message:
+                "The requested signing suite is unsupported. Use a supported detached JWS suite."
+                    .into(),
+            algorithm: suite.into(),
+            allowed: SigningAlgorithm::ALL
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+        }
     }
 
     /// Retrieve the public identity enrolled at `key_ref` for lease issuance.
@@ -148,16 +202,7 @@ impl<A: AuditSink> SigningKeeper<A> {
         self.acknowledge(&record).await?;
         if reason != Reason::Allowed {
             if algorithm.is_none() && reason == Reason::PolicyError {
-                return Err(VaultError::InvalidAlgorithm {
-                    message: "Signing was refused because the requested suite is unsupported. \
-                              Use a supported detached JWS suite and a lease for that key."
-                        .into(),
-                    algorithm: request.suite.into(),
-                    allowed: SigningAlgorithm::ALL
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect(),
-                });
+                return Err(Self::unsupported_suite(request.suite));
             }
             return Err(VaultError::AuthorizationDenied {
                 message: KeeperError::Denied(reason).to_string(),
@@ -313,8 +358,9 @@ impl<A: AuditSink> SigningKeeper<A> {
         };
         VaultError::NotCapable {
             message: format!(
-                "The signature was withheld because {why}. Use a signing backend that \
-                              can attest a fresh action for each signature and retry."
+                "The signature was withheld by the active backend ('{}') because {why}. \
+                 Use a signing backend that can attest a fresh action for each signature and retry.",
+                self.backend_type(),
             ),
             backend_type: self.backend_type().into(),
             capability: "presencePerUse".into(),
@@ -351,6 +397,31 @@ mod custody {
         kid: &'a str,
     }
 
+    /// Parse the suite's public key and derive its fingerprint independently
+    /// of custody metadata. The parsed key stays pinned across the signing call.
+    fn checked_key(
+        public: &SigningPublicKey,
+        kid: &str,
+        algorithm: SigningAlgorithm,
+    ) -> Result<ml_dsa::VerifyingKey, VaultError> {
+        let mismatch = || {
+            VaultError::AuthorizationDenied {
+            message: "The enrolled signing key does not match the authorized key and suite. Obtain a new authorization for the intended key.".into(),
+        }
+        };
+        if public.algorithm != algorithm
+            || public.kid != kid
+            || algorithm != SigningAlgorithm::MlDsa87
+        {
+            return Err(mismatch());
+        }
+        let key = ml_dsa::parse_public_key_pem(&public.public_key_pem)?;
+        if ml_dsa::kid_for_verifying_key(&key) != kid {
+            return Err(mismatch());
+        }
+        Ok(key)
+    }
+
     impl SigningCustody {
         pub(super) fn new(backend: Box<dyn SigningBackend>) -> Self {
             Self(backend)
@@ -365,7 +436,28 @@ mod custody {
             authorization: Authorized<KeyLookup<'_>>,
         ) -> Result<SigningPublicKey, VaultError> {
             let Authorized(KeyLookup(key_ref)) = authorization;
-            self.0.get_public_key(key_ref).await
+            let public = self.0.get_public_key(key_ref).await?;
+            checked_key(&public, &public.kid, public.algorithm)?;
+            Ok(public)
+        }
+
+        pub(super) async fn enroll(
+            &self,
+            authorization: Authorized<Enrollment<'_>>,
+        ) -> Result<SigningPublicKey, VaultError> {
+            let Authorized(Enrollment { key_ref, algorithm }) = authorization;
+            let suites = self.0.signing_suites().await?;
+            if !suites.contains(&algorithm) {
+                return Err(VaultError::InvalidAlgorithm {
+                    message: "The configured backend does not advertise this signing suite. Choose an advertised suite or another backend.".into(),
+                    algorithm: algorithm.to_string(),
+                    allowed: suites.iter().map(ToString::to_string).collect(),
+                });
+            }
+            self.0.generate_signing_key(key_ref, algorithm).await?;
+            let public = self.0.get_public_key(key_ref).await?;
+            checked_key(&public, &public.kid, algorithm)?;
+            Ok(public)
         }
 
         pub(super) async fn probe(
@@ -382,6 +474,8 @@ mod custody {
             authorization: Authorized<Signature<'_>>,
         ) -> Result<(String, CustodyOutcome<Vec<u8>>), VaultError> {
             let Authorized(Signature { request, algorithm }) = authorization;
+            let public = self.0.get_public_key(request.key_ref).await?;
+            let key = checked_key(&public, request.kid, algorithm)?;
             let header = ProtectedHeader {
                 alg: algorithm.jose_alg(),
                 b64: false,
@@ -402,6 +496,11 @@ mod custody {
                 .0
                 .sign_for_key(request.key_ref, request.kid, algorithm, &input)
                 .await?;
+            if !ml_dsa::verify(&key, &input, &outcome.value) {
+                return Err(VaultError::AuthorizationDenied {
+                    message: "The backend signature did not verify against the authorized key and suite. Check the backend and key enrollment, then retry.".into(),
+                });
+            }
             Ok((protected, outcome))
         }
     }

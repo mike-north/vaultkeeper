@@ -253,12 +253,15 @@ export async function getBackendCapabilities(backend: SecretBackend): Promise<Ba
  * @public
  */
 export interface SigningBackend extends SecretBackend {
+  /** Suites currently available for enrollment on this instance. */
+  signingSuites(): Promise<readonly import('../types.js').SigningAlgorithm[]>
+
   /**
-   * Enroll a new signing keypair under `id`.
+   * Enroll a new signing keypair under `id`. Refuse an unadvertised suite
+   * before generating or writing key material.
    * @param id - Namespaced signing-key identifier.
    * @param algorithm - The JOSE algorithm to generate a key for.
-   * @throws If a signing key already exists under `id`, or `algorithm` is not
-   *   supported by this backend.
+   * @throws If a signing key already exists under `id`, or the suite is unavailable.
    */
   generateSigningKey(id: string, algorithm: import('../types.js').SigningAlgorithm): Promise<void>
 
@@ -270,13 +273,35 @@ export interface SigningBackend extends SecretBackend {
   getPublicKey(id: string): Promise<import('../types.js').SigningPublicKey>
 
   /**
-   * Sign `data` with the private key stored under `id`, returning the raw
-   * signature bytes. The private key never leaves the backend.
+   * Sign only when the key at `id` has the requested fingerprint and suite.
+   * Check and sign using the same key instance, even during key replacement.
    * @param id - Namespaced signing-key identifier.
-   * @param data - The exact bytes to sign (e.g. a JWS signing input).
-   * @throws A `SigningKeyNotFoundError` if no signing key exists under `id`.
+   * @param kid - SHA-384 fingerprint of the authorized SPKI, encoded as base64url.
+   * @param algorithm - Authorized JOSE signing algorithm.
+   * @param data - Exact signing input. Copy it if retaining it past this call.
    */
-  signWithKey(id: string, data: Buffer): Promise<Buffer>
+  signForKey(
+    id: string,
+    kid: string,
+    algorithm: import('../types.js').SigningAlgorithm,
+    data: Buffer,
+  ): Promise<SigningOutcome>
+}
+
+/**
+ * A raw signature and optional facts established by the call that produced it.
+ * @public
+ */
+export interface SigningOutcome {
+  /** Signature over the exact bytes supplied to the signing backend. */
+  readonly signature: Buffer
+  /** Custody-assigned version of the signing key, when available. */
+  readonly version?: string
+  /**
+   * Fresh human action required and observed for this signature, using Unix
+   * seconds. A capability report or prior approval supplies no such evidence.
+   */
+  readonly evidence?: { readonly mechanism: string; readonly at: number }
 }
 
 /**
@@ -285,11 +310,13 @@ export interface SigningBackend extends SecretBackend {
  */
 export function isSigningBackend(backend: SecretBackend): backend is SigningBackend {
   return (
+    'signingSuites' in backend &&
+    typeof backend.signingSuites === 'function' &&
     'generateSigningKey' in backend &&
     typeof backend.generateSigningKey === 'function' &&
     'getPublicKey' in backend &&
     typeof backend.getPublicKey === 'function' &&
-    'signWithKey' in backend &&
-    typeof backend.signWithKey === 'function'
+    'signForKey' in backend &&
+    typeof backend.signForKey === 'function'
   )
 }

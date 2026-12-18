@@ -308,6 +308,12 @@ export function migrateStoreVault(key: Uint8Array, vault_json: string, marked: b
 export function runHostCustody(host: any, audit_host: any, operation: HostCustodyOperation, id: string, secret: Uint8Array, require_presence: boolean): Promise<any>;
 
 /**
+ * Dispatch signing operations from a trusted local SDK. The SDK validates its
+ * process-local capability before submitting a sign request to this port.
+ */
+export function runHostSigning(host: any, audit_host: any, id: string, command: string, payload: Uint8Array, require_presence: boolean): Promise<any>;
+
+/**
  * Check that every entry of a vault decrypts under its id, returning nothing.
  *
  * # Errors

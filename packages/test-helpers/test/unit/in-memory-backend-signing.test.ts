@@ -21,7 +21,12 @@ describe('InMemoryBackend — SigningBackend', () => {
     expect(publicKey.kid).toEqual(expect.any(String))
 
     const payload = Buffer.from('the exact bytes to sign', 'utf8')
-    const signature = await backend.signWithKey('doc-signer', payload)
+    const { signature } = await backend.signForKey(
+      'doc-signer',
+      publicKey.kid,
+      publicKey.algorithm,
+      payload,
+    )
 
     const verifyingKey = crypto.createPublicKey(publicKey.publicKeyPem)
     const valid = crypto.verify(null, payload, verifyingKey, signature)
@@ -48,7 +53,7 @@ describe('InMemoryBackend — SigningBackend', () => {
     }
     expect(publicKey.publicKeyPem).not.toContain('PRIVATE KEY')
     // No enumerable own property on the backend instance holds a raw KeyObject
-    // or PEM string reachable without going through signWithKey().
+    // or PEM string reachable without going through signForKey().
     for (const value of Object.values(backend)) {
       expect(typeof value === 'string' ? value : '').not.toContain('PRIVATE KEY')
     }
@@ -56,9 +61,9 @@ describe('InMemoryBackend — SigningBackend', () => {
 
   it('rejects signing/exporting a key that was never enrolled with SigningKeyNotFoundError', async () => {
     await expect(backend.getPublicKey('missing')).rejects.toBeInstanceOf(SigningKeyNotFoundError)
-    await expect(backend.signWithKey('missing', Buffer.from('x'))).rejects.toBeInstanceOf(
-      SigningKeyNotFoundError,
-    )
+    await expect(
+      backend.signForKey('missing', 'missing', 'ML-DSA-87', Buffer.from('x')),
+    ).rejects.toBeInstanceOf(SigningKeyNotFoundError)
   })
 
   it('refuses to silently replace an existing signing key', async () => {

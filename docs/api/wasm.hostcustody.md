@@ -80,6 +80,20 @@ Remove a named secret after the keeper acknowledges the deletion.
 </td></tr>
 <tr><td>
 
+[enrollSigningKey(id, suite)](./wasm.hostcustody.enrollsigningkey.md)
+
+
+</td><td>
+
+
+</td><td>
+
+Enroll a key after the keeper records the decision and checks the suite.
+
+
+</td></tr>
+<tr><td>
+
 [exists(id)](./wasm.hostcustody.exists.md)
 
 
@@ -117,6 +131,34 @@ Inspect the live instance after the keeper acknowledges the capability probe.
 </td><td>
 
 Inspect capabilities for a named read or signing operation, binding the audit record to it.
+
+
+</td></tr>
+<tr><td>
+
+[getSigningPublicKey(id)](./wasm.hostcustody.getsigningpublickey.md)
+
+
+</td><td>
+
+
+</td><td>
+
+Inspect the public key after the keeper records the lookup decision.
+
+
+</td></tr>
+<tr><td>
+
+[sign(id, kid, suite, payload, requirePresence)](./wasm.hostcustody.sign.md)
+
+
+</td><td>
+
+
+</td><td>
+
+Release a verified detached JWS to the trusted adapter after audit acknowledgement.
 
 
 </td></tr>

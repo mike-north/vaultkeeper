@@ -4,7 +4,7 @@
 
 ## SigningBackend.generateSigningKey() method
 
-Enroll a new signing keypair under `id`<!-- -->.
+Enroll a new signing keypair under `id`<!-- -->. Refuse an unadvertised suite before generating or writing key material.
 
 **Signature:**
 
@@ -70,5 +70,5 @@ Promise&lt;void&gt;
 
 ## Exceptions
 
-If a signing key already exists under `id`<!-- -->, or `algorithm` is not supported by this backend.
+If a signing key already exists under `id`<!-- -->, or the suite is unavailable.
 

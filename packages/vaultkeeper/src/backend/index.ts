@@ -7,6 +7,7 @@ export type {
   BackendFactory,
   ListableBackend,
   SigningBackend,
+  SigningOutcome,
   PresenceCapableBackend,
   BackendCapabilities,
   PresenceOperation,

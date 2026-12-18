@@ -468,7 +468,7 @@ export class InvalidAlgorithmError extends VaultError {
  * is an operational fault distinct from a signature that simply does not verify,
  * which returns `false`. During key use, a stored signing key decrypts cleanly
  * but is not valid private key material — corrupt or tampered on disk — when
- * exporting its public half or signing with it (`getPublicKey`/`signWithKey`).
+ * exporting its public half or signing with it (`getPublicKey`/`signForKey`).
  * The message never echoes any part of the key material.
  *
  * @public

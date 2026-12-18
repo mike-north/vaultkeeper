@@ -81,6 +81,13 @@ vault.dispose()
 
 This package ships a committed `.wasm` binary — no `wasm-pack` install step required to consume it.
 
+The TypeScript SDK uses `HostCustody` for keeper-governed signing. A trusted
+adapter supplies a `HostCustodyBackend.signing` implementation to enroll and
+look up keys and to sign bytes using the authorized fingerprint and suite.
+The keeper verifies the signature before it records release and returns the
+detached JWS. A presence-required request also needs fresh evidence from the
+same signing call.
+
 ## API methods
 
 Await token operations, backend operations, and preflight checks. A runtime guard rejects an

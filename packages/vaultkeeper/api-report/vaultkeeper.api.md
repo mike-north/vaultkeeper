@@ -442,7 +442,8 @@ export type SigningAlgorithm = 'ML-DSA-87';
 export interface SigningBackend extends SecretBackend {
     generateSigningKey(id: string, algorithm: SigningAlgorithm): Promise<void>;
     getPublicKey(id: string): Promise<SigningPublicKey>;
-    signWithKey(id: string, data: Buffer_2): Promise<Buffer_2>;
+    signForKey(id: string, kid: string, algorithm: SigningAlgorithm, data: Buffer_2): Promise<SigningOutcome>;
+    signingSuites(): Promise<readonly SigningAlgorithm[]>;
 }
 
 // @public
@@ -462,6 +463,16 @@ export class SigningNotSupportedError extends VaultError {
     constructor(message: string, backendType: string, builtInSigningBackends: string[]);
     readonly backendType: string;
     readonly builtInSigningBackends: string[];
+}
+
+// @public
+export interface SigningOutcome {
+    readonly evidence?: {
+        readonly mechanism: string;
+        readonly at: number;
+    };
+    readonly signature: Buffer_2;
+    readonly version?: string;
 }
 
 // @public

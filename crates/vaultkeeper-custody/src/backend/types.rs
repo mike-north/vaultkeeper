@@ -867,7 +867,7 @@ pub async fn get_backend_capabilities(
 /// private key never leaves the backend. This is what keeps a key out of any
 /// JWE claims token and lets callers assemble a detached JWS without seeing
 /// private key material. The caller invokes
-/// [`SigningBackend::sign_with_key`] and only ever handles the resulting
+/// [`SigningBackend::sign_for_key`] and only ever handles the resulting
 /// signature bytes.
 ///
 /// Implementations must keep signing keys in a namespace that cannot collide
@@ -903,46 +903,17 @@ pub trait SigningBackend: SecretBackend {
     /// under `id`.
     async fn get_public_key(&self, id: &str) -> Result<SigningPublicKey, VaultError>;
 
-    /// Sign `data` with the private key stored under `id`, returning the raw
-    /// signature bytes. The private key never leaves the backend.
-    ///
-    /// # Errors
-    /// Returns [`VaultError::SigningKeyNotFound`] if no signing key exists
-    /// under `id`.
-    async fn sign_with_key(&self, id: &str, data: &[u8]) -> Result<Vec<u8>, VaultError>;
-
-    /// Sign and return any key version or fresh presence established by that signature.
-    /// The default delegates to [`Self::sign_with_key`] without claiming either fact.
-    /// A wrapping backend must forward this method to preserve the inner outcome;
-    /// delegating only `sign_with_key` loses its evidence and version.
-    async fn sign_with_outcome(
-        &self,
-        id: &str,
-        data: &[u8],
-    ) -> Result<CustodyOutcome<Vec<u8>>, VaultError> {
-        self.sign_with_key(id, data).await.map(CustodyOutcome::new)
-    }
-
     /// Sign with the key at `id` only if its fingerprint and suite match the
-    /// authorization. The identity check and signature must use the same
-    /// key instance, even if the key can be replaced at `id` concurrently.
-    /// Return evidence only for an action enforced by this call.
-    /// Implementations without a key-bound operation refuse by default.
+    /// authorization. Use one key instance for both the check and signature,
+    /// even if custody permits concurrent replacement at that name.
+    /// Return presence evidence only for an action enforced by this call.
     async fn sign_for_key(
         &self,
-        _id: &str,
-        _kid: &str,
-        _algorithm: SigningAlgorithm,
-        _data: &[u8],
-    ) -> Result<CustodyOutcome<Vec<u8>>, VaultError> {
-        Err(VaultError::NotCapable {
-            message: "Signing was refused because the backend cannot bind a signature to the \
-                      authorized key and suite. Use a backend that supports key-bound signing."
-                .into(),
-            backend_type: self.backend_type().into(),
-            capability: "keyBoundSigning".into(),
-        })
-    }
+        id: &str,
+        kid: &str,
+        algorithm: SigningAlgorithm,
+        data: &[u8],
+    ) -> Result<CustodyOutcome<Vec<u8>>, VaultError>;
 }
 
 /// Refuse an unadvertised suite before generating or persisting key material.

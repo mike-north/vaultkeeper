@@ -245,7 +245,7 @@ Report this instance's scripted `BackendCapabilities`<!-- -->.
 </td></tr>
 <tr><td>
 
-[signWithKey(id, data)](./test-helpers.presencesimulatorbackend.signwithkey.md)
+[signForKey(id, kid, algorithm, data)](./test-helpers.presencesimulatorbackend.signforkey.md)
 
 
 </td><td>
@@ -253,6 +253,21 @@ Report this instance's scripted `BackendCapabilities`<!-- -->.
 
 </td><td>
 
+Report simulated evidence only after this call consumes a grant.
+
+
+</td></tr>
+<tr><td>
+
+[signingSuites()](./test-helpers.presencesimulatorbackend.signingsuites.md)
+
+
+</td><td>
+
+
+</td><td>
+
+Suites available from the delegated custody implementation.
 
 
 </td></tr>

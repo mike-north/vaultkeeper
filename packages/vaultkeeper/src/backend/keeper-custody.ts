@@ -1,8 +1,14 @@
 /** Adapt the SDK's text backends to the byte port owned by the Rust keeper. */
 import { Buffer } from 'node:buffer'
 import type { HostCustody } from '@vaultkeeper/wasm'
-import { AuthorizationDeniedError, NotCapableError, VaultError } from '../errors.js'
-import { getBackendCapabilities, type SecretBackend } from './types.js'
+import {
+  AuthorizationDeniedError,
+  InvalidAlgorithmError,
+  InvalidKeyMaterialError,
+  NotCapableError,
+  VaultError,
+} from '../errors.js'
+import { getBackendCapabilities, isSigningBackend, type SecretBackend } from './types.js'
 
 /**
  * Dispatch one SDK request through the engine while retaining the SDK's error
@@ -39,6 +45,20 @@ export async function useKeeperCustody<T>(
       delete: (id) => backend.delete(id),
       exists: (id) => backend.exists(id),
       getCapabilities: () => getBackendCapabilities(backend),
+      ...(isSigningBackend(backend) && {
+        signing: {
+          signingSuites: () => backend.signingSuites(),
+          generateSigningKey: (id, suite) => backend.generateSigningKey(id, suite),
+          getPublicKey: (id) => backend.getPublicKey(id),
+          signForKey: (id, kid, suite, data) =>
+            backend.signForKey(
+              id,
+              kid,
+              suite,
+              Buffer.from(data.buffer, data.byteOffset, data.byteLength),
+            ),
+        },
+      }),
     },
     configDir,
   )
@@ -47,6 +67,14 @@ export async function useKeeperCustody<T>(
   } catch (error) {
     if (error instanceof engine.AuthorizationDeniedError) {
       throw new AuthorizationDeniedError(error.message)
+    }
+    if (error instanceof engine.InvalidAlgorithmError) {
+      throw new InvalidAlgorithmError(error.message, error.algorithm ?? 'unknown', [
+        ...error.allowed,
+      ])
+    }
+    if (error instanceof engine.InvalidKeyMaterialError) {
+      throw new InvalidKeyMaterialError(error.message)
     }
     if (error instanceof engine.NotCapableError) {
       throw new NotCapableError(

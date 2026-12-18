@@ -170,7 +170,7 @@ describe('non-bypassability across consecutive operations (AC6)', () => {
 })
 
 describe('presence-gated signing (AC7)', () => {
-  it('each sign performs a fresh backend signWithKey round-trip demanding a fresh action', async () => {
+  it('each sign performs a fresh backend signForKey round-trip demanding a fresh action', async () => {
     const backend = new MockPresenceBackend({ presencePerUse: true })
     const vault = await vaultWith(backend)
 
@@ -193,7 +193,7 @@ describe('presence-gated signing (AC7)', () => {
       { requirePresencePerUse: true },
     )
 
-    // Two sign calls → two fresh signWithKey round-trips → two fresh actions.
+    // Two sign calls → two fresh signForKey round-trips → two fresh actions.
     expect(backend.freshActionDemands).toBe(2)
 
     // Both produced valid, distinct ML-DSA-87 signatures verifiable with the public
@@ -217,7 +217,7 @@ describe('presence-gated signing (AC7)', () => {
     ).rejects.toBeInstanceOf(PresenceTimeoutError)
   })
 
-  it('signing against a non-capable backend refuses before any signWithKey', async () => {
+  it('signing against a non-capable backend refuses before any signForKey', async () => {
     const backend = new MockPresenceBackend({ presencePerUse: false })
     const vault = await vaultWith(backend)
     await vault.createSigningKey('approval', 'ML-DSA-87')

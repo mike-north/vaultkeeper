@@ -6,7 +6,7 @@
 
 Sign a caller-supplied payload with a signing-key capability token.
 
-The signature is produced backend-side via [SigningBackend.signWithKey()](./vaultkeeper.signingbackend.signwithkey.md) — the private key never leaves the backend and never appears in the token, the claims, or this process. The result is a detached-payload Compact JWS (RFC 7515 §7.2.2 + RFC 7797 `b64:false`<!-- -->, `crit:["b64"]`<!-- -->, `alg:ML-DSA-87`<!-- -->) that any standards-compliant JOSE library can verify given the payload and the public key.
+The backend signs with the authorized key and suite via [SigningBackend.signForKey()](./vaultkeeper.signingbackend.signforkey.md)<!-- -->. The keeper verifies the signature against that public identity and records release before returning it. The result is a detached-payload Compact JWS (RFC 7515 §7.2.2 + RFC 7797 `b64:false`<!-- -->, `crit:["b64"]`<!-- -->, `alg:ML-DSA-87`<!-- -->) that any standards-compliant JOSE library can verify given the payload and the public key.
 
 **Signature:**
 
@@ -79,7 +79,7 @@ options
 
 </td><td>
 
-_(Optional)_ Optional [PresenceRequirementOptions](./vaultkeeper.presencerequirementoptions.md)<!-- -->. When `requirePresencePerUse` is set, the signature is refused with a [NotCapableError](./vaultkeeper.notcapableerror.md) before the backend is touched unless the active backend forces a fresh per-use human action. When capable, a fresh backend `signWithKey` round-trip is performed for this call — no cached key material can satisfy it (the private key never leaves the backend).
+_(Optional)_ Optional [PresenceRequirementOptions](./vaultkeeper.presencerequirementoptions.md)<!-- -->. When `requirePresencePerUse` is set, the signature is refused with a [NotCapableError](./vaultkeeper.notcapableerror.md) unless the backend can enforce fresh presence and returns evidence that this signature required a fresh action.
 
 
 </td></tr>

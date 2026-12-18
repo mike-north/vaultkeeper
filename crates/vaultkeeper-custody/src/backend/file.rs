@@ -1522,7 +1522,7 @@ fn secret_not_found(id: &str) -> VaultError {
 /// Signing keys are a distinct resource from secrets (see [`SigningBackend`]'s
 /// docs): each ML-DSA-87 private key is sealed as its own AES-256-GCM envelope
 /// under `<config_dir>/signing/`, with a filename reserved for signing keys.
-/// Private material never enters `keys.enc` or `sign_with_key` output. Only
+/// Private material never enters `keys.enc` or `sign_for_key` output. Only
 /// signature bytes leave this backend. See the private
 /// `crate::backend::signing_store` module for the storage implementation and
 /// its HKDF key-derivation rationale.
@@ -1561,10 +1561,6 @@ impl SigningBackend for FileBackend {
 
     async fn get_public_key(&self, id: &str) -> Result<SigningPublicKey, VaultError> {
         signing_store::get_public_key(self.host.as_ref(), id).await
-    }
-
-    async fn sign_with_key(&self, id: &str, data: &[u8]) -> Result<Vec<u8>, VaultError> {
-        signing_store::sign_with_key(self.host.as_ref(), id, data).await
     }
 
     async fn sign_for_key(
@@ -4513,7 +4509,11 @@ mod tests {
         assert_eq!(host.read_file(&identity).await.unwrap(), envelope);
         let after = backend.get_public_key("shared").await.unwrap();
         assert_eq!(before.public_key_pem, after.public_key_pem);
-        backend.sign_with_key("shared", b"message").await.unwrap();
+        let enrolled = backend.get_public_key("shared").await.unwrap();
+        backend
+            .sign_for_key("shared", &enrolled.kid, enrolled.algorithm, b"message")
+            .await
+            .unwrap();
     }
 
     /// Missing or invalid wrapping state must not destroy an enrolled identity.
@@ -4561,7 +4561,11 @@ mod tests {
                     .public_key_pem,
                 before.public_key_pem
             );
-            backend.sign_with_key("shared", b"message").await.unwrap();
+            let enrolled = backend.get_public_key("shared").await.unwrap();
+            backend
+                .sign_for_key("shared", &enrolled.kid, enrolled.algorithm, b"message")
+                .await
+                .unwrap();
         }
     }
 
@@ -4664,7 +4668,11 @@ mod tests {
         host.delete_file(&active).await.unwrap();
         backend.delete("shared").await.unwrap();
         host.write_file(&active, &original, 0o600).await.unwrap();
-        backend.sign_with_key("shared", b"message").await.unwrap();
+        let enrolled = backend.get_public_key("shared").await.unwrap();
+        backend
+            .sign_for_key("shared", &enrolled.kid, enrolled.algorithm, b"message")
+            .await
+            .unwrap();
         assert!(
             !host
                 .file_exists(&signing.join("736861726564.sec"))
@@ -5069,7 +5077,11 @@ mod tests {
             backend.retrieve("fresh").await.unwrap().as_bytes(),
             b"value"
         );
-        backend.sign_with_key("identity", b"message").await.unwrap();
+        let enrolled = backend.get_public_key("identity").await.unwrap();
+        backend
+            .sign_for_key("identity", &enrolled.kid, enrolled.algorithm, b"message")
+            .await
+            .unwrap();
     }
 
     /// While `.keys.wrap` is missing or malformed, only a `.enc` entry in the
@@ -5241,11 +5253,12 @@ mod tests {
             shared_backend.retrieve("shared").await.unwrap().as_bytes(),
             b"secret-value"
         );
-        let signature = shared_backend
-            .sign_with_key("shared", b"payload")
-            .await
-            .unwrap();
         let public_key = shared_backend.get_public_key("shared").await.unwrap();
+        let signature = shared_backend
+            .sign_for_key("shared", &public_key.kid, public_key.algorithm, b"payload")
+            .await
+            .unwrap()
+            .value;
         let verifying_key =
             crate::signing::ml_dsa::parse_public_key_pem(&public_key.public_key_pem).unwrap();
         assert!(crate::signing::ml_dsa::verify(
@@ -5478,7 +5491,11 @@ mod tests {
         assert!(!host.file_exists(&legacy).await.unwrap());
         assert!(!backend.exists("identity").await.unwrap());
         assert!(backend.list().await.unwrap().is_empty());
-        backend.sign_with_key("identity", b"message").await.unwrap();
+        let enrolled = backend.get_public_key("identity").await.unwrap();
+        backend
+            .sign_for_key("identity", &enrolled.kid, enrolled.algorithm, b"message")
+            .await
+            .unwrap();
     }
 
     /// Detached signing envelopes retain their ownership if the signing alias
@@ -5983,12 +6000,12 @@ mod tests {
         }
     }
 
-    /// AC1/AC2: `sign_with_key` on `FileBackend` produces a signature
+    /// AC1/AC2: `sign_for_key` on `FileBackend` produces a signature
     /// verifiable against the enrolled key's public half, and the private
     /// key never surfaces through `SecretBackend::retrieve` for the same id
     /// — the signing namespace is entirely separate from the secret store.
     #[tokio::test]
-    async fn file_backend_sign_with_key_verifies_and_never_leaks_through_retrieve() {
+    async fn file_backend_sign_for_key_verifies_and_never_leaks_through_retrieve() {
         let host = make_test_host();
         let backend = FileBackend::new(host);
 
@@ -5999,7 +6016,16 @@ mod tests {
 
         let public_key = backend.get_public_key("release-key").await.unwrap();
         let message = b"vaultkeeper release artifact";
-        let signature = backend.sign_with_key("release-key", message).await.unwrap();
+        let signature = backend
+            .sign_for_key(
+                "release-key",
+                &public_key.kid,
+                public_key.algorithm,
+                message,
+            )
+            .await
+            .unwrap()
+            .value;
 
         let verifying_key =
             crate::signing::ml_dsa::parse_public_key_pem(&public_key.public_key_pem).unwrap();
@@ -6019,11 +6045,16 @@ mod tests {
     /// a panic. (The backend is keyed by id; JWS-header `kid` is a separate,
     /// public-key-derived concept.)
     #[tokio::test]
-    async fn file_backend_sign_with_key_unknown_id_is_typed_error() {
+    async fn file_backend_sign_for_key_unknown_id_is_typed_error() {
         let host = make_test_host();
         let backend = FileBackend::new(host);
         let err = backend
-            .sign_with_key("does-not-exist", b"data")
+            .sign_for_key(
+                "does-not-exist",
+                "missing",
+                SigningAlgorithm::MlDsa87,
+                b"data",
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, VaultError::SigningKeyNotFound { .. }));

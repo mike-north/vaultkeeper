@@ -1743,11 +1743,21 @@ mod mint_signing_lease_tests {
         BlockSign(std::sync::Arc<BlockedSign>),
     }
 
-    /// A `SigningBackend` test double whose presence capabilities are
-    /// configurable per test — `get_public_key`/`sign_with_key` are stubs
-    /// that never touch real key material.
+    /// A signer with scripted capabilities and test-only keys derived by name.
     struct MockSigningBackend {
         capabilities: MockCapabilitiesResponse,
+    }
+
+    /// Derive a stable test key without depending on persistent custody.
+    fn mock_signing_key(id: &str) -> vaultkeeper_custody::signing::ml_dsa::SigningKey {
+        use sha2::{Digest, Sha256};
+        let seed: [u8; 32] = Sha256::digest(id.as_bytes()).into();
+        vaultkeeper_custody::signing::ml_dsa::SigningKey::from_seed(&seed.into())
+    }
+
+    fn mock_signing_kid(id: &str) -> String {
+        use vaultkeeper_custody::signing::ml_dsa;
+        ml_dsa::kid_for_verifying_key(&ml_dsa::verifying_key(&mock_signing_key(id)))
     }
 
     #[async_trait::async_trait]
@@ -1810,14 +1820,13 @@ mod mint_signing_lease_tests {
             &self,
             id: &str,
         ) -> Result<crate::types::SigningPublicKey, VaultError> {
+            use vaultkeeper_custody::signing::ml_dsa;
+            let key = ml_dsa::verifying_key(&mock_signing_key(id));
             Ok(crate::types::SigningPublicKey {
-                public_key_pem: "PEM".to_string(),
+                public_key_pem: ml_dsa::public_key_to_pem(&key)?,
                 algorithm: SigningAlgorithm::MlDsa87,
-                kid: format!("kid-for-{id}"),
+                kid: ml_dsa::kid_for_verifying_key(&key),
             })
-        }
-        async fn sign_with_key(&self, _id: &str, _data: &[u8]) -> Result<Vec<u8>, VaultError> {
-            panic!("the governed path must use key-bound custody")
         }
 
         async fn sign_for_key(
@@ -1825,16 +1834,23 @@ mod mint_signing_lease_tests {
             id: &str,
             kid: &str,
             algorithm: SigningAlgorithm,
-            _input: &[u8],
+            input: &[u8],
         ) -> Result<crate::backend::CustodyOutcome<Vec<u8>>, VaultError> {
-            assert_eq!(kid, format!("kid-for-{id}"));
+            use vaultkeeper_custody::signing::ml_dsa;
+            let key = mock_signing_key(id);
+            assert_eq!(
+                kid,
+                ml_dsa::kid_for_verifying_key(&ml_dsa::verifying_key(&key))
+            );
             assert_eq!(algorithm, SigningAlgorithm::MlDsa87);
             let MockCapabilitiesResponse::BlockSign(blocked) = &self.capabilities else {
                 panic!("this instance only tests lease issuance and redemption");
             };
             blocked.entered.notify_one();
             blocked.resume.notified().await;
-            Ok(crate::backend::CustodyOutcome::new(vec![1, 2, 3]))
+            Ok(crate::backend::CustodyOutcome::new(ml_dsa::sign(
+                &key, input,
+            )))
         }
     }
 
@@ -2493,7 +2509,7 @@ mod mint_signing_lease_tests {
         assert_eq!(claims.reference, "signing-key:release-signer");
         assert_eq!(
             claims.kid,
-            Some("kid-for-signing-key:release-signer".to_string())
+            Some(mock_signing_kid("signing-key:release-signer"))
         );
     }
 
@@ -2661,7 +2677,7 @@ mod mint_signing_lease_tests {
         let admitted = vault.handle_table.take_signing(&handle).unwrap();
         assert_eq!(
             admitted.claims.kid.as_deref(),
-            Some("kid-for-signing-key:release-signer")
+            Some(mock_signing_kid("signing-key:release-signer").as_str())
         );
         assert_eq!(admitted.claims.reference, "signing-key:release-signer");
         assert!(vault.handle_table.take_signing(&handle).is_err());

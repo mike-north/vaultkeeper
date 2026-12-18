@@ -13,6 +13,7 @@ import type {
   PresenceOperation,
   SigningAlgorithm,
   SigningPublicKey,
+  SigningOutcome,
 } from 'vaultkeeper'
 import { PresenceDeclinedError, PresenceTimeoutError, TestDoubleMisuseError } from 'vaultkeeper'
 import { InMemoryBackend } from './in-memory-backend.js'
@@ -305,10 +306,26 @@ export class PresenceSimulatorBackend
     return this.#delegate.getPublicKey(id)
   }
 
-  /** @public */
-  async signWithKey(id: string, data: Buffer): Promise<Buffer> {
-    this.#resolvePresence('sign')
-    return this.#delegate.signWithKey(id, data)
+  /** Suites available from the delegated custody implementation. @public */
+  signingSuites(): Promise<readonly SigningAlgorithm[]> {
+    return this.#delegate.signingSuites()
+  }
+
+  /** Report simulated evidence only after this call consumes a grant. @public */
+  async signForKey(
+    id: string,
+    kid: string,
+    algorithm: SigningAlgorithm,
+    data: Buffer,
+  ): Promise<SigningOutcome> {
+    const granted = this.#resolvePresence('sign')
+    const outcome = await this.#delegate.signForKey(id, kid, algorithm, data)
+    return granted
+      ? {
+          ...outcome,
+          evidence: { mechanism: 'simulated-presence', at: Math.floor(Date.now() / 1000) },
+        }
+      : outcome
   }
 
   /**
@@ -327,7 +344,7 @@ export class PresenceSimulatorBackend
    * operation in the first place; called directly without that flag, the
    * operation just behaves normally) are no-ops.
    */
-  #resolvePresence(operation: PresenceOperation): void {
+  #resolvePresence(operation: PresenceOperation): boolean {
     const queue = this.#queues[operation]
     const outcome = queue === undefined ? this.#outcomes[operation] : (queue.shift() ?? 'timeout')
     if (outcome === 'refuse') {
@@ -343,5 +360,6 @@ export class PresenceSimulatorBackend
         0,
       )
     }
+    return outcome === 'grant'
   }
 }

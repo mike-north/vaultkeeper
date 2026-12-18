@@ -234,7 +234,7 @@ Thrown when a caller requests a signing key algorithm that is not a supported JO
 
 </td><td>
 
-Thrown when signing-key material cannot be parsed. Two paths raise it. During verification, the supplied public key is not a structurally parseable SPKI PEM public key (or a private key was passed where a public key is required); this is an operational fault distinct from a signature that simply does not verify, which returns `false`<!-- -->. During key use, a stored signing key decrypts cleanly but is not valid private key material — corrupt or tampered on disk — when exporting its public half or signing with it (`getPublicKey`<!-- -->/`signWithKey`<!-- -->). The message never echoes any part of the key material.
+Thrown when signing-key material cannot be parsed. Two paths raise it. During verification, the supplied public key is not a structurally parseable SPKI PEM public key (or a private key was passed where a public key is required); this is an operational fault distinct from a signature that simply does not verify, which returns `false`<!-- -->. During key use, a stored signing key decrypts cleanly but is not valid private key material — corrupt or tampered on disk — when exporting its public half or signing with it (`getPublicKey`<!-- -->/`signForKey`<!-- -->). The message never echoes any part of the key material.
 
 
 </td></tr>
@@ -937,6 +937,17 @@ Result returned when a backend setup generator completes.
 </td><td>
 
 Backend that can enroll and use signing keys entirely on its own side.
+
+
+</td></tr>
+<tr><td>
+
+[SigningOutcome](./vaultkeeper.signingoutcome.md)
+
+
+</td><td>
+
+A raw signature and optional facts established by the call that produced it.
 
 
 </td></tr>

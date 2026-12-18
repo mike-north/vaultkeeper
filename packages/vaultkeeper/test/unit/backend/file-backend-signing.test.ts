@@ -137,11 +137,11 @@ describe('FileBackend signing contract', () => {
     expect(a.kid).toBe(b.kid)
   })
 
-  it('signWithKey produces a signature the exported public key verifies', async () => {
+  it('signForKey produces a signature the exported public key verifies', async () => {
     await backend.generateSigningKey(ID, 'ML-DSA-87')
     const pub = await backend.getPublicKey(ID)
     const data = Buffer.from('sign-me', 'utf8')
-    const sig = await backend.signWithKey(ID, data)
+    const { signature: sig } = await backend.signForKey(ID, pub.kid, pub.algorithm, data)
     const ok = crypto.verify(null, data, crypto.createPublicKey(pub.publicKeyPem), sig)
     expect(ok).toBe(true)
   })
@@ -328,9 +328,9 @@ describe('FileBackend signing contract', () => {
     })
   })
 
-  it('signWithKey throws SigningKeyNotFoundError for a missing key', async () => {
+  it('signForKey throws SigningKeyNotFoundError for a missing key', async () => {
     await expect(
-      backend.signWithKey('signing-key:missing', Buffer.from('x')),
+      backend.signForKey('signing-key:missing', 'missing', 'ML-DSA-87', Buffer.from('x')),
     ).rejects.toBeInstanceOf(SigningKeyNotFoundError)
   })
 
@@ -340,9 +340,9 @@ describe('FileBackend signing contract', () => {
     await fs.unlink(keyPath)
 
     await expect(backend.getPublicKey(ID)).rejects.toBeInstanceOf(DecryptionError)
-    await expect(backend.signWithKey(ID, Buffer.from('payload'))).rejects.toBeInstanceOf(
-      DecryptionError,
-    )
+    await expect(
+      backend.signForKey(ID, 'unavailable', 'ML-DSA-87', Buffer.from('payload')),
+    ).rejects.toBeInstanceOf(DecryptionError)
     await expect(fs.stat(keyPath)).rejects.toMatchObject({ code: 'ENOENT' })
   })
 
@@ -363,11 +363,11 @@ describe('FileBackend signing contract', () => {
     await expect(backend.getPublicKey(ID)).rejects.toBeInstanceOf(InvalidKeyMaterialError)
   })
 
-  it('signWithKey throws a typed InvalidKeyMaterialError for corrupt stored key material', async () => {
+  it('signForKey throws a typed InvalidKeyMaterialError for corrupt stored key material', async () => {
     await corruptStoredKey()
-    await expect(backend.signWithKey(ID, Buffer.from('payload'))).rejects.toBeInstanceOf(
-      InvalidKeyMaterialError,
-    )
+    await expect(
+      backend.signForKey(ID, 'unavailable', 'ML-DSA-87', Buffer.from('payload')),
+    ).rejects.toBeInstanceOf(InvalidKeyMaterialError)
   })
 })
 
