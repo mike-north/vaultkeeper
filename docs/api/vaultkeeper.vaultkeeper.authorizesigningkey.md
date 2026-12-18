@@ -60,7 +60,7 @@ An opaque [CapabilityToken](./vaultkeeper.capabilitytoken.md) usable with `sign(
 
 {<!-- -->SigningNotSupportedError<!-- -->} If the active backend cannot sign.
 
-{<!-- -->SigningKeyNotFoundError<!-- -->} If no signing key exists under `name`<!-- -->.
+{<!-- -->AuthorizationDeniedError<!-- -->} If the backend cannot complete the authorized key lookup, for example because no signing key exists under `name`<!-- -->. The backend's own error text is not exposed.
 
 {<!-- -->VaultError<!-- -->} If `name` is empty or contains `':'`<!-- -->.
 

@@ -95,9 +95,7 @@ The detached compact JWS and vault metadata.
 
 {<!-- -->AuthorizationDeniedError<!-- -->} If `token` is invalid, was issued by another vault instance, or is the wrong kind of capability. This check runs before selecting or invoking a signing backend.
 
-{<!-- -->SigningNotSupportedError<!-- -->} If the active backend cannot sign.
-
-{<!-- -->SigningKeyNotFoundError<!-- -->} If the referenced key no longer exists.
+{<!-- -->AuthorizationDeniedError<!-- -->} If the backend cannot complete the authorized operation, for example because the referenced key no longer exists or the backend cannot sign. The failure is audited and the backend's own error text is not exposed.
 
 [NotCapableError](./vaultkeeper.notcapableerror.md) If `options.requirePresencePerUse` is set and the active backend is not presence-per-use capable.
 

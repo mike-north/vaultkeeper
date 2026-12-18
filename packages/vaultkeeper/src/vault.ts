@@ -1098,7 +1098,9 @@ export class VaultKeeper {
    * @param name - Caller-facing signing key name. Must not contain `':'`.
    * @returns An opaque {@link CapabilityToken} usable with `sign()` on this instance.
    * @throws {SigningNotSupportedError} If the active backend cannot sign.
-   * @throws {SigningKeyNotFoundError} If no signing key exists under `name`.
+   * @throws {AuthorizationDeniedError} If the backend cannot complete the
+   *   authorized key lookup, for example because no signing key exists under
+   *   `name`. The backend's own error text is not exposed.
    * @throws {VaultError} If `name` is empty or contains `':'`.
    * @public
    */
@@ -1136,8 +1138,10 @@ export class VaultKeeper {
    * @throws {AuthorizationDeniedError} If `token` is invalid, was issued by
    *   another vault instance, or is the wrong kind of capability. This check
    *   runs before selecting or invoking a signing backend.
-   * @throws {SigningNotSupportedError} If the active backend cannot sign.
-   * @throws {SigningKeyNotFoundError} If the referenced key no longer exists.
+   * @throws {AuthorizationDeniedError} If the backend cannot complete the
+   *   authorized operation, for example because the referenced key no longer
+   *   exists or the backend cannot sign. The failure is audited and the
+   *   backend's own error text is not exposed.
    * @throws {@link NotCapableError} If `options.requirePresencePerUse` is set
    *   and the active backend is not presence-per-use capable.
    * @public

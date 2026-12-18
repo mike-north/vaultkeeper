@@ -267,7 +267,11 @@ export class HostCustody {
     return this.#decodePublicKey(result)
   }
 
-  /** Release a verified detached JWS to the trusted adapter after audit acknowledgement. */
+  /**
+   * Release a verified detached JWS to the trusted adapter after audit acknowledgement.
+   * The adapter supplies the key reference, key id and suite, and no capability is checked here:
+   * any holder of this `HostCustody` can sign with any enrolled key.
+   */
   async sign(
     id: string,
     kid: string,
