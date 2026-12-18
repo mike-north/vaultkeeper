@@ -94,8 +94,8 @@ stolen owner key does not open a store, and an open store gives nobody authority
 - Every signature in this spec, by an owner, a holder or a keeper, covers a statement that names its own type,
   so a signature made for one purpose cannot be replayed as another.
 
-**Starting a daemon.** The keeper is a long-running background daemon that the owner starts once (spec 003
-§6.3). It starts with no authority. It makes its own key pair once, keeps it across restarts, and
+**Starting a daemon.** The keeper is a long-running background daemon that the owner authorizes once; the
+CLI starts it (spec 003 §6.3). It starts with no authority. It makes its own key pair once, keeps it across restarts, and
 the owner signs a token for that public key. The daemon holds only what the token says, and the owner private
 key never reaches it. Unlocking the daemon's store is a separate step.
 

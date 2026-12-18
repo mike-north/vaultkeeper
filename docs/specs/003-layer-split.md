@@ -27,7 +27,7 @@ three states.
 | The default needs no ceremony. Stronger protection is opt-in, is never required and does not change how a library builds on vaultkeeper. | 2026-12-16 | §1.1 |
 | Human presence is supported and never required. | 2026-12-16 | §1.1 |
 | The trust anchor is a custody capability: sign and verify, with an identity that an agent cannot silently replace. | 2026-12-16 | §2.4 |
-| The keeper is a long-running background daemon, started once with the owner key. | 2026-12-17 | §6.3 |
+| The keeper is a long-running background daemon, authorized once with the owner key. | 2026-12-17 | §6.3 |
 | The CLI has one mode, talking to the daemon. It installs and starts the daemon itself when needed. The goal is no ceremony, not no daemon. | 2026-12-17 | §1.1, §6.3 |
 | A set of environment variables is only a grouping. Each variable has a readable name, an opaque placeholder and its own policy. There is no set-wide policy. | 2026-12-17 | §4.1 |
 | Counted limits (uses and token budgets) live only in the keeper's memory, and no usage count is persisted. A restart ends them and fails closed. | 2026-12-17 | §6.2 |
@@ -591,11 +591,11 @@ How far a lease reaches is decided by where its keeper runs:
 | User keeper | A per-user background process. | Any process of that user. |
 | Sidecar | A keeper under a different user or in a different container. | A sandbox that cannot read the backend at all. |
 
-**Decided 2026-12-17:** the keeper is a long-running background daemon, started once with the owner key. The
+**Decided 2026-12-17:** the keeper is a long-running background daemon, authorized once with the owner key. The
 owner private key does not enter it: it stays in its backend and signs (spec 005 §3.2).
 
-**The CLI has one mode: it talks to the daemon** (decided 2026-12-17). The property sought: **a user never sets
-the daemon up or notices that it stopped.** On every invocation the CLI makes sure, idempotently, that the daemon
+**The CLI has one mode: it talks to the daemon** (decided 2026-12-17). The property sought: **a user never has to
+set the daemon up or start it by hand.** A restart can still ask them to unlock the vault. On every invocation the CLI makes sure, idempotently, that the daemon
 is installed (a launchd agent or a systemd user service) and running, then executes. That covers first use, a
 reboot and a daemon that was removed. Running without a daemon is not a default mode.
 
@@ -743,7 +743,7 @@ reference.
 | 7 | How is a placeholder read from an environment pipe later resolved, given that the reader is unknown? | Settle it with the way a placeholder is bound to its caller, still to be designed. | §4.4 |
 | 8 | How are environments delivered on Windows, which has no such pipe or socket peer check? | Not before macOS and Linux work. | §4.4, §4.5 |
 | 9 | Are environments delivered by `run` over a socket, by a named pipe, or both (§4.5)? | `run`; the pipe only as an opt-in for programs it cannot start. | §4.4 |
-| 10 | What does an automatic restart of the daemon need from the owner key? | Nothing to start it; authority the daemon already holds stays valid until it expires. | §6.3 |
+| 10 | What does an automatic restart of the daemon need from the owner key and for the vault unlock, and where does the installed service's binary live? A path under an `npx` cache can vanish or be replaced. | Nothing to start it; authority the daemon already holds stays valid until it expires. | §6.3 |
 
 Not covered by this spec, and left to their own: approval of a change set with one signature (spec 004), policy named
 by reference and looked up (§5.5.4), and remote approval.
