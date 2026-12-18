@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { expect, it } from 'vitest'
 import { VaultKeeper } from '../../src/index.js'
 import { FileBackend } from '../../src/backend/file-backend.js'
-import { BackendLockedError } from '../../src/errors.js'
+import { BackendLockedError, NotCapableError } from '../../src/errors.js'
 
 it.each(['setup', 'sign'] as const)(
   '%s preserves typed capability getter failures and redacts foreign ones',
@@ -92,3 +92,37 @@ it('refuses a non-array presence scope', async () => {
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+/**
+ * Regression: structuredClone dropped accessor-defined capability fields, so a
+ * narrowed presence scope read as omitted ("every operation enforced") and a
+ * presence-required store or delete on a read-only-presence backend succeeded.
+ */
+it('keeps a prototype-getter presence scope so uncovered operations are refused', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'vk-cap-proto-'))
+  try {
+    const backend = new FileBackend(dir)
+    const vault = await VaultKeeper.init({ skipDoctor: true, backend, configDir: dir })
+    class ReadOnlyPresence {
+      readonly presencePerUse = true
+      get presenceEnforcedOperations() {
+        return ['read']
+      }
+    }
+    Object.defineProperty(backend, 'getCapabilities', {
+      value: () => Promise.resolve(new ReadOnlyPresence()),
+    })
+    await expect(vault.store('s', 'v', { requirePresencePerUse: true })).rejects.toBeInstanceOf(
+      NotCapableError,
+    )
+    await expect(vault.delete('s', { requirePresencePerUse: true })).rejects.toBeInstanceOf(
+      NotCapableError,
+    )
+    expect(await vault.getActiveBackendCapabilities()).toMatchObject({
+      presencePerUse: true,
+      presenceEnforcedOperations: ['read'],
+    })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}, 30000)

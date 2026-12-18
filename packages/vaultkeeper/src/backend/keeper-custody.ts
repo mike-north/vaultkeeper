@@ -80,9 +80,21 @@ export async function useKeeperCustody<T>(
         }),
       getCapabilities: () =>
         preserveTypedFailure(async () => {
-          // Clone extension data as well as known fields before the host can mutate it.
-          // A malformed scope stays malformed in the clone, so the keeper refuses it itself.
-          return structuredClone(await getBackendCapabilities(backend))
+          const report = await getBackendCapabilities(backend)
+          // The two presence fields decide whether a fresh human action is enforced, so
+          // read them by property access, which also runs accessor-defined fields, and
+          // never let cloning drop them. A malformed scope stays malformed, so the
+          // keeper refuses it itself.
+          const { presencePerUse, presenceEnforcedOperations } = report
+          // Extension fields are copied as data so the host cannot change them afterwards.
+          const extensions = structuredClone(report)
+          return {
+            ...extensions,
+            presencePerUse: structuredClone(presencePerUse),
+            ...(presenceEnforcedOperations === undefined
+              ? {}
+              : { presenceEnforcedOperations: structuredClone(presenceEnforcedOperations) }),
+          }
         }),
       // Resolve host members only inside the keeper's audited callback.
       get signing(): HostSigningBackend {
