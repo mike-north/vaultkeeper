@@ -85,6 +85,17 @@ _(Optional)_ Probe live capabilities. An omitted callback advertises no presence
 </td></tr>
 <tr><td>
 
+[retrieve(id)?](./wasm.hostcustodybackend.retrieve.md)
+
+
+</td><td>
+
+_(Optional)_ Read the named value as bytes, or return null for an absent secret.
+
+
+</td></tr>
+<tr><td>
+
 [store(id, value)](./wasm.hostcustodybackend.store.md)
 
 

@@ -1,0 +1,68 @@
+/** Backend failures retain their SDK identity while foreign details stay private. */
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { expect, it } from 'vitest'
+import { VaultKeeper } from '../../src/index.js'
+import {
+  BackendLockedError,
+  DeviceNotPresentError,
+  PluginNotFoundError,
+  SecretNotFoundError,
+} from '../../src/errors.js'
+import { MockPresenceBackend } from '../helpers/presence-backend.js'
+
+it.each([
+  new BackendLockedError('unlock', true),
+  new DeviceNotPresentError('connect', 123),
+  new PluginNotFoundError('install', 'plugin', 'https://example.com'),
+  new SecretNotFoundError('missing'),
+])('preserves the backend read error $name and its fields', async (failure) => {
+  const dir = await mkdtemp(join(tmpdir(), 'vk-read-failure-'))
+  try {
+    const backend = new MockPresenceBackend({ presencePerUse: true })
+    backend.retrieve = () => Promise.reject(failure)
+    const vault = await VaultKeeper.init({ skipDoctor: true, backend, configDir: dir })
+    await expect(vault.setup('secret', { skipTrust: true })).rejects.toBe(failure)
+    const audit = await readFile(join(dir, 'keeper-audit-node.jsonl'), 'utf8')
+    expect(audit.match(/"outcome":"backend-failed"/g)).toHaveLength(1)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+it('preserves a typed scoped capability failure', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'vk-probe-failure-'))
+  try {
+    const backend = new MockPresenceBackend({ presencePerUse: true })
+    const failure = new BackendLockedError('unlock', true)
+    backend.getCapabilities = () => Promise.reject(failure)
+    const vault = await VaultKeeper.init({ skipDoctor: true, backend, configDir: dir })
+    await expect(
+      vault.setup('secret', { skipTrust: true, requirePresencePerUse: true }),
+    ).rejects.toBe(failure)
+    const audit = await readFile(join(dir, 'keeper-audit-node.jsonl'), 'utf8')
+    expect(audit.trim().split('\n')).toHaveLength(1)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+it('redacts foreign read errors from the caller and audit', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'vk-read-private-'))
+  try {
+    const backend = new MockPresenceBackend({ presencePerUse: true })
+    backend.retrieve = () => Promise.reject(new Error('SECRET-HOST-DETAIL'))
+    const vault = await VaultKeeper.init({ skipDoctor: true, backend, configDir: dir })
+    const error: unknown = await vault.setup('secret', { skipTrust: true }).catch((e: unknown) => e)
+    expect(error).toBeInstanceOf(Error)
+    expect(String(error)).not.toContain('SECRET-HOST-DETAIL')
+    if (!(error instanceof Error)) throw new Error('Expected a typed failure')
+    expect(error.cause).toBeUndefined()
+    const audit = await readFile(join(dir, 'keeper-audit-node.jsonl'), 'utf8')
+    expect(audit.match(/"outcome":"backend-failed"/g)).toHaveLength(1)
+    expect(audit).not.toContain('SECRET-HOST-DETAIL')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

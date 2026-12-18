@@ -25,15 +25,39 @@ impl EmbeddedRelease {
         }
     }
 
+    /// Bind an SDK handoff to its operation, exact asset encoding and original
+    /// compact token. Admission and the use charge still belong to the SDK.
+    pub fn for_sdk(jwe: &str, asset: &str, operation: &str, attempt_id: [u8; 16]) -> Self {
+        Self {
+            digest: RequestDigest::from_fields([
+                b"vaultkeeper-ts-sealed-release-v1".as_slice(),
+                operation.as_bytes(),
+                asset.as_bytes(),
+                jwe.as_bytes(),
+            ]),
+            attempt_id,
+        }
+    }
+
     /// Require acknowledgement of the allow and release records. The vault's
     /// handoff must synchronously enforce eligibility and take the bound value
     /// exactly once, after the last acknowledgement. A failed handoff voids
     /// the release and leaves the existing admission charge in effect.
     pub fn release(
         self,
-        mut acknowledge: impl FnMut(&AuditRecord) -> Result<(), VaultError>,
+        acknowledge: impl FnMut(&AuditRecord) -> Result<(), VaultError>,
         handoff: impl FnOnce() -> Result<Zeroizing<String>, VaultError>,
     ) -> Result<Zeroizing<String>, VaultError> {
+        self.release_to_host(acknowledge, handoff)
+    }
+
+    /// A host can retain its native encoding without copying material through
+    /// a Rust string, provided its handoff runs only within this release gate.
+    pub fn release_to_host<T>(
+        self,
+        mut acknowledge: impl FnMut(&AuditRecord) -> Result<(), VaultError>,
+        handoff: impl FnOnce() -> Result<T, VaultError>,
+    ) -> Result<T, VaultError> {
         let mut record = AuditRecord::new(
             self.digest,
             Decision::Allow,

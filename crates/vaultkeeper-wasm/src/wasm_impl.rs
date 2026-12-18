@@ -1523,29 +1523,7 @@ impl SecretBackend for JsSecretBackend {
     }
 
     async fn retrieve(&self, id: &str) -> Result<SecretValue, VaultError> {
-        let retrieve_fn =
-            get_method(&self.host, "retrieve").map_err(|e| js_err(&format!("{e:?}")))?;
-
-        let js_id = JsValue::from_str(id);
-        let promise = retrieve_fn
-            .call1(&self.host, &js_id)
-            .map_err(|e| js_err(&format!("retrieve() call failed: {e:?}")))?;
-
-        let result = JsFuture::from(Promise::from(promise))
-            .await
-            .map_err(|e| js_err(&format!("retrieve() promise rejected: {e:?}")))?;
-
-        // Check the real type via `dyn_ref` rather than handing a possibly
-        // non-Uint8Array result blind to `Uint8Array::new`, which either
-        // coerces it into misleading bytes or throws inside the JS
-        // constructor — a host contract violation should fail loudly with a
-        // typed VaultError, not corrupt data or crash.
-        Ok(SecretValue::from(
-            result
-                .dyn_ref::<Uint8Array>()
-                .ok_or_else(|| js_err("retrieve() did not resolve to a Uint8Array"))?
-                .to_vec(),
-        ))
+        host_custody::read_host_bytes(&self.host, id).await
     }
 
     async fn delete(&self, id: &str) -> Result<(), VaultError> {

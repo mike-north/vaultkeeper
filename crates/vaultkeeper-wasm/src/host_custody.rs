@@ -1,17 +1,17 @@
-//! Runs administrative and signing requests against JavaScript custody through the keeper.
+//! Runs administrative, read and signing requests against JavaScript custody through the keeper.
 //!
 //! The binding constructs the owned backend and audit port for each request.
 //! Its only operational dispatch targets are the keeper's typed methods.
 
 use super::{JsAuditSink, JsSecretBackend, get_method, is_uint8_array, vault_error_to_js};
-use js_sys::{Array, JSON, Promise, Reflect, Uint8Array};
+use js_sys::{Array, Function, JSON, Promise, Reflect, Uint8Array};
 use serde::Deserialize;
 use vaultkeeper_core::backend::{
     BackendCapabilities, CustodyOutcome, PresenceCapableBackend, PresenceEvidence,
     PresenceOperation, SigningBackend,
 };
 use vaultkeeper_core::{SecretValue, SigningAlgorithm, SigningPublicKey, VaultError};
-use vaultkeeper_keeper::{Keeper, SignRequest, SigningKeeper, Sink};
+use vaultkeeper_keeper::{EmbeddedRelease, Keeper, SignRequest, SigningKeeper, Sink};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
@@ -77,6 +77,7 @@ pub enum HostCustodyOperation {
     Capabilities,
     ReadCapabilities,
     SignCapabilities,
+    Retrieve,
 }
 
 /// Bridge byte payloads and a synchronous audit callback into the keeper.
@@ -121,8 +122,104 @@ pub async fn run_host_custody(
             .inspect_capabilities_for(&id, PresenceOperation::Sign)
             .await
             .map(|_| JsValue::UNDEFINED),
+        HostCustodyOperation::Retrieve => {
+            keeper
+                .read_embedded_secret(&id, *uuid::Uuid::new_v4().as_bytes(), |value| {
+                    Ok(Uint8Array::from(value.as_bytes()).into())
+                })
+                .await
+        }
     };
     result.map_err(|error| vault_error_to_js(&error))
+}
+
+/// Keep host read errors, including thrown getters and detached views, inside
+/// the custody boundary. The intrinsic constructor reads the view's slots.
+pub(super) async fn read_host_bytes(host: &JsValue, id: &str) -> Result<SecretValue, VaultError> {
+    let invalid =
+        || VaultError::Other("The host secret read failed or returned invalid bytes.".into());
+    let retrieve = get_method(host, "retrieve").map_err(|_| invalid())?;
+    let read_failure = |error| host_read_failure(&error, id).unwrap_or_else(invalid);
+    let promise = retrieve.call1(host, &id.into()).map_err(read_failure)?;
+    let result = JsFuture::from(Promise::resolve(&promise))
+        .await
+        .map_err(read_failure)?;
+    if result.is_null() {
+        return Err(VaultError::SecretNotFound {
+            message: "The selected secret was not found in custody.".into(),
+        });
+    }
+    let constructor = get_method(&js_sys::global(), "Uint8Array").map_err(|_| invalid())?;
+    if !is_uint8_array(&result) {
+        return Err(invalid());
+    }
+    let bytes: Uint8Array = Reflect::construct(&constructor, &Array::of1(&result))
+        .map_err(|_| invalid())?
+        .unchecked_into();
+    let secret = SecretValue::from(bytes.to_vec());
+    bytes.fill(0, 0, bytes.length());
+    Ok(secret)
+}
+
+/// Preserve recognized read failures without forwarding the
+/// exception, its path, or text supplied by the host.
+fn host_read_failure(error: &JsValue, asset: &str) -> Option<VaultError> {
+    let name = Reflect::get(error, &"name".into()).ok()?.as_string();
+    if name.as_deref() == Some("DecryptionError") {
+        return Some(VaultError::Decryption {
+            message: "Custody could not decrypt the secret entry. Check the backend key and entry, then retry.".into(),
+            path: asset.into(),
+        });
+    }
+    let code = Reflect::get(error, &"code".into()).ok()?.as_string()?;
+    let message = match code.as_str() {
+        "ELOOP" | "EMLINK" => "Custody refused a linked secret entry. Remove the link and retry.",
+        "EACCES" | "EPERM" | "ENOENT" | "EIO" | "EISDIR" | "ENOTDIR" | "ENAMETOOLONG" => {
+            "Custody could not read the secret entry. Check the backend storage and retry."
+        }
+        _ => return None,
+    };
+    Some(VaultError::Filesystem {
+        message: message.into(),
+        path: asset.into(),
+        permission: "read".into(),
+        code: Some(code),
+    })
+}
+
+/// Run the Node sealed-token handoff only after synchronous audit acknowledgement.
+/// The Node wrapper holds the authenticated bytes and owns JS text decoding.
+#[wasm_bindgen(js_name = "releaseHostSealedSecret")]
+pub fn release_host_sealed_secret(
+    audit_host: JsValue,
+    operation: &str,
+    asset: &str,
+    jwe: &str,
+    handoff: &Function,
+) -> Result<JsValue, JsValue> {
+    if !matches!(operation, "read" | "fetch" | "exec") {
+        return Err(JsError::new("Invalid sealed-secret delivery operation.").into());
+    }
+    let record = get_method(&audit_host, "recordAudit")?;
+    let sink = JsAuditSink {
+        host: audit_host,
+        record,
+    };
+    EmbeddedRelease::for_sdk(jwe, asset, operation, *uuid::Uuid::new_v4().as_bytes())
+        .release_to_host(
+            |record| sink.record_sync(record),
+            || match handoff.call0(&JsValue::UNDEFINED) {
+                Ok(value) if value.is_string() => Ok(value),
+                Ok(value) if value.is_null() => Err(VaultError::TokenExpired {
+                    message: "The sealed token expired before release.".into(),
+                    can_refresh: false,
+                }),
+                _ => Err(VaultError::Other(
+                    "The sealed-secret handoff failed.".into(),
+                )),
+            },
+        )
+        .map_err(|error| vault_error_to_js(&error))
 }
 
 /// JavaScript's signing callbacks are byte-oriented. The keeper selects the

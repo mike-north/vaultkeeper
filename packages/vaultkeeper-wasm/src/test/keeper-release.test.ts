@@ -36,6 +36,80 @@ async function auditFixture(t: TestContext) {
   return { dir, path: join(dir, 'keeper-audit-node.jsonl') }
 }
 
+await test('host read copies the bounded view without reading its properties', async (t) => {
+  const { dir, path } = await auditFixture(t)
+  const view = new Uint8Array([0, 11, 22, 0]).subarray(1, 3)
+  Object.defineProperty(view, 'length', { get: () => assert.fail('host length getter') })
+  Object.defineProperty(view, 'buffer', { get: () => assert.fail('host buffer getter') })
+  const custody = new HostCustody(
+    {
+      type: 'fixture',
+      displayName: 'Fixture',
+      store: () => Promise.resolve(),
+      delete: () => Promise.resolve(),
+      exists: () => Promise.resolve(true),
+      retrieve: () => Promise.resolve(view),
+    },
+    dir,
+  )
+  assert.deepEqual(await custody.retrieve('secret'), new Uint8Array([11, 22]))
+  assert.match(await readFile(path, 'utf8'), /"outcome":"released"/)
+})
+
+for (const detached of [false, true]) {
+  await test(`host read records and redacts ${detached ? 'detached bytes' : 'a throwing getter'}`, async (t) => {
+    const { dir, path } = await auditFixture(t)
+    const view = new Uint8Array([11, 22])
+    structuredClone(view, { transfer: [view.buffer] })
+    const backend = {
+      type: 'fixture',
+      displayName: 'Fixture',
+      store: () => Promise.resolve(),
+      delete: () => Promise.resolve(),
+      exists: () => Promise.resolve(true),
+      get retrieve() {
+        if (!detached) throw new Error('private host getter detail')
+        return () => Promise.resolve(view)
+      },
+    }
+    await assert.rejects(new HostCustody(backend, dir).retrieve('secret'), (error: unknown) => {
+      assert.ok(error instanceof VaultError)
+      assert.doesNotMatch(String(error), /private host getter detail/)
+      assert.equal(error.cause, undefined)
+      return true
+    })
+    const log = await readFile(path, 'utf8')
+    assert.match(log, /"outcome":"backend-failed"/)
+    assert.doesNotMatch(log, /"outcome":"released"/)
+  })
+}
+
+await test('a scoped read capability probe exposes only the acknowledged snapshot', async (t) => {
+  const { dir } = await auditFixture(t)
+  let reads = 0
+  const custody = new HostCustody(
+    {
+      type: 'fixture',
+      displayName: 'Fixture',
+      store: () => Promise.resolve(),
+      delete: () => Promise.resolve(),
+      exists: () => Promise.resolve(false),
+      getCapabilities: () =>
+        Promise.resolve({
+          get presencePerUse() {
+            reads++
+            if (reads !== 1) throw new Error('private capability getter detail')
+            return true
+          },
+        }),
+    },
+    dir,
+  )
+  const report = await custody.getCapabilitiesFor('secret', 'read')
+  assert.equal(report.presencePerUse, true)
+  assert.equal(reads, 1)
+})
+
 await test('a backend may transfer the custody bytes after committing a write', async (t) => {
   const { dir } = await auditFixture(t)
   let stored: Uint8Array | undefined

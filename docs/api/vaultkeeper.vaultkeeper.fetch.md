@@ -83,7 +83,7 @@ A detached `Response` with best-effort redacted metadata and the vault metadata 
 
 ## Exceptions
 
-{<!-- -->AuthorizationDeniedError<!-- -->} If the token map is empty, or any token is invalid or was not created by this vault instance.
+{<!-- -->AuthorizationDeniedError<!-- -->} If the token map is empty, or any token is invalid, belongs to another vault, or lacks keeper acknowledgement for release.
 
 {<!-- -->TokenExpiredError<!-- -->} If any token reaches its JWE deadline before dispatch.
 

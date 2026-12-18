@@ -14,6 +14,7 @@ import { parseArgs } from 'node:util'
 import {
   BackendRegistry,
   AuthorizationDeniedError,
+  VaultError,
   VaultKeeper,
   getBackendCapabilities,
   loadConfig,
@@ -97,7 +98,8 @@ async function collectCapabilities(configDir: string): Promise<BackendCapability
         displayName: backend.displayName,
         isAvailable: () => backend.isAvailable(),
         store: (id, value) => backend.store(id, value),
-        retrieve: (id) => backend.retrieve(id),
+        retrieve: () =>
+          Promise.reject(new VaultError('The capability probe cannot retrieve secrets.')),
         delete: (id) => backend.delete(id),
         exists: (id) => backend.exists(id),
         getCapabilities: async () => {

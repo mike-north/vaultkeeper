@@ -57,8 +57,8 @@ describe('CapabilityToken', () => {
 
 // Regression guard for issue #74: the CapabilityToken doc promises there is no
 // public API for reading claims, so both token helpers must stay internal — for
-// different reasons. Exporting validateCapabilityToken would directly leak the
-// secret, since it reads the claims (including the secret value) back out.
+// different reasons. Exporting validateCapabilityToken would expose private
+// admission metadata, including the asset and executable binding.
 // Exporting createCapabilityToken would not read claims, but it mints a token
 // around caller-supplied claims, letting callers forge tokens outside the
 // authorize() flow and bypass its validation and usage tracking. Neither is
@@ -86,20 +86,20 @@ describe('createCapabilityToken', () => {
     expect(t1).not.toBe(t2)
   })
 
-  it('stores the claims retrievable by validateCapabilityToken', () => {
+  it('stores admission metadata without retaining the value', () => {
     const claims = makeClaims({ sub: 'path/to/secret', jti: 'unique-id' })
     const token = createCapabilityToken(claims, issuer)
     const retrieved = validateCapabilityToken(token, issuer)
-    expect(retrieved).toEqual(claims)
+    expect(retrieved).not.toHaveProperty('val')
+    expect(retrieved).toMatchObject({ sub: claims.sub, jti: claims.jti, exp: claims.exp })
   })
 })
 
 describe('validateCapabilityToken', () => {
-  it('returns the exact claims object used to create the token', () => {
+  it('returns the admission metadata belonging to the token', () => {
     const claims = makeClaims()
     const token = createCapabilityToken(claims, issuer)
     const result = validateCapabilityToken(token, issuer)
-    expect(result).toEqual(claims)
     expect(result.jti).toBe(claims.jti)
     expect(result.sub).toBe(claims.sub)
   })

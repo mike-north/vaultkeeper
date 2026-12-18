@@ -20,8 +20,7 @@ import * as delegatedFetchModule from '../../src/access/delegated-fetch.js'
 import * as delegatedExecModule from '../../src/access/delegated-exec.js'
 import { spawn } from 'node:child_process'
 import * as crypto from 'node:crypto'
-import { CompactSign } from 'jose'
-import type { CapabilityToken } from '../../src/identity/session.js'
+import { CompactEncrypt, CompactSign } from 'jose'
 import type { VaultClaims } from '../../src/types.js'
 
 vi.mock('node:child_process', async (importOriginal) => {
@@ -97,6 +96,23 @@ async function initVault(
     config: testConfig(),
     configDir: '/tmp/vaultkeeper-test',
   })
+}
+
+/** Keep admission pressure tied to an actual vault key without doing a custody read for every fixture. */
+async function pressureTokens(vault: VaultKeeper): Promise<{
+  first: string
+  mint: () => Promise<string>
+}> {
+  const issue = vi.spyOn(jweTokenModule, 'createToken')
+  const first = await vault.setup('my-secret', { skipTrust: true, ttlMinutes: 1, useLimit: 1 })
+  const args = issue.mock.calls[0]
+  issue.mockRestore()
+  if (args === undefined) throw new Error('Expected a fixture token issuance')
+  const [key, claims, options] = args
+  return {
+    first,
+    mint: () => jweTokenModule.createToken(key, { ...claims, jti: crypto.randomUUID() }, options),
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -525,11 +541,7 @@ describe('VaultKeeper', () => {
       const start = new Date('2026-01-01T00:00:00Z')
       vi.setSystemTime(start)
       const vault = await initVault({ 'my-secret': 'synthetic-value' })
-      const exhaustedJwe = await vault.setup('my-secret', {
-        skipTrust: true,
-        ttlMinutes: 1,
-        useLimit: 1,
-      })
+      const { first: exhaustedJwe, mint } = await pressureTokens(vault)
       await vault.authorize(exhaustedJwe)
 
       const trackedJwe = await vault.setup('my-secret', {
@@ -552,12 +564,7 @@ describe('VaultKeeper', () => {
       await vault.authorize(shortJwe)
 
       for (let index = 3; index < 10_000; index++) {
-        const jwe = await vault.setup('my-secret', {
-          skipTrust: true,
-          ttlMinutes: 1,
-          useLimit: 1,
-        })
-        await vault.authorize(jwe)
+        await vault.authorize(await mint())
       }
 
       const otherVault = await VaultKeeper.init({
@@ -597,10 +604,10 @@ describe('VaultKeeper', () => {
 
     it('denies replay after usage and denial stores both face pressure', async () => {
       const vault = await initVault()
-      const exhausted = await vault.setup('my-secret', { skipTrust: true, useLimit: 1 })
+      const { first: exhausted, mint } = await pressureTokens(vault)
       await vault.authorize(exhausted)
       for (let index = 0; index < 10_000; index++) {
-        const jwe = await vault.setup('my-secret', { skipTrust: true, useLimit: 1 })
+        const jwe = await mint()
         await vault.authorize(jwe).catch((error: unknown) => {
           if (!(error instanceof AuthorizationDeniedError)) throw error
         })
@@ -613,6 +620,21 @@ describe('VaultKeeper', () => {
   })
 
   describe('getSecret', () => {
+    it('releases an admitted legacy JWE with its original audit identity', async () => {
+      const vault = await initVault()
+      const issue = vi.spyOn(jweTokenModule, 'createToken')
+      await vault.setup('my-secret', { skipTrust: true })
+      const args = issue.mock.calls[0]
+      issue.mockRestore()
+      if (args === undefined) throw new Error('Expected a fixture token issuance')
+      const [key, claims, options] = args
+      const jwe = await new CompactEncrypt(Buffer.from(JSON.stringify(claims)))
+        .setProtectedHeader({ alg: 'dir', enc: 'A128CBC-HS256', kid: options?.kid })
+        .encrypt(key)
+      const { token } = await vault.authorize(jwe)
+      expect(vault.getSecret(token).read((bytes) => bytes.toString())).toBe(claims.val)
+    })
+
     it('should return a SecretAccessor that yields the secret', async () => {
       const vault = await initVault()
       const jwe = await vault.setup('my-secret', { skipTrust: true })
@@ -1493,7 +1515,7 @@ describe('VaultKeeper', () => {
     it('should reject setup for nonexistent secret', async () => {
       const vault = await initVault()
       await expect(vault.setup('nonexistent', { skipTrust: true })).rejects.toThrow(
-        'Secret not found',
+        VaultError,
       )
     })
 
