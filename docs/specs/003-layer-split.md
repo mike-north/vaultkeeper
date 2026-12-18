@@ -32,7 +32,6 @@ three states.
 | Counted limits (uses and token budgets) live only in the keeper's memory, and no usage count is persisted. A restart ends them and fails closed. | 2026-12-17 | §6.2 |
 | Policy is stored encrypted in the vault. The keeper loads and evaluates it in memory, and there is no policy file. | 2026-12-17 | §5.5.6 |
 | Policy is written through a short-lived named-pipe edit window, the model of the 1Password Environments `.env` pipe. The owner controls the window. | 2026-12-17 | §5.5.6 |
-| An environment is delivered as a `.env` file on a named pipe. The keeper serves each read, and nothing is written to disk. | 2026-12-17 | §4.4 |
 | Both delivery modes are supported: delegated use, and real values in variables for programs that only read variables. | 2026-12-17 | §4.4 |
 | The build order is the TypeScript cutover, signing, the keeper daemon with its token API, the proxies of spec 005, then pod vaults. | 2026-12-17 | §8.2 |
 
@@ -43,6 +42,9 @@ layout and order of work (§8),
 and every term in §9 that is marked proposed.
 Merging this spec accepts them as the design to build against. It does not ratify the proposed terms as
 glossary entries; that stays an owner edit of spec 001 §3.3.
+
+**Under comparison.** The owner asked for environments as named-pipe `.env` files, then for that to be weighed
+against injection by `run` over a socket (both 2026-12-17). It is not decided (§4.5).
 
 **Open.** Listed in §10. Nothing in §1 to §8 depends on how they are answered, except where a section says so.
 
@@ -264,10 +266,10 @@ entry can only narrow that variable's policy (KP2).
 
 A process spawner, an HTTP client that refuses redirects, and a transport for client sessions.
 
-### 4.4 An environment as a named pipe (DECIDED 2026-12-17)
+### 4.4 An environment as a named pipe (under comparison, §4.5)
 
-An environment (spec 001 §3.3.1 r.8) is delivered as a `.env` file that is a named pipe, as 1Password
-Environments does it. The keeper daemon writes the content when a reader opens the pipe, each time, so a read
+In this design an environment (spec 001 §3.3.1 r.8) is delivered as a `.env` file that is a named pipe, as
+1Password Environments does it. The keeper daemon writes the content when a reader opens the pipe, each time, so a read
 sees the current values and policy. Nothing is written to disk.
 
 **Two ways of delivery (decided 2026-12-17).** A program gets either delegated use, where it never holds the
@@ -297,6 +299,45 @@ Rules this spec proposes:
 
 A named pipe of this kind exists on macOS and Linux. What Windows does is open (§10). How a placeholder read
 this way is later resolved (spec 005 §4.4) is open too.
+
+### 4.5 Comparison: a named pipe, or `run` over a socket (not decided)
+
+**Property sought.** When an environment is delivered, the keeper knows which process is asking, so that policy
+can tell callers apart and an approval prompt names the secret, the caller and the task. One launch asks once.
+Without this, many agents produce prompts that nobody can judge.
+
+**One policy model, two sizes of use.** With injected variables, one use is a process start. With delegation,
+one use is each operation that needs the credential. The policy, the attempt context and the flow of §5 are
+the same for both.
+
+In the socket design, `vaultkeeper run` connects to the daemon on a Unix socket, is decided as one use, and
+starts the program with the variables set.
+
+| | Named-pipe `.env` | `run` over a Unix socket |
+|---|---|---|
+| **Caller identity** | None. The keeper cannot tell who opened the pipe. | The kernel gives the peer's user and process id (`SO_PEERCRED` on Linux, `LOCAL_PEERPID` and `getpeereid` on macOS). The keeper can read that process's executable and ancestors, and `run` names the program it will start. |
+| Policy on the caller | Cannot apply. A real value means any reader. | Applies. |
+| Approval prompt | Can name the secret only. | Can name the secret, the program and the calling process. |
+| One use | Each read of the file. A tool that reads it twice is two uses. | One process start. |
+| Program changes | None, if the program reads a `.env` file. | None to the program. Its launch command changes. |
+| Programs it serves | Ones that read the file, including ones someone else starts, such as a tool an editor launches. | Ones that can be started through `run`. |
+| Value on disk | None. | None. |
+| Concurrent use | Readers can split one stream. | Each launch has its own connection. |
+| Platforms | macOS, Linux. | macOS, Linux. Windows needs a named-pipe equivalent with its own peer check. |
+
+**Limits of the socket's identity.** It identifies a process, not a person or a task. A task or agent-session
+name sent by the caller is a claim, shown as one. Telling sessions apart reliably needs something each session
+holds, such as an actor token or a channel it inherited. A process id can be reused and an executable can be
+replaced between the check and the use. A process of the same user can read the environment of the started
+program, by either route.
+
+**Recommendation: `run` over the socket is how environments are delivered.** Caller identity is the reason:
+it is what lets policy and prompts differ between agents, and the pipe cannot provide it. Keep the pipe only as
+an explicit, per-variable opt-in for a program that cannot be started through `run`, with the any-reader limit
+of §4.4, and build it after `run`, if a real program needs it.
+
+This does not change the policy edit window of §5.5.6, which is a pipe by decision. The same lack of identity
+applies to it, and the window's time limit and the owner's signature are what stand in for it.
 
 ## §5 The use flow (NORMATIVE)
 
@@ -655,7 +696,7 @@ the two differ. "Step" elsewhere in this spec means the numbered list above.
 - **D.** The proxies of spec 005.
 - **E.** Pod vaults (spec 005 §6).
 
-The pipes of §4.4 and §5.5.6 need the daemon, so they cannot come before C. Where they fall after that, where
+The pipes of §4.4 (if adopted, §4.5) and §5.5.6 need the daemon, so they cannot come before C. Where they fall after that, where
 step 5 falls, and how the daemon gets policy before the edit window exists are not decided (§10).
 
 ### 8.3 What this supersedes in spec 001
@@ -714,6 +755,7 @@ reference.
 | 7 | How is a placeholder read from an environment pipe later resolved, given that the reader is unknown? | Settle it with the way a placeholder is bound to its caller, still to be designed. | §4.4 |
 | 8 | How does the daemon get policy before the edit window exists, and where does the window fall in the order? | Floor only, with the window built right after the daemon. | §8.2 |
 | 9 | How are policy written and environments delivered on Windows, which has no such pipe? | Not before macOS and Linux work. | §4.4, §5.5.6 |
+| 10 | Are environments delivered by `run` over a socket, by a named pipe, or both (§4.5)? | `run`; the pipe only as an opt-in for programs it cannot start. | §4.4 |
 
 Not covered by this spec, and left to their own: approval of a change set with one signature (spec 004), policy named
 by reference and looked up (§5.5.4), and remote approval.
