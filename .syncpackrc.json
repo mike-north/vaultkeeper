@@ -8,7 +8,7 @@
       "isBanned": true
     },
     {
-      "label": "The TypeScript SDK uses the WASM keeper for custody decisions",
+      "label": "The TypeScript SDK uses the WASM keeper for custody decisions and file-store migration",
       "packages": ["vaultkeeper"],
       "dependencies": ["@vaultkeeper/wasm"],
       "isIgnored": true

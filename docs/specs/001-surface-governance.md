@@ -25,6 +25,7 @@ surface change.
 | `exec` _(deprecated → `run --token`; hidden from `--help`, still works until 1.0)_                                                  | Legacy alias for single-token launching; folds into `run` and retires at 1.0 (B9). Landed: emits a stderr-only deprecation notice, delegates entirely to `run --token`'s launch path.                                                                                                                          |
 | `secret store`                                                                                                                      | Save a secret into the active backend (value read from stdin — never from arguments). _(was `store`, deprecated alias until 1.0)_                                                                                                                                                                              |
 | `secret delete`                                                                                                                     | Remove a secret from the active backend. _(was `delete`)_                                                                                                                                                                                                                                                      |
+| `migrate` | Upgrade the file store to the current format. |
 | `doctor`                                                                                                                            | Run preflight checks and report whether vaultkeeper is ready to use on this machine.                                                                                                                                                                                                                           |
 | `trust approve`                                                                                                                     | Trust an executable: record its hash in the trust manifest. _(was `approve`; PATH positional)_                                                                                                                                                                                                                 |
 | `trust dev-mode`                                                                                                                    | Enable or disable relaxed identity verification for a script during development. _(was `dev-mode`)_                                                                                                                                                                                                            |
@@ -443,7 +444,7 @@ failures. `AuditRecord::to_json_line` defines the shared native and WASM record 
 - **L3 — Typed failures only.** Every thrown error is a subclass of `VaultError`. Plain `Error` is never
   thrown across the public boundary; new failure modes add a `VaultError` subclass, exported from `index.ts`.
 - **L4 — Minimal runtime dependencies.** The `vaultkeeper` TS library depends on `jose` for sealed tokens and
-  `@vaultkeeper/wasm` for the keeper. `@vaultkeeper/wasm` has no runtime npm dependencies. Other runtime
+  `@vaultkeeper/wasm` for the keeper and file-store migration. `@vaultkeeper/wasm` has no runtime npm dependencies. Other runtime
   dependencies require explicit owner approval (recorded in CLAUDE.md).
 - **L5 — Wire and type discipline.** Config/claim JSON is camelCase; public option shapes are
   `exactOptionalPropertyTypes`-safe (no `undefined`-assignable optionals); no `as` casts in the surface.
@@ -642,20 +643,43 @@ digest of the exact file bytes and the passphrase, so repeated reads of one file
 fields), sealed with AES-256-GCM under the store key. The associated data is the domain string
 `vaultkeeper:file-entry:v2` and a zero byte, followed by the entry id, so an entry opens only under
 the id it was written for. The first format, `<iv>:<tag>:<ciphertext>` with no associated data, is
-read only by the migrator: retrieving one fails with an instruction to migrate the store. The format
+read only by the migrator: retrieving one fails with an instruction to run `vaultkeeper migrate --offline`. The format
 lives in the `vaultkeeper-store-format` crate (`no_std`, no file IO), shared by the native core and
 the WASM build. Its migrator is a forward-only chain of integer-versioned steps and a pure function:
 a serialized vault of still-encrypted entries and the unlocked key go in, the vault in the current
 format comes out; versions it does not know are refused, and every entry is authenticated even when
-nothing needs upgrading. Hosts do the file work. `FileBackend::migrate` (Rust, crate-private until the migrate command exists) copies the old entries
-to a `.backup-v1` directory inside the store, replaces each entry atomically after checking it still
-holds what was read, then trial-decrypts every entry from disk under its id and restores the copies
-on any failure. On success it deletes the copies and writes a `.format` marker; once that exists,
-older entries are refused rather than migrated. Replacing the entries is not atomic as a whole, and
-the store must not be written while it runs. `FileBackend::verify_all` (Rust) and
-the wasm `verifyStoreVault` decrypt every entry and return nothing; the wasm `migrateStoreVault`
-exposes the migrator to TypeScript hosts. None of these is public API yet: the Rust methods are
-crate-private and the TypeScript wrappers are not exported from the package index. Signing-key envelopes keep the first format.
+nothing needs upgrading. Both CLIs expose `vaultkeeper migrate --offline [--dry-run]`. The library entry points
+are Rust `FileBackend::migrate(dry_run, offline)` and TypeScript `migrateFileStore(options?)`, which reports
+`migrated` and `alreadyCurrent`. Both require offline acknowledgement. A dry run takes the same temporary
+lock, authenticates the snapshot and reports the would-migrate count without changing entries, backups,
+or the format marker. TypeScript delegates the format work to the Rust code in WASM.
+The host does file IO and locking. Migration bypasses the process key cache and clears its temporary
+copies of unlocked keys and decrypted data, including the WASM copy.
+
+A write-mode migration targets the configured primary store and excludes concurrent secret writers.
+The fallback directory `~/.vaultkeeper/file` is outside its scope. Migration preserves signing-key envelopes.
+It backs up changed ciphertext to `.backup-v1` and replaces entries atomically one file at a time
+after checking that the originals still match. It reads and authenticates every entry from disk under
+its id before publishing `.format` and removing all backup copies, including those from earlier runs. The marker commits the
+upgrade and disallows migration of any older envelope under a potentially different id. A pre-commit
+failure restores the replaced entries and retains their backups. If restoration itself fails, the error
+identifies the backup location. When the primary is missing or damaged, an authenticated backup under
+its canonical filename can restore it. A marked store can recover only from already-bound ciphertext.
+Unexpected or unsafe backup paths fail closed. A post-commit backup unlink failure returns an error and
+leaves the marked store available for a later cleanup retry. Delete removes the requested secret's
+recovery copies before reporting success, including when only a recovery copy remains.
+
+Store, delete, and both migration modes hold the same exclusive lock throughout the operation.
+The process owner in `.vkg` protects the recoverable `.vkm` marker for the full transaction.
+Ordinary writes wait for the holder. A competing migration reports a busy store before changing
+records or backups. A verified process exit lets the next operation reclaim both locks. Older
+releases ignore this protocol and must be stopped before the caller acknowledges offline access.
+
+Before restoring an entry, migration compares its live ciphertext with the bytes that it published.
+A mismatch leaves the entry and backup in place and reports the incomplete restore. This comparison
+and the subsequent rename are separate filesystem operations. The write lock excludes cooperating
+writers across both operations. A writer that ignores the lock can still race between them, so the
+caller must enforce the offline requirement throughout the operation.
 
 The Rust `FileBackend::from_config` constructor selects the first enabled
 file backend's configured path for encrypted secret storage, falling back to

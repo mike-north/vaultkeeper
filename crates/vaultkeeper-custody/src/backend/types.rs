@@ -6,6 +6,15 @@ use crate::types::{SigningAlgorithm, SigningPublicKey};
 pub use crate::util::key_unlock::KeyUnlock;
 use std::path::{Path, PathBuf};
 
+/// Process-lifetime ownership of a file store. Dropping initiates release
+/// on cancellation, while a completed mutation awaits release before returning.
+#[doc(hidden)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+pub trait FileStoreGuard: Send {
+    async fn release(self: Box<Self>) -> Result<(), VaultError>;
+}
+
 /// Output from a subprocess execution.
 #[derive(Debug, Clone)]
 pub struct ExecOutput {
@@ -218,6 +227,21 @@ pub trait HostPlatform: Send + Sync {
     /// whose storage has no links or special files (for example an in-memory
     /// test double) can delegate to `read_file`.
     async fn read_regular_file(&self, path: &Path, max_len: u64) -> Result<Vec<u8>, VaultError>;
+
+    /// Read a regular file for a file-store snapshot without modifying disk.
+    /// Enforce the same size and link-count checks as `read_regular_file`,
+    /// but refuse an unsettled publication instead of taking its lock. With
+    /// `follow`, hosts may follow the final link for a signing wrapping key.
+    /// Hosts whose ordinary read settles publication by writing must override
+    /// this method. The default conservatively refuses links in either mode.
+    async fn read_regular_file_snapshot(
+        &self,
+        path: &Path,
+        max_len: u64,
+        _follow: bool,
+    ) -> Result<Vec<u8>, VaultError> {
+        self.read_regular_file(path, max_len).await
+    }
 
     /// Write a file with the given Unix permission `mode` (e.g. `0o600`).
     /// On non-Unix platforms the mode hint may be ignored.
@@ -461,6 +485,32 @@ pub trait HostPlatform: Send + Sync {
     async fn file_modified_ms(&self, path: &Path) -> Result<Option<u64>, VaultError> {
         let _ = path;
         Ok(None)
+    }
+
+    /// Optional process-lifetime guard for a file-store transaction. The
+    /// built-in hosts use a common owner-marker directory so a live process
+    /// cannot lose exclusion to the marker lock's age-based takeover.
+    /// With `wait` false, contention is reported as an `EEXIST` lock error.
+    #[doc(hidden)]
+    async fn lock_file_store(
+        &self,
+        _directory: &Path,
+        _wait: bool,
+    ) -> Result<Option<Box<dyn FileStoreGuard>>, VaultError> {
+        Ok(None)
+    }
+
+    /// Publish a recovered record only if its primary name is still absent.
+    /// Filesystem hosts stage recovery writes inside the backup directory so
+    /// interrupted writes leave no copy outside the recovery inventory.
+    #[doc(hidden)]
+    async fn publish_recovered_entry(
+        &self,
+        path: &Path,
+        content: &[u8],
+        _backup_directory: &Path,
+    ) -> Result<bool, VaultError> {
+        self.write_file_if_absent(path, content, 0o600).await
     }
 
     /// Sample one file's metadata without reading its contents, following

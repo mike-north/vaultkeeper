@@ -246,6 +246,25 @@ pub(crate) fn decode_key(
     bytes: &[u8],
     path: &str,
 ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    decode(unlock, bytes, path, true)
+}
+
+/// Open a key for a scoped operation without retaining a process-cache copy.
+pub(crate) fn decode_key_uncached(
+    unlock: &KeyUnlock,
+    bytes: &[u8],
+    path: &str,
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    decode(unlock, bytes, path, false)
+}
+
+/// Authenticate the key file before exposing the owned, zeroizing key buffer.
+fn decode(
+    unlock: &KeyUnlock,
+    bytes: &[u8],
+    path: &str,
+    cache: bool,
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     let invalid = |detail: &str| VaultError::Decryption {
         message: format!("Invalid key material: {detail}"),
         path: path.to_string(),
@@ -291,8 +310,8 @@ pub(crate) fn decode_key(
             "The store key at {path} is passphrase-protected. Set VAULTKEEPER_PASSPHRASE to unlock it"
         )));
     };
-    let id = cache_id(bytes, passphrase);
-    if let Some(key) = cache_get(&id) {
+    let id = cache.then(|| cache_id(bytes, passphrase));
+    if let Some(key) = id.as_ref().and_then(cache_get) {
         return Ok(key);
     }
     let header_len =
@@ -311,7 +330,9 @@ pub(crate) fn decode_key(
             },
         )
         .map_err(|_| locked_error(format!("Wrong passphrase for the store key at {path}")))?;
-    cache_put(id, &key);
+    if let Some(id) = id {
+        cache_put(id, &key);
+    }
     Ok(Zeroizing::new(key))
 }
 
@@ -331,6 +352,18 @@ mod tests {
         assert!(!file.windows(32).any(|w| w == key));
         let out = decode_key(&cheap("correct horse"), &file, "k").unwrap();
         assert_eq!(out.as_slice(), key);
+    }
+
+    #[test]
+    fn a_scoped_unlock_does_not_populate_the_process_cache() {
+        let unlock = cheap("scoped migration");
+        let file = encode_key(&unlock, &[9u8; 32], "k").unwrap();
+        let id = cache_id(&file, "scoped migration");
+        assert_eq!(
+            decode_key_uncached(&unlock, &file, "k").unwrap().as_slice(),
+            &[9; 32]
+        );
+        assert!(cache_get(&id).is_none());
     }
 
     #[test]

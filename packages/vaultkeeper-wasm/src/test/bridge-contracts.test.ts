@@ -1190,7 +1190,7 @@ describe('persistent keys on the WASM host bridge', () => {
         const { createVaultKeeper } = await import('../../wasm/vaultkeeper_wasm.js')
         const host = createNodeHost(dir)
         const gates = new Map(
-          ['keys.enc', '.keys.wrap', join('file', '.key')].map((file) => {
+          ['keys.enc', '.keys.wrap'].map((file) => {
             let release: () => void = () => undefined
             const promise = new Promise<void>((resolve) => {
               release = resolve

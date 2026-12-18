@@ -104,6 +104,7 @@ function printHelp(stream: NodeJS.WritableStream = process.stdout): void {
       '  dev-mode     Toggle development mode for a script\n' +
       '  store        Store a secret (reads from stdin)\n' +
       '  delete       Delete a secret\n' +
+      '  migrate      Upgrade the file store to the current format\n' +
       '  backend      Inspect registered backends (e.g. capabilities)\n' +
       '  key          Manage signing keys (create, export)\n' +
       '  sign         Sign stdin with a signing key (detached JWS to stdout)\n' +
@@ -212,6 +213,15 @@ async function main(): Promise<number> {
     case 'delete': {
       const { deleteCommand } = await import('./commands/delete.js')
       return deleteCommand(commandArgs, configDir, vaultOptions)
+    }
+    case 'migrate': {
+      const { migrateCommand } = await import('./commands/migrate.js')
+      return migrateCommand(
+        commandArgs,
+        configDir,
+        vaultOptions.dangerouslySkipAclCheck === true,
+        packageVersion,
+      )
     }
     case 'backend': {
       const { backendCommand } = await import('./commands/backend.js')

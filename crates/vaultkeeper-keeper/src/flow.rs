@@ -1,5 +1,6 @@
 //! One lease-free use: decide, record, retrieve, and record before release.
 mod administration;
+pub use administration::migrate_file_store;
 mod governed_backend;
 use crate::audit::{AuditRecord, AuditSink, Decision, Outcome, Reason};
 use governed_backend::GovernedBackend;

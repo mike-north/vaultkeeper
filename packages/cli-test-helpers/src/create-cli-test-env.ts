@@ -13,21 +13,12 @@ import type { CliTestEnv, CliTestEnvOptions, CliResult } from './types.js'
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
 /**
- * Resolve the path to the CLI bin.ts entry point.
+ * Resolve the built CLI entry point used by installed packages.
  * cli-test-helpers lives at packages/cli-test-helpers/src/ (or dist/).
- * The CLI lives at packages/cli/src/bin.ts.
+ * The built CLI lives at packages/cli/dist/bin.js.
  */
 function resolveCliBinPath(): string {
-  // From src/ or dist/, go up to packages/cli-test-helpers, then to packages/cli/src/bin.ts
-  return path.resolve(__dirname, '..', '..', 'cli', 'src', 'bin.ts')
-}
-
-/**
- * Resolve the tsx binary for spawning TypeScript files directly.
- * Uses PATH lookup so the correct platform-specific shim is found.
- */
-function resolveTsxBin(): string {
-  return 'tsx'
+  return path.resolve(__dirname, '..', '..', 'cli', 'dist', 'bin.js')
 }
 
 const DEFAULT_CONFIG = {
@@ -38,7 +29,7 @@ const DEFAULT_CONFIG = {
 }
 
 function runProcess(
-  tsxBin: string,
+  nodeBin: string,
   binPath: string,
   args: string[],
   env: Record<string, string | undefined>,
@@ -47,7 +38,7 @@ function runProcess(
 ): Promise<CliResult> {
   return new Promise((resolve) => {
     const child = execFile(
-      tsxBin,
+      nodeBin,
       [binPath, ...args],
       { timeout, env },
       (error, stdout, stderr) => {
@@ -86,7 +77,7 @@ export async function createCliTestEnv(options?: CliTestEnvOptions): Promise<Cli
     { encoding: 'utf8', mode: 0o600 },
   )
 
-  const tsxBin = resolveTsxBin()
+  const nodeBin = process.execPath
   const binPath = resolveCliBinPath()
   const timeout = options?.timeout ?? 15_000
   const extraEnv = options?.env ?? {}
@@ -96,6 +87,9 @@ export async function createCliTestEnv(options?: CliTestEnvOptions): Promise<Cli
     ...process.env,
     ...extraEnv,
   }
+  // Nx can set both flags, which makes Node write a color-setting warning to
+  // stderr before the CLI starts. Honor the requested no-color environment.
+  if (baseEnv.NO_COLOR !== undefined) delete baseEnv.FORCE_COLOR
   if (configDirMode === 'env') {
     baseEnv.VAULTKEEPER_CONFIG_DIR = configDir
   } else if (!('VAULTKEEPER_CONFIG_DIR' in extraEnv)) {
@@ -110,11 +104,11 @@ export async function createCliTestEnv(options?: CliTestEnvOptions): Promise<Cli
     configDir,
 
     run(args: string[]): Promise<CliResult> {
-      return runProcess(tsxBin, binPath, args, baseEnv, timeout)
+      return runProcess(nodeBin, binPath, args, baseEnv, timeout)
     },
 
     runWithStdin(args: string[], stdin: string): Promise<CliResult> {
-      return runProcess(tsxBin, binPath, args, baseEnv, timeout, stdin)
+      return runProcess(nodeBin, binPath, args, baseEnv, timeout, stdin)
     },
 
     async cleanup(): Promise<void> {

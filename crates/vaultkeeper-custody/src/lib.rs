@@ -7,6 +7,8 @@
 pub mod backend;
 pub mod config;
 pub mod errors;
+#[doc(hidden)]
+pub mod marker_lock;
 pub mod signing;
 pub mod types;
 mod util;

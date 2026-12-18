@@ -120,6 +120,10 @@ const NONCE_HEX_LENGTH = 32
  */
 const CONFIRM_ATTEMPTS = 4
 
+/** A marker whose owner also holds the file store's process-lifetime guard.
+ * Only the next holder of that guard can reclaim it. */
+const GUARDED_MARKER = 'guarded:'
+
 /**
  * A fresh, holder-unique marker: `<epoch ms>-<32 lowercase hex digits>`. The
  * nonce tells holders apart even when two were created in the same
@@ -293,39 +297,46 @@ async function sweepStaleAsides(lockPath: string): Promise<void> {
  * is itself abandoned; a fresh lock recreated before the rename is put back
  * (see {@link claimAside}).
  */
-async function takeOverIfStale(lockPath: string): Promise<void> {
+async function takeOverIfStale(lockPath: string, processGuarded: boolean): Promise<boolean> {
   let observed: string | undefined
   try {
     observed = await readMarker(lockPath)
   } catch {
-    return
+    return false
   }
-  if (observed === undefined) return
+  if (observed === undefined) return false
+  if (observed.startsWith(GUARDED_MARKER)) {
+    if (!processGuarded) return false
+    await fs.unlink(lockPath)
+    return true
+  }
   const observedMtime = await modifiedMs(lockPath)
   const abandoned = await markerAbandoned(lockPath, observed)
-  if (!abandoned && !isStaleLock(observed, observedMtime, Date.now())) return
+  if (!abandoned && !isStaleLock(observed, observedMtime, Date.now())) return false
+  // An unmarked holder is not covered by the process guard (another host
+  // sharing this store may lack one), so it is fenced like any other.
   let current: string | undefined
   try {
     current = await readMarker(lockPath)
   } catch {
-    return
+    return false
   }
-  if (current !== observed || (await modifiedMs(lockPath)) !== observedMtime) return
+  if (current !== observed || (await modifiedMs(lockPath)) !== observedMtime) return false
   const aside = asidePath(lockPath, 'stale', randomBytes(8).toString('hex'))
   try {
     await fs.rename(lockPath, aside)
   } catch {
     // Another waiter moved it first, or its holder released it.
-    return
+    return false
   }
   const abandonedMarker = Buffer.from(observed)
-  await claimAside(
+  return claimAside(
     lockPath,
     aside,
     (captured, mtimeMs) =>
       (abandoned && captured.equals(abandonedMarker)) ||
       isStaleLock(captured.toString('utf8'), mtimeMs, Date.now()),
-  ).catch(() => undefined)
+  ).catch(() => false)
 }
 
 /** What {@link confirmAcquired} found at the lock path. */
@@ -460,7 +471,11 @@ interface HeldLock {
  * {@link abandonMarker}), so a restore that lands later is reclaimed by the
  * next waiter at once rather than blocking writers until it is stale.
  */
-async function acquire(lockPath: string, waitBudgetMs: number): Promise<HeldLock> {
+async function acquire(
+  lockPath: string,
+  waitBudgetMs: number,
+  processGuarded: boolean,
+): Promise<HeldLock> {
   const started = performance.now()
   const ours: string[] = []
   const givenUp: string[] = []
@@ -478,10 +493,11 @@ async function acquire(lockPath: string, waitBudgetMs: number): Promise<HeldLock
   let pending: string | undefined
   try {
     for (let attempt = 0; ; attempt++) {
-      const marker = newMarker()
+      const marker = (processGuarded ? GUARDED_MARKER : '') + newMarker()
       ours.push(marker)
       pending = marker
       if (await tryCreate(lockPath, marker)) {
+        if (processGuarded) return await finish(marker, false)
         const confirmed = await confirmAcquired(lockPath, marker, ours, started + waitBudgetMs)
         const held = confirmed.held
         if (held !== undefined) {
@@ -506,11 +522,20 @@ async function acquire(lockPath: string, waitBudgetMs: number): Promise<HeldLock
           current = undefined
         }
         if (current !== undefined && ours.includes(current)) return await finish(current, true)
-        await takeOverIfStale(lockPath)
+        if ((await takeOverIfStale(lockPath, processGuarded)) && waitBudgetMs === 0) continue
       }
       const waited = performance.now() - started
       if (waited >= waitBudgetMs) {
         const contention = Object.assign(new VaultError('Lock is held'), { code: 'EEXIST' })
+        if (path.basename(lockPath) === '.vkm') {
+          throw new FilesystemError(
+            `Timed out waiting for the file store lock at ${lockPath}. ` +
+              'If no vaultkeeper process is using the store, the abandoned lock can be deleted',
+            lockPath,
+            'lock',
+            contention,
+          )
+        }
         throw new FilesystemError(
           `Timed out waiting for the key-state lock at ${lockPath} after ` +
             `${String(attempt + 1)} attempts over ${String(Math.round(waited))}ms. Another ` +
@@ -617,8 +642,24 @@ export async function withKeyStateLock<T>(
   } catch (err) {
     throw toFilesystemError(err, 'config directory', configDir, 'create')
   }
-  const lockPath = path.join(configDir, KEY_STATE_LOCK_FILE)
-  const held = await acquire(lockPath, waitBudgetMs)
+  return withMarkerLock(path.join(configDir, KEY_STATE_LOCK_FILE), operation, waitBudgetMs)
+}
+
+/**
+ * Reuse the key-state marker protocol at a caller-owned path. A zero budget
+ * still permits reclaiming an abandoned marker before giving up.
+ * @internal
+ */
+export async function withMarkerLock<T>(
+  lockPath: string,
+  operation: (confirmHeld: ConfirmLockHeld) => Promise<T>,
+  waitBudgetMs: number,
+  processGuarded = false,
+): Promise<T> {
+  const held = await acquire(lockPath, waitBudgetMs, processGuarded)
+  // The outer owner serializes release and recovery, including at the path
+  // limit where there may be no room for an aside filename.
+  const releaseHeld = processGuarded ? () => fs.unlink(lockPath) : () => release(lockPath, held)
   const marker = held.marker
   let result: T
   try {
@@ -641,11 +682,11 @@ export async function withKeyStateLock<T>(
   } catch (err) {
     // The operation's own error is the one to report. A release that fails
     // here tombstones the lock, so the next writer reclaims it at once.
-    await release(lockPath, held).catch(() => undefined)
+    await releaseHeld().catch(() => undefined)
     throw err
   }
   try {
-    await release(lockPath, held)
+    await releaseHeld()
   } catch (err) {
     throw new FilesystemError(
       `The key-state update was saved, but releasing the lock at ${lockPath} failed. The ` +

@@ -96,7 +96,8 @@ impl Envelope {
     ///
     /// # Errors
     ///
-    /// [`FormatError::Malformed`] when the text is not an envelope.
+    /// [`FormatError::Malformed`] when the text is not an envelope and
+    /// [`FormatError::UnsupportedVersion`] for an unknown version prefix.
     pub fn parse(text: &str) -> Result<Self, FormatError> {
         let bad = |why: &str| FormatError::Malformed(why.to_string());
         let mut parts = text.split(':');
@@ -104,6 +105,15 @@ impl Envelope {
         let (version, iv) = if first == V2_PREFIX {
             (2, parts.next().ok_or_else(|| bad("missing iv"))?)
         } else {
+            if parts.clone().count() == 3
+                && let Some(version) = first.strip_prefix('v')
+                && !version.is_empty()
+                && version.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return Err(FormatError::UnsupportedVersion(
+                    version.parse::<u32>().unwrap_or(u32::MAX),
+                ));
+            }
             (1, first)
         };
         let (Some(tag), Some(ciphertext), None) = (parts.next(), parts.next(), parts.next()) else {
@@ -220,6 +230,33 @@ pub fn verify_entry(key: &[u8], id: &str, envelope: &str) -> Result<(), FormatEr
     parsed.decrypt(key, id).map(drop)
 }
 
+/// Authenticate a candidate for file-store recovery without drawing an IV.
+/// A marked store only trusts ciphertext already bound to its current id.
+///
+/// # Errors
+/// Refuse unknown versions and older entries in a marked store rather than
+/// treating them as damaged records that a backup could replace.
+pub fn authenticates_for_recovery(
+    key: &[u8],
+    id: &str,
+    envelope: &str,
+    marked: bool,
+) -> Result<bool, FormatError> {
+    let entry = match Envelope::parse(envelope) {
+        Ok(entry) => entry,
+        Err(FormatError::Malformed(_)) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if marked && entry.version() < CURRENT_VERSION {
+        return Err(older_in_marked_store());
+    }
+    match entry.decrypt(key, id) {
+        Ok(_) => Ok(true),
+        Err(FormatError::Authentication) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// One stored secret: its id and its still-encrypted envelope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultEntry {
@@ -236,6 +273,27 @@ pub struct Vault {
     pub version: u32,
     /// The entries.
     pub entries: Vec<VaultEntry>,
+}
+
+/// A marked store only admits entries already bound to their filenames.
+/// Inspect envelopes before migration can re-encrypt any unbound entry.
+///
+/// # Errors
+/// Returns a format error for unreadable envelopes or any older entry.
+pub fn require_current_entries(vault: &Vault) -> Result<(), FormatError> {
+    for entry in &vault.entries {
+        if Envelope::parse(&entry.envelope)?.version() < CURRENT_VERSION {
+            return Err(older_in_marked_store());
+        }
+    }
+    Ok(())
+}
+
+/// A marked store cannot safely associate unbound ciphertext with its filename.
+fn older_in_marked_store() -> FormatError {
+    FormatError::Vault(
+        "This store was already migrated. Restore entries in the current format from a trusted backup".into(),
+    )
 }
 
 /// Trial-decrypt every entry of `vault_json` under `key` with its id and

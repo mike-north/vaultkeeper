@@ -115,6 +115,15 @@ enum Commands {
     },
     /// Run preflight checks
     Doctor,
+    /// Upgrade the file store to the current format
+    Migrate {
+        /// Authenticate and count entries without changing records or backups
+        #[arg(long)]
+        dry_run: bool,
+        /// Confirm all older writers have been stopped
+        #[arg(long)]
+        offline: bool,
+    },
     /// Pre-record a script hash in the TOFU manifest
     Approve {
         /// Path to the executable
@@ -317,6 +326,7 @@ async fn main() {
                 .await
             }
             Commands::Doctor => cmd_doctor(&host).await,
+            Commands::Migrate { dry_run, offline } => cmd_migrate(&host, dry_run, offline).await,
             Commands::Approve { path } => cmd_approve(&host, &path).await,
             Commands::DevMode { path, enable } => cmd_dev_mode(&host, &path, enable).await,
             Commands::Config { action } => cmd_config(action).await,
@@ -351,6 +361,35 @@ async fn configured_secret_keeper(
         eprintln!("Error: {e}");
         1
     })
+}
+
+/// Migrate the file store without initializing vault keys or other backends.
+async fn cmd_migrate(host: &Arc<NativeHostPlatform>, dry_run: bool, offline: bool) -> i32 {
+    let backend = match vaultkeeper_core::config::load_config(host.as_ref())
+        .await
+        .and_then(|config| FileBackend::from_config(host.clone(), &config))
+    {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            return 1;
+        }
+    };
+    let audit = native_audit::NativeAudit::new(host.config_dir());
+    match vaultkeeper_keeper::migrate_file_store(backend, &audit, dry_run, offline).await {
+        Ok(report) => {
+            let action = if dry_run { "Would migrate" } else { "Migrated" };
+            println!(
+                "{action}: {}, already current: {}",
+                report.migrated, report.already_current
+            );
+            0
+        }
+        Err(error) => {
+            eprintln!("Error: {error}");
+            1
+        }
+    }
 }
 
 async fn cmd_store(

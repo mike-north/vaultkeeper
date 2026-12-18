@@ -7,6 +7,7 @@ use futures_util::lock::Mutex;
 use js_sys::{BigInt, Function, JsString, Object, Promise, Reflect, Symbol, Uint8Array};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
+use zeroize::Zeroizing;
 
 use vaultkeeper_core::backend::{
     ApprovalContext, ExecOptions, ExecOutput, FileBackend, FileFingerprint, FileFingerprintStatus,
@@ -570,6 +571,36 @@ struct JsTrustLock {
     release: Function,
 }
 
+/// Keep the Node owner's callback until explicit release or cancellation.
+struct JsFileStoreLock {
+    acquired: JsValue,
+    release: Option<Function>,
+    path: PathBuf,
+}
+
+impl Drop for JsFileStoreLock {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            let _ = release.call0(&self.acquired);
+        }
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl vaultkeeper_core::backend::FileStoreGuard for JsFileStoreLock {
+    async fn release(mut self: Box<Self>) -> Result<(), VaultError> {
+        if let Some(release) = self.release.take() {
+            let promise = release
+                .call0(&self.acquired)
+                .map_err(|error| fs_rejection_to_vault_error(&error, &self.path, "lock"))?;
+            JsFuture::from(Promise::from(promise))
+                .await
+                .map_err(|error| fs_rejection_to_vault_error(&error, &self.path, "lock"))?;
+        }
+        Ok(())
+    }
+}
+
 impl Drop for JsTrustLock {
     fn drop(&mut self) {
         let _ = self.release.call0(&self.acquired);
@@ -795,6 +826,40 @@ impl HostPlatform for JsHostPlatform {
             .filter(|value| !value.is_empty())
             .ok_or_else(|| js_err("lockTrustManifest must return the resolved directory"))?;
         Ok((PathBuf::from(directory), Box::new(guard)))
+    }
+
+    async fn lock_file_store(
+        &self,
+        directory: &Path,
+        wait: bool,
+    ) -> Result<Option<Box<dyn vaultkeeper_core::backend::FileStoreGuard>>, VaultError> {
+        let name = "lockFileStore";
+        let permission = if wait { "write" } else { "lock" };
+        let callback = Reflect::get(&self.host, &JsValue::from_str(name))
+            .map_err(|e| fs_rejection_to_vault_error(&e, directory, permission))?;
+        if callback.is_undefined() {
+            return Ok(None);
+        }
+        let callback = callback
+            .dyn_into::<Function>()
+            .map_err(|_| js_err("lockFileStore is not a function"))?;
+        let promise = callback
+            .call2(
+                &self.host,
+                &JsValue::from_str(&directory.to_string_lossy()),
+                &JsValue::from_bool(wait),
+            )
+            .map_err(|e| fs_rejection_to_vault_error(&e, directory, permission))?;
+        let acquired = JsFuture::from(Promise::from(promise))
+            .await
+            .map_err(|e| fs_rejection_to_vault_error(&e, directory, permission))?;
+        let release = get_method(&acquired, "release")
+            .map_err(|_| js_err("lockFileStore must return a release function"))?;
+        Ok(Some(Box::new(JsFileStoreLock {
+            acquired,
+            release: Some(release),
+            path: directory.join(".vkg"),
+        })))
     }
 
     async fn write_file_if_absent(
@@ -1052,9 +1117,11 @@ impl HostPlatform for JsHostPlatform {
         let arr = js_sys::Array::from(&result);
         let mut names = Vec::new();
         for i in 0..arr.length() {
-            if let Some(s) = arr.get(i).as_string() {
-                names.push(s);
-            }
+            let name = arr
+                .get(i)
+                .as_string()
+                .ok_or_else(|| js_err("listDir returned a non-string entry"))?;
+            names.push(name);
         }
         Ok(names)
     }
@@ -1674,12 +1741,24 @@ pub fn init() {
 /// A malformed vault, an entry that does not authenticate, or a format
 /// version this build does not know.
 #[wasm_bindgen(js_name = "migrateStoreVault")]
-pub fn migrate_store_vault(key: &[u8], vault_json: &str) -> Result<String, JsValue> {
-    let migrated = vaultkeeper_store_format::migrate(key, vault_json, &mut |buf: &mut [u8]| {
+pub fn migrate_store_vault(
+    key: &js_sys::Uint8Array,
+    vault_json: &str,
+    marked: bool,
+) -> Result<String, JsValue> {
+    let failed = |message: &dyn std::fmt::Display| {
+        vault_error_to_js(&VaultError::Other(format!("Migration failed: {message}")))
+    };
+    let key = store_key_copy(key)?;
+    if marked {
+        let vault = serde_json::from_str(vault_json).map_err(|error| failed(&error))?;
+        vaultkeeper_store_format::require_current_entries(&vault)
+            .map_err(|error| failed(&error))?;
+    }
+    vaultkeeper_store_format::migrate(&key[..], vault_json, &mut |buf: &mut [u8]| {
         getrandom::fill(buf).is_ok()
     })
-    .map_err(|e| vault_error_to_js(&VaultError::Other(format!("Migration failed: {e}"))))?;
-    Ok(migrated)
+    .map_err(|error| failed(&error))
 }
 
 /// Check that every entry of a vault decrypts under its id, returning nothing.
@@ -1689,9 +1768,41 @@ pub fn migrate_store_vault(key: &[u8], vault_json: &str) -> Result<String, JsVal
 /// The first entry that is malformed, in an older format, or that fails
 /// authentication.
 #[wasm_bindgen(js_name = "verifyStoreVault")]
-pub fn verify_store_vault(key: &[u8], vault_json: &str) -> Result<(), JsValue> {
-    vaultkeeper_store_format::verify_vault(key, vault_json)
+pub fn verify_store_vault(key: &js_sys::Uint8Array, vault_json: &str) -> Result<(), JsValue> {
+    let key = store_key_copy(key)?;
+    vaultkeeper_store_format::verify_vault(&key[..], vault_json)
         .map_err(|e| vault_error_to_js(&VaultError::Other(format!("Verification failed: {e}"))))
+}
+
+/// Authenticate a candidate under its original entry id before choosing a
+/// primary or backup. Keep key and plaintext scoped to this call.
+///
+/// # Errors
+/// The transferred key is an invalid length.
+#[wasm_bindgen(js_name = "authenticatesStoreRecovery")]
+pub fn authenticates_store_recovery(
+    key: &js_sys::Uint8Array,
+    id: &str,
+    envelope: &str,
+    marked: bool,
+) -> Result<bool, JsValue> {
+    let key = store_key_copy(key)?;
+    vaultkeeper_store_format::authenticates_for_recovery(&key, id, envelope, marked).map_err(
+        |error| vault_error_to_js(&VaultError::Other(format!("Migration failed: {error}"))),
+    )
+}
+
+/// Own the only copy in WebAssembly memory. A slice argument would have
+/// bindgen allocate and free an extra copy without clearing its contents.
+fn store_key_copy(key: &js_sys::Uint8Array) -> Result<Zeroizing<Vec<u8>>, JsValue> {
+    if key.length() != 32 {
+        return Err(vault_error_to_js(&VaultError::Other(
+            "Invalid store key length".into(),
+        )));
+    }
+    let mut owned = Zeroizing::new(vec![0; 32]);
+    key.copy_to(&mut owned[..]);
+    Ok(owned)
 }
 
 /// The canonical list of every machine-readable `vaultErrorCode` this WASM

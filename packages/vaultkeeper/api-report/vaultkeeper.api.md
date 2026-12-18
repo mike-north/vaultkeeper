@@ -165,6 +165,20 @@ export interface FetchRequest {
 }
 
 // @public
+export interface FileStoreMigrationOptions {
+    readonly configDir?: string;
+    readonly dangerouslySkipAclCheck?: boolean;
+    readonly dryRun?: boolean;
+    readonly offline?: boolean;
+}
+
+// @public
+export interface FileStoreMigrationReport {
+    readonly alreadyCurrent: number;
+    readonly migrated: number;
+}
+
+// @public
 export class FilesystemError extends VaultError {
     constructor(message: string, filePath: string, permission: string, cause?: unknown);
     readonly code: string | undefined;
@@ -246,6 +260,9 @@ export interface ListableBackend extends SecretBackend {
 
 // @public
 export function loadConfig(configDir?: string): Promise<VaultConfig>;
+
+// @public
+export function migrateFileStore(options?: FileStoreMigrationOptions): Promise<FileStoreMigrationReport>;
 
 // @public
 export class NotCapableError extends VaultError {

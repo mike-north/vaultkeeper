@@ -1,7 +1,7 @@
 /**
  * Store migration over the wasm build: pure functions on a vault of
- * still-encrypted entries. Internal until the migrate command lands; the
- * package index does not export them.
+ * still-encrypted entries. The Node file-store host consumes this bridge
+ * through the package's internal exports.
  */
 
 import { mapWasmError } from './errors.js'
@@ -15,6 +15,23 @@ async function load(): Promise<WasmBindings> {
   return bindings
 }
 
+/** Check the ownership of a ciphertext candidate without converting it.
+ * @internal
+ */
+export async function _authenticatesStoreRecovery(
+  key: Uint8Array,
+  id: string,
+  envelope: string,
+  marked: boolean,
+): Promise<boolean> {
+  const wasm = await load()
+  try {
+    return wasm.authenticatesStoreRecovery(key, id, envelope, marked)
+  } catch (thrown) {
+    throw mapWasmError(thrown)
+  }
+}
+
 function ensureString(value: unknown, label: string): asserts value is string {
   if (typeof value !== 'string') {
     throw new TypeError(`${label} must be a string`)
@@ -26,16 +43,20 @@ function ensureString(value: unknown, label: string): asserts value is string {
  *
  * `vaultJson` is the whole store as `{"version":1,"entries":[{"id","envelope"}]}`.
  * No file IO happens here: the caller loads the vault, stages the result,
- * swaps it in atomically, keeps the old entries until {@link verifyStoreVault}
+ * swaps it in atomically, keeps the old entries until {@link _verifyStoreVault}
  * passes, and clears `key` afterwards.
  *
  * @internal
  */
-export async function migrateStoreVault(key: Uint8Array, vaultJson: string): Promise<string> {
+export async function _migrateStoreVault(
+  key: Uint8Array,
+  vaultJson: string,
+  marked = false,
+): Promise<string> {
   ensureString(vaultJson, 'vaultJson')
   const wasm = await load()
   try {
-    return wasm.migrateStoreVault(key, vaultJson)
+    return wasm.migrateStoreVault(key, vaultJson, marked)
   } catch (thrown) {
     throw mapWasmError(thrown)
   }
@@ -47,7 +68,7 @@ export async function migrateStoreVault(key: Uint8Array, vaultJson: string): Pro
  *
  * @internal
  */
-export async function verifyStoreVault(key: Uint8Array, vaultJson: string): Promise<void> {
+export async function _verifyStoreVault(key: Uint8Array, vaultJson: string): Promise<void> {
   ensureString(vaultJson, 'vaultJson')
   const wasm = await load()
   try {
