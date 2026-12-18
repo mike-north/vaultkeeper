@@ -61,6 +61,9 @@ vault policy and can never exceed a limit.
 
 ## §4 The first version
 
+**Property.** No lease on the vault outlives `N`, whatever its caller asks for. It holds against requests, not
+against someone who can edit the setting (below).
+
 One vault policy with one limit, and nothing else:
 
 ```
