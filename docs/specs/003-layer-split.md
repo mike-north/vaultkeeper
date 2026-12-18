@@ -28,6 +28,7 @@ three states.
 | Human presence is supported and never required. | 2026-12-16 | §1.1 |
 | The trust anchor is a custody capability: sign and verify, with an identity that an agent cannot silently replace. | 2026-12-16 | §2.4 |
 | The keeper is a long-running background daemon, started once with the owner key. | 2026-12-17 | §6.3 |
+| The CLI has one mode, talking to the daemon. It installs and starts the daemon itself when needed. The goal is no ceremony, not no daemon. | 2026-12-17 | §1.1, §6.3 |
 | A set of environment variables is only a grouping. Each variable has a readable name, an opaque placeholder and its own policy. There is no set-wide policy. | 2026-12-17 | §4.1 |
 | Counted limits (uses and token budgets) live only in the keeper's memory, and no usage count is persisted. A restart ends them and fails closed. | 2026-12-17 | §6.2 |
 | Policy is an ordinary file on disk. The vault holds only the owner-signed hash of the approved policy, and the keeper refuses a file that does not match. `vaultkeeper policy apply` signs and records a new one. Secrecy of policy is not a goal. | 2026-12-17 | §5.5.6 |
@@ -81,8 +82,9 @@ The property sought is this: **a person goes from nothing to a governed use with
 they already have.** The rules that follow from it:
 
 - **AD1. No ceremony by default.** `npx` and an existing backend, such as 1Password or the operating system's
-  keychain, are enough. The default asks for no enrollment, no hardware, no background process to install and
-  no policy to write. Whatever the keeper needs for itself it creates on first use.
+  keychain, are enough. The default asks for no enrollment, no hardware, no setup step the user performs and
+  no policy to write. Whatever the keeper needs, including its daemon (§6.3), it sets up on first use (decided
+  2026-12-17: the goal is no ceremony, not no background process).
 - **AD2. Stronger is opt-in.** No stronger tier is ever required to use vaultkeeper.
 - **AD3. One way to build on it.** Choosing a stronger tier adds protection and changes nothing in the code of
   a library or tool that builds on vaultkeeper. A library author never has to ask their users to set something
@@ -590,9 +592,16 @@ How far a lease reaches is decided by where its keeper runs:
 | Sidecar | A keeper under a different user or in a different container. | A sandbox that cannot read the backend at all. |
 
 **Decided 2026-12-17:** the keeper is a long-running background daemon, started once with the owner key. The
-owner private key does not enter it: it stays in its backend and signs (spec 005 §3.2). Embedded and supervisor
-need no background process and no install step. How the daemon sits with the default of §1.1 (AD1), which asks
-for no background process, is open (§10).
+owner private key does not enter it: it stays in its backend and signs (spec 005 §3.2).
+
+**The CLI has one mode: it talks to the daemon** (decided 2026-12-17). The property sought: **a user never sets
+the daemon up or notices that it stopped.** On every invocation the CLI makes sure, idempotently, that the daemon
+is installed (a launchd agent or a systemd user service) and running, then executes. That covers first use, a
+reboot and a daemon that was removed. Running without a daemon is not a default mode.
+
+A daemon that was restarted has an empty ledger (§6.2) and needs the vault unlocked. What an automatic restart
+needs from the owner key, and whether CI or library-only use gets a reduced mode, are open (§10). The embedded
+and supervisor rows above describe what a keeper in those places would reach, not a mode of the CLI.
 
 ### 6.4 Invariants
 
@@ -728,12 +737,13 @@ reference.
 | 1 | Decided 2026-12-17: the background daemon (§6.3). | — | — |
 | 2 | Is there a caller that needs a lease redeemed where no keeper is running? | None was found. If one exists, add an encrypted export to custody and do not call it a lease. | §6.5 |
 | 3 | Decided 2026-12-17: a set is a grouping only, with policy per variable (§4.1). Are backend-side collections an optional capability? | Yes. | §8.2 step 5. Not specified here. |
-| 4 | Does embedded use, with no daemon and no policy to write, remain the default (AD1)? | Yes. The daemon is what a user starts to get actors, policy and limits that several processes share. | §1.1, §8.2 step 3 |
+| 4 | Is there a reduced mode with no daemon for CI or for library-only use? | Decide with the first CI user. A CI runner may have no launchd or systemd user session. | §6.3, §8.2 |
 | 5 | Where does the hash record live so that a process of the same user cannot put back an older one? | Accept it in the Default tier and say so. Stronger tiers close it. | §5.5.6 |
 | 6 | Does `policy apply` come with the daemon (C)? | Yes. The daemon needs it to enforce anything beyond the floor. | §8.2 |
 | 7 | How is a placeholder read from an environment pipe later resolved, given that the reader is unknown? | Settle it with the way a placeholder is bound to its caller, still to be designed. | §4.4 |
 | 8 | How are environments delivered on Windows, which has no such pipe or socket peer check? | Not before macOS and Linux work. | §4.4, §4.5 |
 | 9 | Are environments delivered by `run` over a socket, by a named pipe, or both (§4.5)? | `run`; the pipe only as an opt-in for programs it cannot start. | §4.4 |
+| 10 | What does an automatic restart of the daemon need from the owner key? | Nothing to start it; authority the daemon already holds stays valid until it expires. | §6.3 |
 
 Not covered by this spec, and left to their own: approval of a change set with one signature (spec 004), policy named
 by reference and looked up (§5.5.4), and remote approval.
