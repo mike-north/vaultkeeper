@@ -21,20 +21,30 @@ three states.
 | There is one kind of lease: a record held by the running keeper. Sealed JWE leases and the vault key are retired. | 2026-12-14 | §6 |
 | A signing key declares its signing suite. The default is post-quantum, and a verifier pins the key and its suite. | 2026-12-14 | §7 |
 | Policy is a CEL expression that sees whatever is known about an attempt and answers allow or deny. | 2026-12-16 | §5.5.1, §5.5.2 |
-| For the crawl stage the policy is embedded in a signed policy document (a JWS). There is no policy database and no lookup by reference; those are revisited for later stages. | 2026-12-16 | §5.5.3, §5.5.4 |
+| For the crawl stage the policy is embedded in a signed policy document (a JWS). There is no policy database and no lookup by reference; those are revisited for later stages. How the policy is carried and signed is superseded on 2026-12-17 (§5.5.6). | 2026-12-16 | §5.5.3, §5.5.4 |
 | An embedded policy is at most 4 KB. A larger one is a hard error at configuration time and is not accepted. | 2026-12-16 | §5.5.3 |
 | The lease decision of 2026-12-14 holds. The JWS is the policy document and not the lease. | 2026-12-16 | §5.5.5 |
 | The default needs no ceremony. Stronger protection is opt-in, is never required and does not change how a library builds on vaultkeeper. | 2026-12-16 | §1.1 |
 | Human presence is supported and never required. | 2026-12-16 | §1.1 |
 | The trust anchor is a custody capability: sign and verify, with an identity that an agent cannot silently replace. | 2026-12-16 | §2.4 |
+| The keeper is a long-running background daemon, authorized once with the owner key. | 2026-12-17 | §6.3 |
+| The CLI has one mode, talking to the daemon. It installs and starts the daemon itself when needed. The goal is no ceremony, not no daemon. | 2026-12-17 | §1.1, §6.3 |
+| The daemon is long-lived as a user service, or short-lived when the CLI spawns it for a CI job. Both listen on a socket and speak one protocol. | 2026-12-17 | §6.3 |
+| A set of environment variables is only a grouping. Each variable has a readable name, an opaque placeholder and its own policy. There is no set-wide policy. | 2026-12-17 | §4.1 |
+| Counted limits (uses and token budgets) live only in the keeper's memory, and no usage count is persisted. A restart ends them and fails closed. | 2026-12-17 | §6.2 |
+| Policy is an ordinary file on disk. The vault holds only the owner-signed hash of the approved policy, and the keeper refuses a file that does not match. `vaultkeeper policy apply` signs and records a new one. Secrecy of policy is not a goal. | 2026-12-17 | §5.5.6 |
+| Both delivery modes are supported: delegated use, and real values in variables for programs that only read variables. | 2026-12-17 | §4.4 |
+| The build order is the TypeScript cutover, signing, the keeper daemon with its token API, the proxies of spec 005, then pod vaults. | 2026-12-17 | §8.2 |
 
 **Proposed by this spec.** The building blocks and invariants (§2 to §4), the use flow and obligations (§5), the
-reason codes (§5.3), the field names of the attempt context (§5.5.2), which key signs a policy document
-(§5.5.3), what is sealed and how a seal fails (§2.4), the anchor tiers and their order (§2.5), the target
+reason codes (§5.3), the field names of the attempt context (§5.5.2), what is sealed and how a seal fails (§2.4), the anchor tiers and their order (§2.5), the target
 layout and order of work (§8),
 and every term in §9 that is marked proposed.
 Merging this spec accepts them as the design to build against. It does not ratify the proposed terms as
 glossary entries; that stays an owner edit of spec 001 §3.3.
+
+**Under comparison.** The owner asked for environments as named-pipe `.env` files, then for that to be weighed
+against injection by `run` over a socket (both 2026-12-17). It is not decided (§4.5).
 
 **Open.** Listed in §10. Nothing in §1 to §8 depends on how they are answered, except where a section says so.
 
@@ -73,8 +83,9 @@ The property sought is this: **a person goes from nothing to a governed use with
 they already have.** The rules that follow from it:
 
 - **AD1. No ceremony by default.** `npx` and an existing backend, such as 1Password or the operating system's
-  keychain, are enough. The default asks for no enrollment, no hardware, no background process to install and
-  no policy to write. Whatever the keeper needs for itself it creates on first use.
+  keychain, are enough. The default asks for no enrollment, no hardware, no setup step the user performs and
+  no policy to write. Whatever the keeper needs, including its daemon (§6.3), it sets up on first use (decided
+  2026-12-17: the goal is no ceremony, not no background process).
 - **AD2. Stronger is opt-in.** No stronger tier is ever required to use vaultkeeper.
 - **AD3. One way to build on it.** Choosing a stronger tier adds protection and changes nothing in the code of
   a library or tool that builds on vaultkeeper. A library author never has to ask their users to set something
@@ -122,8 +133,8 @@ tool such as `security` or `ykman`. Custody makes no network request and shows n
 
 ### 2.4 The trust anchor
 
-The keeper reads files that decide what it allows: its configuration, including the keys it pins, its policy
-documents and the pin set. An agent running as the same user, unsandboxed, can write any of them. A file that
+The keeper reads files that decide what it allows: its configuration, including the keys it pins, and the pin
+set, and its policy files (§5.5.6). An agent running as the same user, unsandboxed, can write any of them. A file that
 is checked against a key kept in another writable file proves nothing, because both can be replaced together.
 
 The **trust anchor** is the signing key that the check starts from. It is a custody capability: a key that
@@ -151,13 +162,13 @@ What seals do not do:
 - **They do not show that a file is the newest one.** An older file with a valid seal still verifies.
 - **They do not protect a keeper whose own executable the agent can replace.**
 
-The pinned policy key of §5.5.3 is held in the keeper's configuration, so by TA1 the configuration is sealed.
+The owner keys the keeper pins (spec 005 §3.3) are held in its configuration, so by TA1 the configuration is sealed.
 
 Not settled here:
 
 - How the pin set, which the keeper itself writes on a first use (§3.1), is sealed. The answer must not make
   an ordinary use wait for a person (AD4) and must not hand an agent a way to seal its own entries.
-- Whether the policy signing key may be the anchor itself, and how an anchor is rotated or revoked.
+- Whether the owner key may be the anchor itself, and how an anchor is rotated or revoked.
 - How an existing, unsealed configuration is adopted. A keeper that seals whatever it finds would seal an
   agent's edits too.
 
@@ -188,7 +199,7 @@ Notes on the tiers:
   membership for whoever builds the release, and none for users. A stable Team ID also lets tools such as
   Santa allow the binary by publisher.
 - **Password entry.** How often the Dedicated keychain password is entered depends on the keeper shape
-  (§10, question 1). It must be entered where the agent cannot read it.
+  (§6.3): with the daemon, once at its start. It must be entered where the agent cannot read it.
 - **Dedicated keychain interfaces.** macOS has deprecated the programming interfaces for file keychains.
   Confirm that what the tier needs still works before building on it.
 - **Signing suite.** The anchor is a signing key and follows §7. The Secure Enclave offers ML-DSA only from
@@ -204,7 +215,7 @@ Notes on the tiers:
 |---|---|---|
 | Request | Value | Who asks, which asset and operation, which sink, the evidence offered, and the time. |
 | Decision | Value | Allow with obligations, deny, or step-up with the evidence it would accept. Always a reason code (§5.3). |
-| Policy | Value | Tiers joined by severity: the native floor, the baseline, and narrowing supplied with the request. A tier other than the floor is a CEL expression over the attempt context (§5.5). |
+| Policy | Value | Tiers joined by severity: the native floor, the baseline, and narrowing supplied with the request. The per-asset document of §5.5.6 is the baseline. A tier other than the floor is a CEL expression over the attempt context (§5.5). Each asset has its own policy, and there is none for a set of assets (§4.1). |
 | Lease | Aggregate | Scope, holder binding, expiry, budget (limit, reserved, spent), evidence at issue, status (§6). |
 | Pin set | Aggregate | Approved hashes for each executable. A first use is recorded only after the operation succeeds. |
 | Approval request | Aggregate | Nonce, request digest, expiry, status. |
@@ -239,6 +250,12 @@ audit sink.
 | Sink | Value | Where material goes: a child's environment, an outbound request, a signature, or the caller itself when policy permits. |
 | Client session | Entity | One connected caller, identified by what its channel can prove. |
 
+A profile is **only a grouping** (decided 2026-12-17). Each variable in it has a readable name, which is what
+a person reads, an opaque placeholder, which is what stands in for the value, and its own policy (§5.5). No
+policy attaches to the profile as a whole. Two variables in one profile can be decided differently, and DL2
+then refuses the whole launch if any one of them is denied. The requirements a profile file states for an
+entry can only narrow that variable's policy (KP2).
+
 ### 4.2 Invariants
 
 - **DL1.** Material goes only to the sink the decision named. Anything returned to the caller is redacted.
@@ -248,6 +265,81 @@ audit sink.
 ### 4.3 Ports
 
 A process spawner, an HTTP client that refuses redirects, and a transport for client sessions.
+
+### 4.4 An environment as a named pipe (under comparison, §4.5)
+
+In this design an environment (spec 001 §3.3.1 r.8) is delivered as a `.env` file that is a named pipe, as
+1Password Environments does it. The keeper daemon writes the content when a reader opens the pipe, each time, so a read
+sees the current values and policy. Nothing is written to disk.
+
+**Two ways of delivery (decided 2026-12-17).** A program gets either delegated use, where it never holds the
+value (a delegated command or fetch, or a placeholder), or the value itself in its variables, because a program
+that only reads variables offers no way to delegate. Both are supported, for a launched child's environment and
+for the pipe. The property sought: **every program that reads variables can be served, and no value reaches a
+reader unless that variable's own policy allows it.**
+
+**The limit over a pipe.** A named pipe does not tell the keeper who opened it. A policy that depends on the
+caller therefore cannot be satisfied over a pipe: the caller fields are absent, which is a deny (KP3). So a real
+value over a pipe means that variable allows **any reader**, which is any process of the same user that can open
+it. Documentation says so where it offers the mode. Every read that releases a value is a use (§5).
+
+Rules this spec proposes:
+
+- A read returns a variable's placeholder unless the owner has marked that variable as readable by any reader
+  and its policy allows the attempt. The mark is part of the variable's approved policy (§5.5.6). Without it the
+  floor denies a value to a pipe, so a policy written for a launched child never releases one by accident.
+- A pipe read has its own `sink` class, `env-pipe`. Each variable is decided on its own: a denied variable
+  yields its placeholder and does not refuse the read. DL2 governs a launch, not a pipe read.
+- The keeper creates the pipe itself, with mode 0600 set explicitly, in a directory only the user can enter. It
+  serves nothing to a node it did not create, checks on the open descriptor that it is its own pipe, and never
+  writes a value to anything else.
+- Concurrent reads are not supported: two readers can split one stream and each get part of the file, possibly
+  with no error. What was written counts as used (§5.2 rule 3).
+- With no daemon running, a reader that opens a left-over pipe waits. Pipes are removed at stop and at start.
+
+A named pipe of this kind exists on macOS and Linux. What Windows does is open (§10). How a placeholder read
+this way is later resolved (spec 005 §4.4) is open too.
+
+### 4.5 Comparison: a named pipe, or `run` over a socket (not decided)
+
+**Property sought.** When an environment is delivered, the keeper knows which process is asking, so that policy
+can tell callers apart and an approval prompt names the secret, the caller and the task. One launch asks once.
+Without this, many agents produce prompts that nobody can judge.
+
+**One policy model, two sizes of use.** With injected variables, one use is a process start. With delegation,
+one use is each operation that needs the credential. The policy, the attempt context and the flow of §5 are
+the same for both.
+
+In the socket design, `vaultkeeper run` connects to the daemon on a Unix socket, is decided as one use, and
+starts the program with the variables set.
+
+| | Named-pipe `.env` | `run` over a Unix socket |
+|---|---|---|
+| **Caller identity** | None. The keeper cannot tell who opened the pipe. | The kernel gives the peer's user and process id (`SO_PEERCRED` on Linux, `LOCAL_PEERPID` and `getpeereid` on macOS). The keeper can read that process's executable and ancestors, and `run` names the program it will start. |
+| Policy on the caller | Cannot apply. A real value means any reader. | Applies. |
+| Approval prompt | Can name the secret only. | Can name the secret, the program and the calling process. |
+| One use | Each read of the file. A tool that reads it twice is two uses. | One process start. |
+| Program changes | None, if the program reads a `.env` file. | None to the program. Its launch command changes. |
+| Programs it serves | Ones that read the file, including ones someone else starts, such as a tool an editor launches. | Ones that can be started through `run`. |
+| Value on disk | None. | None. |
+| Concurrent use | Readers can split one stream. | Each launch has its own connection. |
+| Platforms | macOS, Linux. | macOS, Linux. Windows needs a named-pipe equivalent with its own peer check. |
+
+**Limits of the socket's identity.** It identifies the process that connected, not a person or a task, and not
+whoever holds the connection afterwards. A process of the same user can present another executable's identity,
+for example by connecting, passing the connection to a child and then running an allowed program. So caller
+policy separates cooperating callers and is not a boundary against a hostile one (the soft wall of §1.1). The
+program to be started is as `run` reports it, trusted only as far as the connecting process is the genuine
+`vaultkeeper` binary, which anyone can run with any program. A task or agent-session
+name sent by the caller is a claim, shown as one. Telling sessions apart reliably needs something each session
+holds, such as an actor token or a channel it inherited. A process id can be reused and an executable can be
+replaced between the check and the use. A process of the same user can read the environment of the started
+program, by either route.
+
+**Recommendation: `run` over the socket is how environments are delivered.** Caller identity is the reason:
+it is what lets policy and prompts differ between agents, and the pipe cannot provide it. Keep the pipe only as
+an explicit, per-variable opt-in for a program that cannot be started through `run`, with the any-reader limit
+of §4.4, and build it after `run`, if a real program needs it.
 
 ## §5 The use flow (NORMATIVE)
 
@@ -337,9 +429,10 @@ is in the context. Material never is.
 | Field | Present for | Holds |
 |---|---|---|
 | `contextVersion` | All | The version of this shape. A policy written for a version the engine does not know is refused. |
-| `kind` | All | `fetch`, `exec`, `reveal` or `sign`. |
+| `kind` | All | `fetch`, `exec`, `reveal` or `sign`. A pipe read is a `reveal` to the `env-pipe` sink. |
 | `now` | All | The keeper's clock at step 3. |
-| `caller` | All | `exeHash`, `exePath`, `trustTier`, `user`. What the keeper established about who is asking. |
+| `caller` | All but a pipe read (§4.4) | `exeHash`, `exePath`, `trustTier`, `user`. What the keeper established about who is asking. |
+| `actor` | When an actor token was presented | The holder's key id and the token chain (spec 005 §4). Proposed. |
 | `asset` | All | `backend`, `kind` (secret or signing key), `name`. |
 | `sink` | All | The class of sink the material is headed for. |
 | `lease` | When a token was presented | `issuedAt`, `expiresAt`, `ageSeconds`, and `uses` where the keeper counts them. |
@@ -365,38 +458,33 @@ depend on timestamp arithmetic behaving the same in every CEL implementation.
 
 #### 5.5.3 Where the policy lives in the crawl stage
 
-- A policy is carried in a **policy document**: a compact JWS whose payload holds the expression as text and
-  the `contextVersion` it was written for. The signature covers both, so the document cannot be altered
-  without the signing key.
-- The keeper is **handed the document itself**, as part of the configuration it runs with. There is no policy
-  database and no lookup by name or id. Everything needed to evaluate a policy is the document and the attempt
-  context.
-- The keeper verifies the signature when it loads the document, against a key and suite it pins (§7). A
-  document that does not verify, or names a `contextVersion` the engine does not know, is a hard error at
-  configuration time. The keeper does not start with a policy it could not verify.
+- A policy is carried in a **policy document**: an ordinary file that holds the expression as text and the
+  `contextVersion` it was written for. It is not signed itself. What the owner signs is its hash (§5.5.6).
+- The keeper is **handed the document itself**, as a file it is configured to read. A policy is not named by
+  reference from another policy, a lease or a token. Everything needed to evaluate a policy is the document and
+  the attempt context.
+- The keeper checks the document against the signed hash when it loads it. A document that does not match, or
+  names a `contextVersion` the engine does not know, is a hard error at configuration time. The keeper does not
+  start with a policy it could not verify.
 - **Size limit: 4,096 bytes** of UTF-8 expression text. The limit is enforced at configuration time, which
   means every place a policy is written down or bound: signing the document, linting it, and loading it. Over
   the limit is a hard error that names the size and the limit. An oversized policy is not truncated, not
   compressed to fit, and not replaced by a reference. It is not accepted.
 - Loading enforces the same limit as signing, so a fault in whatever produced the document cannot widen what a
   keeper accepts.
-- A JWS is signed and not encrypted, so **anyone who can read the configuration can read the policy**. A
-  policy must not contain a secret, and a rule should not rely on a caller being unable to see it.
-- With an ML-DSA-87 signature (4,627 bytes) a document that carries a full-size policy is about 12 KB as
-  text.
+- **Anyone who can read the file can read the policy.** A policy must not contain a secret, and a rule should
+  not rely on a caller being unable to see it.
 
 **How it meets a lease.** When the keeper issues a lease, the verified policy that governs it becomes part of
 the lease record (§6.1). A redeem evaluates the policy held in the record against the attempt context. The
 token the caller holds is unchanged by this: it is still an opaque reference and carries neither the policy
 nor anything else. A use with no lease is decided against the policy the keeper loaded.
 
-**What is stateless.** The policy is. A keeper that restarts loads the same documents from its configuration
-and needs nothing else to decide as it did before. The lease is not: §6.2 holds as decided, and a restart
-drops every lease.
+**What is stateless.** The policy is. A keeper that restarts loads the same files, checks them against the
+signed hashes once the vault is unlocked, and needs nothing else to decide as it did before. The lease is not:
+§6.2 holds as decided, and a restart drops every lease.
 
-Which key signs a policy document, and how a keeper comes to pin it, is proposed here as a signing key held in
-custody and pinned in the keeper's configuration. It is specified with the keeper's configuration when
-§8.2 step 2 lands.
+The signature over the hash is the owner key's (spec 005 §3), with a suite as in §7.
 
 #### 5.5.4 Later stages
 
@@ -409,12 +497,48 @@ the stages after crawl. It is not specified here, and nothing in the crawl stage
 A policy carried in a signed document invites making that document the lease itself: a token the caller
 holds that needs no stored record. That would have changed §6.1 (the token is opaque) and §6.2 (a restart
 drops every lease), and it cannot express a limit on uses or the revocation of one lease without state
-somewhere. The owner's ruling is that **the decision of 2026-12-14 holds**. The JWS is the policy document and
-nothing more. §6 is unchanged.
+somewhere. The owner's ruling is that **the decision of 2026-12-14 holds**. The policy document is not the lease.
+§6 is unchanged. (How a policy document is signed changed on 2026-12-17, §5.5.6.)
 
 Two alternatives were considered and not taken: the signed document as the lease with its key in custody,
 which would let a lease work across separate commands and survive a restart, and the signed document as the
 lease with a key made by the keeper at start and held in memory.
+
+#### 5.5.6 Approving a policy (DECIDED 2026-12-17)
+
+**Property.** The policy the keeper enforces is exactly the one the owner last approved. Keeping it secret is
+not a goal.
+
+- Policy stays an **ordinary file on disk**, edited with any tool.
+- The vault holds only the **owner-signed hash** of the approved policy. It is the pointer to the current
+  version.
+- `vaultkeeper policy apply` signs and records the hash of the new policy.
+- The keeper loads a file and **refuses it unless its hash matches** the signed hash in the vault. So an edit
+  made without `policy apply` is never enforced, and putting back an older file is refused.
+
+Rules this spec proposes:
+
+- **Scope.** Each asset has its own policy document, with the 4 KB limit of §5.5.3. A use is decided by joining
+  the floor, that asset's document and any narrowing (KP2). One signed record lists every asset that has a
+  policy and its hash. An asset the record does not list is decided by the floor and narrowing.
+- **What is signed.** `policy apply` reads each file once, shows the change and signs the hash of exactly the
+  bytes shown. The record names its type and the keeper it is for.
+- **Applying.** `policy apply` tells a running keeper, which checks the new record against the signature. The
+  keeper evaluates the same bytes it hashed, never a second read of the file.
+- **Failing closed.** A file that is missing or does not match the record is a configuration error when found
+  at load and a deny when found while deciding (TA2). The keeper does not fall back to an older policy it
+  cannot verify. A restarted daemon denies everything until the vault is unlocked and the record is checked.
+- **Effect.** A change takes effect only through `policy apply`, and it ends every lease on an asset whose
+  policy changed.
+
+**What this does not do.** Where the owner key signs without a person (spec 005 §3.2), any process that can run
+`policy apply` can approve a policy. The property is then only that the keeper enforces the policy last
+applied. It means approved by the owner only where the owner key demands presence, and a prompt or touch does
+not show what is signed (§2.5). The hash record is only as protected as the vault that holds it. Someone who can
+write the vault can put back an older record together with the older file, or delete the record and the files,
+which returns the keeper to first use. The signature stops a forged record, not an older one. Where a process
+of the same user can write the vault (the Default tier, §2.5), rollback is prevented only against someone who
+cannot. The limits of §2.4 apply.
 
 ## §6 Leases (DECIDED 2026-12-14)
 
@@ -444,6 +568,9 @@ persisted.
   presence and any approval that was still pending.
 - A caller that presents an old token is refused with `lease-ended` and asks for a new lease, which is a new
   decision. If policy needed presence to issue the first one, it needs presence again.
+- No count of uses or token budget is written anywhere to be read back (decided 2026-12-17). The audit log
+  records each use, and a keeper never rebuilds a count from it. A restart ends every counted limit, and what
+  was limited is refused until it is issued again.
 - There is no refresh token. Standing permission lives in policy and in the pinned identity of the caller,
   not in a credential the caller holds.
 
@@ -465,8 +592,21 @@ How far a lease reaches is decided by where its keeper runs:
 | User keeper | A per-user background process. | Any process of that user. |
 | Sidecar | A keeper under a different user or in a different container. | A sandbox that cannot read the backend at all. |
 
-Embedded and supervisor need no background process and no install step. The order of the other two is open
-(§10).
+**Decided 2026-12-17:** the keeper is a long-running background daemon, authorized once with the owner key. The
+owner private key does not enter it: it stays in its backend and signs (spec 005 §3.2).
+
+**The CLI has one mode: it talks to the daemon** (decided 2026-12-17). The property sought: **a user never has to
+set the daemon up or start it by hand.** A restart can still ask them to unlock the vault. On every invocation the CLI makes sure, idempotently, that the daemon
+is installed (a launchd agent or a systemd user service) and running, then executes. That covers first use, a
+reboot and a daemon that was removed. Running without a daemon is not a default mode.
+
+**Two lifetimes, one protocol** (decided 2026-12-17). The daemon runs as a service on a Unix socket, or, in a CI
+job, is spawned by the CLI and lives only as long as the job. Both listen on a socket and speak the same
+protocol, so there is one code path and one set of tests. Only who starts it and how long it lives differ.
+
+A daemon that was restarted has an empty ledger (§6.2) and needs the vault unlocked. What an automatic restart
+needs from the owner key, and what library-only use does, are open (§10). The embedded
+and supervisor rows above describe what a keeper in those places would reach, not a mode of the CLI.
 
 ### 6.4 Invariants
 
@@ -516,7 +656,7 @@ in the backend's capability descriptor, not in this spec.
 |---|---|---|---|
 | `vaultkeeper-custody` | Custody | Backend traits, capability descriptors, all backends, the host ports for files and helper tools. | Nothing in the workspace. |
 | `vaultkeeper-keeper` | Keeper | The pure policy module, the ledger, approvals, the audit log, the pin set. | Custody. |
-| `vaultkeeper-delivery` | Delivery | Profiles, resolution, sinks, `run` as supervisor, delegated fetch and exec, both ends of the keeper channel. | Keeper. |
+| `vaultkeeper-delivery` | Delivery | Profiles, resolution, sinks, `run` and its channel to the daemon, delegated fetch and exec, both ends of the keeper channel. | Keeper. |
 | `vaultkeeper-cli` | All | One command tree over the three. | Delivery. |
 | `vaultkeeper-wasm` | All | One engine for Node. | Delivery. |
 | `@vaultkeeper/custody` (npm) | Custody | A thin typed wrapper over the engine, for consumers that need custody alone. | The engine. |
@@ -532,14 +672,26 @@ ports that layer uses.
 2. Introduce the keeper and route every existing path through the use flow (§5). Add audit records,
    obligations, and the policy tier with its attempt context (§5.5.1, §5.5.2). Sealed leases still exist at
    this point.
-3. Give `run` a supervisor channel and issue record leases through it (§6). Then delete the JWE and vault-key
-   code (§6.5).
+3. Run the keeper as a background daemon, give `run` a channel to it and issue record leases through it (§6).
+   Then delete the JWE and vault-key code (§6.5).
 4. Replace the TypeScript library's internals with the engine. This is issue #247, without that issue's
    requirement to keep the public API unchanged, because §6 and §7 change it.
 5. Move profiles and sinks into delivery.
 
 Retiring the TypeScript CLI in favour of the native one is already planned (#248, #249) and is independent of
 this order.
+
+**Order from here (agreed with the owner 2026-12-17).** This takes precedence over the numbering above where
+the two differ. "Step" elsewhere in this spec means the numbered list above.
+
+- **A.** The TypeScript cutover (step 4).
+- **B.** Signing.
+- **C.** The keeper daemon with its token API (spec 005). It includes what remains of step 3.
+- **D.** The proxies of spec 005.
+- **E.** Pod vaults (spec 005 §6).
+
+The pipe of §4.4, if adopted (§4.5), needs the daemon, so it cannot come before C. Where it falls after that, where
+step 5 falls, and where `policy apply` falls are not decided (§10).
 
 ### 8.3 What this supersedes in spec 001
 
@@ -571,7 +723,7 @@ Ratified terms are in spec 001 §3.3. This spec uses these additional terms.
 | **use** | One release of secret material or one signature. | Proposed |
 | **attempt** | One request for a use, whether or not it is allowed. | Proposed |
 | **attempt context** | What the keeper knows about an attempt, as the fields a policy can read. Never material. | Proposed |
-| **policy document** | A signed JWS that carries one policy as text. | Proposed |
+| **policy document** | A file that carries one policy as text, approved by a signed hash (§5.5.6). | Proposed |
 | **trust anchor** | The signing key that the keeper's seal checks start from (§2.4). | Decided as a concept. Glossary row proposed. |
 | **seal** | A signature over a file the keeper depends on, checked against the trust anchor. | Proposed |
 
@@ -587,9 +739,16 @@ reference.
 
 | # | Question | Recommendation | What waits on it |
 |---|---|---|---|
-| 1 | Which keeper shape comes first after embedded: `run` as supervisor, or a per-user background process? | Supervisor. It needs no install step. | §8.2 step 3 |
+| 1 | Decided 2026-12-17: the background daemon (§6.3). | — | — |
 | 2 | Is there a caller that needs a lease redeemed where no keeper is running? | None was found. If one exists, add an encrypted export to custody and do not call it a lease. | §6.5 |
-| 3 | Are sets of environment variables modelled as profiles of bindings, with backend-side collections as an optional capability? | Yes. | §8.2 step 5. Not specified here. |
+| 3 | Decided 2026-12-17: a set is a grouping only, with policy per variable (§4.1). Are backend-side collections an optional capability? | Yes. | §8.2 step 5. Not specified here. |
+| 4 | Does code that links the library with no daemon keep working, or must it talk to one? | Decide with the first such consumer. | §6.3, §8.2 |
+| 5 | Where does the hash record live so that a process of the same user cannot put back an older one? | Accept it in the Default tier and say so. Stronger tiers close it. | §5.5.6 |
+| 6 | Does `policy apply` come with the daemon (C)? | Yes. The daemon needs it to enforce anything beyond the floor. | §8.2 |
+| 7 | How is a placeholder read from an environment pipe later resolved, given that the reader is unknown? | Settle it with the way a placeholder is bound to its caller, still to be designed. | §4.4 |
+| 8 | How are environments delivered on Windows, which has no such pipe or socket peer check? | Not before macOS and Linux work. | §4.4, §4.5 |
+| 9 | Are environments delivered by `run` over a socket, by a named pipe, or both (§4.5)? | `run`; the pipe only as an opt-in for programs it cannot start. | §4.4 |
+| 10 | What does an automatic restart of the daemon need from the owner key and for the vault unlock, and where does the installed service's binary live? A path under an `npx` cache can vanish or be replaced. | Nothing to start it; authority the daemon already holds stays valid until it expires. | §6.3 |
 
 Not covered by this spec, and left to their own: approval of a change set with one signature (spec 004), policy named
 by reference and looked up (§5.5.4), and remote approval.
