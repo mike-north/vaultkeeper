@@ -956,8 +956,8 @@ no compatibility path:
   is `#[non_exhaustive]` and the TS union is documented as open, so further post-quantum algorithms can be
   added later. Classical algorithms (Ed25519, ECDSA, RSA) are not to be added.
 - Identifiers are fully-specified JOSE `alg` values (one value names one key type). The JWS `alg` header
-  names the key's algorithm. The Rust keeper binds the suite and `kid` before custody, and the TypeScript
-  `createDetachedJws` uses the key's `{ kid, algorithm }` for the protected header. The
+  names the key's algorithm. The Rust keeper binds the suite and `kid` before custody and uses them
+  to build the protected header. The
   verifier accepts only supported algorithms and parses the public key strictly for the header's
   algorithm; a classical `alg` (including the former `EdDSA`) is a non-verifying signature.
 - Keys are SPKI PEM (public) and RFC 9881 seed-only PKCS#8 PEM (private), as `node:crypto` and `jose`

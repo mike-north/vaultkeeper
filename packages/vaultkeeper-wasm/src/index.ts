@@ -278,20 +278,26 @@ export class HostCustody {
     if (!types.isUint8Array(payload) || typeof kid !== 'string') {
       throw new VaultError('Signing requires a key fingerprint, suite and Uint8Array payload.')
     }
-    const { result } = await this.#run(
-      {
-        operation: 'sign',
-        kid,
-        suite: typeof suite === 'string' ? Buffer.from(suite).toString('utf8') : '',
-      },
-      id,
-      payload,
-      requirePresence,
-    )
-    if (typeof result !== 'string') {
-      throw new VaultError('The keeper returned an invalid signing result.')
+    // Bind the signed and audited bytes before custody dispatch can yield.
+    const snapshot = new Uint8Array(payload)
+    try {
+      const { result } = await this.#run(
+        {
+          operation: 'sign',
+          kid,
+          suite: typeof suite === 'string' ? Buffer.from(suite).toString('utf8') : '',
+        },
+        id,
+        snapshot,
+        requirePresence,
+      )
+      if (typeof result !== 'string') {
+        throw new VaultError('The keeper returned an invalid signing result.')
+      }
+      return result
+    } finally {
+      snapshot.fill(0)
     }
-    return result
   }
 
   /** Decode only the validated public metadata published by the keeper. */
@@ -414,8 +420,14 @@ export class HostCustody {
     }
 
     try {
-      host.type = this.backend.type
-      host.displayName = this.backend.displayName
+      try {
+        host.type = this.backend.type
+        host.displayName = this.backend.displayName
+      } catch {
+        throw new VaultError(
+          'The host backend metadata is unavailable. Check the backend and retry.',
+        )
+      }
       const wasm = await loadWasm()
       const directory = auditDirectory(
         this.configDir,

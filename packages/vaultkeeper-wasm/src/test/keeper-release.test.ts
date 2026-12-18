@@ -1,7 +1,14 @@
-/** Exercises the shipped SDK and its raw WASM host contract at secret release. */
+/** Exercises the shipped SDK and its raw WASM host contract for governed custody and release. */
 import * as assert from 'node:assert/strict'
 import { execFile, execFileSync } from 'node:child_process'
-import { createCipheriv, randomBytes } from 'node:crypto'
+import {
+  createCipheriv,
+  createHash,
+  generateKeyPairSync,
+  randomBytes,
+  sign,
+  verify,
+} from 'node:crypto'
 import { chmod, link, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -9,6 +16,7 @@ import { test } from 'node:test'
 import { promisify } from 'node:util'
 import { appendKeeperAudit, auditDirectory } from '../node-audit.js'
 import type { TestContext } from 'node:test'
+import type { HostSigningOutcome } from '@vaultkeeper/wasm'
 import {
   createNodeHost,
   VaultKeeper,
@@ -71,6 +79,181 @@ await test('a throwing signing port is redacted and recorded as a backend failur
     return true
   })
   assert.match(await readFile(path, 'utf8'), /"outcome":"backend-failed"/)
+})
+
+await test('signing redacts a throwing backend metadata accessor', async (t) => {
+  const { dir } = await auditFixture(t)
+  const custody = new HostCustody(
+    {
+      get type(): string {
+        throw new Error('private metadata detail')
+      },
+      displayName: 'Test',
+      store: () => Promise.resolve(),
+      delete: () => Promise.resolve(),
+      exists: () => Promise.resolve(false),
+    },
+    dir,
+  )
+  await assert.rejects(
+    custody.sign('key', 'kid', 'ML-DSA-87', new Uint8Array()),
+    (error: unknown) => {
+      assert.ok(error instanceof VaultError)
+      assert.doesNotMatch(String(error), /private metadata detail/)
+      assert.equal(error.cause, undefined)
+      return true
+    },
+  )
+})
+
+/** Supply real signing material so release exercises the keeper's independent verification. */
+async function signingFixture(
+  t: TestContext,
+  outcome: (input: Uint8Array, signature: Buffer) => HostSigningOutcome = (_input, signature) => ({
+    signature,
+  }),
+) {
+  const { dir, path } = await auditFixture(t)
+  const { publicKey, privateKey } = generateKeyPairSync('ml-dsa-87')
+  const spki = publicKey.export({ type: 'spki', format: 'der' })
+  const kid = createHash('sha384').update(spki).digest('base64url')
+  const suite = 'ML-DSA-87'
+  const custody = new HostCustody(
+    {
+      type: 'test',
+      displayName: 'Test',
+      store: () => Promise.resolve(),
+      delete: () => Promise.resolve(),
+      exists: () => Promise.resolve(false),
+      signing: {
+        signingSuites: () => Promise.resolve([suite]),
+        generateSigningKey: () => Promise.resolve(),
+        getPublicKey: () =>
+          Promise.resolve({
+            kid,
+            algorithm: suite,
+            publicKeyPem: publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+          }),
+        signForKey: (_id, _kid, _suite, input) =>
+          Promise.resolve(outcome(input, sign(null, input, privateKey))),
+      },
+    },
+    dir,
+  )
+  return {
+    path,
+    sign: (payload: Uint8Array) => custody.sign('key', kid, suite, payload),
+    verifies(jws: string, payload: Uint8Array) {
+      const [header, , signature] = jws.split('.')
+      assert.ok(header && signature)
+      return verify(
+        null,
+        Buffer.concat([Buffer.from(`${header}.`), payload]),
+        publicKey,
+        Buffer.from(signature, 'base64url'),
+      )
+    },
+  }
+}
+
+for (const field of ['version', 'evidence'] as const) {
+  await test(`signing owns the returned bytes before reading ${field}`, async (t) => {
+    let reads = 0
+    const signer = await signingFixture(t, (_input, bytes) => {
+      const signature = new Uint8Array(bytes)
+      return {
+        signature,
+        get [field]() {
+          reads++
+          structuredClone(signature.buffer, { transfer: [signature.buffer] })
+          return undefined
+        },
+      }
+    })
+    const payload = new Uint8Array([0, 255, 128, 46])
+    assert.ok(signer.verifies(await signer.sign(payload), payload))
+    assert.equal(reads, 1)
+    assert.deepEqual(events(await readFile(signer.path, 'utf8')), [
+      ['allow', 'decision', 'allowed'],
+      ['allow', 'released', 'allowed'],
+    ])
+  })
+}
+
+await test('signing snapshots the actual view without reading its length property', async (t) => {
+  const signer = await signingFixture(t, (_input, bytes) => {
+    const backing = new Uint8Array(bytes.length + 2)
+    backing.set(bytes, 1)
+    const signature = backing.subarray(1, -1)
+    Object.defineProperty(signature, 'length', {
+      get() {
+        throw new Error('private view detail')
+      },
+    })
+    return { signature }
+  })
+  const payload = new Uint8Array([42])
+  assert.ok(signer.verifies(await signer.sign(payload), payload))
+})
+
+await test('signing redacts and audits an unreadable result field', async (t) => {
+  const signer = await signingFixture(t, (_input, signature) => ({
+    signature,
+    get evidence(): never {
+      throw new Error('private result detail')
+    },
+  }))
+  await assert.rejects(signer.sign(new Uint8Array([1])), (error: unknown) => {
+    assert.ok(error instanceof AuthorizationDeniedError)
+    assert.doesNotMatch(error.message, /private result detail/)
+    assert.equal(error.cause, undefined)
+    return true
+  })
+  assert.deepEqual(events(await readFile(signer.path, 'utf8')), [
+    ['allow', 'decision', 'allowed'],
+    ['allow', 'backend-failed', 'allowed'],
+  ])
+})
+
+await test('signing erases its input without calling a host view method', async (t) => {
+  let handedOff: Uint8Array | undefined
+  const signer = await signingFixture(t, (input, signature) => {
+    handedOff = input
+    Object.defineProperty(input, 'fill', {
+      value() {
+        throw new Error('private cleanup detail')
+      },
+    })
+    return { signature }
+  })
+  const payload = new Uint8Array([42])
+  assert.ok(signer.verifies(await signer.sign(payload), payload))
+  assert.ok(handedOff && handedOff.length > payload.length)
+  assert.deepEqual(handedOff, new Uint8Array(handedOff.length))
+})
+
+await test('HostCustody signs and audits the payload bytes present at invocation', async (t) => {
+  const signer = await signingFixture(t)
+  const original = new Uint8Array([0, 255, 128, 46])
+  await signer.sign(original)
+  const payload = new Uint8Array(original)
+  const pending = signer.sign(payload)
+  payload.fill(1)
+  const jws = await pending
+  assert.ok(signer.verifies(jws, original))
+  assert.equal(signer.verifies(jws, payload), false)
+
+  const digests = (await readFile(signer.path, 'utf8'))
+    .trimEnd()
+    .split('\n')
+    .map((line) => {
+      const record: unknown = JSON.parse(line)
+      assert.ok(record && typeof record === 'object' && 'requestDigest' in record)
+      assert.ok(typeof record.requestDigest === 'string' && record.requestDigest.length > 0)
+      return record.requestDigest
+    })
+  assert.equal(digests.length, 4)
+  assert.ok(digests.every((digest) => digest === digests[0]))
 })
 
 await test('capability inspection preserves the backend report and its extensions', async (t) => {

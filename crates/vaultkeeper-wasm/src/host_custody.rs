@@ -157,41 +157,55 @@ impl SigningBackend for JsSecretBackend {
         data: &[u8],
     ) -> Result<CustodyOutcome<Vec<u8>>, VaultError> {
         let input = Uint8Array::from(data);
+        // Keep a private view of the same allocation so cleanup cannot dispatch
+        // through properties the callback installs on its view.
+        let cleanup = Uint8Array::new(&input.buffer());
         let args = Array::of4(
             &id.into(),
             &kid.into(),
             &algorithm.jose_alg().into(),
             &input,
         );
-        let result = signing_callback(self, "signForKey", &args).await;
+        let outcome = signing_callback(self, "signForKey", &args)
+            .await
+            .and_then(decode_signing_outcome);
         // A host may transfer the buffer, leaving no accessible bytes to erase.
-        let length = input.length();
+        let length = cleanup.length();
         if length != 0 {
-            input.fill(0, 0, length);
+            cleanup.fill(0, 0, length);
         }
-        let result = result?;
-        let signature = signing_field(&result, "signature")?;
-        if !is_uint8_array(&signature) {
-            return Err(invalid_signing_callback());
-        }
-        let signature: Uint8Array = signature.unchecked_into();
-        // A detached view reports zero length, and copying it throws across
-        // the WASM boundary. No supported signature can be empty.
-        if signature.length() == 0 {
-            return Err(invalid_signing_callback());
-        }
-        let version = signing_field(&result, "version")?;
-        let evidence = signing_field(&result, "evidence")?;
-        let mut outcome = CustodyOutcome::new(signature.to_vec());
-        if !version.is_undefined() {
-            outcome.version = Some(version.as_string().ok_or_else(invalid_signing_callback)?);
-        }
-        if !evidence.is_undefined() {
-            let evidence: FreshAction = decode_metadata(&evidence)?;
-            outcome.evidence = Some(PresenceEvidence::new(evidence.mechanism, evidence.at));
-        }
-        Ok(outcome)
+        outcome
     }
+}
+
+/// Own the signature before later metadata access can change the host view.
+/// No backend objects survive this boundary into the keeper.
+fn decode_signing_outcome(result: JsValue) -> Result<CustodyOutcome<Vec<u8>>, VaultError> {
+    let signature = signing_field(&result, "signature")?;
+    if !is_uint8_array(&signature) {
+        return Err(invalid_signing_callback());
+    }
+    // Construct from the typed array's internal slots, bypassing host
+    // properties. Reflect catches the detached-buffer exception.
+    let constructor =
+        get_method(&js_sys::global(), "Uint8Array").map_err(|_| invalid_signing_callback())?;
+    let bytes: Uint8Array = Reflect::construct(&constructor, &Array::of1(&signature))
+        .map_err(|_| invalid_signing_callback())?
+        .unchecked_into();
+    if bytes.length() == 0 {
+        return Err(invalid_signing_callback());
+    }
+    let mut outcome = CustodyOutcome::new(bytes.to_vec());
+    let version = signing_field(&result, "version")?;
+    if !version.is_undefined() {
+        outcome.version = Some(version.as_string().ok_or_else(invalid_signing_callback)?);
+    }
+    let evidence = signing_field(&result, "evidence")?;
+    if !evidence.is_undefined() {
+        let evidence: FreshAction = decode_metadata(&evidence)?;
+        outcome.evidence = Some(PresenceEvidence::new(evidence.mechanism, evidence.at));
+    }
+    Ok(outcome)
 }
 
 /// Presence metadata returned by this signature's callback.

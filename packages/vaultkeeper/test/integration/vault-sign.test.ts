@@ -51,6 +51,23 @@ afterEach(async () => {
 })
 
 describe('VaultKeeper signing integration', () => {
+  it('audits and redacts a signing callback accessor failure after authorization', async () => {
+    const backend = new FileBackend(storageDir)
+    const vault = await VaultKeeper.init({ skipDoctor: true, backend, configDir: storageDir })
+    await vault.createSigningKey('approval', 'ML-DSA-87')
+    const token = await vault.authorizeSigningKey('approval')
+    Object.defineProperty(backend, 'signForKey', {
+      get() {
+        throw new Error('private accessor detail')
+      },
+    })
+    const error: unknown = await vault.sign(token, { payload: 'test' }).catch((e: unknown) => e)
+    expect(error).toBeInstanceOf(AuthorizationDeniedError)
+    expect(String(error)).not.toContain('private accessor detail')
+    expect(error instanceof Error && error.cause).toBeUndefined()
+    const audit = await fs.readFile(path.join(storageDir, 'keeper-audit-node.jsonl'), 'utf8')
+    expect(audit).toContain('"outcome":"backend-failed"')
+  })
   it('audits a detached signature as a backend failure', async () => {
     const backend = new FileBackend(storageDir)
     vi.spyOn(backend, 'signForKey').mockImplementation(() => {

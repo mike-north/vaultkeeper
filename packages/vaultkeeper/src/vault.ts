@@ -1055,7 +1055,7 @@ export class VaultKeeper {
    * @returns The public half of the newly enrolled key.
    * @throws {SigningNotSupportedError} If the active backend cannot sign.
    * @throws {InvalidAlgorithmError} If `algorithm` is not supported.
-   * @throws {SigningKeyAlreadyExistsError} If a signing key already exists under `name`.
+   * @throws {AuthorizationDeniedError} If a signing key already exists under `name`.
    * @throws {VaultError} If `name` is empty or contains `':'`.
    * @public
    */
@@ -1074,7 +1074,7 @@ export class VaultKeeper {
    * @param name - Caller-facing signing key name. Must not contain `':'`.
    * @returns The public key material (SPKI PEM, algorithm, kid).
    * @throws {SigningNotSupportedError} If the active backend cannot sign.
-   * @throws {SigningKeyNotFoundError} If no signing key exists under `name`.
+   * @throws {AuthorizationDeniedError} If no signing key exists under `name`.
    * @throws {VaultError} If `name` is empty or contains `':'`.
    * @public
    */
@@ -1148,7 +1148,7 @@ export class VaultKeeper {
     options?: PresenceRequirementOptions,
   ): Promise<{ result: SignResult; vaultResponse: VaultResponse }> {
     const claims = requireSigningCapabilityClaims(token, this.#capabilityOwner)
-    const backend = this.#requireSigningBackend()
+    const backend = this.#requireBackend()
     // Capture the caller's bytes before custody or the audit path can yield.
     const payload =
       typeof request.payload === 'string'

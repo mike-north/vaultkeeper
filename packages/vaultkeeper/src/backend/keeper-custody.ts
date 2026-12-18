@@ -1,6 +1,6 @@
 /** Adapt the SDK's text backends to the byte port owned by the Rust keeper. */
 import { Buffer } from 'node:buffer'
-import type { HostCustody } from '@vaultkeeper/wasm'
+import type { HostCustody, HostSigningBackend } from '@vaultkeeper/wasm'
 import {
   AuthorizationDeniedError,
   InvalidAlgorithmError,
@@ -45,8 +45,12 @@ export async function useKeeperCustody<T>(
       delete: (id) => backend.delete(id),
       exists: (id) => backend.exists(id),
       getCapabilities: () => getBackendCapabilities(backend),
-      ...(isSigningBackend(backend) && {
-        signing: {
+      // Resolve host members only inside the keeper's audited callback.
+      get signing(): HostSigningBackend {
+        if (!isSigningBackend(backend)) {
+          throw new VaultError('The host backend does not support signing custody.')
+        }
+        return {
           signingSuites: () => backend.signingSuites(),
           generateSigningKey: (id, suite) => backend.generateSigningKey(id, suite),
           getPublicKey: (id) => backend.getPublicKey(id),
@@ -57,8 +61,8 @@ export async function useKeeperCustody<T>(
               suite,
               Buffer.from(data.buffer, data.byteOffset, data.byteLength),
             ),
-        },
-      }),
+        }
+      },
     },
     configDir,
   )
