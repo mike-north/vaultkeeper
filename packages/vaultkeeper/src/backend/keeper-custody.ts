@@ -78,7 +78,16 @@ export async function useKeeperCustody<T>(
           readBytes = Buffer.from(value, 'utf16le')
           return readBytes
         }),
-      getCapabilities: () => preserveTypedFailure(() => getBackendCapabilities(backend)),
+      getCapabilities: () =>
+        preserveTypedFailure(async () => {
+          // Resolve host-owned accessors and array elements before crossing the boundary.
+          const capabilities = await getBackendCapabilities(backend)
+          const presencePerUse = capabilities.presencePerUse
+          const operations = capabilities.presenceEnforcedOperations
+          return operations === undefined
+            ? { presencePerUse }
+            : { presencePerUse, presenceEnforcedOperations: [...operations] }
+        }),
       // Resolve host members only inside the keeper's audited callback.
       get signing(): HostSigningBackend {
         try {

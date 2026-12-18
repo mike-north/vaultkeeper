@@ -1,0 +1,60 @@
+/** Capability accessors are part of the audited host capability probe. */
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { expect, it } from 'vitest'
+import { VaultKeeper } from '../../src/index.js'
+import { FileBackend } from '../../src/backend/file-backend.js'
+import { BackendLockedError } from '../../src/errors.js'
+
+it.each(['setup', 'sign'] as const)(
+  '%s preserves typed capability getter failures and redacts foreign ones',
+  async (entry) => {
+    for (const field of ['presencePerUse', 'presenceEnforcedOperations'] as const) {
+      for (const typed of [true, false]) {
+        const dir = await mkdtemp(join(tmpdir(), 'vk-cap-getter-'))
+        try {
+          const backend = new FileBackend(dir)
+          const vault = await VaultKeeper.init({ skipDoctor: true, backend, configDir: dir })
+          if (entry === 'sign') await vault.createSigningKey('approval', 'ML-DSA-87')
+          const token = entry === 'sign' ? await vault.authorizeSigningKey('approval') : undefined
+          const failure = typed
+            ? new BackendLockedError('unlock', true)
+            : new Error('private detail')
+          const capabilities = {
+            presencePerUse: true,
+            presenceEnforcedOperations: ['read', 'sign'],
+          }
+          Object.defineProperty(capabilities, field, {
+            get: () => {
+              throw failure
+            },
+          })
+          Object.defineProperty(backend, 'getCapabilities', {
+            value: () => Promise.resolve(capabilities),
+          })
+          const run =
+            entry === 'setup'
+              ? vault.setup('secret', { skipTrust: true, requirePresencePerUse: true })
+              : token === undefined
+                ? Promise.reject(new Error('Expected signing token'))
+                : vault.sign(token, { payload: 'test' }, { requirePresencePerUse: true })
+          const error: unknown = await run.catch((e: unknown) => e)
+          if (typed) expect(error).toBe(failure)
+          else {
+            expect(error).toBeInstanceOf(Error)
+            expect(String(error)).not.toContain('private detail')
+            expect(error instanceof Error && error.cause).toBeUndefined()
+          }
+          const audit = await readFile(join(dir, 'keeper-audit-node.jsonl'), 'utf8')
+          if (entry === 'sign') expect(audit.match(/"outcome":"backend-failed"/g)).toHaveLength(1)
+          else expect(audit.trim().split('\n')).toHaveLength(1)
+          expect(audit).not.toContain('private detail')
+        } finally {
+          await rm(dir, { recursive: true, force: true })
+        }
+      }
+    }
+  },
+  30000,
+)
