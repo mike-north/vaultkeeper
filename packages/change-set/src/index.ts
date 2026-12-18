@@ -313,6 +313,7 @@ function authenticate(parsed: Parsed, pins: readonly Pin[], role: Pin['role']): 
   ) {
     return 'suite-mismatch'
   }
+  if (pin.suite !== 'ML-DSA-87') return 'signature-invalid'
   try {
     if (
       !/^-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]+-----END PUBLIC KEY-----\s*$/u.test(
@@ -323,7 +324,6 @@ function authenticate(parsed: Parsed, pins: readonly Pin[], role: Pin['role']): 
     }
     const key = createPublicKey(pin.publicKey)
     if (
-      pin.suite === 'ML-DSA-87' &&
       key.asymmetricKeyType === 'ml-dsa-87' &&
       createHash('sha384')
         .update(key.export({ type: 'spki', format: 'der' }))
@@ -461,6 +461,10 @@ export function verifySeal(
       return 'revoked'
   }
   if (config.caller !== undefined) return 'caller-mismatch'
-  if (config.assurance !== undefined) return 'assurance-insufficient'
+  if (
+    config.assurance !== undefined ||
+    (object(body.assurance) && body.assurance.testArtifact === true)
+  )
+    return 'assurance-insufficient'
   return null
 }

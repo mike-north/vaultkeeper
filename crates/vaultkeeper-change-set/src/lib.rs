@@ -494,7 +494,7 @@ pub fn verify_seal(
     if config.caller.is_some() {
         return Err("caller-mismatch".into());
     }
-    if config.assurance.is_some() {
+    if config.assurance.is_some() || body["assurance"]["testArtifact"] == Value::Bool(true) {
         return Err("assurance-insufficient".into());
     }
     Ok(())
