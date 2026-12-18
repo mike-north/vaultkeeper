@@ -1,10 +1,57 @@
-//! Local keeper discovery over a private Unix socket.
+//! Local keeper discovery over a private Unix stream socket.
+//!
+//! # Protocol v1
+//!
+//! Each direction carries one frame. Its four-byte unsigned big-endian
+//! length counts the bytes in one UTF-8 JSON object, from 1 through 4096.
+//! Whitespace within the frame is permitted. Objects have unique member names
+//! after JSON unescaping. Maximum nesting depth is 32 objects or arrays,
+//! counting the root object. These rules also apply to unrecognized fields.
+//!
+//! The client writes its frame, half-closes its write side, and reads the
+//! reply. The daemon waits for request EOF before dispatch. It writes at most
+//! one reply and closes its write side. A byte beyond the declared body
+//! invalidates the exchange. EOF in the length or body is a truncated frame.
+//! One read deadline covers the length, body and EOF. The daemon can refuse
+//! admission or invalid framing early. Error replies are best effort if the
+//! peer disconnects or cannot read them. A reset after a complete error frame
+//! still indicates refusal. A success requires clean EOF.
+//!
+//! The case-sensitive `op` member identifies the operation. `hello` takes a
+//! `versions` array and returns `version`, `daemonVersion` and `instanceId`.
+//! Version identifiers are unsigned 32-bit JSON integers. Zero is unassigned.
+//! Treat the offer as a set of versions the caller supports. The daemon selects
+//! the highest mutual version or returns `unsupportedVersion` if there is none.
+//! The `hello` request and the meaning of its reply are stable across versions.
+//! `status` takes an explicit `version` and replies with `uptimeSeconds` (whole
+//! seconds since start) and `instanceId` (an opaque identifier regenerated at
+//! each start). Both operations are stateless discovery. Clients that already
+//! speak v1 may send `status` directly. An instance identifier can change
+//! between exchanges if the daemon restarts. Treat discovery data as unauthenticated.
+//!
+//! Unknown operations receive `unknownRequest` if the envelope is well formed.
+//! Known request schemas reject unknown members. Add functionality through new
+//! operations or explicitly selected versions instead of changing the meaning
+//! of existing requests. Clients ignore additional well-formed reply members.
+//! The reserved reply operation `error` carries one machine-readable string `code`.
+//! Unknown codes are refusals. Replies and diagnostics never echo request
+//! data. An error extension may add structured metadata with the same rule.
+//! Admission uses `peerDenied` and `busy`. Framing failures use `frameTooLarge`,
+//! `truncatedFrame`, `readTimeout` and `malformedRequest`. The last also covers
+//! invalid JSON and invalid fields for a known operation.
+//!
+//! This transport serves discovery. A future signed operation can request a
+//! challenge in a separate exchange. Optional members of a `hello` reply can
+//! advertise future capabilities. Clients must explicitly opt into a persistent
+//! mode before sending multiple frames. Existing single exchanges continue to
+//! use the EOF and length rules above.
 
 use serde::{Deserialize, Serialize};
 use socket2::{Domain, SockAddr, Socket, Type};
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, Read};
+use std::net::Shutdown;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -14,10 +61,15 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+mod wire_json;
+
+/// Version supported for discovery operations in this build.
 const VERSION: u32 = 1;
+/// Largest permitted JSON body, excluding the four-byte length.
 const MAX_FRAME: usize = 4096;
 const MAX_CONNECTIONS: usize = 16;
 const ACCEPT_BACKOFF_MS: libc::c_int = 10;
+/// I/O budget for receiving one complete exchange in either direction.
 const TIMEOUT: Duration = Duration::from_secs(1);
 
 /// A single request on a fresh connection.
@@ -25,7 +77,9 @@ const TIMEOUT: Duration = Duration::from_secs(1);
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
 #[non_exhaustive]
 pub enum Request {
+    /// Discover a mutually supported version and the responding instance.
     Hello { versions: Vec<u32> },
+    /// Read the instance's uptime using an explicitly selected version.
     Status { version: u32 },
 }
 
@@ -34,16 +88,20 @@ pub enum Request {
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 #[non_exhaustive]
 pub enum Response {
+    /// A successful selection from the client's version offer.
     Hello {
         version: u32,
         daemon_version: String,
         instance_id: String,
     },
+    /// Public runtime information for the responding instance.
     Status {
         uptime_seconds: u64,
         instance_id: String,
     },
+    /// Refusal independent of which operation was requested.
     Error {
+        #[serde(deserialize_with = "deserialize_error_code")]
         code: ErrorCode,
     },
 }
@@ -61,6 +119,7 @@ pub enum ErrorCode {
     UnknownRequest,
     UnsupportedVersion,
     Busy,
+    /// Local fallback for an unrecognized refusal code.
     #[serde(other)]
     Unknown,
 }
@@ -69,6 +128,15 @@ impl ErrorCode {
     fn response(self) -> Response {
         Response::Error { code: self }
     }
+}
+
+/// Require a wire string before applying the unknown-code fallback. Serde's
+/// enum decoder can also accept an externally tagged object without this check.
+fn deserialize_error_code<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<ErrorCode, D::Error> {
+    let code = String::deserialize(deserializer)?;
+    ErrorCode::deserialize(serde::de::value::StrDeserializer::new(&code))
 }
 
 /// Owns a running daemon. Dropping the handle stops and joins its worker.
@@ -504,8 +572,13 @@ fn peer_uid(stream: &UnixStream) -> io::Result<libc::uid_t> {
     }
 }
 
+/// Dispatch only after the connection has supplied one complete request.
 fn respond(stream: &mut UnixStream, instance_id: &str, started: Instant) -> Response {
-    let request = match read_frame(stream).and_then(|body| {
+    let deadline = Instant::now() + TIMEOUT;
+    let request = match read_frame(stream, deadline).and_then(|body| {
+        require_eof(stream, deadline, false)?;
+        // Check even unknown operations before choosing a schema or refusal.
+        wire_json::validate_object(&body).map_err(|_| ErrorCode::MalformedRequest)?;
         #[derive(Deserialize)]
         struct Envelope<'a> {
             #[serde(borrow)]
@@ -536,52 +609,91 @@ fn respond(stream: &mut UnixStream, instance_id: &str, started: Instant) -> Resp
     }
 }
 
-fn read_frame(stream: &mut UnixStream) -> Result<Vec<u8>, ErrorCode> {
-    let deadline = Instant::now() + TIMEOUT;
+/// Read the declared frame without allocating for lengths outside the wire cap.
+fn read_frame(stream: &mut UnixStream, deadline: Instant) -> Result<Vec<u8>, ErrorCode> {
     let mut header = [0; 4];
     read_until(stream, &mut header, deadline)?;
     let length = u32::from_be_bytes(header) as usize;
     if length > MAX_FRAME {
         return Err(ErrorCode::FrameTooLarge);
     }
+    if length == 0 {
+        return Err(ErrorCode::MalformedRequest);
+    }
     let mut body = vec![0; length];
     read_until(stream, &mut body, deadline)?;
     Ok(body)
 }
 
+/// Check the exchange boundary. An admission refusal can close with unread
+/// request bytes, which can reset the client's socket after delivering the
+/// reply. Only a complete refusal can tolerate that reset.
+fn require_eof(
+    stream: &mut UnixStream,
+    deadline: Instant,
+    allow_refusal_reset: bool,
+) -> Result<(), ErrorCode> {
+    match read_before_deadline(stream, &mut [0], deadline) {
+        Ok(0) => Ok(()),
+        Ok(_) => Err(ErrorCode::MalformedRequest),
+        Err(error) if allow_refusal_reset && error.kind() == io::ErrorKind::ConnectionReset => {
+            Ok(())
+        }
+        Err(error) => Err(classify_read_error(error)),
+    }
+}
+
+/// Fill a declared part of the frame. EOF is valid only after both parts.
 fn read_until(
     stream: &mut UnixStream,
     mut buffer: &mut [u8],
     deadline: Instant,
 ) -> Result<(), ErrorCode> {
     while !buffer.is_empty() {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(ErrorCode::ReadTimeout);
+        let count = read_before_deadline(stream, buffer, deadline).map_err(classify_read_error)?;
+        if count == 0 {
+            return Err(ErrorCode::TruncatedFrame);
         }
-        stream
-            .set_read_timeout(Some(remaining))
-            .map_err(|_| ErrorCode::TruncatedFrame)?;
-        match stream.read(buffer) {
-            Ok(0) => return Err(ErrorCode::TruncatedFrame),
-            Ok(count) => buffer = &mut buffer[count..],
-            Err(error) => match error.kind() {
-                io::ErrorKind::Interrupted => {}
-                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
-                    return Err(ErrorCode::ReadTimeout);
-                }
-                _ => return Err(ErrorCode::TruncatedFrame),
-            },
-        }
+        buffer = &mut buffer[count..];
     }
     Ok(())
 }
 
+/// Read bytes or EOF with the original exchange deadline across short reads
+/// and interruptions. The caller decides whether EOF is expected here.
+fn read_before_deadline(
+    stream: &mut UnixStream,
+    buffer: &mut [u8],
+    deadline: Instant,
+) -> io::Result<usize> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        stream.set_read_timeout(Some(remaining))?;
+        match stream.read(buffer) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
+}
+
+/// Collapse transport details to the protocol's bounded read outcomes.
+fn classify_read_error(error: io::Error) -> ErrorCode {
+    match error.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => ErrorCode::ReadTimeout,
+        _ => ErrorCode::TruncatedFrame,
+    }
+}
+
+/// Complete the reply direction even when the listener still holds a control
+/// descriptor for this connection.
 fn send_response(stream: &mut UnixStream, response: Response) {
     if stream.set_write_timeout(Some(TIMEOUT)).is_ok() {
         let _ = write_frame(stream, &response);
     }
-    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = stream.shutdown(Shutdown::Write);
 }
 
 fn write_frame(stream: &mut UnixStream, message: &impl Serialize) -> io::Result<()> {
@@ -632,6 +744,8 @@ fn write_all_without_sigpipe(stream: &UnixStream, mut buffer: &[u8]) -> io::Resu
 ///
 /// Daemon error replies return `io::ErrorKind::Other` with the error code
 /// as the message. A full listener backlog is subject to a connect timeout.
+/// Malformed, truncated or mismatched replies fail with `InvalidData` when
+/// the request write succeeded.
 ///
 /// This helper does not authenticate the server. Use it only for hello and
 /// status until server authentication is added for sensitive requests.
@@ -659,40 +773,63 @@ pub fn exchange(path: &Path, request: &Request) -> io::Result<Response> {
     }
     let mut stream = UnixStream::from(OwnedFd::from(socket));
     // An immediate rejection can arrive before the request has been written.
-    let write_error = match write_frame(&mut stream, request) {
-        Ok(()) => None,
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
-            ) =>
-        {
-            Some(error)
-        }
-        Err(error) => return Err(error),
-    };
-    let body = match read_frame(&mut stream) {
-        Ok(body) => body,
+    let write_error =
+        match write_frame(&mut stream, request).and_then(|()| stream.shutdown(Shutdown::Write)) {
+            Ok(()) => None,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::NotConnected
+                ) =>
+            {
+                Some(error)
+            }
+            Err(error) => return Err(error),
+        };
+    let deadline = Instant::now() + TIMEOUT;
+    let reply = read_frame(&mut stream, deadline).and_then(|body| {
+        // Decoder diagnostics can include remote strings. Keep client errors
+        // independent of the contents of an invalid reply.
+        let response = wire_json::validate_object(&body)
+            .and_then(|()| serde_json::from_slice(&body))
+            .map_err(|_| ErrorCode::MalformedRequest)?;
+        require_eof(
+            &mut stream,
+            deadline,
+            matches!(response, Response::Error { .. }),
+        )?;
+        Ok(response)
+    });
+    let response = match reply {
+        Ok(response) => response,
         Err(code) => {
-            return Err(write_error.unwrap_or_else(|| {
-                io::Error::new(
-                    if code == ErrorCode::ReadTimeout {
-                        io::ErrorKind::TimedOut
-                    } else {
-                        io::ErrorKind::InvalidData
-                    },
-                    format!("{code:?}"),
-                )
+            return Err(write_error.unwrap_or_else(|| match code {
+                ErrorCode::ReadTimeout => io::Error::new(io::ErrorKind::TimedOut, "ReadTimeout"),
+                ErrorCode::MalformedRequest => invalid_reply(),
+                _ => io::Error::new(io::ErrorKind::InvalidData, format!("{code:?}")),
             }));
         }
     };
-    match serde_json::from_slice(&body)? {
-        Response::Error { code } => Err(io::Error::other(format!("{code:?}"))),
-        response => match write_error {
-            Some(error) => Err(error),
-            None => Ok(response),
-        },
+    match (&response, request) {
+        (Response::Error { code }, _) => Err(io::Error::other(format!("{code:?}"))),
+        (Response::Hello { version, .. }, Request::Hello { versions })
+            if *version != 0 && versions.contains(version) =>
+        {
+            write_error.map_or(Ok(response), Err)
+        }
+        (Response::Status { .. }, Request::Status { .. }) => write_error.map_or(Ok(response), Err),
+        _ => Err(invalid_reply()),
     }
+}
+
+/// Report invalid peer data without displaying any of it.
+fn invalid_reply() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "invalid keeper daemon reply. Check that the daemon and client support the same protocol",
+    )
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "android")))]

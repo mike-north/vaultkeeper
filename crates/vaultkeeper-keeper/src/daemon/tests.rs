@@ -1,3 +1,5 @@
+//! Socket-level conformance tests for discovery and connection lifecycle.
+
 use super::*;
 use std::io::Write;
 use std::net::Shutdown;
@@ -25,19 +27,29 @@ fn raw(path: &Path, bytes: &[u8]) -> Response {
 }
 
 fn read_response(stream: &mut UnixStream) -> Response {
+    serde_json::from_slice(&read_wire_body(stream)).unwrap()
+}
+
+/// Decode the fixed framing independently of the production reader.
+fn read_wire_body(stream: &mut UnixStream) -> Vec<u8> {
     let mut header = [0; 4];
     stream.read_exact(&mut header).unwrap();
     let length = u32::from_be_bytes(header) as usize;
-    assert!(length <= MAX_FRAME);
+    assert!((1..=4096).contains(&length));
     let mut body = vec![0; length];
     stream.read_exact(&mut body).unwrap();
-    serde_json::from_slice(&body).unwrap()
+    body
+}
+
+/// Form a frame from literal wire data without serializing a production type.
+fn frame(body: &[u8]) -> Vec<u8> {
+    let mut frame = (body.len() as u32).to_be_bytes().to_vec();
+    frame.extend_from_slice(body);
+    frame
 }
 
 fn json(path: &Path, body: &[u8]) -> Response {
-    let mut frame = (body.len() as u32).to_be_bytes().to_vec();
-    frame.extend_from_slice(body);
-    raw(path, &frame)
+    raw(path, &frame(body))
 }
 
 #[test]
@@ -111,6 +123,241 @@ fn rejects_truncated_frame() {
                 code: ErrorCode::TruncatedFrame
             }
         );
+    }
+}
+
+/// The length is a byte count. Exactly 4 KiB, including JSON whitespace,
+/// fits in a frame. Short complete bodies fail JSON validation.
+#[test]
+fn frame_length_boundaries() {
+    let (_root, path) = endpoint();
+    let _daemon = Daemon::start(&path).unwrap();
+    for body in [b"".as_slice(), b"0", b"{"] {
+        assert_eq!(json(&path, body), ErrorCode::MalformedRequest.response());
+    }
+    let mut body = br#"{"op":"status","version":1}"#.to_vec();
+    body.resize(4096, b' ');
+    assert!(matches!(json(&path, &body), Response::Status { .. }));
+}
+
+/// EOF delimits the exchange. An extra byte and a complete second frame each
+/// invalidate the request, even when the first frame could have succeeded.
+#[test]
+fn rejects_bytes_after_request_frame() {
+    let (_root, path) = endpoint();
+    let _daemon = Daemon::start(&path).unwrap();
+    let status = frame(br#"{"op":"status","version":1}"#);
+    for trailer in [b" ".as_slice(), &status] {
+        let request = [status.as_slice(), trailer].concat();
+        assert_eq!(raw(&path, &request), ErrorCode::MalformedRequest.response());
+    }
+}
+
+/// A complete frame with the write side still open does not delimit a request.
+/// The same deadline covers the header, body and required EOF.
+#[test]
+fn complete_request_without_half_close_times_out() {
+    let (_root, path) = endpoint();
+    let _daemon = Daemon::start(&path).unwrap();
+    let mut stream = UnixStream::connect(&path).unwrap();
+    stream.set_read_timeout(Some(TIMEOUT * 3)).unwrap();
+    stream
+        .write_all(&frame(br#"{"op":"status","version":1}"#))
+        .unwrap();
+    assert_eq!(
+        read_response(&mut stream),
+        ErrorCode::ReadTimeout.response()
+    );
+}
+
+/// Dispatch must validate the complete UTF-8 object even if the operation has
+/// no schema on this daemon. Escaped member names compare by decoded text.
+#[test]
+fn unknown_operation_still_requires_an_unambiguous_object() {
+    let (_root, path) = endpoint();
+    let _daemon = Daemon::start(&path).unwrap();
+    for body in [
+        b"{\"op\":\"challenge\",\"data\":\"\xff\"}".as_slice(),
+        br#"["challenge"]"#,
+        br#"{"op":"challenge","op":"status"}"#,
+        br#"{"op":"challenge","future":{"id":1,"\u0069d":2}}"#,
+        br#"{"op":"challenge","future":"\ud800"}"#,
+        br#"{"op":"challenge"} {}"#,
+    ] {
+        assert_eq!(json(&path, body), ErrorCode::MalformedRequest.response());
+    }
+    assert_eq!(
+        json(
+            &path,
+            br#"{"op":"challenge","version":1,"future":{"id":1}}"#
+        ),
+        ErrorCode::UnknownRequest.response()
+    );
+}
+
+/// Arrays count toward the same depth bound as objects, including in metadata
+/// an old daemon does not recognize.
+#[test]
+fn json_nesting_limit_includes_the_root_object() {
+    let (_root, path) = endpoint();
+    let _daemon = Daemon::start(&path).unwrap();
+    for (arrays, code) in [
+        (31, ErrorCode::UnknownRequest),
+        (32, ErrorCode::MalformedRequest),
+    ] {
+        let body = format!(
+            r#"{{"op":"challenge","future":{}0{}}}"#,
+            "[".repeat(arrays),
+            "]".repeat(arrays)
+        );
+        assert_eq!(json(&path, body.as_bytes()), code.response());
+    }
+}
+
+/// A rejected request emits exactly the refusal envelope, with no caller data.
+#[test]
+fn wire_refusals_contain_only_their_code() {
+    let (_root, path) = endpoint();
+    let _daemon = Daemon::start(&path).unwrap();
+    for (body, code) in [
+        (br#"{"op":"private-marker"}"#.as_slice(), "unknownRequest"),
+        (br#"{"op":"error","code":"busy"}"#, "unknownRequest"),
+        (
+            br#"{"op":"status","version":"private-marker"}"#,
+            "malformedRequest",
+        ),
+        (br#"{"op":"status","version":2}"#, "unsupportedVersion"),
+    ] {
+        let mut stream = UnixStream::connect(&path).unwrap();
+        stream.set_read_timeout(Some(TIMEOUT * 3)).unwrap();
+        stream.write_all(&frame(body)).unwrap();
+        stream.shutdown(Shutdown::Write).unwrap();
+        let reply: serde_json::Value =
+            serde_json::from_slice(&read_wire_body(&mut stream)).unwrap();
+        assert_eq!(reply, serde_json::json!({"op": "error", "code": code}));
+        assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+    }
+}
+
+/// Discovery uses integer version identifiers and carries no session state.
+#[test]
+fn version_offers_and_standalone_status() {
+    let (_root, path) = endpoint();
+    let _daemon = Daemon::start(&path).unwrap();
+    assert!(matches!(
+        json(&path, br#"{"op":"status","version":1}"#),
+        Response::Status { .. }
+    ));
+    for body in [
+        br#"{"op":"status","version":-1}"#.as_slice(),
+        br#"{"op":"status","version":4294967296}"#,
+        br#"{"op":"status","version":1.0}"#,
+        br#"{"op":"status","version":1e0}"#,
+        br#"{"op":"status","version":"1"}"#,
+        br#"{"op":"status","version":1,"version":2}"#,
+        br#"{"op":"hello","versions":[1,"2"]}"#,
+    ] {
+        assert_eq!(json(&path, body), ErrorCode::MalformedRequest.response());
+    }
+    for body in [
+        br#"{"op":"hello","versions":[]}"#.as_slice(),
+        br#"{"op":"hello","versions":[0,4294967295]}"#,
+        br#"{"op":"status","version":0}"#,
+    ] {
+        assert_eq!(json(&path, body), ErrorCode::UnsupportedVersion.response());
+    }
+    assert!(matches!(
+        json(&path, br#"{"op":"hello","versions":[4294967295,1,1]}"#),
+        Response::Hello { version: 1, .. }
+    ));
+}
+
+/// Use a stub peer to exercise the actual client entry point with reply bytes
+/// a different daemon implementation could send.
+fn exchange_with_reply(request: &Request, reply: &[u8]) -> io::Result<Response> {
+    let (root, _) = endpoint();
+    let path = root.path().join("stub.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    thread::scope(|scope| {
+        let peer = scope.spawn(|| {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(TIMEOUT * 3)).unwrap();
+            read_wire_body(&mut stream);
+            stream.write_all(reply).unwrap();
+            stream.shutdown(Shutdown::Write).unwrap();
+        });
+        let result = exchange(&path, request);
+        peer.join().unwrap();
+        result
+    })
+}
+
+/// An unoffered selection or a reply for another operation cannot negotiate
+/// a session or stand in for the requested result.
+#[test]
+fn exchange_checks_reply_operation_and_selected_version() {
+    let hello = Request::Hello { versions: vec![1] };
+    let hello_with_zero = Request::Hello {
+        versions: vec![0, 1],
+    };
+    let status = Request::Status { version: 1 };
+    let hello_zero =
+        frame(br#"{"op":"hello","version":0,"daemonVersion":"0.1.0","instanceId":"i"}"#);
+    let hello_v2 = frame(br#"{"op":"hello","version":2,"daemonVersion":"0.1.0","instanceId":"i"}"#);
+    let status_reply = frame(br#"{"op":"status","uptimeSeconds":0,"instanceId":"i"}"#);
+    for (request, reply) in [
+        (&hello, &hello_v2),
+        (&hello_with_zero, &hello_zero),
+        (&status, &hello_v2),
+        (&hello, &status_reply),
+    ] {
+        assert_eq!(
+            exchange_with_reply(request, reply).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+}
+
+/// Older clients ignore well-formed additive reply fields and treat a new code
+/// as a refusal. Request schemas stay strict independently of that rule.
+#[test]
+fn exchange_supports_additive_reply_metadata_and_codes() {
+    let status = Request::Status { version: 1 };
+    let reply =
+        frame(br#"{"op":"status","uptimeSeconds":0,"instanceId":"i","future":{"flag":true}}"#);
+    assert_eq!(
+        exchange_with_reply(&status, &reply).unwrap(),
+        Response::Status {
+            uptime_seconds: 0,
+            instance_id: "i".into()
+        }
+    );
+    let error_reply = frame(br#"{"op":"error","code":"challengeStale","retryAfterMs":500}"#);
+    let error = exchange_with_reply(&status, &error_reply).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Other);
+    assert_eq!(error.to_string(), "Unknown");
+}
+
+/// A short or ambiguous reply cannot become success. Decode diagnostics can
+/// contain peer-supplied strings and must stay out of the returned error.
+#[test]
+fn exchange_rejects_invalid_replies_without_peer_data() {
+    let status = Request::Status { version: 1 };
+    let good = frame(br#"{"op":"status","uptimeSeconds":0,"instanceId":"i"}"#);
+    for reply in [
+        &good[..2],
+        &good[..good.len() - 1],
+        &[good.as_slice(), b" "].concat(),
+        &[good.as_slice(), &good].concat(),
+        &frame(br#"{"op":"private-marker"}"#),
+        &frame(br#"{"op":"status","uptimeSeconds":"private-marker","instanceId":"i"}"#),
+        &frame(br#"{"op":"status","uptimeSeconds":0,"instanceId":"i","future":{"x":1,"x":2}}"#),
+        &frame(br#"{"op":"error","code":{"busy":null}}"#),
+        &frame(br#"{"op":"error","code":0}"#),
+    ] {
+        let error = exchange_with_reply(&status, reply).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(!error.to_string().contains("private-marker"));
     }
 }
 
