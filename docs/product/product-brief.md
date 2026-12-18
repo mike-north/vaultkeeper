@@ -88,7 +88,8 @@ keeper's socket protocol opens it to any tool in any language (a 1.0 pillar, §9
   match.
 - **Actor and owner key** — people, agents, pods and daemons act under tokens signed by an owner key that
   vaultkeeper never holds. An actor given `policy:write` can
-  narrow policy for the actors that report to it without a person. A token names `noun:verb` operations and their targets, and authority only narrows.
+  narrow policy for the actors that report to it without a person
+  (it binds them when they present their tokens). A token names `noun:verb` operations and their targets, and authority only narrows.
 - **Trust tier** — classification of the calling executable: `sigstore` (cryptographic
   provenance) > `registry` (approved-hash manifest, TOFU) > `unverified`. Policy can require a minimum.
 - **Presence** — a backend's ability to force a *fresh physical human action* for a specific

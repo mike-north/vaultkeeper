@@ -541,7 +541,7 @@ forbids. A secret with no policy of its own is still bounded by it.
 
 - The vault has one policy. It holds defaults and hard limits, such as "no lease lasts longer than 10 minutes"
   or "nothing leaves this machine".
-- The keeper evaluates it first. If it denies, no other policy is consulted and the attempt is denied. If it
+- The keeper evaluates it first after the floor. If it denies, no other policy is consulted and the attempt is denied. If it
   allows, the secret's policy must allow too.
 - Because both must allow, a secret's policy can only narrow. The keeper does not have to prove one expression
   narrower than another. A lint may warn about a rule the ceiling already forbids.
@@ -550,9 +550,13 @@ Proposed by this spec:
 
 - The vault policy is a policy document like any other, approved the same way (§5.5.6). Only the owner changes
   it, and no scope covers it.
-- A numeric limit, such as the longest lease, is a declared value in the document beside the expression, so
-  that the keeper can apply it when it issues a lease. The effective value is the smallest one that any policy
-  in force declares.
+- A limit, such as the longest lease, is a declared value in the document beside the expression. Limits are a
+  closed set of kinds, each with a fixed direction, here all upper bounds. The effective value is the strictest
+  one that any policy in force declares. An unknown kind is a configuration error (KP3). A default is the value
+  used when a secret's policy declares none, and it never exceeds the vault's limit.
+- A limit on lease length bounds the lease's whole life, counted from first issue. No extension passes it.
+- A change to the vault policy ends every lease. A redeem is always decided against the vault policy now in
+  force, never only a copy in the lease record.
 
 #### 5.5.8 Delegated policy (DECIDED 2026-12-17)
 
@@ -568,9 +572,17 @@ Proposed by this spec:
 - A delegated policy never replaces one of the owner's. It is one more policy that must allow, evaluated after
   the owner's. Changing or removing it can widen what it narrowed before, and never past the owner's policies.
   The same holds for an older delegated policy that is put back.
-- The keeper accepts it only if the signature chains to an owner token whose `policy:write` covers that secret
-  and those actors. Limits it declares join the smallest-value rule of §5.5.7.
-- It applies to attempts that present a token of one of those actors. An actor that presents no token is
+- Applying it is a holder-signed request (spec 005 §4), bound to this keeper and a fresh value, so a covered
+  actor cannot put an older one back. The keeper accepts it only if the signature chains to an owner token whose
+  `policy:write` covers that secret and those actors, and records its hash in a record of its own that names its
+  type, its keeper and its signer. A missing or mismatched one is a deny for those actors.
+- A delegated policy can only limit. Its limits join the strictest-value rule of §5.5.7. A declaration that
+  permits, such as the any-reader mark of §4.4, counts only in the owner's policy for that asset. In a
+  delegated policy it is an error and the policy is refused.
+- A change to a delegated policy ends every lease held by the actors it covers.
+- It applies to every attempt whose token chain includes a token of one of those actors, so a key enrolled
+  under a covered actor is covered too. A policy carried in a token (spec 005 §4.4) still applies as well: both
+  must allow. An actor that presents no token is
   bounded by the owner's policies only. An owner who needs delegated narrowing to be unavoidable writes a
   policy that requires an actor.
 

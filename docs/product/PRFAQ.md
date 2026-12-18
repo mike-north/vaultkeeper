@@ -175,7 +175,8 @@ running as you can also run that command; turn presence on for the key if approv
 
 The vault also has a policy of its own that is a ceiling, such as "no lease lasts longer than 10 minutes".
 No secret's policy can exceed it. You can let an orchestrating agent narrow policy for the agents under it,
-without you, and never past what you approved.
+without you, and never past what you approved. Those narrower rules bind an agent that presents its token; one
+that presents none is bound by your policies only.
 
 ### I build tools or libraries — why would I integrate vaultkeeper directly?
 
