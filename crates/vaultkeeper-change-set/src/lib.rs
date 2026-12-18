@@ -12,26 +12,28 @@ use unicode_normalization::UnicodeNormalization;
 /// A refusal code from spec 004 section 5.2.
 pub type Refusal = &'static str;
 
-fn canonical(value: &Value) -> String {
-    match value {
+fn canonical(value: &Value) -> Option<String> {
+    Some(match value {
         Value::Array(values) => format!(
             "[{}]",
-            values.iter().map(canonical).collect::<Vec<_>>().join(",")
+            values
+                .iter()
+                .map(canonical)
+                .collect::<Option<Vec<_>>>()?
+                .join(",")
         ),
         Value::Object(object) => {
             let mut keys: Vec<_> = object.keys().collect();
             keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
             let pairs = keys
                 .into_iter()
-                .map(|key| format!("{}:{}", json!(key), canonical(&object[key])))
-                .collect::<Vec<_>>();
+                .map(|key| Some(format!("{}:{}", json!(key), canonical(&object[key])?)))
+                .collect::<Option<Vec<_>>>()?;
             format!("{{{}}}", pairs.join(","))
         }
-        Value::Number(number) => ryu_js::Buffer::new()
-            .format_finite(number.as_f64().unwrap())
-            .into(),
+        Value::Number(number) => ryu_js::Buffer::new().format_finite(number.as_f64()?).into(),
         _ => value.to_string(),
-    }
+    })
 }
 
 fn fields(value: &Value, required: &[&str], optional: &[&str]) -> bool {
@@ -90,8 +92,8 @@ fn hash(tag: u8, parts: &[&[u8]]) -> Hash {
     state.finalize().into()
 }
 
-fn leaf(value: &Value) -> Hash {
-    hash(0, &[canonical(value).as_bytes()])
+fn leaf(value: &Value) -> Option<Hash> {
+    Some(hash(0, &[canonical(value)?.as_bytes()]))
 }
 
 fn split(size: usize) -> usize {
@@ -120,7 +122,9 @@ const OPTIONAL: &[&str] = &["notAfter", "caller", "assurance"];
 const REVOCATION: &[&str] = &["kid", "target", "seq", "issuedAt", "revokes"];
 
 fn approval_fields(body: &Value) -> bool {
-    let object = body.as_object().unwrap();
+    let Some(object) = body.as_object() else {
+        return false;
+    };
     hash_bytes(&body["kid"]).is_some()
         && set_id(&body["setId"])
         && body["scope"].is_string()
@@ -171,7 +175,11 @@ pub fn build_statement(
     if sorted.windows(2).any(|pair| pair[0]["id"] == pair[1]["id"]) {
         return Err("subject-mismatch");
     }
-    let leaves: Vec<_> = sorted.into_iter().map(leaf).collect();
+    let leaves = sorted
+        .into_iter()
+        .map(leaf)
+        .collect::<Option<Vec<_>>>()
+        .ok_or("seal-malformed")?;
     let count = leaves.len();
     let mut proofs = vec![Vec::new(); count];
     let root = tree(&leaves, &mut proofs);
@@ -181,7 +189,7 @@ pub fn build_statement(
     body["root"] = json!(B64::encode_string(&root));
     body["count"] = json!(count);
     Ok((
-        canonical(&body),
+        canonical(&body).ok_or("seal-malformed")?,
         proofs
             .into_iter()
             .enumerate()
@@ -198,7 +206,7 @@ pub fn build_revocation(metadata: &Value) -> Result<String, Refusal> {
     let mut body = metadata.clone();
     body["v"] = json!(1);
     body["typ"] = json!("vk.revocation");
-    Ok(canonical(&body))
+    canonical(&body).ok_or("seal-malformed")
 }
 
 #[derive(Deserialize)]
@@ -307,7 +315,7 @@ fn parse(signed: &SignedStatement, revoke: bool) -> Result<Parsed<'_>, Refusal> 
         return Err(BAD);
     }
     let body: Value = serde_json::from_str(&signed.payload).map_err(|_| BAD)?;
-    if canonical(&body) != signed.payload {
+    if canonical(&body).as_deref() != Some(signed.payload.as_str()) {
         return Err(BAD);
     }
     let valid = if revoke {
@@ -372,36 +380,36 @@ fn authenticate<'a>(parsed: &Parsed<'_>, pins: &'a [Pin], role: &str) -> Result<
 }
 
 fn load_revocations(config: &VerificationConfig) -> Result<Vec<Value>, VerificationError> {
-    let bad = VerificationError::InvalidRevocationSet;
+    const BAD: VerificationError = VerificationError::InvalidRevocationSet;
     let mut groups = BTreeMap::<String, BTreeMap<i64, Parsed<'_>>>::new();
     for signed in &config.revocations {
         let parsed = parse(signed, true).map_err(|_| VerificationError::InvalidRevocationSet)?;
         let pin = authenticate(&parsed, &config.pins, "revoke")
             .map_err(|_| VerificationError::InvalidRevocationSet)?;
-        let target = parsed.body["target"].as_str().unwrap();
+        let target = parsed.body["target"].as_str().ok_or(BAD)?;
         if !pin.targets.iter().any(|value| value == target) {
-            return Err(bad);
+            return Err(BAD);
         }
         let entries = groups.entry(target.into()).or_default();
-        let seq = integer(&parsed.body["seq"]).unwrap();
+        let seq = integer(&parsed.body["seq"]).ok_or(BAD)?;
         if entries
             .get(&seq)
             .is_some_and(|previous| previous.signed != signed)
         {
-            return Err(bad);
+            return Err(BAD);
         }
         entries.insert(seq, parsed);
     }
     for (target, minimum) in &config.minimum_sequences {
         if *minimum < 0 || groups.get(target).map_or(0, |entries| entries.len() as i64) < *minimum {
-            return Err(bad);
+            return Err(BAD);
         }
     }
     let mut revocations = Vec::new();
     for entries in groups.into_values() {
         for (offset, (seq, parsed)) in entries.into_iter().enumerate() {
             if seq != offset as i64 + 1 {
-                return Err(bad);
+                return Err(BAD);
             }
             revocations.push(parsed.body);
         }
@@ -452,7 +460,7 @@ fn verify_proof(seal: &Seal, body: &Value) -> Option<()> {
         .map(hash_bytes)
         .collect::<Option<Vec<_>>>()?
         .into_iter();
-    let root = proof_root(index as usize, count, leaf(&seal.subject), &mut siblings)?;
+    let root = proof_root(index as usize, count, leaf(&seal.subject)?, &mut siblings)?;
     (siblings.next().is_none() && hash_bytes(&body["root"])? == root).then_some(())
 }
 
@@ -477,7 +485,7 @@ pub fn verify_seal(
     {
         return Err("scope-not-accepted".into());
     }
-    let issued_at = integer(&body["issuedAt"]).unwrap();
+    let issued_at = integer(&body["issuedAt"]).ok_or("seal-malformed")?;
     if issued_at.saturating_sub(config.now) > 300
         || integer(&body["notAfter"]).is_some_and(|end| config.now >= end)
         || config
@@ -500,8 +508,8 @@ pub fn verify_seal(
         if revocation["target"] == body["kid"]
             && revocation["revokes"]
                 .as_array()
-                .unwrap()
-                .iter()
+                .into_iter()
+                .flatten()
                 .any(|entry| {
                     entry["digest"] == seal.subject["digest"]
                         || (entry["setId"] == body["setId"]

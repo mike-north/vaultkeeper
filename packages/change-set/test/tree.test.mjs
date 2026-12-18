@@ -20,3 +20,17 @@ test('canonical statement and RFC 9162 proof match the shared vector', () => {
     assert.throws(() => buildStatement(fields, input))
   }
 })
+
+test('builds proofs for 4096 subjects in under 100 ms', () => {
+  const subjects = Array.from({ length: 4096 }, (_, index) => ({
+    id: String(index).padStart(4, '0'),
+    digest: vector.subjects[0].digest,
+  }))
+  buildStatement(vector.fields, subjects.slice(0, 128))
+  const start = performance.now()
+  const { proofs } = buildStatement(vector.fields, subjects)
+  const elapsed = performance.now() - start
+  assert.equal(proofs.length, 4096)
+  assert.equal(proofs.at(-1).siblings.length, 12)
+  assert.ok(elapsed < 100, `built in ${elapsed.toFixed(1)} ms`)
+})

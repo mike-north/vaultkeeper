@@ -11,7 +11,28 @@ fn vectors() -> Value {
 
 #[test]
 fn shared_seal_verification() {
-    let vector = vectors();
+    check_cases(vectors());
+}
+
+#[test]
+fn shared_spec_004_vectors() {
+    let vector: Value = serde_json::from_str(include_str!(
+        "../../../packages/change-set/test/spec-004.json"
+    ))
+    .unwrap();
+    for tree in vector["trees"].as_array().unwrap() {
+        let (payload, proofs) = vaultkeeper_change_set::build_statement(
+            &tree["fields"],
+            tree["subjects"].as_array().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(payload, tree["payload"].as_str().unwrap());
+        assert_eq!(Value::Array(proofs), tree["proofs"]);
+    }
+    check_cases(vector);
+}
+
+fn check_cases(vector: Value) {
     let mut failures = Vec::new();
     for case in vector["cases"].as_array().unwrap() {
         let mut seal = vector["seal"].clone();
@@ -84,4 +105,21 @@ fn shared_revocation_payloads() {
         object.remove("typ");
         assert_eq!(build_revocation(&fields).unwrap(), payload);
     }
+}
+
+#[test]
+fn rejects_number_outside_f64_range() {
+    let vector = vectors();
+    let mut seal = vector["seal"].clone();
+    seal["payload"] = serde_json::json!(r#"{"x":1e400}"#);
+    assert_eq!(
+        verify_seal(
+            &serde_json::from_value(seal).unwrap(),
+            vector["seal"]["subject"]["id"].as_str().unwrap(),
+            &Base64UrlUnpadded::decode_vec(vector["seal"]["subject"]["digest"].as_str().unwrap())
+                .unwrap(),
+            &serde_json::from_value(vector["config"].clone()).unwrap(),
+        ),
+        Err(VerificationError::Refused("seal-malformed"))
+    );
 }

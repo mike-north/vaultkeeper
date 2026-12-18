@@ -172,11 +172,10 @@ function tree(leaves: Buffer[], proofs: Proof[], start: number, size: number): B
   const middle = start + leftSize
   const left = tree(leaves, proofs, start, leftSize)
   const right = tree(leaves, proofs, middle, size - leftSize)
-  for (let i = start; i < start + size; i++) {
-    for (const [index, proof] of proofs.entries()) {
-      if (index === i) proof.siblings.push((i < middle ? right : left).toString('base64url'))
-    }
-  }
+  const leftSibling = left.toString('base64url')
+  const rightSibling = right.toString('base64url')
+  for (let i = start; i < middle; i++) proofs[i]?.siblings.push(rightSibling)
+  for (let i = middle; i < start + size; i++) proofs[i]?.siblings.push(leftSibling)
   return hash(1, left, right)
 }
 

@@ -45,3 +45,17 @@ fn rejects_invalid_subject_lists() {
     let (payload, _) = build_statement(metadata, &reverse).unwrap();
     assert_eq!(payload, vector["payload"].as_str().unwrap());
 }
+
+#[test]
+fn crate_source_has_no_direct_network_or_filesystem_imports() {
+    // Also catches grouped imports such as use std::{fs, net}.
+    let source = include_str!("../src/lib.rs");
+    for token in
+        source.split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+    {
+        assert!(!matches!(
+            token,
+            "net" | "fs" | "include_bytes" | "include_str"
+        ));
+    }
+}
