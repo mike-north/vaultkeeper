@@ -107,8 +107,7 @@ impl Daemon {
                         Ok((mut stream, _)) if connections.len() < MAX_CONNECTIONS => {
                             let control = match stream.try_clone() {
                                 Ok(control) => control,
-                                Err(error) => {
-                                    eprintln!("keeper daemon could not retain connection: {error}");
+                                Err(_) => {
                                     thread::park_timeout(ACCEPT_BACKOFF);
                                     continue;
                                 }
@@ -127,10 +126,7 @@ impl Daemon {
                                 let _ = stream.shutdown(std::net::Shutdown::Write);
                             }) {
                                 Ok(worker) => connections.push((control, worker)),
-                                Err(error) => {
-                                    eprintln!(
-                                        "keeper daemon could not spawn connection worker: {error}"
-                                    );
+                                Err(_) => {
                                     thread::park_timeout(ACCEPT_BACKOFF);
                                 }
                             }
@@ -140,7 +136,9 @@ impl Daemon {
                             thread::park_timeout(ACCEPT_BACKOFF);
                         }
                         Err(error) if transient_accept_error(&error) => {
-                            eprintln!("keeper daemon accept failed: {error}");
+                            // No logging here: a stalled or closed stderr must not block
+                            // or panic the accept thread (it would hang `stop`).
+                            let _ = error;
                             thread::park_timeout(ACCEPT_BACKOFF);
                         }
                         Err(error) => break Err(error),
