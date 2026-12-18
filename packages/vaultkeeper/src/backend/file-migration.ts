@@ -209,8 +209,12 @@ export async function backupsForDeletion(
 /** Retire recovery copies before reporting a successful delete or migration. @internal */
 export async function removeMigrationBackup(path: string): Promise<void> {
   // A copy with another name would outlive the unlink, so it is refused like a
-  // multiply linked entry. An absent or unreadable path is left for unlink to report.
-  const metadata = await fs.lstat(path).catch(() => undefined)
+  // multiply linked entry, as is one whose links cannot be counted. An absent
+  // path is left for unlink to report.
+  const metadata = await fs.lstat(path).catch((error: unknown) => {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return undefined
+    throw toFilesystemError(error, 'migration backup', path, 'delete')
+  })
   if (metadata?.isFile() && metadata.nlink > 1) throw hardLinkedFile(path, 'migration backup')
   await unlinkBackupFile(path)
 }
