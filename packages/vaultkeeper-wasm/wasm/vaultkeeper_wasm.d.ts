@@ -256,6 +256,15 @@ export function __testYubikeyList(host: any): Promise<string[]>;
 export function allVaultErrorCodes(): string[];
 
 /**
+ * Authenticate a candidate under its original entry id before choosing a
+ * primary or backup. Keep key and plaintext scoped to this call.
+ *
+ * # Errors
+ * The transferred key is an invalid length.
+ */
+export function authenticatesStoreRecovery(key: Uint8Array, id: string, envelope: string, marked: boolean): boolean;
+
+/**
  * Factory function to create a WasmVaultKeeper.
  */
 export function createVaultKeeper(host: any, options: any): Promise<WasmVaultKeeper>;
@@ -279,7 +288,7 @@ export function init(): void;
  * A malformed vault, an entry that does not authenticate, or a format
  * version this build does not know.
  */
-export function migrateStoreVault(key: Uint8Array, vault_json: string): string;
+export function migrateStoreVault(key: Uint8Array, vault_json: string, marked: boolean): string;
 
 /**
  * Check that every entry of a vault decrypts under its id, returning nothing.

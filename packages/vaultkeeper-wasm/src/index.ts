@@ -24,6 +24,13 @@
  * @packageDocumentation
  */
 
+// Workspace bridge for the Node file-store host.
+export {
+  _authenticatesStoreRecovery,
+  _migrateStoreVault,
+  _verifyStoreVault,
+} from './store-migration.js'
+
 // Re-export types
 export type {
   WasmHostPlatform,

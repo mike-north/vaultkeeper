@@ -947,7 +947,9 @@ describe.skipIf(process.platform === 'win32')('FileBackend refuses linked entrie
   it.each(['store', 'delete'])(
     'refuses to %s a hard-linked .sec record in an already-keyed store',
     async (operation) => {
-      const configDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-hardlinked-sec-'))
+      const configDir = await fs.realpath(
+        await fs.mkdtemp(path.join(os.tmpdir(), 'vk-hardlinked-sec-')),
+      )
       try {
         const storageDir = path.join(configDir, 'store')
         const backend = new FileBackend(storageDir, configDir)

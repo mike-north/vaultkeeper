@@ -7,7 +7,7 @@ use super::Keeper;
 use crate::{AuditSink, Decision, Reason, RequestDigest};
 use vaultkeeper_custody::{
     SecretValue, VaultError,
-    backend::{BackendCapabilities, PresenceOperation},
+    backend::{BackendCapabilities, FileBackend, PresenceOperation, file::MigrationReport},
 };
 
 /// One-use authority over the operation and exact input that were recorded.
@@ -184,4 +184,25 @@ impl<A: AuditSink> Keeper<A> {
             None => Ok(Authorized(request)),
         }
     }
+}
+
+/// Upgrade a file store after an acknowledged decision. Migration is a
+/// file-store operation, so it takes that backend by value and leaves the
+/// caller no handle to it. A dry run reads every entry and is recorded too.
+pub async fn migrate_file_store<A: AuditSink>(
+    backend: FileBackend,
+    audit: &A,
+    dry_run: bool,
+    offline: bool,
+) -> Result<MigrationReport, VaultError> {
+    let mode: &[u8] = if dry_run { b"dry-run" } else { b"write" };
+    let digest = RequestDigest::from_fields([
+        b"vaultkeeper-secret-administration-v1".as_slice(),
+        b"file",
+        b"migrate",
+        mode,
+    ]);
+    crate::audit::acknowledge_administration(audit, digest, Decision::Allow, Reason::Allowed)
+        .await?;
+    backend.migrate(dry_run, offline).await
 }

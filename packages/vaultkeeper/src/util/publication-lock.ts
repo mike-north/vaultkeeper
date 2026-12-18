@@ -63,7 +63,7 @@ interface LockOwnerDescription {
 
 /**
  * Wall-clock budget for acquiring the `.vkl` lock. Matches the revocation-state
- * lock (`LOCK_WAIT_BUDGET_MS` in crates/vaultkeeper-core/src/keys/storage.rs).
+ * lock (`LOCK_WAIT_BUDGET_MS` in crates/vaultkeeper-custody/src/marker_lock.rs).
  *
  * @internal
  */
@@ -578,24 +578,46 @@ export async function withPublicationLock<T>(
   publish: () => Promise<T>,
   waitBudgetMs: number = LOCK_WAIT_BUDGET_MS,
 ): Promise<T> {
+  const held = await acquirePublicationLock(dir, waitBudgetMs, '.vkl')
+  try {
+    return await publish()
+  } finally {
+    await held()
+  }
+}
+
+/** Hold a non-expiring owner marker until release. The file store uses a
+ * distinct name because its transaction can publish keys under `.vkl`.
+ * @internal
+ */
+export async function acquirePublicationLock(
+  dir: string,
+  waitBudgetMs: number,
+  lock: '.vkl' | '.vkg',
+): Promise<() => Promise<void>> {
   const files = await lockFilesystem(dir)
   const scope = await localOwnerScope()
   const stage = await files.makeStage()
   const owner = randomBytes(12).toString('base64url')
-  const lock = '.vkl'
-  let installed = false
   try {
     if (platform() !== 'win32') await files.chmod(stage, 0o700)
     const marker = join(stage, owner)
     const identity = await processIdentity(process.pid)
     await files.writeMarker(marker, `${String(process.pid)}\n${scope}\n${identity}`)
     if (platform() !== 'win32') await files.chmod(marker, 0o600)
-    const started = Date.now()
+    let started = performance.now()
+    let holder: string | undefined
     for (let attempt = 0; ; attempt++) {
       try {
         await files.rename(stage, lock)
-        installed = true
-        break
+        return async () => {
+          await files.unlink(join(lock, owner))
+          // An empty directory can be reclaimed if its removal fails.
+          await files.rmdir(lock).catch((error: unknown) => {
+            // A successor may already have installed its nonempty lock.
+            if (!codeIs(error, 'ENOENT', 'ENOTEMPTY', 'EEXIST')) throw error
+          })
+        }
       } catch (error) {
         // ENOTDIR: a non-directory entry occupies the lock name.
         const occupied =
@@ -603,7 +625,19 @@ export async function withPublicationLock<T>(
           (process.platform === 'win32' && codeIs(error, 'EACCES', 'EPERM'))
         if (!occupied) throw error
         await reclaimLock(files, lock, scope)
-        const waited = Date.now() - started
+        // A different owner shows the queue is progressing; charge each
+        // holder its own budget rather than the time spent behind others.
+        if (lock === '.vkg' && waitBudgetMs > 0) {
+          const entries = await files.readDirectory(lock).catch(() => [])
+          const current = entries.length === 1 ? entries[0] : undefined
+          if (current !== undefined && current !== holder) {
+            holder = current
+            started = performance.now()
+          }
+        }
+        const waited = Math.floor(performance.now() - started)
+        // A try-lock retries once after inspecting a possibly abandoned owner.
+        if (waitBudgetMs === 0 && attempt === 0) continue
         if (waited >= waitBudgetMs) {
           throw new PublicationLockTimeoutError(
             join(files.directory, lock),
@@ -615,8 +649,8 @@ export async function withPublicationLock<T>(
         await setTimeout(retryPauseMs(attempt))
       }
     }
-    return await publish()
-  } finally {
-    await removeOwnedLock(files, installed ? lock : stage, owner)
+  } catch (error) {
+    await removeOwnedLock(files, stage, owner)
+    throw error
   }
 }

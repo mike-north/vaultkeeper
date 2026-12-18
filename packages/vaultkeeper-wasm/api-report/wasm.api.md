@@ -15,6 +15,9 @@ export interface ApprovalContext {
     detail: string;
 }
 
+// @internal
+export function _authenticatesStoreRecovery(key: Uint8Array, id: string, envelope: string, marked: boolean): Promise<boolean>;
+
 // @public
 export class AuthorizationDeniedError extends VaultError {
     constructor(message: string);
@@ -224,6 +227,9 @@ export class MaterializeModeUnsupportedError extends VaultError {
     constructor(message: string, mode?: string);
     readonly mode?: string;
 }
+
+// @internal
+export function _migrateStoreVault(key: Uint8Array, vaultJson: string, marked?: boolean): Promise<string>;
 
 // @public
 export class NotCapableError extends VaultError {
@@ -447,6 +453,9 @@ export interface VaultResponse {
     // (undocumented)
     rotatedJwt?: string | null;
 }
+
+// @internal
+export function _verifyStoreVault(key: Uint8Array, vaultJson: string): Promise<void>;
 
 // @public
 export interface WasmHostPlatform {

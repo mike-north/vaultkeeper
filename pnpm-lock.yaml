@@ -141,6 +141,9 @@ importers:
 
   packages/vaultkeeper:
     dependencies:
+      '@vaultkeeper/wasm':
+        specifier: workspace:*
+        version: link:../vaultkeeper-wasm
       jose:
         specifier: ^6.1.0
         version: 6.1.3

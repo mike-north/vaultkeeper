@@ -23,7 +23,7 @@
 import { describe, it, expect, afterAll } from 'vitest'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -113,9 +113,10 @@ afterAll(async () => {
 describe('packed-install smoke test', () => {
   it('installs the packed tarballs and resolves the vaultkeeper bin and library entry point', async () => {
     const packDestination = await makeTempDir('vaultkeeper-pack-')
-    const [vaultkeeperTarball, cliTarball] = await Promise.all([
+    const [vaultkeeperTarball, cliTarball, wasmTarball] = await Promise.all([
       pnpmPack('vaultkeeper', packDestination),
       pnpmPack('cli', packDestination),
+      pnpmPack('vaultkeeper-wasm', packDestination),
     ])
 
     const cliPackageJsonRaw = await readFile(
@@ -138,7 +139,7 @@ describe('packed-install smoke test', () => {
       ),
     )
 
-    await installTarballs(projectDir, vaultkeeperTarball, cliTarball)
+    await installTarballs(projectDir, vaultkeeperTarball, cliTarball, wasmTarball)
 
     // --no-install keeps this hermetic: if the local bin link is missing —
     // the exact regression this test guards against — npx must fail rather
@@ -162,5 +163,36 @@ describe('packed-install smoke test', () => {
       { cwd: projectDir },
     )
     expect(importResult.stdout.trim()).toBe('import-ok')
+
+    // A dry run drives the installed SDK's lazy WASM import and binding.
+    const store = path.join(projectDir, 'file')
+    await mkdir(store)
+    await writeFile(path.join(store, '.key'), Buffer.alloc(32), { mode: 0o600 })
+    await writeFile(path.join(store, '61.enc'), 'AAAAAAAAAAAAAAAA:Uw+K+8dFNrmpY7TxxMtziw==:')
+    const packagedCli = path.join(
+      projectDir,
+      'node_modules',
+      '@vaultkeeper',
+      'cli',
+      'dist',
+      'bin.js',
+    )
+    const env = { ...process.env }
+    if (env.NO_COLOR !== undefined) delete env.FORCE_COLOR
+    const preview = await execFileAsync(
+      process.execPath,
+      [packagedCli, 'migrate', '--offline', '--dry-run'],
+      {
+        cwd: projectDir,
+        env: {
+          ...env,
+          VAULTKEEPER_CONFIG_DIR: projectDir,
+          VAULTKEEPER_DEV_PLAIN_KEY: '1',
+          VAULTKEEPER_PASSPHRASE: '',
+        },
+      },
+    )
+    expect(preview.stdout).toBe('Would migrate: 1, already current: 0\n')
+    expect(preview.stderr).toBe('')
   }, 120_000)
 })

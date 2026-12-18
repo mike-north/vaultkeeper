@@ -8,7 +8,13 @@
       "isBanned": true
     },
     {
-      "label": "The SDK is the bottom layer: vaultkeeper depends on no other workspace package",
+      "label": "The TypeScript SDK delegates file-store format upgrades to the WASM SDK",
+      "packages": ["vaultkeeper"],
+      "dependencies": ["@vaultkeeper/wasm"],
+      "isIgnored": true
+    },
+    {
+      "label": "The TypeScript SDK depends on no other workspace package",
       "packages": ["vaultkeeper"],
       "dependencies": ["@vaultkeeper/**"],
       "isBanned": true

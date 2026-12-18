@@ -15,7 +15,9 @@ mod vault_keys;
 
 pub use audit::{AuditRecord, AuditSink, Decision, Outcome, Reason};
 pub use embedded::EmbeddedRelease;
-pub use flow::{Keeper, KeeperError, Operation, ReadRequest, RequestDigest, Sink};
+pub use flow::{
+    Keeper, KeeperError, Operation, ReadRequest, RequestDigest, Sink, migrate_file_store,
+};
 pub use presence::require_presence_capability;
 #[cfg(not(target_arch = "wasm32"))]
 pub use sealed::{SealedToken, SealedTokenAdmission};

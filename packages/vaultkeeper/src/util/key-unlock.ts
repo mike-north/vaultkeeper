@@ -173,6 +173,7 @@ export function decodeKeyFile(
   bytes: Buffer,
   keyPath: string,
   unlock: KeyUnlock = currentKeyUnlock(),
+  cache = true,
 ): Buffer {
   const invalid = (detail: string): DecryptionError =>
     new DecryptionError(`Invalid key material: ${detail}`, keyPath)
@@ -228,8 +229,8 @@ export function decodeKeyFile(
       false,
     )
   }
-  const id = cacheId(bytes, unlock.passphrase)
-  const cached = keyCache.get(id)
+  const id = cache ? cacheId(bytes, unlock.passphrase) : undefined
+  const cached = id === undefined ? undefined : keyCache.get(id)
   if (cached !== undefined) return Buffer.from(cached)
   const header = fields.slice(0, 6).join(':')
   const wrapping = derive(unlock.passphrase, salt, memory, passes, parallelism)
@@ -240,7 +241,7 @@ export function decodeKeyFile(
     const head = decipher.update(sealed.subarray(0, KEY_BYTES))
     try {
       const key = Buffer.concat([head, decipher.final()])
-      cachePut(id, key)
+      if (id !== undefined) cachePut(id, key)
       return key
     } finally {
       head.fill(0)
@@ -258,9 +259,13 @@ export function decodeKeyFile(
  *
  * @internal
  */
-export function decodeKeyFileForProof(bytes: Buffer, keyPath: string): Buffer | undefined {
+export function decodeKeyFileForProof(
+  bytes: Buffer,
+  keyPath: string,
+  cache = true,
+): Buffer | undefined {
   try {
-    return decodeKeyFile(bytes, keyPath)
+    return decodeKeyFile(bytes, keyPath, undefined, cache)
   } catch (error) {
     if (error instanceof DecryptionError) return undefined
     throw error

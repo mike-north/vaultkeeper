@@ -31,7 +31,12 @@ import { promisify } from 'node:util'
 import { lockTrustManifest } from '../host/trust-lock.js'
 import { appendKeeperAudit } from './node-audit.js'
 import { LockingNotSupportedError, VaultError } from './errors.js'
-import { PublicationLockTimeoutError, withPublicationLock } from './publication-lock.js'
+import {
+  PublicationLockTimeoutError,
+  LOCK_WAIT_BUDGET_MS,
+  acquirePublicationLock,
+  withPublicationLock,
+} from './publication-lock.js'
 import type {
   ExecOptions,
   FileFingerprint,
@@ -712,7 +717,26 @@ export function createNodeHost(
     ? legacyFileStoreDirFor(homedir())
     : undefined
 
+  // The filesystem-backed host keeps an owner guard across the Rust
+  // transaction, including any asynchronous I/O and rollback.
+  const filesystemOwnership = {
+    async lockFileStore(
+      directory: string,
+      wait: boolean,
+    ): Promise<{ release: () => Promise<void> }> {
+      await makeOwnerOnlyDir(directory)
+      const release = await acquirePublicationLock(
+        directory,
+        wait ? LOCK_WAIT_BUDGET_MS : 0,
+        '.vkg',
+      ).catch((error: unknown) => {
+        throw toHostFilesystemError(error, directory)
+      })
+      return { release }
+    },
+  }
   const host: WasmHostPlatform = {
+    ...filesystemOwnership,
     recordAudit(line) {
       // The receiver is the active host, including hosts composed by spreading
       // this one and overriding configDir.
@@ -1061,7 +1085,9 @@ export function createNodeHost(
 
     async listDir(path: string): Promise<string[]> {
       try {
-        return await readdir(path)
+        const entries = await readdir(path, { encoding: 'buffer' })
+        const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+        return entries.map((entry) => decoder.decode(entry))
       } catch (err) {
         // Only a missing directory is empty. Anything else (EACCES, ENOTDIR)
         // may hide sealed records that key repair must not overlook.

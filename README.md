@@ -124,6 +124,33 @@ pnpm add @vaultkeeper/wasm
 
 **Requirements:** Node >= 24.7.0
 
+## File store migration
+
+Stop every process that can write to the store using an older release. Older
+releases ignore the current store lock. Pass `--offline` to confirm that those
+writers are stopped, then run `vaultkeeper migrate --offline` to apply the
+upgrade. Add `--dry-run` to authenticate and count entries without changing
+records or backups. Both modes use the first enabled
+file backend's configured path, or the `file` directory under the selected
+configuration directory. Use the store's existing passphrase. The former
+default at `~/.vaultkeeper/file` is outside the migration.
+
+In TypeScript, call `migrateFileStore({ configDir, dryRun, offline: true })` from
+`vaultkeeper`. In Rust, call `FileBackend::migrate(dry_run, true)` after taking
+the same offline precaution. Both return counts and keep the
+unlocked store key and decrypted values in process for the operation only.
+
+Store, delete, and both migration modes share an exclusive store lock.
+Ordinary writes wait for the holder, while migration reports a busy store.
+Abandoned locks from a previous process are reclaimed automatically when
+its exit can be verified. A dry run changes only temporary lock state. The upgrade retains
+encrypted originals in `.backup-v1` until replacements are authenticated from
+disk. A retry uses authenticated backups for missing or damaged records and
+cleans up all recovery copies before reporting success. A marked store refuses
+unbound older ciphertext, including for recovery. If backup cleanup fails,
+migration reports an error and can be retried. Delete removes recovery copies
+for the requested secret before reporting success.
+
 ## CLI usage
 
 Both the native Rust CLI and the Node.js CLI share the same command surface:
@@ -156,6 +183,10 @@ echo "my-secret-value" | vaultkeeper store --name MY_API_KEY
 
 # Delete a secret
 vaultkeeper delete --name MY_API_KEY
+
+# Check and upgrade older entries in the file store
+vaultkeeper migrate --offline --dry-run
+vaultkeeper migrate --offline
 
 # Enroll a signing key, then export its public half to pin/register elsewhere
 vaultkeeper key create --name approval-signing-key --type ml-dsa-87
@@ -440,8 +471,8 @@ it is set. A plain key left by an earlier version needs that flag until the stor
 under a passphrase.
 
 Each stored entry is bound to its own id, so an entry copied under another name does not open.
-Stores written by an earlier version are upgraded by a migrate command that follows in a later
-release; until then reading an older entry fails and says so.
+Reading an older entry fails with instructions to stop older writers and run
+`vaultkeeper migrate --offline`.
 
 ## Platforms
 

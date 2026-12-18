@@ -48,6 +48,110 @@ fn cli_test_env_no_config() -> (Command, TempDir) {
     (cmd, dir)
 }
 
+/// A second name for a recovery copy would outlive its removal.
+#[test]
+fn delete_refuses_a_linked_recovery_copy() {
+    let (mut seed, dir) = cli_test_env();
+    seed.args(["store", "--name", "a"])
+        .write_stdin("value")
+        .assert()
+        .success();
+    let backup = dir.path().join("file/.backup-v1/61.enc");
+    fs::create_dir(backup.parent().unwrap()).unwrap();
+    fs::write(&backup, b"older").unwrap();
+    fs::hard_link(&backup, dir.path().join("alias")).unwrap();
+    Command::cargo_bin("vaultkeeper")
+        .unwrap()
+        .env("VAULTKEEPER_CONFIG_DIR", dir.path())
+        .args(["delete", "--name", "a"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("hard link"));
+    assert!(backup.exists());
+}
+
+/// A version-one record under a fixed development key. Keeping the fixture
+/// static gives both CLIs the same pre-upgrade bytes and expected counts.
+#[test]
+fn migrate_file_store_preview_and_marker() {
+    let (mut preview, dir) = cli_test_env();
+    let store = dir.path().join("file");
+    fs::create_dir(&store).unwrap();
+    fs::write(store.join(".key"), [0u8; 32]).unwrap();
+    let entry = store.join("61.enc");
+    // AES-256-GCM with a zero key and IV and an empty plaintext.
+    let older = b"AAAAAAAAAAAAAAAA:Uw+K+8dFNrmpY7TxxMtziw==:";
+    fs::write(&entry, older).unwrap();
+    preview
+        .env("VAULTKEEPER_DEV_PLAIN_KEY", "1")
+        .args(["migrate", "--offline", "--dry-run"])
+        .assert()
+        .success()
+        .stdout("Would migrate: 1, already current: 0\n")
+        .stderr("");
+    assert_eq!(fs::read_dir(&store).unwrap().count(), 2);
+    assert_eq!(fs::read(&entry).unwrap(), older);
+
+    let migrate = || {
+        let mut cmd = Command::cargo_bin("vaultkeeper").unwrap();
+        cmd.env("VAULTKEEPER_CONFIG_DIR", dir.path())
+            .env("VAULTKEEPER_DEV_PLAIN_KEY", "1")
+            .args(["migrate", "--offline"]);
+        cmd
+    };
+    migrate()
+        .assert()
+        .success()
+        .stdout("Migrated: 1, already current: 0\n")
+        .stderr("");
+    assert!(fs::read(&entry).unwrap().starts_with(b"v2:"));
+    assert!(store.join(".format").is_file());
+
+    fs::write(&entry, older).unwrap();
+    migrate()
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("already migrated"));
+    assert_eq!(fs::read(&entry).unwrap(), older);
+}
+
+/// The host can write records and backups, but the OS refuses the final
+/// commit marker. The CLI must leave the original ciphertext in its old name.
+#[cfg(target_os = "macos")]
+#[test]
+fn migrate_file_store_restores_original_when_commit_is_denied() {
+    let (_, dir) = cli_test_env();
+    let store = fs::canonicalize(dir.path()).unwrap().join("file");
+    fs::create_dir(&store).unwrap();
+    fs::write(store.join(".key"), [0u8; 32]).unwrap();
+    let entry = store.join("61.enc");
+    let older = b"AAAAAAAAAAAAAAAA:Uw+K+8dFNrmpY7TxxMtziw==:";
+    fs::write(&entry, older).unwrap();
+
+    let marker = store.join(".format");
+    let profile = format!(
+        "(version 1) (allow default) (deny file-write* (literal {:?}))",
+        marker.to_str().unwrap()
+    );
+    Command::new("/usr/bin/sandbox-exec")
+        .args([
+            "-p",
+            &profile,
+            env!("CARGO_BIN_EXE_vaultkeeper"),
+            "migrate",
+            "--offline",
+        ])
+        .env("VAULTKEEPER_CONFIG_DIR", dir.path())
+        .env("VAULTKEEPER_DEV_PLAIN_KEY", "1")
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::contains(".format"));
+    assert_eq!(fs::read(&entry).unwrap(), older);
+    assert_eq!(fs::read(store.join(".backup-v1/61.enc")).unwrap(), older);
+    assert!(!marker.exists());
+}
+
 /// Audit refusal precedes secret storage, deletion, backend inspection, and
 /// first-time sealed-key publication through the native command surface.
 #[test]
@@ -69,6 +173,7 @@ fn administrative_operations_refuse_before_custody_when_audit_is_unavailable() {
         &["delete", "--name", "keep"],
         &["backend", "capabilities", "--json"],
         &["rotate-key"],
+        &["migrate", "--offline"],
     ] {
         let mut command = Command::cargo_bin("vaultkeeper").unwrap();
         command
@@ -87,6 +192,7 @@ fn administrative_operations_refuse_before_custody_when_audit_is_unavailable() {
         assert_eq!(fs::read(&entry).unwrap(), original);
         assert!(!dir.path().join("keys.enc").exists());
         assert!(!dir.path().join(".keys.wrap").exists());
+        assert!(!dir.path().join("file/.format").exists());
     }
 }
 

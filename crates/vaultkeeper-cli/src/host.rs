@@ -254,7 +254,7 @@ fn unreachable_file_alias(error: &std::io::Error) -> bool {
 
 /// Report the symbolic codes callers use to tell absence and impossible
 /// generated filenames apart from other I/O failures.
-fn io_error_code(error: &std::io::Error) -> Option<String> {
+pub(crate) fn io_error_code(error: &std::io::Error) -> Option<String> {
     if error.kind() == std::io::ErrorKind::NotFound {
         return Some("ENOENT".to_string());
     }
@@ -1060,6 +1060,26 @@ fn publish_local_file(
     allow_rename: bool,
     dangerously_skip_acl_check: bool,
 ) -> Result<bool, VaultError> {
+    publish_local_file_from(
+        path,
+        content,
+        mode,
+        allow_rename,
+        dangerously_skip_acl_check,
+        None,
+    )
+}
+
+/// A recovery write keeps the private stage in the recovery inventory even
+/// when it installs into the primary directory.
+fn publish_local_file_from(
+    path: &Path,
+    content: &[u8],
+    mode: u32,
+    allow_rename: bool,
+    dangerously_skip_acl_check: bool,
+    stage_parent: Option<&Path>,
+) -> Result<bool, VaultError> {
     use std::io::ErrorKind;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1087,6 +1107,7 @@ fn publish_local_file(
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     create_dir_all_secure(parent).map_err(error)?;
+    let stage_parent = stage_parent.unwrap_or(parent);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -1130,7 +1151,7 @@ fn publish_local_file(
             {
                 continue;
             }
-            let dir = parent.join(name);
+            let dir = stage_parent.join(name);
             match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
                 Ok(()) => {}
                 Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
@@ -1144,7 +1165,7 @@ fn publish_local_file(
         };
         #[cfg(not(target_os = "macos"))]
         let (stage, stage_dir): (PathBuf, Option<PathBuf>) =
-            (parent.join(publication_stage_name(ticket)), None);
+            (stage_parent.join(publication_stage_name(ticket)), None);
         match options.open(&stage) {
             Ok(file) => break (stage, file, stage_dir),
             Err(err) if stage_dir.is_none() && err.kind() == ErrorKind::AlreadyExists => continue,
@@ -1720,6 +1741,15 @@ impl HostPlatform for NativeHostPlatform {
         settle_key_read(path, || checked_file_read(path, max_len, false))
     }
 
+    async fn read_regular_file_snapshot(
+        &self,
+        path: &Path,
+        max_len: u64,
+        follow: bool,
+    ) -> Result<Vec<u8>, VaultError> {
+        checked_file_read(path, max_len, follow)
+    }
+
     async fn publish_file_if_absent(
         &self,
         path: &Path,
@@ -1765,6 +1795,22 @@ impl HostPlatform for NativeHostPlatform {
         publish_local_file(path, content, mode, false, self.dangerously_skip_acl_check)
     }
 
+    async fn publish_recovered_entry(
+        &self,
+        path: &Path,
+        content: &[u8],
+        backup_directory: &Path,
+    ) -> Result<bool, VaultError> {
+        publish_local_file_from(
+            path,
+            content,
+            0o600,
+            false,
+            self.dangerously_skip_acl_check,
+            Some(backup_directory),
+        )
+    }
+
     async fn file_exists(&self, path: &Path) -> Result<bool, VaultError> {
         // `Path::exists()` swallows every error (including EACCES) and
         // reports `false`, which would let a permission failure masquerade
@@ -1791,7 +1837,8 @@ impl HostPlatform for NativeHostPlatform {
                 message: format!("Failed to resolve {}: {e}", path.display()),
                 path: path.display().to_string(),
                 permission: "read".to_string(),
-                code: None,
+                // Recovery uses the name limit to verify absence in the parent inventory.
+                code: io_error_code(&e),
             }),
         }
     }
@@ -1838,10 +1885,20 @@ impl HostPlatform for NativeHostPlatform {
             // A failed entry read means the enumeration is incomplete. Callers
             // that derive inventories from names must not mistake it for absence.
             let entry = entry.map_err(|e| list_directory_error(path, &e))?;
-            // Names that are not UTF-8 cannot be addressed through this API.
-            if let Ok(name) = entry.file_name().into_string() {
-                names.push(name);
-            }
+            // An unaddressable name makes an inventory incomplete.
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| VaultError::Filesystem {
+                    message: format!(
+                        "Directory contains a non-UTF-8 filename: {}",
+                        path.display()
+                    ),
+                    path: path.display().to_string(),
+                    permission: "read".into(),
+                    code: Some("EINVAL".into()),
+                })?;
+            names.push(name);
         }
         Ok(names)
     }
@@ -1887,6 +1944,30 @@ impl HostPlatform for NativeHostPlatform {
     ) -> Result<(PathBuf, Box<dyn Send>), VaultError> {
         let (directory, guard) = trust_lock::acquire(path, nonce).await?;
         Ok((directory, Box::new(guard)))
+    }
+
+    async fn lock_file_store(
+        &self,
+        directory: &Path,
+        wait: bool,
+    ) -> Result<Option<Box<dyn vaultkeeper_core::backend::FileStoreGuard>>, VaultError> {
+        let directory = directory.to_owned();
+        let guard = tokio::task::spawn_blocking(move || {
+            let error = |source: std::io::Error| VaultError::Filesystem {
+                message: format!(
+                    "Failed to lock file store {}: {source}",
+                    directory.display()
+                ),
+                path: directory.display().to_string(),
+                permission: if wait { "write" } else { "lock" }.into(),
+                code: io_error_code(&source),
+            };
+            create_dir_all_secure(&directory).map_err(error)?;
+            PublicationLock::acquire_file_store(&directory, wait, error)
+        })
+        .await
+        .map_err(|error| VaultError::Other(format!("File store lock failed: {error}")))??;
+        Ok(Some(Box::new(guard)))
     }
 
     /// Claim the key-state lock file `path` with `content` as its marker.
@@ -3925,6 +4006,25 @@ mod tests {
         dir
     }
 
+    /// Recovery must distinguish an impossible backup path from other resolution failures.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn canonicalize_reports_overlong_paths_without_hiding_other_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = NativeHostPlatform::new(dir.path().to_path_buf());
+        let overlong = dir.path().join("x".repeat(300));
+        assert!(matches!(
+            host.canonicalize_path(&overlong).await,
+            Err(VaultError::Filesystem { code: Some(code), .. }) if code == "ENAMETOOLONG"
+        ));
+        let cycle = dir.path().join("cycle");
+        std::os::unix::fs::symlink(&cycle, &cycle).unwrap();
+        assert!(matches!(
+            host.canonicalize_path(&cycle).await,
+            Err(VaultError::Filesystem { .. })
+        ));
+    }
+
     /// A store whose directory leaves room only for its shortest entry name
     /// (`61.enc`, the entry for ID `a`, at `PATH_MAX - 1` bytes) still stores,
     /// reads, and deletes. Its ordinary 19-byte stage name does not fit there,
@@ -4435,9 +4535,11 @@ mod tests {
             fs::hard_link(&old, &outside).unwrap();
             let original = fs::read(&old).unwrap();
             let err = backend.delete("victim").await.unwrap_err();
+            let resolved = fs::canonicalize(&old).unwrap();
             assert!(
-                matches!(err, VaultError::Filesystem { code: Some(code), path, .. }
-                if code == "EMLINK" && Path::new(&path) == old)
+                matches!(&err, VaultError::Filesystem { code: Some(code), path, .. }
+                if code == "EMLINK" && fs::canonicalize(path).is_ok_and(|actual| actual == resolved)),
+                "{err:?}"
             );
             assert_eq!(fs::read(&old).unwrap(), original);
             assert_eq!(fs::read(&outside).unwrap(), original);

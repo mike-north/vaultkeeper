@@ -11,6 +11,7 @@ import { openWrapKeyUnlessSealed } from '../../../src/util/at-rest.js'
 import { publishFile, settleExistingFile } from '../../../src/util/publish-file.js'
 import {
   PublicationLockTimeoutError,
+  acquirePublicationLock,
   retryPauseMs,
   withPublicationLock,
 } from '../../../src/util/publication-lock.js'
@@ -37,6 +38,29 @@ async function timeoutFrom(promise: Promise<unknown>): Promise<PublicationLockTi
 }
 
 describe('publication lock', () => {
+  it('renews a store waiter budget when the holder changes', async () => {
+    const lock = path.join(dir, '.vkg')
+    await fs.mkdir(lock)
+    await fs.writeFile(path.join(lock, 'firstOwnerMarker'), 'unknown')
+    const waiter = acquirePublicationLock(dir, 200, '.vkg')
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    await fs.writeFile(path.join(lock, 'secondOwnerMarkr'), 'unknown')
+    await fs.unlink(path.join(lock, 'firstOwnerMarker'))
+    await new Promise((resolve) => setTimeout(resolve, 140))
+    await fs.unlink(path.join(lock, 'secondOwnerMarkr'))
+    const release = await waiter
+    await release()
+  })
+
+  it('reports an unrecognizable store holder with safe cleanup guidance', async () => {
+    const lock = path.join(dir, '.vkg')
+    await fs.mkdir(lock)
+    await fs.writeFile(path.join(lock, 'foreignOwnerMark'), 'foreign')
+    const error: unknown = await acquirePublicationLock(dir, 50, '.vkg').catch((e: unknown) => e)
+    expect(error).toBeInstanceOf(PublicationLockTimeoutError)
+    expect(error).toMatchObject({ path: lock, code: 'EEXIST' })
+    expect(String(error)).toContain('can be deleted')
+  })
   it('draws each pause with equal jitter under an exponential ceiling', () => {
     expect(retryPauseMs(0, 0)).toBe(1)
     expect(retryPauseMs(0, 1)).toBe(2)
@@ -114,8 +138,8 @@ describe('publication lock', () => {
     await fs.writeFile(path.join(dir, '.vkl'), 'planted')
     const key = path.join(dir, '.key')
     // Skip the wait budget without changing filesystem or process ownership.
-    let now = Date.now()
-    const clock = vi.spyOn(Date, 'now').mockImplementation(() => (now += 10_001))
+    let now = performance.now()
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => (now += 10_001))
     try {
       await expect(publishFile(key, 'first', 'key', 'ordinary')).rejects.toMatchObject({
         name: 'FilesystemError',
