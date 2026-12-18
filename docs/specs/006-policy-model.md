@@ -64,32 +64,37 @@ vault policy and can never exceed a limit.
 
 ## §4 The first version
 
-**Property.** No lease on the vault outlives `N`, whatever its caller asks for. It holds against requests, not
-against someone who can edit the setting (below).
+**Property.** Every lease on the vault expires exactly the number of seconds the user configured after it was
+issued. It can end sooner, by revocation or a keeper restart, and never later.
 
-One vault policy with one limit, and nothing else:
+One configured number for the whole vault, and nothing else:
 
 ```
-vault policy:  maxLeaseSeconds = N
+vault:         leaseSeconds = N      (the user sets it)
 asset policy:  none
 conditions:    none, so every request the floor allows is allowed
+limits:        none
 requirements:  none
 ```
 
-`issue` grants `min(requested or N, N)`. `use` is the floor, plus the lease being live. This is the full model
-with every other list empty, so nothing in it has to be undone later.
+A request names no lifetime. `issue` grants `N`. `use` is the floor, plus the lease being live. This is the full
+model with every list empty, so nothing in it has to be undone later.
+
+Later, `N` can become the **default**: a request may then name a lifetime, and one that names none still gets
+`N`. A ceiling, if one is wanted, is a separate limit (`maxLeaseSeconds`, §3).
 
 Two choices keep it from breaking:
 
-1. **`N` is a limit, not a default.** Today `defaults.ttlMinutes` is a default that any caller can exceed. A
-   vault-wide fixed duration must not reuse that name or that meaning.
+1. **`N` is named for what it is, not as a default or a limit.** Today's `defaults.ttlMinutes` can be overridden
+   on each call, so it is not this setting.
 2. **A condition is named for its point** (`use`, later `issue` and `extend`). A policy with a single unnamed
    expression would change meaning when `issue` arrives: `kind == "sign"` written to restrict use would also
    refuse every lease. A missing condition means no added restriction, which is safe because every release is
    still a `use`. Spec 003's "one CEL expression" becomes the `use` condition.
 
-Until `policy apply` exists, the value is a setting that any process of the same user can edit. It is then a
-preference the keeper follows, not a guarantee against that user's agents.
+Any process of the same user can edit the number until the owner can sign it (`policy apply`). It is a
+preference the keeper follows, not a guarantee against that user's agents. A lease's expiry is fixed when it is
+issued, so a new number applies to leases issued afterwards.
 
 ## §5 What the layer split should leave in place
 
@@ -114,7 +119,5 @@ These are shapes, not features. None adds behaviour before the first version.
 
 | # | Question | Recommendation |
 |---|---|---|
-| 1 | Is the first vault-wide lifetime a hard limit or an overridable default? | A hard limit (§4). |
-| 2 | Does a request for longer than the limit get the limit, or a refusal? | The limit, with the granted expiry returned. |
-| 3 | Where may a policy require an approval, and who is asked? Spec 003 takes step-up only from the floor and the lease, and spec 005 names who may decide but not who is asked. | A requirement field (§3). Design routing with the approval work, not now. |
-| 4 | What bounds a secret after it is shared to a pod? Token-carried policies travel with the chain; the sending vault's file policies are not specified to. | Settle with pod vaults: the share carries the sender's effective limits. |
+| 1 | Where may a policy require an approval, and who is asked? Spec 003 takes step-up only from the floor and the lease, and spec 005 names who may decide but not who is asked. | A requirement field (§3). Design routing with the approval work, not now. |
+| 2 | What bounds a secret after it is shared to a pod? Token-carried policies travel with the chain; the sending vault's file policies are not specified to. | Settle with pod vaults: the share carries the sender's effective limits. |
