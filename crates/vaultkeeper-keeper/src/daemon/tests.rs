@@ -394,7 +394,7 @@ fn writing_to_a_closed_peer_does_not_raise_sigpipe() {
         RAISED.store(true, Ordering::SeqCst);
     }
     // SAFETY: `note` only stores to an atomic, which is async-signal-safe.
-    let previous = unsafe { libc::signal(libc::SIGPIPE, note as libc::sighandler_t) };
+    let previous = unsafe { libc::signal(libc::SIGPIPE, note as *const () as libc::sighandler_t) };
     let (mut ours, theirs) = UnixStream::pair().unwrap();
     drop(theirs);
     let error = write_frame(&mut ours, &Request::Status { version: 1 }).unwrap_err();
