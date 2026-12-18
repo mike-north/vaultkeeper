@@ -51,6 +51,34 @@ afterEach(async () => {
 })
 
 describe('VaultKeeper signing integration', () => {
+  it.each([undefined, null, 42])(
+    'rejects malformed suite %s with the typed error',
+    async (suite) => {
+      const vault = await createVault()
+      // @ts-expect-error Exercise untyped callers.
+      await expect(vault.createSigningKey('approval', suite)).rejects.toBeInstanceOf(
+        InvalidAlgorithmError,
+      )
+    },
+  )
+
+  it('records and returns a signature when the signer transfers its input', async () => {
+    const backend = new FileBackend(storageDir)
+    const original = backend.signForKey.bind(backend)
+    vi.spyOn(backend, 'signForKey').mockImplementation(async (id, kid, suite, input) => {
+      const transferred = structuredClone(input.buffer, { transfer: [input.buffer] })
+      return original(id, kid, suite, Buffer.from(transferred))
+    })
+    const vault = await VaultKeeper.init({ skipDoctor: true, backend, configDir: storageDir })
+    const key = await vault.createSigningKey('approval', 'ML-DSA-87')
+    const token = await vault.authorizeSigningKey('approval')
+    const { result } = await vault.sign(token, { payload: 'transferred' })
+    await expect(
+      VaultKeeper.verify({ payload: 'transferred', jws: result.jws, publicKey: key.publicKeyPem }),
+    ).resolves.toBe(true)
+    const audit = await fs.readFile(path.join(storageDir, 'keeper-audit-node.jsonl'), 'utf8')
+    expect(audit).toContain('"outcome":"released"')
+  })
   // Switch custody after the keeper has admitted the old fingerprint and loaded
   // its public key. The bound call must refuse to sign with the replacement.
   it('withholds a signature when a key is replaced at the signing call', async () => {

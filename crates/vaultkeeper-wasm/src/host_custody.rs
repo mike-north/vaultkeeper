@@ -164,7 +164,11 @@ impl SigningBackend for JsSecretBackend {
             &input,
         );
         let result = signing_callback(self, "signForKey", &args).await;
-        input.fill(0, 0, input.length());
+        // A host may transfer the buffer, leaving no accessible bytes to erase.
+        let length = input.length();
+        if length != 0 {
+            input.fill(0, 0, length);
+        }
         let result = result?;
         let signature = signing_field(&result, "signature")?;
         if !is_uint8_array(&signature) {

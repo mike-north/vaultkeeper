@@ -113,7 +113,7 @@ import type {
 } from './types.js'
 
 import { createNodeHost } from './node-host.js'
-import { InvalidTokenError, VaultError, mapWasmError } from './errors.js'
+import { InvalidAlgorithmError, InvalidTokenError, VaultError, mapWasmError } from './errors.js'
 import { appendKeeperAudit, auditDirectory } from './node-audit.js'
 import { Buffer } from 'node:buffer'
 import { types } from 'node:util'
@@ -255,6 +255,10 @@ export class HostCustody {
 
   /** Enroll a key after the keeper records the decision and checks the suite. */
   async enrollSigningKey(id: string, suite: string): Promise<HostSigningPublicKey> {
+    // JSON cannot preserve malformed suite values for the keeper to validate.
+    if (typeof suite !== 'string') {
+      throw new InvalidAlgorithmError('Unsupported signing algorithm.', undefined, ['ML-DSA-87'])
+    }
     const { result } = await this.#run({ operation: 'enroll', suite }, id)
     return this.#decodePublicKey(result)
   }
