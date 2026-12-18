@@ -237,7 +237,7 @@ pub struct Seal {
 
 /// Public key and its authorization.
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Pin {
     pub kid: String,
     pub suite: String,
@@ -251,17 +251,30 @@ pub struct Pin {
 
 /// Trust configuration, including the caller-supplied clock.
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct VerificationConfig {
     pub pins: Vec<Pin>,
     pub now: i64,
+    #[serde(default, deserialize_with = "non_null_option")]
     pub max_age: Option<i64>,
+    #[serde(default, deserialize_with = "non_null_option")]
     pub caller: Option<String>,
+    #[serde(default, deserialize_with = "non_null_option")]
     pub assurance: Option<Value>,
     #[serde(default)]
     pub revocations: Vec<SignedStatement>,
     #[serde(default)]
     pub minimum_sequences: BTreeMap<String, i64>,
+}
+
+fn non_null_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer)?
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom("expected a non-null value"))
 }
 
 /// Seal refusal or configuration load failure.
@@ -280,8 +293,15 @@ impl From<Refusal> for VerificationError {
 fn parse(signed: &SignedStatement, revoke: bool) -> Result<Parsed<'_>, Refusal> {
     const BAD: Refusal = "seal-malformed";
     let (protected, signature) = signed.jws.split_once("..").ok_or(BAD)?;
-    let header: Header =
-        serde_json::from_slice(&B64::decode_vec(protected).map_err(|_| BAD)?).map_err(|_| BAD)?;
+    let header_bytes = B64::decode_vec(protected).map_err(|_| BAD)?;
+    if header_bytes
+        .iter()
+        .find(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
+        != Some(&b'{')
+    {
+        return Err(BAD);
+    }
+    let header: Header = serde_json::from_slice(&header_bytes).map_err(|_| BAD)?;
     let signature = B64::decode_vec(signature).map_err(|_| BAD)?;
     if header.b64 || header.crit != ["b64"] || signature.is_empty() {
         return Err(BAD);
@@ -419,7 +439,7 @@ fn verify_proof(seal: &Seal, body: &Value) -> Option<()> {
     if !(1..=4096).contains(&count)
         || !(0.0..count as f64).contains(&index)
         || index.fract() != 0.0
-        || seal.proof["size"] != body["count"]
+        || seal.proof["size"].as_f64()? != count as f64
     {
         return None;
     }
@@ -494,7 +514,14 @@ pub fn verify_seal(
     if config.caller.is_some() {
         return Err("caller-mismatch".into());
     }
-    if config.assurance.is_some() || body["assurance"]["testArtifact"] == Value::Bool(true) {
+    let assurance = &body["assurance"];
+    if config.assurance.is_some()
+        || [assurance, &assurance["evidence"]].iter().any(|claim| {
+            claim
+                .get("testArtifact")
+                .is_some_and(|marker| marker != &Value::Bool(false))
+        })
+    {
         return Err("assurance-insufficient".into());
     }
     Ok(())

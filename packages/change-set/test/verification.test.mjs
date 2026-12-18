@@ -13,6 +13,8 @@ for (const entry of vector.cases) {
       ...settings,
       revocations: revocations?.map((index) => vector.revocations[index]),
     }
+    if (entry.assurancePin) config.pins = [vector.assurancePin]
+    if (entry.pin) config.pins = [{ ...config.pins[0], ...entry.pin }]
     const verify = () =>
       verifySeal(
         seal,
@@ -21,6 +23,8 @@ for (const entry of vector.cases) {
         config,
       )
     if (entry.expected === 'load-error') assert.throws(verify, TypeError)
+    else if (entry.expected === 'config-error')
+      assert.throws(verify, { name: 'TypeError', message: /Invalid verification config/u })
     else assert.equal(verify(), entry.expected)
   })
 }

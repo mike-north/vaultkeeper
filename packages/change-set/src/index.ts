@@ -86,14 +86,18 @@ function fields(value: unknown, required: string[], optional: string[] = []): va
   )
 }
 
-function canonical(value: unknown): string {
-  if (array(value)) return '[' + value.map(canonical).join(',') + ']'
+function canonical(value: unknown, remainingDepth = Infinity): string {
+  if ((array(value) || object(value)) && remainingDepth === 0)
+    throw new TypeError('JSON nesting limit exceeded')
+  if (array(value)) {
+    return '[' + value.map((entry) => canonical(entry, remainingDepth - 1)).join(',') + ']'
+  }
   if (object(value))
     return (
       '{' +
       Object.entries(value)
         .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-        .map(([key, entry]) => canonical(key) + ':' + canonical(entry))
+        .map(([key, entry]) => canonical(key) + ':' + canonical(entry, remainingDepth - 1))
         .join(',') +
       '}'
     )
@@ -283,7 +287,7 @@ function parse(statement: SignedStatement, revoke: boolean): Parsed | Refusal {
       header.crit[0] !== 'b64' ||
       members.length !== 5 ||
       !object(body) ||
-      canonical(body) !== statement.payload
+      canonical(body, 127) !== statement.payload
     )
       return 'seal-malformed'
     if (
@@ -335,6 +339,51 @@ function authenticate(parsed: Parsed, pins: readonly Pin[], role: Pin['role']): 
     return 'signature-invalid'
   }
   return 'signature-invalid'
+}
+
+function optionalStrings(value: unknown): boolean {
+  return (
+    value === undefined ||
+    (array(value) && Array.from(value).every((entry) => typeof entry === 'string'))
+  )
+}
+
+function validateConfig(config: unknown): void {
+  if (
+    !fields(config, ['pins', 'now'], [
+      'maxAge',
+      'caller',
+      'assurance',
+      'revocations',
+      'minimumSequences',
+    ]) ||
+    !array(config.pins) ||
+    !integer(config.now) ||
+    (config.maxAge !== undefined && !integer(config.maxAge)) ||
+    (config.caller !== undefined && typeof config.caller !== 'string') ||
+    config.assurance === null ||
+    (config.revocations !== undefined && !array(config.revocations)) ||
+    (config.minimumSequences !== undefined && !object(config.minimumSequences))
+  ) {
+    throw new TypeError('Invalid verification config')
+  }
+  for (const [index, pin] of config.pins.entries()) {
+    if (
+      !fields(pin, ['kid', 'suite', 'publicKey', 'role'], ['scopes', 'targets']) ||
+      typeof pin.kid !== 'string' ||
+      typeof pin.suite !== 'string' ||
+      typeof pin.publicKey !== 'string' ||
+      typeof pin.role !== 'string' ||
+      !optionalStrings(pin.scopes) ||
+      !optionalStrings(pin.targets)
+    ) {
+      throw new TypeError(`Invalid verification config: invalid pin at index ${String(index)}`)
+    }
+  }
+}
+
+function hasTestArtifact(claim: unknown): boolean {
+  return object(claim) && Object.hasOwn(claim, 'testArtifact') && claim.testArtifact !== false
 }
 
 function loadRevocations(config: VerificationConfig): RecordValue[] {
@@ -396,13 +445,14 @@ function proofRoot(
   return child && sibling ? (left ? hash(1, child, sibling) : hash(1, sibling, child)) : undefined
 }
 
-/** Verify a seal offline. Invalid revocation configuration throws a TypeError. @public */
+/** Verify a seal offline. Invalid configuration throws a TypeError. @public */
 export function verifySeal(
   seal: Seal,
   id: string,
   digest: Uint8Array,
   config: VerificationConfig,
 ): Refusal | null {
+  validateConfig(config)
   const revocations = loadRevocations(config)
   if (!subject(seal.subject) || !fields(seal.proof, ['index', 'size', 'siblings']))
     return 'seal-malformed'
@@ -463,7 +513,8 @@ export function verifySeal(
   if (config.caller !== undefined) return 'caller-mismatch'
   if (
     config.assurance !== undefined ||
-    (object(body.assurance) && body.assurance.testArtifact === true)
+    hasTestArtifact(body.assurance) ||
+    (object(body.assurance) && hasTestArtifact(body.assurance.evidence))
   )
     return 'assurance-insufficient'
   return null

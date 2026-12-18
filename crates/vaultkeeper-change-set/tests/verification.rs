@@ -34,6 +34,15 @@ fn shared_seal_verification() {
                     .collect(),
             );
         }
+        if case["assurancePin"] == true {
+            settings["pins"] = Value::Array(vec![vector["assurancePin"].clone()]);
+        }
+        if let Some(pin) = case["pin"].as_object() {
+            settings["pins"][0]
+                .as_object_mut()
+                .unwrap()
+                .extend(pin.clone());
+        }
         let expected_subject = &vector["seal"]["subject"];
         let id = case["id"]
             .as_str()
@@ -41,16 +50,18 @@ fn shared_seal_verification() {
         let digest = case["digest"]
             .as_str()
             .unwrap_or_else(|| expected_subject["digest"].as_str().unwrap());
-        let result = verify_seal(
-            &serde_json::from_value(seal).unwrap(),
-            id,
-            &Base64UrlUnpadded::decode_vec(digest).unwrap(),
-            &serde_json::from_value(settings).unwrap(),
-        );
-        let code = match result {
-            Ok(()) => None,
-            Err(VerificationError::Refused(code)) => Some(code),
-            Err(VerificationError::InvalidRevocationSet) => Some("load-error"),
+        let code = match serde_json::from_value(settings) {
+            Ok(config) => match verify_seal(
+                &serde_json::from_value(seal).unwrap(),
+                id,
+                &Base64UrlUnpadded::decode_vec(digest).unwrap(),
+                &config,
+            ) {
+                Ok(()) => None,
+                Err(VerificationError::Refused(code)) => Some(code),
+                Err(VerificationError::InvalidRevocationSet) => Some("load-error"),
+            },
+            Err(_) => Some("config-error"),
         };
         let expected = case["expected"].as_str();
         if code != expected {
