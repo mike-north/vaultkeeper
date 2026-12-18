@@ -1,0 +1,17 @@
+[package]
+name = "vaultkeeper-change-set"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Offline verification of Vaultkeeper change-set seals"
+
+[dependencies]
+serde.workspace = true
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2.workspace = true
+base64ct.workspace = true
+ml-dsa.workspace = true
+pkcs8.workspace = true
+unicode-normalization = "0.1"
+unicode-general-category = "1"
+ryu-js = "1"

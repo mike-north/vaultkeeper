@@ -69,6 +69,8 @@ importers:
         specifier: ^3.0.0
         version: 3.2.4(@types/node@24.19.4)(jiti@2.6.1)(tsx@4.21.0)(yaml@2.8.2)
 
+  packages/change-set: {}
+
   packages/cli:
     dependencies:
       vaultkeeper:

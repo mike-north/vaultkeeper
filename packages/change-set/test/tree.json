@@ -1,0 +1,31 @@
+{
+  "subjects": [
+    {
+      "id": "é",
+      "digest": "QaLds03KC0APqbc6NoMHrL7XWOhc5QUn0WVaJjoQ4g7voY-BFnZ6Eoh3qXwRFgom"
+    },
+    {
+      "id": "a",
+      "digest": "VKWbnyKwuAiA2EJ-VIt8I6vYc0huHwNdzpzWl-hRdQM8qojm1XvDXvrgta_TFF8x"
+    },
+    {
+      "id": "b",
+      "digest": "mKkGGCzc-x6060cRdgD2iVji3dFAJItHmE9L3mWHuJyCFcPaiVozbpStGso5AVxA"
+    }
+  ],
+  "fields": {
+    "kid": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "setId": "AAAAAAAAAAAAAAAAAAAAAA",
+    "scope": "user",
+    "issuedAt": 100
+  },
+  "payload": "{\"count\":3,\"issuedAt\":100,\"kid\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"root\":\"u6AMnqUpo2u3TCSAw0lCMfJEidH83NAoj46NABUlbe9u1DqnQiTmq3cfaQR-MOh5\",\"scope\":\"user\",\"setId\":\"AAAAAAAAAAAAAAAAAAAAAA\",\"typ\":\"vk.change-set\",\"v\":1}",
+  "proof": {
+    "index": 0,
+    "size": 3,
+    "siblings": [
+      "OA4N6aRjwvsAg9LH7AcgiXHJGErUKMEPQ6xmFTaD4ZwtZ4yVEHAwUs48e30PN4MA",
+      "5M_pUEcK6-XznvPUvPN2tKYYHAJ3HzlRNqQ4ngd3RLHJMaOP6LUnEbXUeqg0m7t8"
+    ]
+  }
+}
