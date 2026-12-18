@@ -9,8 +9,112 @@ use vaultkeeper_core::backend::{ExecOptions, ExecOutput, HostPlatform, Platform}
 use vaultkeeper_core::errors::VaultError;
 use vaultkeeper_core::types::VaultClaims;
 use vaultkeeper_core::vault::{SetupOptions, VaultKeeper, VaultKeeperOptions};
+use vaultkeeper_keeper::{AuditRecord, AuditSink, Outcome, Reason};
 
 use crate::host::NativeHostPlatform;
+
+/// Stalls the keeper's release acknowledgement long enough to observe a key
+/// change by an independently opened vault, or simulates a failed append.
+struct ReleaseAudit<'a> {
+    host: &'a NativeHostPlatform,
+    counter: &'a Path,
+    revoker: Option<tokio::sync::Mutex<VaultKeeper>>,
+    records: std::sync::Mutex<Vec<AuditRecord>>,
+}
+
+#[async_trait::async_trait]
+impl AuditSink for ReleaseAudit<'_> {
+    async fn record(&self, record: &AuditRecord) -> Result<(), VaultError> {
+        self.records.lock().unwrap().push(record.clone());
+        if record.outcome == Outcome::Released {
+            assert_eq!(super::read_usage(self.counter).unwrap(), 1);
+            if let Some(revoker) = &self.revoker {
+                // Same store write as WASM. Publish before acknowledging the
+                // record, so a check done only before the append misses it.
+                revoker.lock().await.revoke_key(self.host).await.unwrap();
+            } else {
+                return Err(VaultError::Other("fixture audit write failed".into()));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Revocation during audit acknowledgement must suppress the handoff and
+/// void the release record. The durable admission remains spent.
+#[tokio::test]
+async fn revocation_during_release_acknowledgement_voids_the_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let native = NativeHostPlatform::new(dir.path().to_owned());
+    let (_, token, _, counter) = fixture(&native, Some(2)).await;
+    let mut launcher = VaultKeeper::init(&native, vault_options()).await.unwrap();
+    let revoker = VaultKeeper::init(&native, vault_options()).await.unwrap();
+    let audit = ReleaseAudit {
+        host: &native,
+        counter: &counter,
+        revoker: Some(tokio::sync::Mutex::new(revoker)),
+        records: std::sync::Mutex::default(),
+    };
+    let pending = launcher
+        .authorize_native_token(&native, &token, "SECRET")
+        .await
+        .unwrap();
+    let result = pending.release(&audit, &super::NativeAdmission).await;
+    assert!(
+        matches!(result, Err(VaultError::KeyRevoked { .. })),
+        "{result:?}"
+    );
+    assert_eq!(super::read_usage(&counter).unwrap(), 1);
+    let records = audit.records.lock().unwrap();
+    assert_eq!(
+        records
+            .iter()
+            .map(|record| (record.outcome, record.reason))
+            .collect::<Vec<_>>(),
+        [
+            (Outcome::Decision, Reason::Allowed),
+            (Outcome::Released, Reason::Allowed),
+            (Outcome::Voided, Reason::LeaseEnded),
+        ]
+    );
+    assert!(records[0].attempt_id.is_some());
+    assert!(
+        records
+            .iter()
+            .all(|record| record.attempt_id == records[0].attempt_id)
+    );
+}
+
+/// Losing the acknowledgement after charging never returns material or
+/// refunds the durable admission.
+#[tokio::test]
+async fn unacknowledged_release_keeps_the_durable_admission_spent() {
+    let dir = tempfile::tempdir().unwrap();
+    let native = NativeHostPlatform::new(dir.path().to_owned());
+    let (_, token, _, counter) = fixture(&native, Some(2)).await;
+    let mut launcher = VaultKeeper::init(&native, vault_options()).await.unwrap();
+    let audit = ReleaseAudit {
+        host: &native,
+        counter: &counter,
+        revoker: None,
+        records: std::sync::Mutex::default(),
+    };
+    let pending = launcher
+        .authorize_native_token(&native, &token, "SECRET")
+        .await
+        .unwrap();
+    let error = pending
+        .release(&audit, &super::NativeAdmission)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("audit") && error.contains("retry"),
+        "{error}"
+    );
+    assert!(!error.contains("fixture audit write failed"));
+    assert_eq!(super::read_usage(&counter).unwrap(), 1);
+}
 
 /// Pause the admission's first fresh read once it holds the old encrypted
 /// snapshot; later reads pass straight through. The revoker uses its own

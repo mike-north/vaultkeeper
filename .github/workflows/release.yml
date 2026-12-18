@@ -92,6 +92,20 @@ jobs:
       - name: Test
         run: cargo test
 
+      - name: Validate crate packages
+        shell: bash
+        run: |
+          # Resolve unpublished workspace dependencies locally before npm publication.
+          # Older recovery commits may not have every crate or may forbid publication.
+          packages=(-p vaultkeeper-core -p vaultkeeper-cli)
+          for layer in store-format custody keeper; do
+            manifest="crates/vaultkeeper-${layer}/Cargo.toml"
+            if [ -f "$manifest" ] && ! grep -Eq '^publish[[:space:]]*=[[:space:]]*false' "$manifest"; then
+              packages+=(-p "vaultkeeper-${layer}")
+            fi
+          done
+          cargo package "${packages[@]}" --no-verify
+
       - name: Build release binary
         run: cargo build --release
 
@@ -232,6 +246,7 @@ jobs:
       source: ${{ steps.release-state.outputs.source }}
       store-format-missing: ${{ steps.release-state.outputs.store-format-missing }}
       custody-missing: ${{ steps.release-state.outputs.custody-missing }}
+      keeper-missing: ${{ steps.release-state.outputs.keeper-missing }}
       core-missing: ${{ steps.release-state.outputs.core-missing }}
       cli-missing: ${{ steps.release-state.outputs.cli-missing }}
     steps:
@@ -260,7 +275,7 @@ jobs:
     # `release` may have failed after the WASM npm publish; crates-state's verified outputs
     # still decide. rust, ci, and crates-state must have passed, and an empty source means
     # nothing was verified.
-    if: ${{ !cancelled() && needs.rust.result == 'success' && needs.ci.result == 'success' && needs.crates-state.result == 'success' && needs.crates-state.outputs.source != '' && (needs.crates-state.outputs.store-format-missing == 'true' || needs.crates-state.outputs.custody-missing == 'true' || needs.crates-state.outputs.core-missing == 'true' || needs.crates-state.outputs.cli-missing == 'true') }}
+    if: ${{ !cancelled() && needs.rust.result == 'success' && needs.ci.result == 'success' && needs.crates-state.result == 'success' && needs.crates-state.outputs.source != '' && (needs.crates-state.outputs.store-format-missing == 'true' || needs.crates-state.outputs.custody-missing == 'true' || needs.crates-state.outputs.keeper-missing == 'true' || needs.crates-state.outputs.core-missing == 'true' || needs.crates-state.outputs.cli-missing == 'true') }}
     runs-on: ubuntu-latest
     environment: crates-publish
     # cargo publish authenticates with the CARGO_TOKEN secret, not OIDC, so read access suffices.
@@ -285,10 +300,11 @@ jobs:
       - name: Publish missing crates in dependency order
         shell: bash
         run: |
-          for layer in store-format custody core cli; do
+          for layer in store-format custody keeper core cli; do
             case "$layer" in
               store-format) missing="$STORE_FORMAT_MISSING" ;;
               custody) missing="$CUSTODY_MISSING" ;;
+              keeper) missing="$KEEPER_MISSING" ;;
               core) missing="$CORE_MISSING" ;;
               cli) missing="$CLI_MISSING" ;;
             esac
@@ -327,5 +343,6 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_TOKEN }}
           STORE_FORMAT_MISSING: ${{ needs.crates-state.outputs.store-format-missing }}
           CUSTODY_MISSING: ${{ needs.crates-state.outputs.custody-missing }}
+          KEEPER_MISSING: ${{ needs.crates-state.outputs.keeper-missing }}
           CORE_MISSING: ${{ needs.crates-state.outputs.core-missing }}
           CLI_MISSING: ${{ needs.crates-state.outputs.cli-missing }}

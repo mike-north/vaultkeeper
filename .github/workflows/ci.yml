@@ -288,9 +288,9 @@ jobs:
       - name: Verify committed public-API listing matches a fresh regeneration (drift check)
         # AC2: mirrors the check:api-report regeneration-diff pattern —
         # scripts/rust-public-api.sh regenerates the listing with the pinned
-        # toolchain/version and diffs it against the committed
-        # the core and custody public-api.txt files, failing on any drift. Per
-        # docs/specs/001 §3.5, a diff touching this listing is a surface
+        # toolchain/version and compares the committed core, custody, and keeper
+        # public-api.txt files, failing on any drift. Per docs/specs/001 §3.5,
+        # a diff touching a listing is a surface
         # change requiring a spec update in the same PR.
         run: bash scripts/rust-public-api.sh check
 

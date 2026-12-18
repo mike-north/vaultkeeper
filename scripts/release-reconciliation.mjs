@@ -13,6 +13,7 @@ const cargoManifest = 'Cargo.toml'
 const crateNames = [
   'vaultkeeper-store-format',
   'vaultkeeper-custody',
+  'vaultkeeper-keeper',
   'vaultkeeper-core',
   'vaultkeeper-cli',
 ]
@@ -262,16 +263,21 @@ export async function missingCrates({
     }
   }
 
-  // Historical releases can predate either leaf crate; inspect the verified source.
-  const sourceCrates = crateNames.filter(
-    (name) =>
-      execFileSync('git', ['ls-tree', '--name-only', source, '--', `crates/${name}/Cargo.toml`], {
-        cwd,
-        encoding: 'utf8',
-      }).trim() ||
-      name === 'vaultkeeper-core' ||
-      name === 'vaultkeeper-cli',
-  )
+  // Historical releases can predate a crate or include the keeper before it was publishable.
+  const sourceCrates = crateNames.filter((name) => {
+    const manifest = `crates/${name}/Cargo.toml`
+    const exists = execFileSync('git', ['ls-tree', '--name-only', source, '--', manifest], {
+      cwd,
+      encoding: 'utf8',
+    }).trim()
+    if (name === 'vaultkeeper-keeper' && exists) {
+      const packageSection = readManifest(source, manifest, cwd)
+        .split(/^\[/m)
+        .find((part) => part.startsWith('package]'))
+      return !/^publish\s*=\s*false\s*(?:#.*)?$/m.test(packageSection ?? '')
+    }
+    return exists || name === 'vaultkeeper-core' || name === 'vaultkeeper-cli'
+  })
   const results = await Promise.all(
     sourceCrates.map(async (name) => {
       const response = await registryResponse(`https://index.crates.io/va/ul/${name}`, request)
@@ -365,6 +371,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     rerun,
   })
   process.stdout.write(
-    `source=${source ?? ''}\nstore-format-missing=${missing.includes('vaultkeeper-store-format')}\ncustody-missing=${missing.includes('vaultkeeper-custody')}\ncore-missing=${missing.includes('vaultkeeper-core')}\ncli-missing=${missing.includes('vaultkeeper-cli')}\n`,
+    `source=${source ?? ''}\nstore-format-missing=${missing.includes('vaultkeeper-store-format')}\ncustody-missing=${missing.includes('vaultkeeper-custody')}\nkeeper-missing=${missing.includes('vaultkeeper-keeper')}\ncore-missing=${missing.includes('vaultkeeper-core')}\ncli-missing=${missing.includes('vaultkeeper-cli')}\n`,
   )
 }

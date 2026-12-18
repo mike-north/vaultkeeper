@@ -1,0 +1,107 @@
+pub mod vaultkeeper_keeper
+#[non_exhaustive] pub enum vaultkeeper_keeper::Decision
+pub vaultkeeper_keeper::Decision::Allow
+pub vaultkeeper_keeper::Decision::Deny
+#[non_exhaustive] pub enum vaultkeeper_keeper::KeeperError
+pub vaultkeeper_keeper::KeeperError::AuditUnacknowledged
+pub vaultkeeper_keeper::KeeperError::CustodyFailed
+pub vaultkeeper_keeper::KeeperError::Denied(vaultkeeper_keeper::Reason)
+impl core::error::Error for vaultkeeper_keeper::KeeperError
+impl core::fmt::Display for vaultkeeper_keeper::KeeperError
+pub fn vaultkeeper_keeper::KeeperError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+#[non_exhaustive] pub enum vaultkeeper_keeper::Operation
+pub vaultkeeper_keeper::Operation::Reveal
+#[non_exhaustive] pub enum vaultkeeper_keeper::Outcome
+pub vaultkeeper_keeper::Outcome::BackendFailed
+pub vaultkeeper_keeper::Outcome::Decision
+pub vaultkeeper_keeper::Outcome::Released
+pub vaultkeeper_keeper::Outcome::Voided
+#[non_exhaustive] pub enum vaultkeeper_keeper::Reason
+pub vaultkeeper_keeper::Reason::Allowed
+pub vaultkeeper_keeper::Reason::LeaseEnded
+pub vaultkeeper_keeper::Reason::NotConfigured
+pub vaultkeeper_keeper::Reason::PolicyError
+pub vaultkeeper_keeper::Reason::PresenceNotProven
+pub vaultkeeper_keeper::Reason::PresenceUnavailable
+pub vaultkeeper_keeper::Reason::SinkNotAllowed
+impl vaultkeeper_keeper::Reason
+pub fn vaultkeeper_keeper::Reason::as_str(self) -> &'static str
+#[non_exhaustive] pub enum vaultkeeper_keeper::Sink
+pub vaultkeeper_keeper::Sink::Other
+pub vaultkeeper_keeper::Sink::TrustedEmbedder
+pub enum vaultkeeper_keeper::VaultKeyOperation<'a>
+pub vaultkeeper_keeper::VaultKeyOperation::Initialize
+pub vaultkeeper_keeper::VaultKeyOperation::Revoke
+pub vaultkeeper_keeper::VaultKeyOperation::RevokeLease
+pub vaultkeeper_keeper::VaultKeyOperation::RevokeLease::expires_at: u64
+pub vaultkeeper_keeper::VaultKeyOperation::RevokeLease::jti: &'a str
+pub vaultkeeper_keeper::VaultKeyOperation::RevokeSigningLeases
+pub vaultkeeper_keeper::VaultKeyOperation::RevokeSigningLeases::key: &'a str
+pub vaultkeeper_keeper::VaultKeyOperation::Rotate
+pub vaultkeeper_keeper::VaultKeyOperation::Rotate::grace_period_ms: u64
+#[non_exhaustive] pub struct vaultkeeper_keeper::AuditRecord
+pub vaultkeeper_keeper::AuditRecord::attempt_id: core::option::Option<[u8; 16]>
+pub vaultkeeper_keeper::AuditRecord::decision: vaultkeeper_keeper::Decision
+pub vaultkeeper_keeper::AuditRecord::evidence: core::option::Option<vaultkeeper_custody::backend::outcome::PresenceEvidence>
+pub vaultkeeper_keeper::AuditRecord::outcome: vaultkeeper_keeper::Outcome
+pub vaultkeeper_keeper::AuditRecord::policy_hash: core::option::Option<[u8; 48]>
+pub vaultkeeper_keeper::AuditRecord::reason: vaultkeeper_keeper::Reason
+pub vaultkeeper_keeper::AuditRecord::request_digest: vaultkeeper_keeper::RequestDigest
+pub vaultkeeper_keeper::AuditRecord::version: core::option::Option<alloc::string::String>
+impl vaultkeeper_keeper::AuditRecord
+pub fn vaultkeeper_keeper::AuditRecord::new(vaultkeeper_keeper::RequestDigest, vaultkeeper_keeper::Decision, vaultkeeper_keeper::Reason, vaultkeeper_keeper::Outcome) -> Self
+impl vaultkeeper_keeper::AuditRecord
+pub fn vaultkeeper_keeper::AuditRecord::to_json_line(&self) -> alloc::string::String
+pub struct vaultkeeper_keeper::EmbeddedRelease
+impl vaultkeeper_keeper::EmbeddedRelease
+pub fn vaultkeeper_keeper::EmbeddedRelease::new(&str, [u8; 16]) -> Self
+pub fn vaultkeeper_keeper::EmbeddedRelease::release(self, impl core::ops::function::FnMut(&vaultkeeper_keeper::AuditRecord) -> core::result::Result<(), vaultkeeper_custody::errors::VaultError>, impl core::ops::function::FnOnce() -> core::result::Result<zeroize::Zeroizing<alloc::string::String>, vaultkeeper_custody::errors::VaultError>) -> core::result::Result<zeroize::Zeroizing<alloc::string::String>, vaultkeeper_custody::errors::VaultError>
+pub struct vaultkeeper_keeper::Keeper<A>
+impl<A: vaultkeeper_keeper::AuditSink> vaultkeeper_keeper::Keeper<A>
+pub fn vaultkeeper_keeper::Keeper<A>::backend_type(&self) -> &str
+pub fn vaultkeeper_keeper::Keeper<A>::new(alloc::boxed::Box<dyn vaultkeeper_custody::backend::types::SecretBackend>, A) -> Self
+pub async fn vaultkeeper_keeper::Keeper<A>::read(&self, vaultkeeper_keeper::ReadRequest) -> core::result::Result<vaultkeeper_custody::types::SecretValue, vaultkeeper_keeper::KeeperError>
+pub async fn vaultkeeper_keeper::Keeper<A>::read_embedded_secret<T>(&self, &str, [u8; 16], impl core::ops::function::FnOnce(vaultkeeper_custody::types::SecretValue) -> core::result::Result<T, vaultkeeper_custody::errors::VaultError>) -> core::result::Result<T, vaultkeeper_custody::errors::VaultError>
+pub async fn vaultkeeper_keeper::Keeper<A>::read_profile_secret(&self, &str, bool) -> core::result::Result<vaultkeeper_custody::types::SecretValue, vaultkeeper_custody::errors::VaultError>
+impl<A: vaultkeeper_keeper::AuditSink> vaultkeeper_keeper::Keeper<A>
+pub async fn vaultkeeper_keeper::Keeper<A>::delete_secret(&self, &str, bool) -> core::result::Result<(), vaultkeeper_custody::errors::VaultError>
+pub async fn vaultkeeper_keeper::Keeper<A>::inspect_capabilities(&self) -> core::result::Result<(&str, &str, vaultkeeper_custody::backend::types::BackendCapabilities), vaultkeeper_custody::errors::VaultError>
+pub async fn vaultkeeper_keeper::Keeper<A>::store_secret(&self, &str, &vaultkeeper_custody::types::SecretValue, bool) -> core::result::Result<(), vaultkeeper_custody::errors::VaultError>
+#[non_exhaustive] pub struct vaultkeeper_keeper::ReadRequest
+pub vaultkeeper_keeper::ReadRequest::asset: alloc::string::String
+pub vaultkeeper_keeper::ReadRequest::backend: alloc::string::String
+pub vaultkeeper_keeper::ReadRequest::operation: vaultkeeper_keeper::Operation
+pub vaultkeeper_keeper::ReadRequest::sink: vaultkeeper_keeper::Sink
+impl vaultkeeper_keeper::ReadRequest
+pub fn vaultkeeper_keeper::ReadRequest::new(alloc::string::String, alloc::string::String, vaultkeeper_keeper::Operation, vaultkeeper_keeper::Sink) -> Self
+pub struct vaultkeeper_keeper::RequestDigest(_)
+impl vaultkeeper_keeper::RequestDigest
+pub fn vaultkeeper_keeper::RequestDigest::as_bytes(&self) -> &[u8; 48]
+pub fn vaultkeeper_keeper::RequestDigest::for_request(&vaultkeeper_keeper::ReadRequest) -> Self
+pub struct vaultkeeper_keeper::SealedToken
+impl vaultkeeper_keeper::SealedToken
+pub fn vaultkeeper_keeper::SealedToken::new(&str, &str, [u8; 16], vaultkeeper_custody::types::SecretValue) -> Self
+pub async fn vaultkeeper_keeper::SealedToken::release(self, &mut impl vaultkeeper_keeper::SealedTokenAdmission, &impl vaultkeeper_keeper::AuditSink) -> core::result::Result<vaultkeeper_custody::types::SecretValue, vaultkeeper_custody::errors::VaultError>
+pub struct vaultkeeper_keeper::SignRequest<'a>
+pub vaultkeeper_keeper::SignRequest::backend: &'a str
+pub vaultkeeper_keeper::SignRequest::key_ref: &'a str
+pub vaultkeeper_keeper::SignRequest::kid: &'a str
+pub vaultkeeper_keeper::SignRequest::payload: &'a [u8]
+pub vaultkeeper_keeper::SignRequest::require_presence: bool
+pub vaultkeeper_keeper::SignRequest::sink: vaultkeeper_keeper::Sink
+pub vaultkeeper_keeper::SignRequest::suite: &'a str
+pub struct vaultkeeper_keeper::SigningKeeper<A>
+impl<A: vaultkeeper_keeper::AuditSink> vaultkeeper_keeper::SigningKeeper<A>
+pub fn vaultkeeper_keeper::SigningKeeper<A>::backend_type(&self) -> &str
+pub fn vaultkeeper_keeper::SigningKeeper<A>::new(alloc::boxed::Box<dyn vaultkeeper_custody::backend::types::SigningBackend>, A) -> Self
+pub async fn vaultkeeper_keeper::SigningKeeper<A>::probe_sign_presence(&self, &str) -> core::result::Result<bool, vaultkeeper_custody::errors::VaultError>
+pub async fn vaultkeeper_keeper::SigningKeeper<A>::public_key_for_lease(&self, &str) -> core::result::Result<vaultkeeper_custody::types::SigningPublicKey, vaultkeeper_custody::errors::VaultError>
+pub async fn vaultkeeper_keeper::SigningKeeper<A>::sign(&self, vaultkeeper_keeper::SignRequest<'_>, [u8; 16], impl core::ops::async_function::AsyncFnMut() -> core::result::Result<(), vaultkeeper_custody::errors::VaultError>) -> core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>
+pub trait vaultkeeper_keeper::AuditSink: core::marker::Send + core::marker::Sync
+pub fn vaultkeeper_keeper::AuditSink::record<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 vaultkeeper_keeper::AuditRecord) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub trait vaultkeeper_keeper::SealedTokenAdmission: core::marker::Send
+pub fn vaultkeeper_keeper::SealedTokenAdmission::admit<'life0, 'async_trait>(&'life0 mut self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+pub fn vaultkeeper_keeper::SealedTokenAdmission::recheck<'life0, 'async_trait>(&'life0 mut self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+pub async fn vaultkeeper_keeper::apply_vault_key_operation<'a, T, F>(&dyn vaultkeeper_keeper::AuditSink, &'a dyn vaultkeeper_custody::backend::types::HostPlatform, vaultkeeper_keeper::VaultKeyOperation<'a>, impl core::ops::function::FnOnce(&'a dyn vaultkeeper_custody::backend::types::HostPlatform, vaultkeeper_keeper::VaultKeyOperation<'a>) -> F) -> core::result::Result<T, vaultkeeper_custody::errors::VaultError> where F: core::future::future::Future<Output = core::result::Result<T, vaultkeeper_custody::errors::VaultError>>
+pub async fn vaultkeeper_keeper::migrate_file_store<A: vaultkeeper_keeper::AuditSink>(vaultkeeper_custody::backend::file::FileBackend, &A, bool, bool) -> core::result::Result<vaultkeeper_custody::backend::file::migration::MigrationReport, vaultkeeper_custody::errors::VaultError>
+pub fn vaultkeeper_keeper::require_presence_capability(&str, &vaultkeeper_custody::backend::types::BackendCapabilities, vaultkeeper_custody::backend::types::PresenceOperation) -> core::result::Result<(), vaultkeeper_custody::errors::VaultError>

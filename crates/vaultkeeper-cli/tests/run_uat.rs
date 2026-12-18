@@ -13,6 +13,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -83,6 +84,271 @@ fn single_secret_profile() -> serde_json::Value {
             "GREETING": { "secret": "greeting", "materialize": "secret" }
         }
     })
+}
+
+/// Seed the vault separately so launch tests exercise the read boundary
+/// independently of first-time key publication and its audit record.
+fn seed_launch_test_keys(dir: &TempDir) {
+    let output = Command::new(vk_bin())
+        .env("VAULTKEEPER_CONFIG_DIR", dir.path())
+        .arg("rotate-key")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A mixed launch audits all backend reads, including a read used only to mint a JWE.
+#[test]
+fn profile_and_set_audit_each_read_before_launch() {
+    let dir = run_test_env(&serde_json::json!({
+        "version": 1, "name": "uat", "entries": {
+            "GREETING": { "secret": "greeting", "materialize": "secret" },
+            "LEASE": { "secret": "lease-input", "materialize": "lease" }
+        }
+    }));
+    store_secret(&dir, "greeting", "sentinel-greeting");
+    store_secret(&dir, "lease-input", "sentinel-sealed-input");
+    store_secret(&dir, "extra", "sentinel-extra");
+    seed_launch_test_keys(&dir);
+
+    let audit = dir.path().join("keeper-audit.jsonl");
+    let provisioned = fs::read_to_string(&audit).unwrap();
+    let launch = |dry_run| {
+        let mut command = Command::new(vk_bin());
+        command.env("VAULTKEEPER_CONFIG_DIR", dir.path());
+        // SAFETY: umask changes only the forked child's mask and is async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                libc::umask(0);
+                Ok(())
+            });
+        }
+        command.args(["run", "--profile", "uat", "--set", "EXTRA=extra"]);
+        if dry_run {
+            command.arg("--dry-run");
+        }
+        command.args([
+            "--",
+            "sh",
+            "-c",
+            "test \"$(grep -c '\"outcome\":\"released\"' \"$VAULTKEEPER_CONFIG_DIR/keeper-audit.jsonl\")\" -ge 3 && \
+             printf '%s\n' \"$GREETING\" \"$LEASE\" \"$EXTRA\"",
+        ]);
+        command.output().unwrap()
+    };
+    assert!(launch(true).status.success());
+    assert_eq!(
+        fs::read_to_string(&audit).unwrap(),
+        provisioned,
+        "planning does not append"
+    );
+
+    let first = launch(false);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let delivery = String::from_utf8(first.stdout).unwrap();
+    let lines: Vec<&str> = delivery.lines().collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0], "sentinel-greeting");
+    assert_eq!(lines[1].split('.').count(), 5);
+    assert_eq!(lines[2], "sentinel-extra");
+    let first_bytes = fs::read_to_string(&audit).unwrap();
+    assert!(launch(false).status.success());
+    let bytes = fs::read_to_string(&audit).unwrap();
+    assert!(
+        bytes.starts_with(&first_bytes),
+        "a later launch preserves earlier audit bytes"
+    );
+    assert_eq!(
+        fs::metadata(&audit).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(!bytes.contains("sentinel-"));
+    let records: Vec<serde_json::Value> = bytes
+        .strip_prefix(&provisioned)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 12);
+    let mut digests = std::collections::HashSet::new();
+    for pair in records[..6].as_chunks::<2>().0 {
+        let digest = pair[0]["requestDigest"].as_str().unwrap();
+        assert_eq!(digest.len(), 96);
+        assert!(digests.insert(digest));
+        assert_eq!(pair[0]["decision"], "allow");
+        assert_eq!(pair[0]["outcome"], "decision");
+        assert_eq!(pair[1]["requestDigest"], digest);
+        assert_eq!(pair[1]["outcome"], "released");
+    }
+}
+
+/// Unsafe audit targets cannot cause retrieval or a child launch.
+#[test]
+fn profile_refuses_an_unsafe_audit_file() {
+    for unsafe_target in ["directory", "symlink", "hardlink", "shared", "read-only"] {
+        let dir = run_test_env(&single_secret_profile());
+        seed_launch_test_keys(&dir);
+        let audit = dir.path().join("keeper-audit.jsonl");
+        fs::remove_file(&audit).unwrap();
+        let other = dir.path().join("untouched");
+        fs::write(&other, b"untouched").unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o600)).unwrap();
+        match unsafe_target {
+            "directory" => fs::create_dir(&audit).unwrap(),
+            "symlink" => symlink(&other, &audit).unwrap(),
+            "hardlink" => fs::hard_link(&other, &audit).unwrap(),
+            "shared" => {
+                fs::write(&audit, b"").unwrap();
+                fs::set_permissions(&audit, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            "read-only" => {
+                fs::write(&audit, b"").unwrap();
+                fs::set_permissions(&audit, fs::Permissions::from_mode(0o400)).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        // A missing backend value would give a different error if custody were called.
+        let output = Command::new(vk_bin())
+            .env("VAULTKEEPER_CONFIG_DIR", dir.path())
+            .args(["run", "--profile", "uat", "--", "echo", "child-launched"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{unsafe_target}");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("nothing was released"), "{stderr}");
+        assert!(
+            stderr.contains("audit") && stderr.contains("retry"),
+            "{stderr}"
+        );
+        assert_eq!(fs::read(&other).unwrap(), b"untouched");
+    }
+}
+
+/// An interrupted audit append does not prevent a subsequent governed launch.
+#[test]
+fn profile_launch_preserves_a_torn_audit_tail() {
+    let dir = run_test_env(&single_secret_profile());
+    store_secret(&dir, "greeting", "private");
+    seed_launch_test_keys(&dir);
+    let audit = dir.path().join("keeper-audit.jsonl");
+    fs::write(&audit, b"{\"outcome\":").unwrap();
+    fs::set_permissions(&audit, fs::Permissions::from_mode(0o600)).unwrap();
+    let output = Command::new(vk_bin())
+        .env("VAULTKEEPER_CONFIG_DIR", dir.path())
+        .args(["run", "--profile", "uat", "--", "echo", "child-launched"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"child-launched\n");
+    let contents = fs::read_to_string(audit).unwrap();
+    let mut lines = contents.lines();
+    assert_eq!(lines.next(), Some("{\"outcome\":"));
+    let records: Vec<serde_json::Value> = lines
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["outcome"], "decision");
+    assert_eq!(records[1]["outcome"], "released");
+}
+
+/// A new sink can be shared by concurrent launches without losing records or
+/// writing incomplete lines. The two stages of distinct reads may interleave.
+#[test]
+fn concurrent_profile_launches_append_each_audit_record() {
+    let dir = run_test_env(&single_secret_profile());
+    store_secret(&dir, "greeting", "private");
+    seed_launch_test_keys(&dir);
+    let audit = dir.path().join("keeper-audit.jsonl");
+    let provisioned = fs::read_to_string(&audit).unwrap();
+    let children: Vec<_> = (0..4)
+        .map(|_| {
+            Command::new(vk_bin())
+                .env("VAULTKEEPER_CONFIG_DIR", dir.path())
+                .args(["run", "--profile", "uat", "--", "true"])
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for child in children {
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let lines = fs::read_to_string(audit).unwrap();
+    let records: Vec<serde_json::Value> = lines
+        .strip_prefix(&provisioned)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 8);
+    assert_eq!(
+        records
+            .iter()
+            .filter(|record| record["outcome"] == "decision")
+            .count(),
+        4
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|record| record["outcome"] == "released")
+            .count(),
+        4
+    );
+}
+
+/// The audit sink must establish privacy even when an ACL on the vault's
+/// directory would otherwise be inherited, and refuse later ACL grants.
+#[cfg(target_os = "macos")]
+#[test]
+fn profile_audit_rejects_extended_acl_grants() {
+    let dir = run_test_env(&single_secret_profile());
+    store_secret(&dir, "greeting", "private");
+    seed_launch_test_keys(&dir);
+    let audit = dir.path().join("keeper-audit.jsonl");
+    fs::remove_file(&audit).unwrap();
+    let grant = |path: &Path, acl: &str| {
+        assert!(
+            Command::new("/bin/chmod")
+                .args(["+a", acl])
+                .arg(path)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    grant(
+        dir.path(),
+        "everyone allow list,search,read,file_inherit,directory_inherit",
+    );
+    assert_profile_secret(&dir, b"private");
+    grant(&audit, "everyone allow read");
+    let output = Command::new(vk_bin())
+        .env("VAULTKEEPER_CONFIG_DIR", dir.path())
+        .args(["run", "--profile", "uat", "--", "echo", "child-launched"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("nothing was released"));
 }
 
 #[test]

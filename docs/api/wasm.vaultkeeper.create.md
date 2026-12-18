@@ -68,3 +68,7 @@ _(Optional)_ Override the config directory (default: platform standard)
 
 Promise&lt;[VaultKeeper](./wasm.vaultkeeper.md)<!-- -->&gt;
 
+## Exceptions
+
+[AuthorizationDeniedError](./wasm.authorizationdeniederror.md) If a fresh vault's key initialization cannot be recorded.
+

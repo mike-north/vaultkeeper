@@ -4,7 +4,7 @@
 
 ## VaultKeeper.rotateKey() method
 
-Rotate the encryption key.
+Rotate the encryption key after keeper audit acknowledgement.
 
 **Signature:**
 
@@ -14,6 +14,10 @@ rotateKey(): Promise<void>;
 **Returns:**
 
 Promise&lt;void&gt;
+
+## Exceptions
+
+[AuthorizationDeniedError](./wasm.authorizationdeniederror.md) If the keeper cannot acknowledge the rotation record.
 
 ## Remarks
 

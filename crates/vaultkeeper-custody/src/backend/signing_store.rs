@@ -710,6 +710,19 @@ pub(crate) async fn sign_with_key(
     Ok(ml_dsa::sign(&signing_key, data))
 }
 
+/// Use the same loaded key for both checks and signing, even if the file is
+/// replaced while the operation is in flight.
+pub(crate) async fn sign_for_key(
+    host: &dyn HostPlatform,
+    id: &str,
+    kid: &str,
+    algorithm: SigningAlgorithm,
+    data: &[u8],
+) -> Result<Vec<u8>, VaultError> {
+    let signing_key = load_signing_key(host, id).await?;
+    ml_dsa::sign_for_identity(&signing_key, kid, algorithm, data)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

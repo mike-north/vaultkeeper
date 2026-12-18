@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regenerates or checks the committed custody and core public-API listings
+# Regenerates or checks the committed custody, keeper and core public-API listings
 # (docs/specs/001 §3.1). Wired as `pnpm check:rust-api` / `pnpm
 # generate:rust-api` (see root package.json) — the same regeneration-diff
 # pattern as `check:api-report`/`generate:api-report` for the TS packages.
@@ -78,7 +78,7 @@ trap cleanup EXIT
 # diagnostic output below; on success it's suppressed to keep the normal
 # rustdoc-build chatter out of `check`/`generate` output.
 status=0
-for crate in vaultkeeper-custody vaultkeeper-core; do
+for crate in vaultkeeper-custody vaultkeeper-keeper vaultkeeper-core; do
   committed_file="${repo_root}/crates/${crate}/public-api.txt"
   if ! cargo "+${RUST_API_NIGHTLY_TOOLCHAIN}" public-api \
     --manifest-path "${repo_root}/crates/${crate}/Cargo.toml" \

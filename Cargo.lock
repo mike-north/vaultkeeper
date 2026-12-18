@@ -1358,7 +1358,9 @@ dependencies = [
  "tempfile",
  "tokio",
  "vaultkeeper-core",
+ "vaultkeeper-keeper",
  "vaultkeeper-stub-tools",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
@@ -1389,6 +1391,7 @@ dependencies = [
  "tokio",
  "uuid",
  "vaultkeeper-custody",
+ "vaultkeeper-keeper",
  "wasm-bindgen-futures",
  "zeroize",
 ]
@@ -1416,6 +1419,20 @@ dependencies = [
  "vaultkeeper-store-format",
  "vaultkeeper-stub-tools",
  "wasm-bindgen-futures",
+ "zeroize",
+]
+
+[[package]]
+name = "vaultkeeper-keeper"
+version = "0.7.0"
+dependencies = [
+ "async-trait",
+ "base64ct",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "vaultkeeper-custody",
  "zeroize",
 ]
 
@@ -1457,6 +1474,7 @@ dependencies = [
  "serde_json",
  "uuid",
  "vaultkeeper-core",
+ "vaultkeeper-keeper",
  "vaultkeeper-store-format",
  "wasm-bindgen",
  "wasm-bindgen-futures",

@@ -91,6 +91,14 @@ export interface FileFingerprint {
  */
 export interface WasmHostPlatform {
   /**
+   * Persist one keeper audit record, supplied as a complete JSON line with
+   * its newline. Return true synchronously after the append is durable.
+   * Throw when the record cannot be acknowledged. The keeper gates secret
+   * release on this acknowledgement, including synchronous accessor reads.
+   */
+  recordAudit(line: string): true
+
+  /**
    * Atomically publish complete owner-only file contents. Resolve to false
    * when the destination exists. Persistent initialization uses this method
    * when supplied and otherwise calls {@link WasmHostPlatform.writeFileIfAbsent}.
@@ -538,14 +546,16 @@ export interface VaultResponse {
  */
 export interface SecretAccessor {
   /**
-   * Invoke `fn` with the raw secret exactly once and return its result. The
-   * secret must not be retained beyond `fn`'s execution.
+   * Invoke `fn` synchronously with the raw secret after audit acknowledgement
+   * and a final expiry check. The secret must not be retained beyond `fn`'s execution.
    *
-   * @throws AccessorConsumedError if called after the secret has been read.
+   * @throws AccessorConsumedError after the one-time release request is consumed.
+   * @throws AuthorizationDeniedError if the audit sink cannot acknowledge the release.
+   * @throws TokenExpiredError if the token expires before release.
    */
   read<T>(fn: (secret: string) => T): T
 
-  /** Whether the secret is still available (i.e. `read()` has not run). */
+  /** Whether a release attempt remains pending. The read still checks eligibility. */
   readonly available: boolean
 }
 

@@ -1043,6 +1043,14 @@ fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<bool> {
     std::fs::rename(from, to).map(|()| true)
 }
 
+/// Install empty owner-only state without overwriting a concurrent creator.
+/// The audit sink always requires ACL protection, including when key commands
+/// have explicitly opted out of their own ACL check.
+#[cfg(unix)]
+pub(crate) fn publish_empty_private_file(path: &Path) -> Result<(), VaultError> {
+    publish_local_file(path, b"", 0o600, true, false).map(|_| ())
+}
+
 /// Write a private stage, then select a single winner without exposing a
 /// partial destination. Ordinary storage also supports guarded rename.
 fn publish_local_file(
@@ -5244,9 +5252,13 @@ mod tests {
             .store("shared", &"profile-value".into())
             .await
             .unwrap();
+        let keeper = vaultkeeper_keeper::Keeper::new(
+            Box::new(backend),
+            crate::native_audit::NativeAudit::new(dir.path()),
+        );
         writer.revoke_key(&host).await.unwrap();
         let mut options = ResolveOptions {
-            backend: &backend,
+            keeper: &keeper,
             vault: &mut reader,
             host: &host,
             executable_identity: None,

@@ -938,6 +938,31 @@ mod vault_keeper {
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
 
+    /// A refusing sink proves initialization cannot create even an in-memory key.
+    struct RefusingAudit;
+
+    #[async_trait::async_trait]
+    impl vaultkeeper_keeper::AuditSink for RefusingAudit {
+        async fn record(&self, _: &vaultkeeper_keeper::AuditRecord) -> Result<(), VaultError> {
+            Err(VaultError::Other("audit unavailable".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn injected_config_requires_initial_key_admission() {
+        let host = TestHost::with_config();
+        let result = VaultKeeper::init_governed(
+            &host,
+            Some(VaultKeeperOptions {
+                config: Some(default_config()),
+                skip_doctor: true,
+            }),
+            Arc::new(RefusingAudit),
+        )
+        .await;
+        assert!(result.is_err(), "an unacknowledged key must not be created");
+    }
+
     /// A test host that provides config from memory.
     struct TestHost {
         files: Mutex<HashMap<PathBuf, Vec<u8>>>,
@@ -1231,7 +1256,7 @@ mod vault_keeper {
     async fn file_backend_signing_key_round_trips_through_create_and_verify_detached_jws() {
         use vaultkeeper_core::SigningAlgorithm;
         use vaultkeeper_core::backend::{FileBackend, SigningBackend};
-        use vaultkeeper_core::signing::{create_detached_jws, verify_detached_jws};
+        use vaultkeeper_core::signing::verify_detached_jws;
         use vaultkeeper_core::types::VerifyRequest;
 
         let host = Arc::new(TestHost::with_config());
@@ -1248,7 +1273,8 @@ mod vault_keeper {
         let public_key = backend.get_public_key("real-backend-key").await.unwrap();
         let payload = b"vaultkeeper issue #289 real-backend round-trip coverage";
 
-        let jws = create_detached_jws(&backend, &public_key, "real-backend-key", payload)
+        let signer = super::test_signer(backend);
+        let jws = super::sign_fixture(&signer, &public_key, "real-backend-key", payload)
             .await
             .unwrap();
 
@@ -2392,12 +2418,13 @@ mod signing {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
+    use super::{sign_fixture, test_signer};
     use vaultkeeper_core::backend::SigningBackend;
     use vaultkeeper_core::errors::VaultError;
     use vaultkeeper_core::signing::ml_dsa::{
         self, SigningKey, kid_for_verifying_key, parse_private_key_pem, parse_public_key_pem,
     };
-    use vaultkeeper_core::signing::{create_detached_jws, verify_detached_jws};
+    use vaultkeeper_core::signing::verify_detached_jws;
     use vaultkeeper_core::types::{SigningAlgorithm, SigningPublicKey, VerifyRequest};
 
     const TEST_PRIVATE_KEY_PEM: &str = include_str!(
@@ -2441,8 +2468,8 @@ mod signing {
     /// in-memory. Deliberately NOT a production backend (no persistence,
     /// non-cryptographic deterministic key derivation in
     /// `generate_signing_key`) — it exists solely to prove
-    /// `create_detached_jws` composes with the `SigningBackend` contract
-    /// (AC7) without ever touching key material itself.
+    /// governed signing composes with custody while keeping private key
+    /// material behind the backend interface.
     struct FixtureSigningBackend {
         keys: Mutex<HashMap<String, SigningKey>>,
     }
@@ -2554,6 +2581,25 @@ mod signing {
             })?;
             Ok(ml_dsa::sign(signing_key, data))
         }
+
+        async fn sign_for_key(
+            &self,
+            id: &str,
+            kid: &str,
+            algorithm: SigningAlgorithm,
+            data: &[u8],
+        ) -> Result<vaultkeeper_core::backend::CustodyOutcome<Vec<u8>>, VaultError> {
+            let keys = self.keys.lock().expect("lock poisoned");
+            let key = keys.get(id).ok_or_else(|| VaultError::SigningKeyNotFound {
+                message: format!("signing key not found: {id}"),
+                id: id.to_owned(),
+            })?;
+            assert_eq!(algorithm, SigningAlgorithm::MlDsa87);
+            assert_eq!(kid, kid_for_verifying_key(&ml_dsa::verifying_key(key)));
+            Ok(vaultkeeper_core::backend::CustodyOutcome::new(
+                ml_dsa::sign(key, data),
+            ))
+        }
     }
 
     // --- AC4: golden-vector header equality + cross-verification ---
@@ -2581,7 +2627,7 @@ mod signing {
     /// always derived from the public key material
     /// (`base64url(sha384(spkiDer))`); the backend key id is a separate,
     /// arbitrary lookup name. Using two different values here proves
-    /// `create_detached_jws` doesn't conflate them.
+    /// the keeper does not conflate them.
     const FIXTURE_BACKEND_KEY_ID: &str = "vaultkeeper-test-key-1";
 
     /// The fixture key's public half, as a backend would report it.
@@ -2600,12 +2646,14 @@ mod signing {
     /// is checked by verifying the Rust output.
     #[tokio::test]
     async fn create_detached_jws_matches_golden_vector_headers_and_verifies() {
-        let backend = FixtureSigningBackend::with_fixture_key(FIXTURE_BACKEND_KEY_ID);
+        let signer = test_signer(FixtureSigningBackend::with_fixture_key(
+            FIXTURE_BACKEND_KEY_ID,
+        ));
         let key = fixture_public_key();
 
         for vector in golden_vectors() {
             let payload = decode_base64(&vector.payload_base64);
-            let jws = create_detached_jws(&backend, &key, FIXTURE_BACKEND_KEY_ID, &payload)
+            let jws = sign_fixture(&signer, &key, FIXTURE_BACKEND_KEY_ID, &payload)
                 .await
                 .unwrap_or_else(|e| panic!("vector '{}' failed to sign: {e}", vector.name));
             assert_eq!(
@@ -2634,12 +2682,14 @@ mod signing {
     /// vaultkeeper-core --test unit_tests rust_golden_vectors`.
     #[tokio::test]
     async fn rust_golden_vectors_match_committed_fixture() {
-        let backend = FixtureSigningBackend::with_fixture_key(FIXTURE_BACKEND_KEY_ID);
+        let signer = test_signer(FixtureSigningBackend::with_fixture_key(
+            FIXTURE_BACKEND_KEY_ID,
+        ));
         let key = fixture_public_key();
         let mut vectors = Vec::new();
         for vector in golden_vectors() {
             let payload = decode_base64(&vector.payload_base64);
-            let jws = create_detached_jws(&backend, &key, FIXTURE_BACKEND_KEY_ID, &payload)
+            let jws = sign_fixture(&signer, &key, FIXTURE_BACKEND_KEY_ID, &payload)
                 .await
                 .unwrap();
             vectors.push(serde_json::json!({
@@ -2670,12 +2720,14 @@ mod signing {
 
     #[tokio::test]
     async fn create_detached_jws_is_deterministic_in_rust() {
-        let backend = FixtureSigningBackend::with_fixture_key(FIXTURE_BACKEND_KEY_ID);
+        let signer = test_signer(FixtureSigningBackend::with_fixture_key(
+            FIXTURE_BACKEND_KEY_ID,
+        ));
         let key = fixture_public_key();
-        let a = create_detached_jws(&backend, &key, FIXTURE_BACKEND_KEY_ID, b"same")
+        let a = sign_fixture(&signer, &key, FIXTURE_BACKEND_KEY_ID, b"same")
             .await
             .unwrap();
-        let b = create_detached_jws(&backend, &key, FIXTURE_BACKEND_KEY_ID, b"same")
+        let b = sign_fixture(&signer, &key, FIXTURE_BACKEND_KEY_ID, b"same")
             .await
             .unwrap();
         assert_eq!(a, b);
@@ -2686,15 +2738,17 @@ mod signing {
         // Regression for a review finding on #237: `kid` (header value,
         // derived from the public key) and the backend's own key-lookup
         // identifier are different concepts and must not be conflated.
-        let backend = FixtureSigningBackend::with_fixture_key(FIXTURE_BACKEND_KEY_ID);
+        let signer = test_signer(FixtureSigningBackend::with_fixture_key(
+            FIXTURE_BACKEND_KEY_ID,
+        ));
         let vector = golden_vectors()
             .into_iter()
             .find(|v| v.name == "ascii")
             .unwrap();
         let payload = decode_base64(&vector.payload_base64);
 
-        let jws = create_detached_jws(
-            &backend,
+        let jws = sign_fixture(
+            &signer,
             &fixture_public_key(),
             FIXTURE_BACKEND_KEY_ID,
             &payload,
@@ -2869,7 +2923,8 @@ mod signing {
         let public_key = backend.get_public_key(BACKEND_KEY_ID).await.unwrap();
         let verifying_key = parse_public_key_pem(&public_key.public_key_pem).unwrap();
 
-        let jws = create_detached_jws(&backend, &public_key, BACKEND_KEY_ID, b"payload bytes")
+        let signer = test_signer(backend);
+        let jws = sign_fixture(&signer, &public_key, BACKEND_KEY_ID, b"payload bytes")
             .await
             .unwrap();
         let request = VerifyRequest {
@@ -2905,10 +2960,52 @@ mod signing {
 
     #[tokio::test]
     async fn create_detached_jws_propagates_signing_key_not_found() {
-        let backend = FixtureSigningBackend::new();
-        let err = create_detached_jws(&backend, &fixture_public_key(), "missing", b"data")
+        let signer = test_signer(FixtureSigningBackend::new());
+        let err = sign_fixture(&signer, &fixture_public_key(), "missing", b"data")
             .await
             .unwrap_err();
         assert!(matches!(err, VaultError::SigningKeyNotFound { .. }));
     }
+}
+
+/// Trusted fixture adapter for golden JWS vectors and custody round trips.
+struct TestSigningAudit;
+
+#[async_trait::async_trait]
+impl vaultkeeper_keeper::AuditSink for TestSigningAudit {
+    async fn record(
+        &self,
+        _: &vaultkeeper_keeper::AuditRecord,
+    ) -> Result<(), vaultkeeper_core::VaultError> {
+        Ok(())
+    }
+}
+
+fn test_signer(
+    backend: impl vaultkeeper_core::backend::SigningBackend + 'static,
+) -> vaultkeeper_keeper::SigningKeeper<TestSigningAudit> {
+    vaultkeeper_keeper::SigningKeeper::new(Box::new(backend), TestSigningAudit)
+}
+
+async fn sign_fixture(
+    signer: &vaultkeeper_keeper::SigningKeeper<TestSigningAudit>,
+    public_key: &vaultkeeper_core::SigningPublicKey,
+    key_ref: &str,
+    payload: &[u8],
+) -> Result<String, vaultkeeper_core::VaultError> {
+    signer
+        .sign(
+            vaultkeeper_keeper::SignRequest {
+                backend: signer.backend_type(),
+                key_ref,
+                kid: &public_key.kid,
+                suite: public_key.algorithm.jose_alg(),
+                payload,
+                sink: vaultkeeper_keeper::Sink::TrustedEmbedder,
+                require_presence: false,
+            },
+            [0; 16],
+            async || Ok(()),
+        )
+        .await
 }

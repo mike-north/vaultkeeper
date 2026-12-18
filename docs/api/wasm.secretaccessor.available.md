@@ -4,7 +4,7 @@
 
 ## SecretAccessor.available property
 
-Whether the secret is still available (i.e. `read()` has not run).
+Whether a release attempt remains pending. The read still checks eligibility.
 
 **Signature:**
 

@@ -1,10 +1,10 @@
 //! WASM bindings implementation — only compiled on wasm32.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use futures_util::lock::Mutex;
-use js_sys::{BigInt, Function, Object, Promise, Reflect, Symbol, Uint8Array};
+use js_sys::{BigInt, Function, JsString, Object, Promise, Reflect, Symbol, Uint8Array};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use zeroize::Zeroizing;
@@ -17,10 +17,12 @@ use vaultkeeper_core::errors::{
     ALL_ERROR_CODES, all_variants_for_parity_test, vault_error_code, vault_error_fields,
 };
 use vaultkeeper_core::jwe::validate_claims;
+use vaultkeeper_core::vault::EmbeddedToken;
 use vaultkeeper_core::vault::{SetupOptions, VaultKeeperOptions};
 use vaultkeeper_core::{
-    ClaimsKind, ExecutableTrustRequiredReason, SecretValue, VaultClaims, VaultConfig, VaultError,
+    ExecutableTrustRequiredReason, HandleId, SecretValue, VaultClaims, VaultConfig, VaultError,
 };
+use vaultkeeper_keeper::{AuditRecord, AuditSink, Keeper};
 
 // The intrinsic typed-array brand getter works across realms and cannot be
 // fooled by an object's own Symbol.toStringTag or a different view type.
@@ -44,6 +46,7 @@ fn is_uint8_array(value: &JsValue) -> bool {
 /// A `HostPlatform` implementation backed by JavaScript callbacks.
 ///
 /// The JS object must implement:
+/// - `recordAudit(line)` → `true` after synchronous audit acknowledgement
 /// - `exec(cmd, args, options?)` → `Promise<{stdout, stderr, exitCode}>`, where
 ///   `options` is `{ stdin?, env?, cwd? }` (issue #239)
 /// - `readFile(path)` → `Promise<Uint8Array>`
@@ -251,6 +254,46 @@ fn get_method(obj: &JsValue, name: &str) -> Result<Function, JsError> {
         .map_err(|_| JsError::new(&format!("Missing method: {name}")))?;
     val.dyn_into::<Function>()
         .map_err(|_| JsError::new(&format!("{name} is not a function")))
+}
+
+/// Material-free keeper audit records cross the same acknowledged host port
+/// for direct and sealed reads. Only the literal boolean true acknowledges.
+#[derive(Clone)]
+struct JsAuditSink {
+    host: Arc<JsHostPlatform>,
+    record: Function,
+}
+
+// SAFETY: This callback is only used by the single-threaded WASM runtime.
+unsafe impl Send for JsAuditSink {}
+unsafe impl Sync for JsAuditSink {}
+
+impl JsAuditSink {
+    fn record_sync(&self, record: &AuditRecord) -> Result<(), VaultError> {
+        let result = self
+            .record
+            .call1(&self.host.host, &JsValue::from_str(&record.to_json_line()));
+        if let Ok(value) = result {
+            if value.as_bool() == Some(true) {
+                return Ok(());
+            }
+            if value.is_object() {
+                // Handle rejection without awaiting or accepting an invalid asynchronous sink.
+                drop(JsFuture::from(Promise::resolve(&value)));
+            }
+        }
+        // The keeper supplies the actionable refusal without host diagnostics.
+        Err(VaultError::Other(
+            "Audit callback did not acknowledge".into(),
+        ))
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl AuditSink for JsAuditSink {
+    async fn record(&self, record: &AuditRecord) -> Result<(), VaultError> {
+        self.record_sync(record)
+    }
 }
 
 /// Whether a host-supplied path string is absolute under the host's own path
@@ -1613,13 +1656,16 @@ pub async fn __test_js_secret_backend_is_available(host: JsValue) -> Result<bool
 
 /// Copy custody bytes to the existing text-based WASM result only at export.
 fn secret_text_for_export(secret: SecretValue) -> Result<String, VaultError> {
-    std::str::from_utf8(secret.as_bytes())
-        .map(str::to_owned)
-        .map_err(|_| VaultError::InvalidSecretEncoding {
-            message: "Cannot return secret as text because this WASM API requires UTF-8. \
-                      Use a UTF-8 secret or retrieve binary secrets through Rust custody."
-                .to_owned(),
-        })
+    secret_text(&secret).map(str::to_owned)
+}
+
+/// Validate the SDK text boundary without allocating an unprotected Rust string.
+fn secret_text(secret: &SecretValue) -> Result<&str, VaultError> {
+    std::str::from_utf8(secret.as_bytes()).map_err(|_| VaultError::InvalidSecretEncoding {
+        message: "Cannot return secret as text because this WASM API requires UTF-8. \
+                  Use a UTF-8 secret or retrieve binary secrets through Rust custody."
+            .to_owned(),
+    })
 }
 
 /// Diagnostic-only export exercising `JsSecretBackend::store`. Its text input
@@ -1952,10 +1998,11 @@ fn exec_output_to_js(output: &ExecOutput) -> Result<JsValue, JsError> {
 #[wasm_bindgen]
 pub struct WasmVaultKeeper {
     /// Serialize the core's cache and handle mutations across awaited host calls.
-    vault: Mutex<vaultkeeper_core::VaultKeeper>,
+    vault: Arc<Mutex<vaultkeeper_core::VaultKeeper>>,
     /// Immutable configuration stays available to backend-only methods during token I/O.
     config: VaultConfig,
     host: Arc<JsHostPlatform>,
+    audit: JsAuditSink,
 }
 
 // SAFETY: Single-threaded WASM — no concurrent access.
@@ -1968,8 +2015,19 @@ pub async fn create_vault_keeper(
     host: JsValue,
     options: JsValue,
 ) -> Result<WasmVaultKeeper, JsValue> {
+    let record = get_method(&host, "recordAudit").map_err(|_| {
+        coded_js_error(
+            "authorization-denied",
+            "Cannot open the vault because the audit sink is missing. Supply a synchronous \
+             recordAudit callback and retry.",
+        )
+    })?;
     let js_host = JsHostPlatform::new(host)?;
     let host = Arc::new(js_host);
+    let audit = JsAuditSink {
+        host: host.clone(),
+        record,
+    };
 
     let skip_doctor = if options.is_object() {
         Reflect::get(&options, &JsValue::from_str("skipDoctor"))
@@ -1980,21 +2038,23 @@ pub async fn create_vault_keeper(
         false
     };
 
-    let vault = vaultkeeper_core::VaultKeeper::init(
+    let vault = vaultkeeper_core::VaultKeeper::init_governed(
         host.as_ref(),
         Some(VaultKeeperOptions {
             skip_doctor,
             ..Default::default()
         }),
+        Arc::new(audit.clone()),
     )
     .await
     .map_err(|e| vault_error_to_js(&e))?;
 
     let config = vault.config().clone();
     Ok(WasmVaultKeeper {
-        vault: Mutex::new(vault),
+        vault: Arc::new(Mutex::new(vault)),
         host,
         config,
+        audit,
     })
 }
 
@@ -2062,59 +2122,21 @@ impl WasmVaultKeeper {
             .map_err(|e| vault_error_to_js(&e))
     }
 
-    /// Decrypt a JWE token, validate its claims, and return a
-    /// [`WasmAuthorization`].
-    ///
-    /// The returned object's `claims` **never** contains the raw secret value
-    /// (`val` is redacted) — `vaultkeeper_core::VaultKeeper::authorize` (issue
-    /// #241) never returns it either; it stays behind a core-side capability
-    /// handle. This call performs the one-time `read_secret` against that
-    /// handle immediately, internally, and caches the result on the returned
-    /// `WasmAuthorization` exactly as this method always has, so the
-    /// `@vaultkeeper/wasm` public shape (`claims`, `response`,
-    /// `secretAvailable`, `readSecret()`) is unchanged. The handle itself is
-    /// also retained (exposed as `WasmAuthorization.handleId`) so a caller
-    /// can additionally use the handle-based entry points below
-    /// (`resolveSecretClaims`/`releaseHandle`) — the primitives a future
-    /// engine swap would build directly on instead of this eager wrapper.
+    /// Admit a sealed token and expose redacted metadata. Only the opaque
+    /// capability handle leaves core storage until synchronous keeper release.
     pub async fn authorize(&self, jwe: &str) -> Result<WasmAuthorization, JsValue> {
         // Any non-typed (`Other`) failure while decrypting or validating a
         // token means the token itself is invalid or unprocessable, so it maps
         // to `invalid-token`. Typed variants (expiry, revocation, usage limit,
         // unknown key) keep their own codes.
         let mut vault = self.vault.lock().await;
-        let (handle_id, claims, response) = vault
-            .authorize(self.host.as_ref(), jwe)
+        let (pending, claims, response) = vault
+            .authorize_embedded_token(self.host.as_ref(), jwe)
             .await
             .map_err(|e| match &e {
                 VaultError::Other(msg) => coded_js_error("invalid-token", msg),
                 _ => vault_error_to_js(&e),
             })?;
-
-        // A JWE-based signing-key lease (`kty: 'signing-key'`) never carries a
-        // secret at all — calling `read_secret` for one would return the same
-        // `accessor-consumed` error as an already-read secret handle,
-        // conflating "never had a secret" with "already consumed". Skip the
-        // read entirely for a lease so `secretAvailable` reports `false` from
-        // the start and `readSecret()` is never even attempted against it.
-        let secret = if claims.kty == Some(ClaimsKind::SigningKey) {
-            None
-        } else {
-            // The one-time read against the handle table — `claims.val` is
-            // already empty (see `VaultKeeper::authorize`'s doc comment), so this
-            // is the only place the raw secret is ever materialized on this side
-            // of the WASM boundary. `read_secret` already returns a
-            // `Zeroizing<String>`; move it straight into `WasmAuthorization`
-            // rather than `.to_string()`-cloning it into a second, non-zeroizing
-            // `String` (the same leak class fixed in `VaultKeeper::authorize` —
-            // see that function's doc comment). No extra unprotected Rust-side
-            // copy of the secret exists between here and `read_secret()` below.
-            Some(
-                vault
-                    .read_secret(&handle_id)
-                    .map_err(|e| vault_error_to_js(&e))?,
-            )
-        };
 
         let mut claims_value =
             serde_json::to_value(&claims).map_err(|e| JsError::new(&e.to_string()))?;
@@ -2130,16 +2152,14 @@ impl WasmVaultKeeper {
         Ok(WasmAuthorization {
             claims_json,
             response_json,
-            secret,
-            handle_id: handle_id.as_str().to_string(),
+            handle_id: pending.handle_id().clone(),
+            pending: Some(pending),
+            vault: Arc::downgrade(&self.vault),
+            audit: self.audit.clone(),
         })
     }
 
-    /// Resolve the non-secret claims behind a capability handle id (issue
-    /// #241 AC6 — a new, handle-based entry point for the future engine
-    /// swap, alongside the eager `authorize()`/`WasmAuthorization` wrapper
-    /// above). Returns the claims as JSON, with `val` always absent. Refuses
-    /// a signing-key handle.
+    /// Resolve non-secret claims for a live secret handle. The `val` field is absent.
     #[wasm_bindgen(js_name = "resolveSecretClaims")]
     pub fn resolve_secret_claims(&self, handle_id: &str) -> Result<JsValue, JsValue> {
         validate_handle_id_shape(handle_id)?;
@@ -2203,34 +2223,42 @@ impl WasmVaultKeeper {
         to_js_value(&self.config)
     }
 
-    /// Store a secret via the file backend.
+    /// Store a secret after keeper acknowledgement for the configured file backend.
     ///
     /// The resolved configuration selects the file store for every operation.
     pub async fn store(&self, id: &str, secret: &str) -> Result<(), JsValue> {
-        let backend = FileBackend::from_config(self.host.clone(), &self.config)
-            .map_err(|e| vault_error_to_js(&e))?;
-        backend
-            .store(id, &SecretValue::from(secret))
+        self.secret_keeper()?
+            .store_secret(id, &SecretValue::from(secret), false)
             .await
             .map_err(|e| vault_error_to_js(&e))
     }
 
-    /// Retrieve a secret via the file backend.
-    pub async fn retrieve(&self, id: &str) -> Result<String, JsValue> {
-        let backend = FileBackend::from_config(self.host.clone(), &self.config)
-            .map_err(|e| vault_error_to_js(&e))?;
-        backend
-            .retrieve(id)
+    /// Retrieve a file-backed secret through the keeper, then decode for the
+    /// SDK's text boundary while the custody allocation remains zeroizing.
+    pub async fn retrieve(&self, id: &str) -> Result<JsString, JsValue> {
+        self.secret_keeper()?
+            .read_embedded_secret(id, *uuid::Uuid::new_v4().as_bytes(), |secret| {
+                secret_text(&secret).map(JsString::from)
+            })
             .await
-            .and_then(secret_text_for_export)
             .map_err(|e| vault_error_to_js(&e))
     }
 
-    /// Delete a secret via the file backend.
+    /// Delete a secret after keeper acknowledgement for the configured file backend.
     pub async fn delete(&self, id: &str) -> Result<(), JsValue> {
+        self.secret_keeper()?
+            .delete_secret(id, false)
+            .await
+            .map_err(|e| vault_error_to_js(&e))
+    }
+}
+
+impl WasmVaultKeeper {
+    /// Binding methods receive an audited keeper that owns the file backend.
+    fn secret_keeper(&self) -> Result<Keeper<JsAuditSink>, JsValue> {
         let backend = FileBackend::from_config(self.host.clone(), &self.config)
             .map_err(|e| vault_error_to_js(&e))?;
-        backend.delete(id).await.map_err(|e| vault_error_to_js(&e))
+        Ok(Keeper::new(Box::new(backend), self.audit.clone()))
     }
 }
 
@@ -2244,31 +2272,36 @@ fn vault_busy() -> JsValue {
 
 /// Result of a successful [`WasmVaultKeeper::authorize`] call.
 ///
-/// Holds the validated claims (with the raw secret redacted) and the raw
-/// secret behind a one-time read. The secret is deliberately not part of the
-/// `claims` shape — callers must opt in explicitly via the exported
-/// `readSecret()` method, which yields the value exactly once.
-///
-/// Also carries the underlying core capability handle id (`handleId`, issue
-/// #241 AC6) so a caller can additionally use `WasmVaultKeeper`'s
-/// handle-based entry points (`resolveSecretClaims`/`releaseHandle`)
-/// directly — the primitives a future engine swap builds on instead of this
-/// eager wrapper.
+/// Carries redacted metadata and a one-use request bound to a vault-local
+/// handle. The handle can also be used for metadata lookup or cancellation.
 #[wasm_bindgen]
 pub struct WasmAuthorization {
     claims_json: String,
     response_json: String,
-    /// `Zeroizing`-wrapped so an authorization whose secret is never read
-    /// (`readSecret()` not called before this value is dropped) still has
-    /// its buffer scrubbed, rather than sitting unzeroized until the
-    /// allocator reuses it.
-    secret: Option<Zeroizing<String>>,
-    handle_id: String,
+    pending: Option<EmbeddedToken>,
+    handle_id: HandleId,
+    /// A live accessor must not extend the lifetime of a disposed vault.
+    vault: Weak<Mutex<vaultkeeper_core::VaultKeeper>>,
+    audit: JsAuditSink,
 }
 
-// SAFETY: Single-threaded WASM — no concurrent access.
-unsafe impl Send for WasmAuthorization {}
-unsafe impl Sync for WasmAuthorization {}
+impl Drop for WasmAuthorization {
+    fn drop(&mut self) {
+        if let Some(pending) = self.pending.take()
+            && let Some(vault) = self.vault.upgrade()
+        {
+            if let Some(mut guard) = vault.try_lock() {
+                guard.release_handle(pending.handle_id());
+            } else {
+                // A token operation may hold the lock across an await. Keep the
+                // cancellation alive until that operation relinquishes custody.
+                wasm_bindgen_futures::spawn_local(async move {
+                    vault.lock().await.release_handle(pending.handle_id());
+                });
+            }
+        }
+    }
+}
 
 #[wasm_bindgen]
 impl WasmAuthorization {
@@ -2286,45 +2319,39 @@ impl WasmAuthorization {
             .map_err(|e| JsError::new(&format!("JSON parse error: {e:?}")))
     }
 
-    /// Whether the secret is still available to read (i.e. `readSecret()` has
-    /// not yet been called).
+    /// Whether a read attempt remains pending. Release still checks eligibility.
     #[wasm_bindgen(getter, js_name = "secretAvailable")]
     pub fn secret_available(&self) -> bool {
-        self.secret.is_some()
+        self.pending.is_some() && self.vault.strong_count() != 0
     }
 
     /// The underlying core capability handle id (issue #241 AC6). Usable
     /// with `WasmVaultKeeper.resolveSecretClaims`/`releaseHandle`.
     #[wasm_bindgen(getter, js_name = "handleId")]
     pub fn handle_id(&self) -> String {
-        self.handle_id.clone()
+        self.handle_id.as_str().to_owned()
     }
 
-    /// Read the raw secret value exactly once. Subsequent calls throw an
-    /// `accessor-consumed` error. This is the explicit, deliberately-named
-    /// escape hatch for flows that must touch the plaintext secret.
-    ///
-    /// The Rust side never clones the secret to produce this value: the
-    /// plaintext is moved out of the `Zeroizing<String>` wrapper (leaving it
-    /// holding an empty string, which is a no-op to scrub on drop) rather
-    /// than copied out. The one residual, unprotected copy this cannot close
-    /// is on the far side of the `wasm-bindgen`-generated FFI glue itself —
-    /// returning an owned `String` from a `#[wasm_bindgen]` method has that
-    /// glue copy the bytes into a fresh JS string and then free this Rust
-    /// `String` via ordinary (non-zeroizing) `Drop`. That hand-off is
-    /// generated code we do not control, and JS strings are immutable and
-    /// cannot be scrubbed by this crate regardless — the same trust boundary
-    /// already noted for a dishonest/misbehaving JS host elsewhere in this
-    /// file (see `JsHostPlatform`'s "No-reentrancy contract").
+    /// Consume the keeper release request synchronously. The JS string is
+    /// created from a borrow so the original Rust allocation is scrubbed.
     #[wasm_bindgen(js_name = "readSecret")]
-    pub fn read_secret(&mut self) -> Result<String, JsValue> {
-        let mut secret = self.secret.take().ok_or_else(|| {
+    pub fn read_secret(&mut self) -> Result<JsString, JsValue> {
+        let consumed = || {
             coded_js_error(
                 "accessor-consumed",
-                "Secret has already been read; the one-time accessor is consumed",
+                "This one-time secret accessor is no longer available. Authorize again and retry.",
             )
-        })?;
-        Ok(std::mem::take(&mut *secret))
+        };
+        if self.pending.is_none() {
+            return Err(consumed());
+        }
+        let vault = self.vault.upgrade().ok_or_else(consumed)?;
+        let mut vault = vault.try_lock().ok_or_else(vault_busy)?;
+        let pending = self.pending.take().ok_or_else(consumed)?;
+        let secret = pending
+            .release(&mut vault, |record| self.audit.record_sync(record))
+            .map_err(|e| vault_error_to_js(&e))?;
+        Ok(JsString::from(secret.as_str()))
     }
 }
 

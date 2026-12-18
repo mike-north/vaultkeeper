@@ -11,6 +11,7 @@ import { missingCrates, releaseBounds } from './release-reconciliation.mjs'
 const npmUrl = 'https://registry.npmjs.org/%40vaultkeeper%2Fwasm/0.5.0'
 const provenanceUrl = 'https://registry.npmjs.org/-/npm/v1/attestations/%40vaultkeeper%2Fwasm@0.5.0'
 const custodyUrl = 'https://index.crates.io/va/ul/vaultkeeper-custody'
+const keeperUrl = 'https://index.crates.io/va/ul/vaultkeeper-keeper'
 const formatUrl = 'https://index.crates.io/va/ul/vaultkeeper-store-format'
 const coreUrl = 'https://index.crates.io/va/ul/vaultkeeper-core'
 const cliUrl = 'https://index.crates.io/va/ul/vaultkeeper-cli'
@@ -30,6 +31,8 @@ function releaseFixture(
     custodyAtRelease = false,
     custodyAtTip = false,
     formatAtRelease = false,
+    keeperAtRelease = false,
+    keeperUnpublished = false,
   } = {},
 ) {
   const cwd = mkdtempSync(join(tmpdir(), 'vaultkeeper-release-'))
@@ -69,6 +72,13 @@ function releaseFixture(
   const before = commitVersions('0.4.0', '0.4.0')
   if (splitBump) commitVersions(cargo, '0.4.0')
   if (custodyAtRelease) addCustodyCrate()
+  if (keeperAtRelease) {
+    mkdirSync(join(cwd, 'crates/vaultkeeper-keeper'), { recursive: true })
+    writeFileSync(
+      join(cwd, 'crates/vaultkeeper-keeper/Cargo.toml'),
+      `[package]\nname = "vaultkeeper-keeper"\n${keeperUnpublished ? 'publish = false\n' : ''}`,
+    )
+  }
   if (formatAtRelease) {
     mkdirSync(join(cwd, 'crates/vaultkeeper-store-format'), { recursive: true })
     writeFileSync(
@@ -95,6 +105,76 @@ function releaseFixture(
   const laterCommit = commitVersions('0.6.0', '0.6.0')
   return { cwd, before, commit, releaseCommit, docsBefore, laterCommit, publishedPackages: [] }
 }
+
+test('fresh and partial releases include keeper in dependency order', async (t) => {
+  const fixture = releaseFixture(t, {
+    custodyAtRelease: true,
+    formatAtRelease: true,
+    keeperAtRelease: true,
+  })
+  const fresh = registry({ gitHead: fixture.releaseCommit })
+  assert.deepEqual((await missingCrates({ ...fixture, request: fresh.request })).missing, [
+    'vaultkeeper-store-format',
+    'vaultkeeper-custody',
+    'vaultkeeper-keeper',
+    'vaultkeeper-core',
+    'vaultkeeper-cli',
+  ])
+  assert.deepEqual(fresh.urls, [npmUrl, formatUrl, custodyUrl, keeperUrl, coreUrl, cliUrl])
+  const partial = registry({
+    gitHead: fixture.releaseCommit,
+    formatVersions: ['0.5.0'],
+    custodyVersions: ['0.5.0'],
+  })
+  assert.deepEqual((await missingCrates({ ...fixture, request: partial.request })).missing, [
+    'vaultkeeper-keeper',
+    'vaultkeeper-core',
+    'vaultkeeper-cli',
+  ])
+  const resumed = registry({
+    gitHead: fixture.releaseCommit,
+    formatVersions: ['0.5.0'],
+    custodyVersions: ['0.5.0'],
+    keeperVersions: ['0.5.0'],
+  })
+  assert.deepEqual((await missingCrates({ ...fixture, request: resumed.request })).missing, [
+    'vaultkeeper-core',
+    'vaultkeeper-cli',
+  ])
+})
+
+test('recovery skips the keeper while its source manifest forbids publication', async (t) => {
+  const fixture = releaseFixture(t, { keeperAtRelease: true, keeperUnpublished: true })
+  const { request, urls } = registry({ gitHead: fixture.releaseCommit })
+  assert.deepEqual((await missingCrates({ ...fixture, request })).missing, [
+    'vaultkeeper-core',
+    'vaultkeeper-cli',
+  ])
+  assert.deepEqual(urls, [npmUrl, coreUrl, cliUrl])
+})
+
+test('the workflow schedules keeper alone and publishes it between custody and core', () => {
+  const workflow = readFileSync(
+    new URL('../.github/workflows/release.yml', import.meta.url),
+    'utf8',
+  )
+  assert.match(workflow, /needs\.crates-state\.outputs\.keeper-missing == 'true'/)
+  assert.match(workflow, /for layer in store-format custody keeper core cli; do/)
+  assert.match(workflow, /keeper\) missing="\$KEEPER_MISSING"/)
+  assert.match(workflow, /KEEPER_MISSING: \$\{\{ needs\.crates-state\.outputs\.keeper-missing \}\}/)
+})
+
+test('release validation packages the publishable dependency graph before npm publication', () => {
+  const workflow = workflowText()
+  const rust = jobText(workflow, 'rust')
+  assert.match(rust, /cargo package .*--no-verify/)
+  assert.match(rust, /for layer in store-format custody keeper; do/)
+  assert.match(rust, /packages\+=\(-p "vaultkeeper-\$\{layer\}"\)/)
+  assert.match(rust, /vaultkeeper-core/)
+  assert.match(rust, /vaultkeeper-cli/)
+  assert.equal(jobKey(jobText(workflow, 'ci'), 'needs'), '[validate, rust]')
+  assert.equal(jobKey(jobText(workflow, 'release'), 'needs'), 'ci')
+})
 
 test('release includes store format first when present at the verified source', async (t) => {
   const fixture = releaseFixture(t, { custodyAtRelease: true, formatAtRelease: true })
@@ -274,6 +354,7 @@ test('npm provenance must identify this tarball, workflow, and push', async (t) 
 function registry({
   npmStatus = 200,
   custodyVersions = [],
+  keeperVersions = [],
   formatVersions = [],
   coreVersions = [],
   cliVersions = [],
@@ -296,7 +377,11 @@ function registry({
     }
     if (url === provenanceUrl) return Response.json(attestations)
     assert.ok(
-      url === formatUrl || url === custodyUrl || url === coreUrl || url === cliUrl,
+      url === formatUrl ||
+        url === custodyUrl ||
+        url === keeperUrl ||
+        url === coreUrl ||
+        url === cliUrl,
       `Unexpected URL: ${url}`,
     )
     if (url === coreUrl && coreStatus) {
@@ -306,6 +391,7 @@ function registry({
     const versions = {
       'vaultkeeper-store-format': formatVersions,
       'vaultkeeper-custody': custodyVersions,
+      'vaultkeeper-keeper': keeperVersions,
       'vaultkeeper-core': coreVersions,
       'vaultkeeper-cli': cliVersions,
     }[name]
@@ -498,7 +584,7 @@ test('the reconciliation entry point emits the validated source and both crate f
   const { releaseCommit } = fixture
   assert.equal(
     reconciliationOutput({ ...fixture, source: releaseCommit, attempt: '1' }),
-    `source=${releaseCommit}\nstore-format-missing=false\ncustody-missing=false\ncore-missing=false\ncli-missing=true\n`,
+    `source=${releaseCommit}\nstore-format-missing=false\ncustody-missing=false\nkeeper-missing=false\ncore-missing=false\ncli-missing=true\n`,
   )
 })
 
@@ -507,7 +593,7 @@ test('the reconciliation entry point recognizes a full rerun of the separate doc
   const { commit, releaseCommit } = fixture
   assert.equal(
     reconciliationOutput({ ...fixture, before: releaseCommit, source: commit, attempt: '2' }),
-    `source=${commit}\nstore-format-missing=false\ncustody-missing=false\ncore-missing=false\ncli-missing=true\n`,
+    `source=${commit}\nstore-format-missing=false\ncustody-missing=false\nkeeper-missing=false\ncore-missing=false\ncli-missing=true\n`,
   )
 })
 
@@ -564,12 +650,12 @@ test('the workflow checks out the validated source to publish', () => {
   assert.equal(jobKey(publishJob, 'needs'), '[rust, ci, crates-state]')
   assert.equal(
     jobKey(publishJob, 'if'),
-    "${{ !cancelled() && needs.rust.result == 'success' && needs.ci.result == 'success' && needs.crates-state.result == 'success' && needs.crates-state.outputs.source != '' && (needs.crates-state.outputs.store-format-missing == 'true' || needs.crates-state.outputs.custody-missing == 'true' || needs.crates-state.outputs.core-missing == 'true' || needs.crates-state.outputs.cli-missing == 'true') }}",
+    "${{ !cancelled() && needs.rust.result == 'success' && needs.ci.result == 'success' && needs.crates-state.result == 'success' && needs.crates-state.outputs.source != '' && (needs.crates-state.outputs.store-format-missing == 'true' || needs.crates-state.outputs.custody-missing == 'true' || needs.crates-state.outputs.keeper-missing == 'true' || needs.crates-state.outputs.core-missing == 'true' || needs.crates-state.outputs.cli-missing == 'true') }}",
     'publish-crates must run after a failed release job, but only with passing rust, ci, and crates-state',
   )
-  assert.match(publishJob, /for layer in store-format custody core cli; do/)
+  assert.match(publishJob, /for layer in store-format custody keeper core cli; do/)
   assert.match(publishJob, /cargo publish -p "\$crate" --no-verify/)
-  for (const layer of ['custody', 'core', 'cli']) {
+  for (const layer of ['custody', 'keeper', 'core', 'cli']) {
     assert.ok(
       publishJob.includes(
         `${layer.toUpperCase()}_MISSING: \${{ needs.crates-state.outputs.${layer}-missing }}`,
@@ -874,7 +960,7 @@ test('the entry point writes warnings to stderr so step outputs stay parseable',
   assert.equal(result.status, 0, result.stderr)
   assert.equal(
     result.stdout,
-    'source=\nstore-format-missing=false\ncustody-missing=false\ncore-missing=false\ncli-missing=false\n',
+    'source=\nstore-format-missing=false\ncustody-missing=false\nkeeper-missing=false\ncore-missing=false\ncli-missing=false\n',
   )
   assert.match(
     result.stderr,
@@ -961,11 +1047,11 @@ test('the entry point recovers a stuck release by dispatch, publishing only from
   }
   assert.equal(
     reconciliationOutput({ ...dispatch, source: releaseCommit }),
-    `source=${releaseCommit}\nstore-format-missing=false\ncustody-missing=false\ncore-missing=false\ncli-missing=true\n`,
+    `source=${releaseCommit}\nstore-format-missing=false\ncustody-missing=false\nkeeper-missing=false\ncore-missing=false\ncli-missing=true\n`,
   )
   assert.equal(
     reconciliationOutput({ ...dispatch, source: releaseCommit, npmStatus: 404 }),
-    'source=\nstore-format-missing=false\ncustody-missing=false\ncore-missing=false\ncli-missing=false\n',
+    'source=\nstore-format-missing=false\ncustody-missing=false\nkeeper-missing=false\ncore-missing=false\ncli-missing=false\n',
   )
   // npm evidence for a different commit than the dispatched release is rejected outright.
   assert.throws(() => reconciliationOutput({ ...dispatch, source: laterCommit }))

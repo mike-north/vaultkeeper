@@ -20,7 +20,11 @@
   },
   "files": [
     "dist",
-    "wasm",
+    "wasm/package.json",
+    "wasm/vaultkeeper_wasm.js",
+    "wasm/vaultkeeper_wasm.d.ts",
+    "wasm/vaultkeeper_wasm_bg.wasm",
+    "wasm/vaultkeeper_wasm_bg.wasm.d.ts",
     "host/trust-lock.js",
     "LICENSE",
     "README.md"

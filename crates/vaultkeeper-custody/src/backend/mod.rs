@@ -23,6 +23,7 @@ pub use registry::BackendRegistry;
 pub use secret_tool::SecretToolBackend;
 #[doc(hidden)]
 pub use types::FileStoreGuard;
+pub(crate) use types::require_signing_suite;
 pub use types::{
     ApprovalContext, BackendCapabilities, ExecOptions, ExecOutput, FileFingerprint,
     FileFingerprintStatus, HostPlatform, HttpRequest, HttpResponse, KeyUnlock, ListableBackend,

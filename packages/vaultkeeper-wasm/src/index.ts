@@ -198,8 +198,8 @@ function ensureJweString(value: unknown): asserts value is string {
 }
 
 /**
- * One-time secret accessor backed by a {@link WasmAuthorization}. The plaintext
- * is held in WASM memory until `read()` moves it out exactly once.
+ * One-time accessor for a pending capability handle. The keeper releases its
+ * plaintext only through the synchronous bridge call in `read()`.
  */
 class WasmSecretAccessor implements SecretAccessor {
   readonly #auth: WasmAuthorizationInstance
@@ -240,6 +240,7 @@ export class VaultKeeper {
    *
    * @param options - Initialization options (e.g., `skipDoctor`)
    * @param configDir - Override the config directory (default: platform standard)
+   * @throws {@link AuthorizationDeniedError} If a fresh vault's key initialization cannot be recorded.
    */
   static async create(options?: VaultKeeperOptions, configDir?: string): Promise<VaultKeeper> {
     const bindings = await loadWasm()
@@ -339,7 +340,8 @@ export class VaultKeeper {
    * Decrypt and validate a JWE token after checking for published token key changes.
    *
    * The returned `claims` never contain the raw secret value. Read the secret
-   * through the one-time {@link SecretAccessor} on `result.secret`.
+   * through the one-time {@link SecretAccessor} on `result.secret`, which
+   * requires audit acknowledgement and checks token expiry at release.
    *
    * @throws {@link InvalidTokenError} If `jwe` is not a string (e.g. a number,
    *   object, or an un-awaited `setup()` Promise) or is a malformed token
@@ -365,12 +367,13 @@ export class VaultKeeper {
   }
 
   /**
-   * Rotate the encryption key.
+   * Rotate the encryption key after keeper audit acknowledgement.
    *
    * @remarks
    * Persists the new key state to the config directory before resolving, so a
    * later process picks up the rotation — this is why rotation is async here
    * (it was synchronous before key persistence existed).
+   * @throws {@link AuthorizationDeniedError} If the keeper cannot acknowledge the rotation record.
    */
   async rotateKey(): Promise<void> {
     await callAsync(() => this.#inner.rotateKey())
@@ -383,6 +386,7 @@ export class VaultKeeper {
    * Persists the new key state to the config directory before resolving, so a
    * later process picks up the revocation — this is why revocation is async
    * here (it was synchronous before key persistence existed).
+   * The keeper attempts to record revocation and allows it to proceed when audit recording fails.
    */
   async revokeKey(): Promise<void> {
     await callAsync(() => this.#inner.revokeKey())
@@ -395,8 +399,9 @@ export class VaultKeeper {
   }
 
   /**
-   * Store a secret via the file backend.
+   * Store a secret via the file backend after keeper audit acknowledgement.
    *
+   * @throws {@link AuthorizationDeniedError} If the keeper cannot acknowledge the store record.
    * @throws TypeError If `id` or `secret` is not a string (guards the WASM
    *   boundary against a native memory fault).
    */
@@ -407,8 +412,9 @@ export class VaultKeeper {
   }
 
   /**
-   * Retrieve a secret via the file backend.
+   * Retrieve a UTF-8 secret via the file backend after keeper audit acknowledgement.
    *
+   * @throws {@link AuthorizationDeniedError} If the keeper cannot acknowledge an audit record.
    * @throws TypeError If `id` is not a string (guards the WASM boundary against
    *   a native memory fault).
    */
@@ -418,8 +424,9 @@ export class VaultKeeper {
   }
 
   /**
-   * Delete a secret via the file backend.
+   * Delete a secret via the file backend after keeper audit acknowledgement.
    *
+   * @throws {@link AuthorizationDeniedError} If the keeper cannot acknowledge the delete record.
    * @throws TypeError If `id` is not a string (guards the WASM boundary against
    *   a native memory fault).
    */

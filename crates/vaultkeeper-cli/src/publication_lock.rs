@@ -677,7 +677,7 @@ impl LockDirectory {
 
 /// Open a directory for relative mutation without requiring listing permission.
 #[cfg(unix)]
-fn open_searchable_directory(path: &Path) -> io::Result<fs::File> {
+pub(crate) fn open_searchable_directory(path: &Path) -> io::Result<fs::File> {
     use std::os::fd::FromRawFd;
 
     let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;

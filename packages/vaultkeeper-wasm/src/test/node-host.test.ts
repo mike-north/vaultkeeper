@@ -411,11 +411,25 @@ function storeWithNodePermissions(
   allowChild: boolean,
   umask: number,
   dangerouslySkipAclCheck = false,
+  denyCustodyAcl = false,
 ) {
   const script = `
     import * as assert from 'node:assert/strict'
     import { randomUUID } from 'node:crypto'
-    import { VaultKeeper } from ${JSON.stringify(new URL('../index.js', import.meta.url))}
+    import childProcess from 'node:child_process'
+    import { syncBuiltinESMExports } from 'node:module'
+
+    if (${String(denyCustodyAcl)}) {
+      // The synchronous audit sink can still establish file privacy while
+      // custody's asynchronous attempt to remove its staging ACL fails.
+      const original = childProcess.execFile
+      childProcess.execFile = (command, ...args) => {
+        if (command === '/bin/chmod') throw new Error('fixture denied custody ACL removal')
+        return original(command, ...args)
+      }
+      syncBuiltinESMExports()
+    }
+    const { VaultKeeper } = await import(${JSON.stringify(new URL('../index.js', import.meta.url))})
 
     assert.equal(process.permission.has('child'), ${String(allowChild)})
     process.umask(${String(umask)})
@@ -467,7 +481,7 @@ await test(
         if (umask === 0o777) {
           await mkdir(join(directory, 'file'), { mode: 0o700 })
         }
-        const child = storeWithNodePermissions(await realpath(directory), isMac, umask)
+        const child = storeWithNodePermissions(await realpath(directory), true, umask)
         assert.ifError(child.error)
         assert.equal(child.status, 0, child.stderr)
         assert.equal((await stat(join(directory, 'file'))).mode & 0o777, 0o700)
@@ -497,10 +511,12 @@ await test(
       const child = storeWithNodePermissions(await realpath(directory), false, 0o000)
       assert.ifError(child.error)
       assert.equal(child.status, 1, child.stderr)
-      assert.match(child.stderr, /FilesystemError/u)
-      assertAclGuidance(child.stderr)
-      // Every key publication needs the ACL utility, so no key may be
-      // published and no staging entry may be left behind.
+      assert.match(
+        child.stderr,
+        /AuthorizationDeniedError:.*audit record was not acknowledged.*retry/u,
+      )
+      // The recorder needs the ACL utility before any key publication or
+      // staging entry is allowed.
       await assert.rejects(stat(join(directory, 'file', '.key')), { code: 'ENOENT' })
       await assert.rejects(stat(join(directory, '.keys.wrap')), { code: 'ENOENT' })
       const entries = await readdir(directory, { recursive: true })
@@ -586,7 +602,7 @@ await test(
   async () => {
     await withStorage(async (directory) => {
       await grantInheritedRead(directory)
-      const child = storeWithNodePermissions(await realpath(directory), false, 0o000, true)
+      const child = storeWithNodePermissions(await realpath(directory), true, 0o000, true, true)
       assert.ifError(child.error)
       assert.equal(child.status, 0, child.stderr)
       assert.match(child.stderr, /may be readable by other users/u)

@@ -221,6 +221,17 @@ _(Optional)_ Read a regular file of at most `maxBytes` bytes through one handle,
 </td></tr>
 <tr><td>
 
+[recordAudit(line)](./wasm.wasmhostplatform.recordaudit.md)
+
+
+</td><td>
+
+Persist one keeper audit record, supplied as a complete JSON line with its newline. Return true synchronously after the append is durable. Throw when the record cannot be acknowledged. The keeper gates secret release on this acknowledgement, including synchronous accessor reads.
+
+
+</td></tr>
+<tr><td>
+
 [renameFile(from, to)](./wasm.wasmhostplatform.renamefile.md)
 
 

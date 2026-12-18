@@ -37,11 +37,6 @@ pub fn vaultkeeper_core::errors::vault_error_code(&vaultkeeper_custody::errors::
 pub fn vaultkeeper_core::errors::vault_error_fields(&vaultkeeper_custody::errors::VaultError) -> serde_json::map::Map<alloc::string::String, serde_json::value::Value>
 pub mod vaultkeeper_core::identity
 pub mod vaultkeeper_core::identity::handles
-pub enum vaultkeeper_core::identity::handles::StoredClaims
-pub vaultkeeper_core::identity::handles::StoredClaims::Secret(alloc::boxed::Box<vaultkeeper_core::types::VaultClaims>)
-pub vaultkeeper_core::identity::handles::StoredClaims::Signing(vaultkeeper_core::types::SigningClaims)
-impl vaultkeeper_core::identity::handles::StoredClaims
-pub fn vaultkeeper_core::identity::handles::StoredClaims::is_signing(&self) -> bool
 pub struct vaultkeeper_core::identity::handles::HandleId(_)
 impl vaultkeeper_core::identity::handles::HandleId
 pub fn vaultkeeper_core::identity::handles::HandleId::as_str(&self) -> &str
@@ -65,7 +60,6 @@ pub fn vaultkeeper_core::identity::handles::HandleTable::read_secret(&mut self, 
 pub fn vaultkeeper_core::identity::handles::HandleTable::record_usage(&mut self, &str) -> u64
 pub fn vaultkeeper_core::identity::handles::HandleTable::release(&mut self, &vaultkeeper_core::identity::handles::HandleId) -> bool
 pub fn vaultkeeper_core::identity::handles::HandleTable::resolve_secret_claims(&mut self, &vaultkeeper_core::identity::handles::HandleId) -> core::result::Result<vaultkeeper_core::types::VaultClaims, vaultkeeper_custody::errors::VaultError>
-pub fn vaultkeeper_core::identity::handles::HandleTable::resolve_signing_claims(&mut self, &vaultkeeper_core::identity::handles::HandleId) -> core::result::Result<vaultkeeper_core::types::SigningClaims, vaultkeeper_custody::errors::VaultError>
 pub fn vaultkeeper_core::identity::handles::HandleTable::sweep_expired(&mut self) -> usize
 pub const vaultkeeper_core::identity::handles::HANDLE_TABLE_MAX_SIZE: usize
 pub mod vaultkeeper_core::identity::hash
@@ -87,11 +81,6 @@ impl vaultkeeper_core::identity::trust::PendingTrust
 pub async fn vaultkeeper_core::identity::trust::PendingTrust::commit(&self, &dyn vaultkeeper_custody::backend::types::HostPlatform) -> core::result::Result<(), vaultkeeper_custody::errors::VaultError>
 pub async fn vaultkeeper_core::identity::trust::verify_trust(&dyn vaultkeeper_custody::backend::types::HostPlatform, &str, core::option::Option<&vaultkeeper_core::identity::TrustOptions>) -> core::result::Result<vaultkeeper_core::identity::TrustVerificationResult, vaultkeeper_custody::errors::VaultError>
 pub async fn vaultkeeper_core::identity::trust::verify_trust_pending(&dyn vaultkeeper_custody::backend::types::HostPlatform, &str, core::option::Option<&vaultkeeper_core::identity::TrustOptions>) -> core::result::Result<vaultkeeper_core::identity::trust::PendingTrust, vaultkeeper_custody::errors::VaultError>
-pub enum vaultkeeper_core::identity::StoredClaims
-pub vaultkeeper_core::identity::StoredClaims::Secret(alloc::boxed::Box<vaultkeeper_core::types::VaultClaims>)
-pub vaultkeeper_core::identity::StoredClaims::Signing(vaultkeeper_core::types::SigningClaims)
-impl vaultkeeper_core::identity::handles::StoredClaims
-pub fn vaultkeeper_core::identity::handles::StoredClaims::is_signing(&self) -> bool
 pub struct vaultkeeper_core::identity::HandleId(_)
 impl vaultkeeper_core::identity::handles::HandleId
 pub fn vaultkeeper_core::identity::handles::HandleId::as_str(&self) -> &str
@@ -115,7 +104,6 @@ pub fn vaultkeeper_core::identity::handles::HandleTable::read_secret(&mut self, 
 pub fn vaultkeeper_core::identity::handles::HandleTable::record_usage(&mut self, &str) -> u64
 pub fn vaultkeeper_core::identity::handles::HandleTable::release(&mut self, &vaultkeeper_core::identity::handles::HandleId) -> bool
 pub fn vaultkeeper_core::identity::handles::HandleTable::resolve_secret_claims(&mut self, &vaultkeeper_core::identity::handles::HandleId) -> core::result::Result<vaultkeeper_core::types::VaultClaims, vaultkeeper_custody::errors::VaultError>
-pub fn vaultkeeper_core::identity::handles::HandleTable::resolve_signing_claims(&mut self, &vaultkeeper_core::identity::handles::HandleId) -> core::result::Result<vaultkeeper_core::types::SigningClaims, vaultkeeper_custody::errors::VaultError>
 pub fn vaultkeeper_core::identity::handles::HandleTable::sweep_expired(&mut self) -> usize
 pub struct vaultkeeper_core::identity::IdentityInfo
 pub vaultkeeper_core::identity::IdentityInfo::hash: alloc::string::String
@@ -387,12 +375,12 @@ pub fn vaultkeeper_core::profile::render_show(&vaultkeeper_core::profile::loader
 pub fn vaultkeeper_core::profile::scaffold_profile(&str) -> vaultkeeper_core::profile::types::ProfileFile
 pub fn vaultkeeper_core::profile::validate_profile_name(&str) -> core::result::Result<(), vaultkeeper_custody::errors::VaultError>
 pub mod vaultkeeper_core::resolve
-pub struct vaultkeeper_core::resolve::ResolveOptions<'a>
-pub vaultkeeper_core::resolve::ResolveOptions::backend: &'a dyn vaultkeeper_custody::backend::types::SecretBackend
+pub struct vaultkeeper_core::resolve::ResolveOptions<'a, A>
 pub vaultkeeper_core::resolve::ResolveOptions::executable_identity: core::option::Option<vaultkeeper_core::identity::IdentityInfo>
 pub vaultkeeper_core::resolve::ResolveOptions::host: &'a dyn vaultkeeper_custody::backend::types::HostPlatform
+pub vaultkeeper_core::resolve::ResolveOptions::keeper: &'a vaultkeeper_keeper::flow::Keeper<A>
 pub vaultkeeper_core::resolve::ResolveOptions::vault: &'a mut vaultkeeper_core::vault::VaultKeeper
-pub async fn vaultkeeper_core::resolve::resolve_profile(&vaultkeeper_core::profile::loader::LoadedProfile, &mut vaultkeeper_core::resolve::ResolveOptions<'_>) -> core::result::Result<vaultkeeper_core::resolve::ResolvedEnv, vaultkeeper_custody::errors::VaultError>
+pub async fn vaultkeeper_core::resolve::resolve_profile<A: vaultkeeper_keeper::audit::AuditSink>(&vaultkeeper_core::profile::loader::LoadedProfile, &mut vaultkeeper_core::resolve::ResolveOptions<'_, A>) -> core::result::Result<vaultkeeper_core::resolve::ResolvedEnv, vaultkeeper_custody::errors::VaultError>
 pub type vaultkeeper_core::resolve::ResolvedEnv = std::collections::hash::map::HashMap<alloc::string::String, alloc::string::String>
 pub mod vaultkeeper_core::run
 pub struct vaultkeeper_core::run::RunPlan
@@ -412,7 +400,6 @@ pub fn vaultkeeper_core::run::render_token_dry_run(&str, &vaultkeeper_core::run:
 pub fn vaultkeeper_core::run::validate_as_var_name(&str) -> core::result::Result<(), vaultkeeper_custody::errors::VaultError>
 pub mod vaultkeeper_core::signing
 pub use vaultkeeper_core::signing::ml_dsa
-pub async fn vaultkeeper_core::signing::create_detached_jws<B>(&B, &vaultkeeper_custody::types::SigningPublicKey, &str, &[u8]) -> core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError> where B: vaultkeeper_custody::backend::types::SigningBackend + ?core::marker::Sized
 pub fn vaultkeeper_core::signing::verify_detached_jws(&vaultkeeper_core::types::VerifyRequest) -> core::result::Result<bool, vaultkeeper_custody::errors::VaultError>
 pub mod vaultkeeper_core::types
 pub use vaultkeeper_core::types::BackendConfig
@@ -475,9 +462,6 @@ pub fn vaultkeeper_core::types::SecretAccessor::new(alloc::vec::Vec<u8>) -> Self
 pub fn vaultkeeper_core::types::SecretAccessor::read<F, R>(&mut self, F) -> core::result::Result<R, vaultkeeper_custody::errors::VaultError> where F: core::ops::function::FnOnce(&[u8]) -> R
 impl core::ops::drop::Drop for vaultkeeper_core::types::SecretAccessor
 pub fn vaultkeeper_core::types::SecretAccessor::drop(&mut self)
-pub struct vaultkeeper_core::types::SigningClaims
-pub vaultkeeper_core::types::SigningClaims::backend_ref: alloc::string::String
-pub vaultkeeper_core::types::SigningClaims::kid: alloc::string::String
 pub struct vaultkeeper_core::types::VaultClaims
 pub vaultkeeper_core::types::VaultClaims::bkd: core::option::Option<alloc::string::String>
 pub vaultkeeper_core::types::VaultClaims::exe: alloc::string::String
@@ -512,6 +496,10 @@ pub vaultkeeper_core::types::VerifyRequest::jws: alloc::string::String
 pub vaultkeeper_core::types::VerifyRequest::payload: alloc::vec::Vec<u8>
 pub vaultkeeper_core::types::VerifyRequest::public_key: alloc::string::String
 pub mod vaultkeeper_core::vault
+pub struct vaultkeeper_core::vault::EmbeddedToken
+impl vaultkeeper_core::vault::EmbeddedToken
+pub fn vaultkeeper_core::vault::EmbeddedToken::handle_id(&self) -> &vaultkeeper_core::identity::handles::HandleId
+pub fn vaultkeeper_core::vault::EmbeddedToken::release(self, &mut vaultkeeper_core::vault::VaultKeeper, impl core::ops::function::FnMut(&vaultkeeper_keeper::audit::AuditRecord) -> core::result::Result<(), vaultkeeper_custody::errors::VaultError>) -> core::result::Result<zeroize::Zeroizing<alloc::string::String>, vaultkeeper_custody::errors::VaultError>
 pub struct vaultkeeper_core::vault::MintLeaseOptions<'a>
 pub vaultkeeper_core::vault::MintLeaseOptions::entry_name: &'a str
 pub vaultkeeper_core::vault::MintLeaseOptions::interactive: bool
@@ -522,6 +510,9 @@ pub vaultkeeper_core::vault::MintLeaseOptions::source: &'a vaultkeeper_core::pro
 pub vaultkeeper_core::vault::MintLeaseOptions::trust_tier: vaultkeeper_core::types::TrustTier
 pub vaultkeeper_core::vault::MintLeaseOptions::ttl_seconds: u64
 pub vaultkeeper_core::vault::MintLeaseOptions::use_limit: core::option::Option<u64>
+pub struct vaultkeeper_core::vault::NativeToken<'a>
+impl vaultkeeper_core::vault::NativeToken<'_>
+pub async fn vaultkeeper_core::vault::NativeToken<'_>::release(self, &impl vaultkeeper_keeper::audit::AuditSink, &impl vaultkeeper_core::vault::NativeTokenAdmission) -> core::result::Result<vaultkeeper_custody::types::SecretValue, vaultkeeper_custody::errors::VaultError>
 pub struct vaultkeeper_core::vault::SetupOptions
 pub vaultkeeper_core::vault::SetupOptions::backend_type: core::option::Option<alloc::string::String>
 pub vaultkeeper_core::vault::SetupOptions::executable_path: core::option::Option<alloc::string::String>
@@ -535,24 +526,32 @@ pub async fn vaultkeeper_core::vault::VaultKeeper::authorize(&mut self, &dyn vau
 pub fn vaultkeeper_core::vault::VaultKeeper::config(&self) -> &vaultkeeper_core::types::VaultConfig
 pub async fn vaultkeeper_core::vault::VaultKeeper::doctor(&dyn vaultkeeper_custody::backend::types::HostPlatform) -> vaultkeeper_core::types::PreflightResult
 pub async fn vaultkeeper_core::vault::VaultKeeper::init(&dyn vaultkeeper_custody::backend::types::HostPlatform, core::option::Option<vaultkeeper_core::vault::VaultKeeperOptions>) -> core::result::Result<Self, vaultkeeper_custody::errors::VaultError>
+pub async fn vaultkeeper_core::vault::VaultKeeper::init_governed(&dyn vaultkeeper_custody::backend::types::HostPlatform, core::option::Option<vaultkeeper_core::vault::VaultKeeperOptions>, alloc::sync::Arc<dyn vaultkeeper_keeper::audit::AuditSink>) -> core::result::Result<Self, vaultkeeper_custody::errors::VaultError>
 pub fn vaultkeeper_core::vault::VaultKeeper::key_manager(&self) -> &vaultkeeper_core::keys::KeyManager
 pub fn vaultkeeper_core::vault::VaultKeeper::key_manager_mut(&mut self) -> &mut vaultkeeper_core::keys::KeyManager
-pub async fn vaultkeeper_core::vault::VaultKeeper::mint_signing_lease(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform, &dyn vaultkeeper_custody::backend::types::SigningBackend, &vaultkeeper_core::vault::MintLeaseOptions<'_>) -> core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>
+pub async fn vaultkeeper_core::vault::VaultKeeper::mint_signing_lease(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform, &vaultkeeper_keeper::signing::SigningKeeper<impl vaultkeeper_keeper::audit::AuditSink>, &vaultkeeper_core::vault::MintLeaseOptions<'_>) -> core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>
 pub fn vaultkeeper_core::vault::VaultKeeper::read_secret(&mut self, &vaultkeeper_core::identity::handles::HandleId) -> core::result::Result<zeroize::Zeroizing<alloc::string::String>, vaultkeeper_custody::errors::VaultError>
-pub async fn vaultkeeper_core::vault::VaultKeeper::redeem_signing_lease(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform, &str) -> core::result::Result<(vaultkeeper_core::identity::handles::HandleId, vaultkeeper_core::types::SigningClaims, vaultkeeper_core::types::VaultResponse), vaultkeeper_custody::errors::VaultError>
+pub async fn vaultkeeper_core::vault::VaultKeeper::redeem_signing_lease(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform, &str) -> core::result::Result<(vaultkeeper_core::identity::handles::HandleId, vaultkeeper_core::types::VaultResponse), vaultkeeper_custody::errors::VaultError>
 pub fn vaultkeeper_core::vault::VaultKeeper::release_handle(&mut self, &vaultkeeper_core::identity::handles::HandleId) -> bool
 pub fn vaultkeeper_core::vault::VaultKeeper::resolve_secret_claims(&mut self, &vaultkeeper_core::identity::handles::HandleId) -> core::result::Result<vaultkeeper_core::types::VaultClaims, vaultkeeper_custody::errors::VaultError>
-pub fn vaultkeeper_core::vault::VaultKeeper::resolve_signing_claims(&mut self, &vaultkeeper_core::identity::handles::HandleId) -> core::result::Result<vaultkeeper_core::types::SigningClaims, vaultkeeper_custody::errors::VaultError>
 pub async fn vaultkeeper_core::vault::VaultKeeper::revoke_key(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform) -> core::result::Result<(), vaultkeeper_custody::errors::VaultError>
 pub async fn vaultkeeper_core::vault::VaultKeeper::revoke_lease_jti(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform, &str, u64) -> core::result::Result<(), vaultkeeper_custody::errors::VaultError>
 pub async fn vaultkeeper_core::vault::VaultKeeper::revoke_lease_key(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform, &str) -> core::result::Result<(), vaultkeeper_custody::errors::VaultError>
 pub async fn vaultkeeper_core::vault::VaultKeeper::rotate_key(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform) -> core::result::Result<(), vaultkeeper_custody::errors::VaultError>
 pub async fn vaultkeeper_core::vault::VaultKeeper::setup(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform, &str, &str, core::option::Option<&vaultkeeper_core::vault::SetupOptions>) -> core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>
+pub async fn vaultkeeper_core::vault::VaultKeeper::sign_with_handle(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform, &vaultkeeper_keeper::signing::SigningKeeper<impl vaultkeeper_keeper::audit::AuditSink>, &vaultkeeper_core::identity::handles::HandleId, &[u8], bool) -> core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>
 pub fn vaultkeeper_core::vault::VaultKeeper::sweep_expired_handles(&mut self) -> usize
 pub async fn vaultkeeper_core::vault::VaultKeeper::validate_lease_revocation(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform, &vaultkeeper_core::types::VaultClaims) -> core::result::Result<(), vaultkeeper_custody::errors::VaultError>
+impl vaultkeeper_core::vault::VaultKeeper
+pub async fn vaultkeeper_core::vault::VaultKeeper::authorize_embedded_token(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform, &str) -> core::result::Result<(vaultkeeper_core::vault::EmbeddedToken, vaultkeeper_core::types::VaultClaims, vaultkeeper_core::types::VaultResponse), vaultkeeper_custody::errors::VaultError>
+impl vaultkeeper_core::vault::VaultKeeper
+pub async fn vaultkeeper_core::vault::VaultKeeper::authorize_native_token<'a>(&'a mut self, &'a dyn vaultkeeper_custody::backend::types::HostPlatform, &'a str, &str) -> core::result::Result<vaultkeeper_core::vault::NativeToken<'a>, vaultkeeper_custody::errors::VaultError>
 pub struct vaultkeeper_core::vault::VaultKeeperOptions
 pub vaultkeeper_core::vault::VaultKeeperOptions::config: core::option::Option<vaultkeeper_core::types::VaultConfig>
 pub vaultkeeper_core::vault::VaultKeeperOptions::skip_doctor: bool
+pub trait vaultkeeper_core::vault::NativeTokenAdmission: core::marker::Sync
+pub fn vaultkeeper_core::vault::NativeTokenAdmission::recheck_key<'life0, 'life1, 'life2, 'life3, 'async_trait>(&'life0 self, &'life1 dyn vaultkeeper_custody::backend::types::HostPlatform, &'life2 str, &'life3 mut vaultkeeper_core::keys::KeyManager) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait, 'life3: 'async_trait
+pub fn vaultkeeper_core::vault::NativeTokenAdmission::reserve<'life0, 'life1, 'life2, 'life3, 'life4, 'async_trait>(&'life0 self, &'life1 dyn vaultkeeper_custody::backend::types::HostPlatform, &'life2 str, &'life3 vaultkeeper_core::types::VaultClaims, &'life4 mut vaultkeeper_core::keys::KeyManager) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), vaultkeeper_custody::errors::VaultError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait, 'life3: 'async_trait, 'life4: 'async_trait
 pub async fn vaultkeeper_core::vault::enforce_presence_requirement(&dyn vaultkeeper_custody::backend::types::SecretBackend, vaultkeeper_custody::backend::types::PresenceOperation, core::option::Option<bool>) -> core::result::Result<(), vaultkeeper_custody::errors::VaultError>
 pub enum vaultkeeper_core::ClaimsKind
 pub vaultkeeper_core::ClaimsKind::Secret
@@ -565,11 +564,6 @@ pub enum vaultkeeper_core::PreflightCheckStatus
 pub vaultkeeper_core::PreflightCheckStatus::Missing
 pub vaultkeeper_core::PreflightCheckStatus::Ok
 pub vaultkeeper_core::PreflightCheckStatus::VersionUnsupported
-pub enum vaultkeeper_core::StoredClaims
-pub vaultkeeper_core::StoredClaims::Secret(alloc::boxed::Box<vaultkeeper_core::types::VaultClaims>)
-pub vaultkeeper_core::StoredClaims::Signing(vaultkeeper_core::types::SigningClaims)
-impl vaultkeeper_core::identity::handles::StoredClaims
-pub fn vaultkeeper_core::identity::handles::StoredClaims::is_signing(&self) -> bool
 pub enum vaultkeeper_core::TrustTier
 pub vaultkeeper_core::TrustTier::Dev = 3
 pub vaultkeeper_core::TrustTier::Sigstore = 1
@@ -611,7 +605,6 @@ pub fn vaultkeeper_core::identity::handles::HandleTable::read_secret(&mut self, 
 pub fn vaultkeeper_core::identity::handles::HandleTable::record_usage(&mut self, &str) -> u64
 pub fn vaultkeeper_core::identity::handles::HandleTable::release(&mut self, &vaultkeeper_core::identity::handles::HandleId) -> bool
 pub fn vaultkeeper_core::identity::handles::HandleTable::resolve_secret_claims(&mut self, &vaultkeeper_core::identity::handles::HandleId) -> core::result::Result<vaultkeeper_core::types::VaultClaims, vaultkeeper_custody::errors::VaultError>
-pub fn vaultkeeper_core::identity::handles::HandleTable::resolve_signing_claims(&mut self, &vaultkeeper_core::identity::handles::HandleId) -> core::result::Result<vaultkeeper_core::types::SigningClaims, vaultkeeper_custody::errors::VaultError>
 pub fn vaultkeeper_core::identity::handles::HandleTable::sweep_expired(&mut self) -> usize
 pub struct vaultkeeper_core::LeasePresence
 pub vaultkeeper_core::LeasePresence::at: u64
@@ -628,10 +621,10 @@ pub vaultkeeper_core::PreflightResult::checks: alloc::vec::Vec<vaultkeeper_core:
 pub vaultkeeper_core::PreflightResult::next_steps: alloc::vec::Vec<alloc::string::String>
 pub vaultkeeper_core::PreflightResult::ready: bool
 pub vaultkeeper_core::PreflightResult::warnings: alloc::vec::Vec<alloc::string::String>
-pub struct vaultkeeper_core::ResolveOptions<'a>
-pub vaultkeeper_core::ResolveOptions::backend: &'a dyn vaultkeeper_custody::backend::types::SecretBackend
+pub struct vaultkeeper_core::ResolveOptions<'a, A>
 pub vaultkeeper_core::ResolveOptions::executable_identity: core::option::Option<vaultkeeper_core::identity::IdentityInfo>
 pub vaultkeeper_core::ResolveOptions::host: &'a dyn vaultkeeper_custody::backend::types::HostPlatform
+pub vaultkeeper_core::ResolveOptions::keeper: &'a vaultkeeper_keeper::flow::Keeper<A>
 pub vaultkeeper_core::ResolveOptions::vault: &'a mut vaultkeeper_core::vault::VaultKeeper
 pub struct vaultkeeper_core::RunPlan
 pub vaultkeeper_core::RunPlan::ad_hoc: alloc::collections::btree::set::BTreeSet<alloc::string::String>
@@ -648,9 +641,6 @@ pub fn vaultkeeper_core::types::SecretAccessor::drop(&mut self)
 pub struct vaultkeeper_core::SetEntry
 pub vaultkeeper_core::SetEntry::secret_name: alloc::string::String
 pub vaultkeeper_core::SetEntry::var: alloc::string::String
-pub struct vaultkeeper_core::SigningClaims
-pub vaultkeeper_core::SigningClaims::backend_ref: alloc::string::String
-pub vaultkeeper_core::SigningClaims::kid: alloc::string::String
 pub struct vaultkeeper_core::VaultClaims
 pub vaultkeeper_core::VaultClaims::bkd: core::option::Option<alloc::string::String>
 pub vaultkeeper_core::VaultClaims::exe: alloc::string::String
@@ -680,21 +670,26 @@ pub async fn vaultkeeper_core::vault::VaultKeeper::authorize(&mut self, &dyn vau
 pub fn vaultkeeper_core::vault::VaultKeeper::config(&self) -> &vaultkeeper_core::types::VaultConfig
 pub async fn vaultkeeper_core::vault::VaultKeeper::doctor(&dyn vaultkeeper_custody::backend::types::HostPlatform) -> vaultkeeper_core::types::PreflightResult
 pub async fn vaultkeeper_core::vault::VaultKeeper::init(&dyn vaultkeeper_custody::backend::types::HostPlatform, core::option::Option<vaultkeeper_core::vault::VaultKeeperOptions>) -> core::result::Result<Self, vaultkeeper_custody::errors::VaultError>
+pub async fn vaultkeeper_core::vault::VaultKeeper::init_governed(&dyn vaultkeeper_custody::backend::types::HostPlatform, core::option::Option<vaultkeeper_core::vault::VaultKeeperOptions>, alloc::sync::Arc<dyn vaultkeeper_keeper::audit::AuditSink>) -> core::result::Result<Self, vaultkeeper_custody::errors::VaultError>
 pub fn vaultkeeper_core::vault::VaultKeeper::key_manager(&self) -> &vaultkeeper_core::keys::KeyManager
 pub fn vaultkeeper_core::vault::VaultKeeper::key_manager_mut(&mut self) -> &mut vaultkeeper_core::keys::KeyManager
-pub async fn vaultkeeper_core::vault::VaultKeeper::mint_signing_lease(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform, &dyn vaultkeeper_custody::backend::types::SigningBackend, &vaultkeeper_core::vault::MintLeaseOptions<'_>) -> core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>
+pub async fn vaultkeeper_core::vault::VaultKeeper::mint_signing_lease(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform, &vaultkeeper_keeper::signing::SigningKeeper<impl vaultkeeper_keeper::audit::AuditSink>, &vaultkeeper_core::vault::MintLeaseOptions<'_>) -> core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>
 pub fn vaultkeeper_core::vault::VaultKeeper::read_secret(&mut self, &vaultkeeper_core::identity::handles::HandleId) -> core::result::Result<zeroize::Zeroizing<alloc::string::String>, vaultkeeper_custody::errors::VaultError>
-pub async fn vaultkeeper_core::vault::VaultKeeper::redeem_signing_lease(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform, &str) -> core::result::Result<(vaultkeeper_core::identity::handles::HandleId, vaultkeeper_core::types::SigningClaims, vaultkeeper_core::types::VaultResponse), vaultkeeper_custody::errors::VaultError>
+pub async fn vaultkeeper_core::vault::VaultKeeper::redeem_signing_lease(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform, &str) -> core::result::Result<(vaultkeeper_core::identity::handles::HandleId, vaultkeeper_core::types::VaultResponse), vaultkeeper_custody::errors::VaultError>
 pub fn vaultkeeper_core::vault::VaultKeeper::release_handle(&mut self, &vaultkeeper_core::identity::handles::HandleId) -> bool
 pub fn vaultkeeper_core::vault::VaultKeeper::resolve_secret_claims(&mut self, &vaultkeeper_core::identity::handles::HandleId) -> core::result::Result<vaultkeeper_core::types::VaultClaims, vaultkeeper_custody::errors::VaultError>
-pub fn vaultkeeper_core::vault::VaultKeeper::resolve_signing_claims(&mut self, &vaultkeeper_core::identity::handles::HandleId) -> core::result::Result<vaultkeeper_core::types::SigningClaims, vaultkeeper_custody::errors::VaultError>
 pub async fn vaultkeeper_core::vault::VaultKeeper::revoke_key(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform) -> core::result::Result<(), vaultkeeper_custody::errors::VaultError>
 pub async fn vaultkeeper_core::vault::VaultKeeper::revoke_lease_jti(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform, &str, u64) -> core::result::Result<(), vaultkeeper_custody::errors::VaultError>
 pub async fn vaultkeeper_core::vault::VaultKeeper::revoke_lease_key(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform, &str) -> core::result::Result<(), vaultkeeper_custody::errors::VaultError>
 pub async fn vaultkeeper_core::vault::VaultKeeper::rotate_key(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform) -> core::result::Result<(), vaultkeeper_custody::errors::VaultError>
 pub async fn vaultkeeper_core::vault::VaultKeeper::setup(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform, &str, &str, core::option::Option<&vaultkeeper_core::vault::SetupOptions>) -> core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>
+pub async fn vaultkeeper_core::vault::VaultKeeper::sign_with_handle(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform, &vaultkeeper_keeper::signing::SigningKeeper<impl vaultkeeper_keeper::audit::AuditSink>, &vaultkeeper_core::identity::handles::HandleId, &[u8], bool) -> core::result::Result<alloc::string::String, vaultkeeper_custody::errors::VaultError>
 pub fn vaultkeeper_core::vault::VaultKeeper::sweep_expired_handles(&mut self) -> usize
 pub async fn vaultkeeper_core::vault::VaultKeeper::validate_lease_revocation(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform, &vaultkeeper_core::types::VaultClaims) -> core::result::Result<(), vaultkeeper_custody::errors::VaultError>
+impl vaultkeeper_core::vault::VaultKeeper
+pub async fn vaultkeeper_core::vault::VaultKeeper::authorize_embedded_token(&mut self, &dyn vaultkeeper_custody::backend::types::HostPlatform, &str) -> core::result::Result<(vaultkeeper_core::vault::EmbeddedToken, vaultkeeper_core::types::VaultClaims, vaultkeeper_core::types::VaultResponse), vaultkeeper_custody::errors::VaultError>
+impl vaultkeeper_core::vault::VaultKeeper
+pub async fn vaultkeeper_core::vault::VaultKeeper::authorize_native_token<'a>(&'a mut self, &'a dyn vaultkeeper_custody::backend::types::HostPlatform, &'a str, &str) -> core::result::Result<vaultkeeper_core::vault::NativeToken<'a>, vaultkeeper_custody::errors::VaultError>
 pub struct vaultkeeper_core::VaultResponse
 pub vaultkeeper_core::VaultResponse::key_status: vaultkeeper_core::types::KeyStatus
 pub vaultkeeper_core::VaultResponse::rotated_jwt: core::option::Option<alloc::string::String>
@@ -709,5 +704,5 @@ pub async fn vaultkeeper_core::enforce_presence_requirement(&dyn vaultkeeper_cus
 pub fn vaultkeeper_core::file_only_degradation_applies(&vaultkeeper_core::run::RunPlan, &str) -> bool
 pub fn vaultkeeper_core::parse_set_flag(&str) -> core::result::Result<vaultkeeper_core::run::SetEntry, vaultkeeper_custody::errors::VaultError>
 pub fn vaultkeeper_core::render_dry_run(&vaultkeeper_core::run::RunPlan, &str, bool) -> alloc::string::String
-pub async fn vaultkeeper_core::resolve_profile(&vaultkeeper_core::profile::loader::LoadedProfile, &mut vaultkeeper_core::resolve::ResolveOptions<'_>) -> core::result::Result<vaultkeeper_core::resolve::ResolvedEnv, vaultkeeper_custody::errors::VaultError>
+pub async fn vaultkeeper_core::resolve_profile<A: vaultkeeper_keeper::audit::AuditSink>(&vaultkeeper_core::profile::loader::LoadedProfile, &mut vaultkeeper_core::resolve::ResolveOptions<'_, A>) -> core::result::Result<vaultkeeper_core::resolve::ResolvedEnv, vaultkeeper_custody::errors::VaultError>
 pub type vaultkeeper_core::ResolvedEnv = std::collections::hash::map::HashMap<alloc::string::String, alloc::string::String>

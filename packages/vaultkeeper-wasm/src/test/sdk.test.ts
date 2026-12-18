@@ -346,6 +346,10 @@ describe('@vaultkeeper/wasm SDK', () => {
           executable.hash,
         ])
         assert.ok((await stat(join(real, 'config', '.keys.wrap'))).isFile())
+        assert.match(
+          await readFile(join(real, 'config', 'keeper-audit-node.jsonl'), 'utf8'),
+          /"outcome":"decision"/,
+        )
         assert.ok(!(await readdir(dir)).includes('config'))
       })
     },
@@ -945,7 +949,7 @@ describe('@vaultkeeper/wasm SDK', () => {
         ),
         { vaultErrorCode: 'filesystem', code: 'ENOSPC', message: /disk full/ },
       )
-      assert.deepEqual(await readdir(dir), [])
+      assert.deepEqual(await readdir(dir), ['keeper-audit-node.jsonl'])
     })
   })
 
@@ -1016,6 +1020,8 @@ describe('@vaultkeeper/wasm SDK', () => {
 
       host.fileExists = (path: string) => Promise.resolve(files.has(path))
       host.fileFingerprint = memoryFingerprints(files)
+      // Keep the file adapter virtual while acknowledging its keeper records.
+      host.recordAudit = () => true
       host.readFile = (path: string): Promise<Uint8Array> => {
         const content = files.get(path)
         if (content !== undefined) return Promise.resolve(content)
@@ -1088,6 +1094,7 @@ describe('@vaultkeeper/wasm SDK', () => {
             const key = await readFile(keyPath)
             assert.equal(key.byteLength, 32)
             if (state === 'repair') assert.deepEqual(key, candidate)
+            assert.match(await readFile(join(target, '.vka'), 'utf8'), /"outcome":"decision"/)
           } finally {
             vault.dispose()
           }
@@ -3101,6 +3108,8 @@ describe('@vaultkeeper/wasm security parity (issue #66)', () => {
             err instanceof VaultError &&
             /Cannot return secret as text.*requires UTF-8.*Use a UTF-8 secret/.test(err.message),
         )
+        const audit = await readFile(join(dir, 'keeper-audit-node.jsonl'), 'utf8')
+        assert.match(audit.trimEnd().split('\n').at(-1) ?? '', /"outcome":"voided"/)
       } finally {
         key.fill(0)
         vault.dispose()

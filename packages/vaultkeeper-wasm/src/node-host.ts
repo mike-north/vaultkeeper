@@ -29,6 +29,7 @@ import { homedir, platform as osPlatform } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { lockTrustManifest } from '../host/trust-lock.js'
+import { appendKeeperAudit } from './node-audit.js'
 import { LockingNotSupportedError, VaultError } from './errors.js'
 import {
   PublicationLockTimeoutError,
@@ -700,6 +701,9 @@ function legacyFileStoreDirFor(home: string): string | undefined {
  * Override with `VAULTKEEPER_CONFIG_DIR` environment variable.
  * Pass dangerouslySkipAclCheck in options to permit writes with a warning
  * when the host cannot remove inherited macOS ACLs from its staging directory.
+ * With the Node permission model on macOS, the audit sink requires
+ * --allow-child-process to maintain audit file privacy even when the custody
+ * staging option is set.
  *
  * @public
  */
@@ -733,6 +737,12 @@ export function createNodeHost(
   }
   const host: WasmHostPlatform = {
     ...filesystemOwnership,
+    recordAudit(line) {
+      // The receiver is the active host, including hosts composed by spreading
+      // this one and overriding configDir.
+      return appendKeeperAudit(this.configDir(), line)
+    },
+
     async exec(
       cmd: string,
       args: string[],

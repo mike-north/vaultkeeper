@@ -24,11 +24,11 @@ const roundTrip = `
   import { join } from 'node:path'
   const [entry, dir, sdk, policy] = process.argv.slice(2)
   if (policy === 'permission') {
-    assert.equal(process.permission.has('child'), process.platform === 'darwin')
+    assert.equal(process.permission.has('child'), process.platform === 'darwin' || sdk === 'wasm')
   } else {
     assert.equal(globalThis.vaultkeeperTestPreloaded, true)
   }
-  const { VaultKeeper } = await import(entry)
+  const { VaultKeeper, AuthorizationDeniedError } = await import(entry)
   const open = () => sdk === 'wasm'
     ? VaultKeeper.create({ skipDoctor: true }, dir)
     : VaultKeeper.init({ configDir: dir, skipDoctor: true })
@@ -47,7 +47,12 @@ const roundTrip = `
     const { token } = await reopened.authorize(jwe)
     reopened.getSecret(token).read((value) => assert.equal(value.toString(), 'fixture'))
   }
-  assert.deepEqual((await readdir(dir)).sort(), ['.keys.wrap', 'file', 'keys.enc'])
+  const vaultFiles = ['.keys.wrap', 'file', 'keys.enc']
+  if (sdk === 'wasm') {
+    vaultFiles.push('keeper-audit-node.jsonl')
+    assert.equal((await stat(join(dir, 'keeper-audit-node.jsonl'))).mode & 0o777, 0o600)
+  }
+  assert.deepEqual((await readdir(dir)).sort(), vaultFiles.sort())
   const records = sdk === 'wasm' ? ['.keep', '.key', '78.enc'] : ['.key', '78.enc']
   assert.deepEqual((await readdir(join(dir, 'file'))).sort(), records)
   for (const file of ['.keys.wrap', 'keys.enc', 'file/.key']) {
@@ -69,7 +74,9 @@ describe.skipIf(process.platform === 'win32')('Node SDK publication in long dire
       { length: 980, policy: 'permission' },
       { length: 980, policy: 'preload' },
       // The nested lock marker exceeds Darwin's limit while the vault files fit.
-      ...(process.platform === 'darwin' ? [{ length: 1000, policy: 'preload' }] : []),
+      ...(process.platform === 'darwin'
+        ? [{ length: sdk === 'wasm' ? 999 : 1000, policy: 'preload' }]
+        : []),
     ])('stores and reopens at $length bytes under $policy', async ({ length, policy }) => {
       const root = await mkdtemp(join(tmpdir(), 'vk-node-publication-'))
       try {
@@ -88,7 +95,9 @@ describe.skipIf(process.platform === 'win32')('Node SDK publication in long dire
                 permissionFlag,
                 '--allow-fs-read=*',
                 `--allow-fs-write=${canonical}`,
-                ...(process.platform === 'darwin' ? ['--allow-child-process'] : []),
+                ...(process.platform === 'darwin' || sdk === 'wasm'
+                  ? ['--allow-child-process']
+                  : []),
               ]
             : []
         await promisify(execFile)(
