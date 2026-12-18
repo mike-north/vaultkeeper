@@ -378,7 +378,9 @@ launch. Failed releases leave the admission debit in effect. The keeper
 length-frames the domain `vaultkeeper-ts-sealed-release-v1`, the operation
 (`read`, `fetch`, or `exec`), the JSON string encoding of the asset, and the
 original compact JWE. The log records the digest and attempt metadata. The
-`HostSealedSecret` adapter takes admission facts from a trusted Node SDK.
+`HostSealedSecret` adapter takes admission facts from a trusted Node SDK. Its
+`SealedSecretKey` supplies a fresh writable copy of the key for each export;
+the adapter clears that copy after use, including when decryption fails.
 
 An embedded WASM host must implement `WasmHostPlatform.recordAudit(line: string): true`.
 The keeper supplies a schema-versioned JSON line with its newline and no secret value or

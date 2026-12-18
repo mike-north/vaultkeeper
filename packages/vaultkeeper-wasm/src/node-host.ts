@@ -293,7 +293,7 @@ async function openFailedOnNonRegularFile(err: unknown, path: string): Promise<b
  */
 export interface BoundedReadSource {
   read(
-    buffer: Buffer,
+    buffer: Uint8Array,
     offset: number,
     length: number,
     position: null,
@@ -314,7 +314,7 @@ export async function readBounded(
   path: string,
   maxBytes: number,
   sizeHint: number,
-): Promise<Buffer> {
+): Promise<Uint8Array> {
   // One byte past the expected size detects a file that grew.
   let buffer = Buffer.alloc(Math.min(Math.max(sizeHint, 0), maxBytes) + 1)
   let total = 0
@@ -408,7 +408,7 @@ async function readRegularFileOnce(
         : await readBounded(handle, path, maxBytes, Number(opened.size))
     try {
       if ((await handle.stat({ bigint: true })).nlink > 1n) throw hardLinkedFile(path)
-      return bytes
+      return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
     } catch (err) {
       bytes.fill(0)
       throw err

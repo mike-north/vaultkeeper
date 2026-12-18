@@ -695,6 +695,17 @@ Overall preflight result.
 </td></tr>
 <tr><td>
 
+[SealedSecretKey](./wasm.sealedsecretkey.md)
+
+
+</td><td>
+
+Supplies an independent copy of the capability key for sealed delivery. The returned bytes are cleared after each use, including failed decryption.
+
+
+</td></tr>
+<tr><td>
+
 [SecretAccessor](./wasm.secretaccessor.md)
 
 
