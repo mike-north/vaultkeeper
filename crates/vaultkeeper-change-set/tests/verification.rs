@@ -80,6 +80,7 @@ fn check_cases(vector: Value) {
             ) {
                 Ok(()) => None,
                 Err(VerificationError::Refused(code)) => Some(code),
+                Err(VerificationError::InvalidConfig) => Some("config-error"),
                 Err(VerificationError::InvalidRevocationSet) => Some("load-error"),
             },
             Err(_) => Some("config-error"),
@@ -121,5 +122,60 @@ fn rejects_number_outside_f64_range() {
             &serde_json::from_value(vector["config"].clone()).unwrap(),
         ),
         Err(VerificationError::Refused("seal-malformed"))
+    );
+}
+
+#[test]
+fn rejects_positional_verification_config() {
+    assert!(
+        serde_json::from_str::<vaultkeeper_change_set::VerificationConfig>(
+            r#"[[], 0, 1, "caller", {}, [], {}]"#
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn shared_builder_depths() {
+    let tree: Value =
+        serde_json::from_str(include_str!("../../../packages/change-set/test/tree.json")).unwrap();
+    for case in vectors()["builderDepths"].as_array().unwrap() {
+        let containers = case["assuranceContainers"].as_u64().unwrap();
+        let mut assurance = serde_json::json!({});
+        for _ in 1..containers {
+            assurance = serde_json::json!({"nested": assurance});
+        }
+        let mut fields = tree["fields"].clone();
+        fields["assurance"] = assurance;
+        let built =
+            vaultkeeper_change_set::build_statement(&fields, tree["subjects"].as_array().unwrap());
+        if case["accepted"] == true {
+            assert!(built.is_ok(), "payload depth {}", containers + 1);
+        } else {
+            assert_eq!(
+                built,
+                Err("seal-malformed"),
+                "payload depth {}",
+                containers + 1
+            );
+        }
+    }
+}
+
+#[test]
+fn rejects_unsafe_clock_in_programmatic_config() {
+    let vector = vectors();
+    let mut config: vaultkeeper_change_set::VerificationConfig =
+        serde_json::from_value(vector["config"].clone()).unwrap();
+    config.now = 9_007_199_254_740_992;
+    assert_eq!(
+        verify_seal(
+            &serde_json::from_value(vector["seal"].clone()).unwrap(),
+            vector["seal"]["subject"]["id"].as_str().unwrap(),
+            &Base64UrlUnpadded::decode_vec(vector["seal"]["subject"]["digest"].as_str().unwrap())
+                .unwrap(),
+            &config,
+        ),
+        Err(VerificationError::InvalidConfig)
     );
 }

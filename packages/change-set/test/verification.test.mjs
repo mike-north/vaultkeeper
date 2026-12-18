@@ -2,6 +2,7 @@ import { strict as assert } from 'node:assert'
 import { test } from 'node:test'
 import { buildRevocation, buildStatement, verifySeal } from '../src/index.ts'
 import spec004 from './spec-004.json' with { type: 'json' }
+import tree from './tree.json' with { type: 'json' }
 import vector from './verification.json' with { type: 'json' }
 
 for (const { subjects, fields, payload, proofs } of spec004.trees) {
@@ -25,7 +26,9 @@ function registerCases(vector) {
       const config = {
         ...vector.config,
         ...settings,
-        revocations: revocations?.map((index) => vector.revocations[index]),
+        revocations: Array.isArray(revocations)
+          ? revocations.map((index) => vector.revocations[index])
+          : revocations,
       }
       if (entry.assurancePin) config.pins = [vector.assurancePin]
       if (entry.pin) config.pins = [{ ...config.pins[0], ...entry.pin }]
@@ -52,4 +55,50 @@ test('builds canonical revocation payloads', () => {
     assert.equal(typ, 'vk.revocation')
     assert.equal(buildRevocation(metadata), payload)
   }
+})
+
+for (const { assuranceContainers, accepted } of vector.builderDepths) {
+  test(`builds payload at depth ${assuranceContainers + 1} only within the nesting limit`, () => {
+    const { fields, subjects } = tree
+    let assurance = {}
+    for (let depth = 1; depth < assuranceContainers; depth++) assurance = { nested: assurance }
+    const build = () => buildStatement({ ...fields, assurance }, subjects)
+    if (accepted) assert.doesNotThrow(build)
+    else assert.throws(build, { name: 'TypeError', message: /JSON nesting limit/u })
+  })
+}
+
+test('rejects class instances in verification config records', () => {
+  class Config {
+    constructor(properties) {
+      Object.assign(this, properties)
+    }
+  }
+
+  for (const config of [
+    { ...vector.config, minimumSequences: new Map([['target', 1]]) },
+    new Config(vector.config),
+    { ...vector.config, pins: [new Config(vector.config.pins[0])] },
+  ]) {
+    assert.throws(
+      () =>
+        verifySeal(
+          vector.seal,
+          vector.seal.subject.id,
+          Buffer.from(vector.seal.subject.digest, 'base64url'),
+          config,
+        ),
+      { name: 'TypeError', message: /Invalid verification config/u },
+    )
+  }
+})
+
+test('accepts null-prototype verification config records', () => {
+  const config = {
+    ...vector.config,
+    minimumSequences: { __proto__: null, target: 0 },
+    pins: vector.config.pins.map((pin) => ({ __proto__: null, ...pin })),
+  }
+  const { id, digest } = vector.seal.subject
+  assert.equal(verifySeal(vector.seal, id, Buffer.from(digest, 'base64url'), config), null)
 })

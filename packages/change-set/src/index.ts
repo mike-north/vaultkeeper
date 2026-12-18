@@ -74,6 +74,12 @@ function object(value: unknown): value is RecordValue {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+function plainObject(value: unknown): value is RecordValue {
+  if (!object(value)) return false
+  const prototype: unknown = Object.getPrototypeOf(value)
+  return prototype === Object.prototype || prototype === null
+}
+
 function array(value: unknown): value is unknown[] {
   return Array.isArray(value)
 }
@@ -85,6 +91,8 @@ function fields(value: unknown, required: string[], optional: string[] = []): va
     Object.keys(value).every((key) => required.includes(key) || optional.includes(key))
   )
 }
+
+const MAX_PAYLOAD_DEPTH = 127
 
 function canonical(value: unknown, remainingDepth = Infinity): string {
   if ((array(value) || object(value)) && remainingDepth === 0)
@@ -221,7 +229,10 @@ export function buildStatement(
   const proofs: Proof[] = sorted.map((_, index) => ({ index, size: sorted.length, siblings: [] }))
   const root = tree(sorted.map(leaf), proofs, 0, sorted.length).toString('base64url')
   return {
-    payload: canonical({ ...metadata, v: 1, typ: 'vk.change-set', count: sorted.length, root }),
+    payload: canonical(
+      { ...metadata, v: 1, typ: 'vk.change-set', count: sorted.length, root },
+      MAX_PAYLOAD_DEPTH,
+    ),
     subjects: sorted,
     proofs,
   }
@@ -254,7 +265,7 @@ export function buildRevocation(metadata: unknown): string {
   if (!fields(metadata, revocation) || !revocationFields(metadata)) {
     throw new TypeError('Invalid revocation')
   }
-  return canonical({ ...metadata, v: 1, typ: 'vk.revocation' })
+  return canonical({ ...metadata, v: 1, typ: 'vk.revocation' }, MAX_PAYLOAD_DEPTH)
 }
 
 function parse(statement: SignedStatement, revoke: boolean): Parsed | Refusal {
@@ -286,7 +297,7 @@ function parse(statement: SignedStatement, revoke: boolean): Parsed | Refusal {
       header.crit[0] !== 'b64' ||
       members.length !== 5 ||
       !object(body) ||
-      canonical(body, 127) !== statement.payload
+      canonical(body, MAX_PAYLOAD_DEPTH) !== statement.payload
     )
       return 'seal-malformed'
     if (
@@ -349,25 +360,29 @@ function optionalStrings(value: unknown): boolean {
 
 function validateConfig(config: unknown): void {
   if (
-    !fields(config, ['pins', 'now'], [
-      'maxAge',
-      'caller',
-      'assurance',
-      'revocations',
-      'minimumSequences',
-    ]) ||
+    !plainObject(config) ||
+    !fields(
+      config,
+      ['pins', 'now'],
+      ['maxAge', 'caller', 'assurance', 'revocations', 'minimumSequences'],
+    ) ||
     !array(config.pins) ||
     !integer(config.now) ||
     (config.maxAge !== undefined && !integer(config.maxAge)) ||
     (config.caller !== undefined && typeof config.caller !== 'string') ||
     config.assurance === null ||
-    (config.revocations !== undefined && !array(config.revocations)) ||
-    (config.minimumSequences !== undefined && !object(config.minimumSequences))
+    (object(config.assurance) && !plainObject(config.assurance)) ||
+    (config.revocations !== undefined &&
+      (!array(config.revocations) || !Array.from(config.revocations).every(plainObject))) ||
+    (config.minimumSequences !== undefined &&
+      (!plainObject(config.minimumSequences) ||
+        !Object.values(config.minimumSequences).every((value) => integer(value) && value >= 0)))
   ) {
     throw new TypeError('Invalid verification config')
   }
   for (const [index, pin] of config.pins.entries()) {
     if (
+      !plainObject(pin) ||
       !fields(pin, ['kid', 'suite', 'publicKey', 'role'], ['scopes', 'targets']) ||
       typeof pin.kid !== 'string' ||
       typeof pin.suite !== 'string' ||
@@ -421,7 +436,7 @@ function loadRevocations(config: VerificationConfig): RecordValue[] {
     }
   }
   for (const [target, minimum] of Object.entries(config.minimumSequences ?? {})) {
-    if (!integer(minimum) || minimum < 0 || (byTarget.get(target)?.size ?? 0) < minimum) {
+    if ((byTarget.get(target)?.size ?? 0) < minimum) {
       throw new TypeError('Revocation sequence below minimum')
     }
   }

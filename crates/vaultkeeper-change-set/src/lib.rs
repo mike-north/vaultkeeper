@@ -12,13 +12,19 @@ use unicode_normalization::UnicodeNormalization;
 /// A refusal code from spec 004 section 5.2.
 pub type Refusal = &'static str;
 
-fn canonical(value: &Value) -> Option<String> {
+// Match the serde_json parser's recursion limit of 127 containers.
+const MAX_PAYLOAD_DEPTH: usize = 127;
+
+fn canonical(value: &Value, remaining_depth: usize) -> Option<String> {
+    if remaining_depth == 0 && (value.is_object() || value.is_array()) {
+        return None;
+    }
     Some(match value {
         Value::Array(values) => format!(
             "[{}]",
             values
                 .iter()
-                .map(canonical)
+                .map(|value| canonical(value, remaining_depth - 1))
                 .collect::<Option<Vec<_>>>()?
                 .join(",")
         ),
@@ -27,7 +33,13 @@ fn canonical(value: &Value) -> Option<String> {
             keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
             let pairs = keys
                 .into_iter()
-                .map(|key| Some(format!("{}:{}", json!(key), canonical(&object[key])?)))
+                .map(|key| {
+                    Some(format!(
+                        "{}:{}",
+                        json!(key),
+                        canonical(&object[key], remaining_depth - 1)?
+                    ))
+                })
                 .collect::<Option<Vec<_>>>()?;
             format!("{{{}}}", pairs.join(","))
         }
@@ -57,7 +69,11 @@ fn hash_bytes(value: &Value) -> Option<Hash> {
 
 fn integer(value: &Value) -> Option<i64> {
     let value = value.as_i64()?;
-    (value.unsigned_abs() <= 9_007_199_254_740_991).then_some(value)
+    safe_integer(value).then_some(value)
+}
+
+fn safe_integer(value: i64) -> bool {
+    value.unsigned_abs() <= 9_007_199_254_740_991
 }
 
 fn set_id(value: &Value) -> bool {
@@ -93,7 +109,7 @@ fn hash(tag: u8, parts: &[&[u8]]) -> Hash {
 }
 
 fn leaf(value: &Value) -> Option<Hash> {
-    Some(hash(0, &[canonical(value)?.as_bytes()]))
+    Some(hash(0, &[canonical(value, MAX_PAYLOAD_DEPTH)?.as_bytes()]))
 }
 
 fn split(size: usize) -> usize {
@@ -189,7 +205,7 @@ pub fn build_statement(
     body["root"] = json!(B64::encode_string(&root));
     body["count"] = json!(count);
     Ok((
-        canonical(&body).ok_or("seal-malformed")?,
+        canonical(&body, MAX_PAYLOAD_DEPTH).ok_or("seal-malformed")?,
         proofs
             .into_iter()
             .enumerate()
@@ -206,7 +222,7 @@ pub fn build_revocation(metadata: &Value) -> Result<String, Refusal> {
     let mut body = metadata.clone();
     body["v"] = json!(1);
     body["typ"] = json!("vk.revocation");
-    canonical(&body).ok_or("seal-malformed")
+    canonical(&body, MAX_PAYLOAD_DEPTH).ok_or("seal-malformed")
 }
 
 #[derive(Deserialize)]
@@ -244,35 +260,104 @@ pub struct Seal {
 }
 
 /// Public key and its authorization.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Pin {
     pub kid: String,
     pub suite: String,
     pub public_key: String,
     pub role: String,
-    #[serde(default)]
     pub scopes: Vec<String>,
-    #[serde(default)]
     pub targets: Vec<String>,
 }
 
-/// Trust configuration, including the caller-supplied clock.
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(remote = "Pin", rename_all = "camelCase", deny_unknown_fields)]
+struct PinFields {
+    kid: String,
+    suite: String,
+    public_key: String,
+    role: String,
+    #[serde(default)]
+    scopes: Vec<String>,
+    #[serde(default)]
+    targets: Vec<String>,
+}
+
+/// Trust configuration, including the caller-supplied clock.
 pub struct VerificationConfig {
     pub pins: Vec<Pin>,
     pub now: i64,
-    #[serde(default, deserialize_with = "non_null_option")]
     pub max_age: Option<i64>,
-    #[serde(default, deserialize_with = "non_null_option")]
     pub caller: Option<String>,
-    #[serde(default, deserialize_with = "non_null_option")]
     pub assurance: Option<Value>,
-    #[serde(default)]
     pub revocations: Vec<SignedStatement>,
-    #[serde(default)]
     pub minimum_sequences: BTreeMap<String, i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    remote = "VerificationConfig",
+    rename_all = "camelCase",
+    deny_unknown_fields
+)]
+struct VerificationConfigFields {
+    pins: Vec<Pin>,
+    now: i64,
+    #[serde(default, deserialize_with = "non_null_option")]
+    max_age: Option<i64>,
+    #[serde(default, deserialize_with = "non_null_option")]
+    caller: Option<String>,
+    #[serde(default, deserialize_with = "non_null_option")]
+    assurance: Option<Value>,
+    #[serde(default)]
+    revocations: Vec<SignedStatement>,
+    #[serde(default)]
+    minimum_sequences: BTreeMap<String, i64>,
+}
+
+impl<'de> Deserialize<'de> for Pin {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        if !value.is_object() {
+            return Err(serde::de::Error::custom("expected a pin object"));
+        }
+        PinFields::deserialize(value).map_err(serde::de::Error::custom)
+    }
+}
+
+impl VerificationConfig {
+    fn valid_integers(&self) -> bool {
+        safe_integer(self.now)
+            && self.max_age.is_none_or(safe_integer)
+            && self
+                .minimum_sequences
+                .values()
+                .all(|&value| value >= 0 && safe_integer(value))
+    }
+}
+
+impl<'de> Deserialize<'de> for VerificationConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        if !value.is_object() {
+            return Err(serde::de::Error::custom(
+                "expected a verification config object",
+            ));
+        }
+        if value["revocations"]
+            .as_array()
+            .is_some_and(|entries| entries.iter().any(|entry| !entry.is_object()))
+        {
+            return Err(serde::de::Error::custom("expected revocation objects"));
+        }
+        let config =
+            VerificationConfigFields::deserialize(value).map_err(serde::de::Error::custom)?;
+        if !config.valid_integers() {
+            return Err(serde::de::Error::custom(
+                "invalid verification config integer",
+            ));
+        }
+        Ok(config)
+    }
 }
 
 fn non_null_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
@@ -290,6 +375,7 @@ where
 pub enum VerificationError {
     Refused(Refusal),
     InvalidRevocationSet,
+    InvalidConfig,
 }
 
 impl From<Refusal> for VerificationError {
@@ -315,7 +401,7 @@ fn parse(signed: &SignedStatement, revoke: bool) -> Result<Parsed<'_>, Refusal> 
         return Err(BAD);
     }
     let body: Value = serde_json::from_str(&signed.payload).map_err(|_| BAD)?;
-    if canonical(&body).as_deref() != Some(signed.payload.as_str()) {
+    if canonical(&body, MAX_PAYLOAD_DEPTH).as_deref() != Some(signed.payload.as_str()) {
         return Err(BAD);
     }
     let valid = if revoke {
@@ -401,7 +487,7 @@ fn load_revocations(config: &VerificationConfig) -> Result<Vec<Value>, Verificat
         entries.insert(seq, parsed);
     }
     for (target, minimum) in &config.minimum_sequences {
-        if *minimum < 0 || groups.get(target).map_or(0, |entries| entries.len() as i64) < *minimum {
+        if groups.get(target).map_or(0, |entries| entries.len() as i64) < *minimum {
             return Err(BAD);
         }
     }
@@ -471,6 +557,9 @@ pub fn verify_seal(
     digest: &[u8],
     config: &VerificationConfig,
 ) -> Result<(), VerificationError> {
+    if !config.valid_integers() {
+        return Err(VerificationError::InvalidConfig);
+    }
     let revocations = load_revocations(config)?;
     if !subject(&seal.subject) || !fields(&seal.proof, &["index", "size", "siblings"], &[]) {
         return Err("seal-malformed".into());
