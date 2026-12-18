@@ -1,4 +1,4 @@
-//! Governs writes, deletes and capability inspection over the owned secret backend.
+//! Governs writes, deletes and metadata inspection over the owned secret backend.
 //!
 //! These calls do not release material. Their allow is acknowledged before
 //! dispatch so a caller never receives an audit failure after a committed write.
@@ -56,6 +56,15 @@ impl AdministrativeRequest for Delete<'_> {
             self.id.as_bytes(),
             presence_field(self.require_presence),
         ]
+    }
+}
+
+/// One metadata lookup for a named secret, without access to its value.
+pub(super) struct Exists<'a>(pub(super) &'a str);
+
+impl AdministrativeRequest for Exists<'_> {
+    fn fields(&self) -> [&[u8]; 3] {
+        [b"exists", self.0.as_bytes(), b""]
     }
 }
 
@@ -123,6 +132,12 @@ impl<A: AuditSink> Keeper<A> {
         self.backend.delete(authorization).await
     }
 
+    /// Check existence after the named probe is acknowledged, without retrieving material.
+    pub async fn secret_exists(&self, id: &str) -> Result<bool, VaultError> {
+        let authorization = self.authorize_admin(Exists(id), None).await?;
+        self.backend.exists(authorization).await
+    }
+
     /// Return the configured instance's capabilities after an audited probe.
     /// This is metadata, with no claim that a fresh presence action occurred.
     pub async fn inspect_capabilities(
@@ -134,6 +149,16 @@ impl<A: AuditSink> Keeper<A> {
             self.backend.display_name(),
             capabilities,
         ))
+    }
+
+    /// Inspect live capabilities for a named operation, binding its audit record
+    /// to the target and operation without asserting that presence occurred.
+    pub async fn inspect_capabilities_for(
+        &self,
+        id: &str,
+        operation: PresenceOperation,
+    ) -> Result<BackendCapabilities, VaultError> {
+        self.capability_probe(Some((id, operation))).await
     }
 
     /// An obligation check inspects live backend metadata under its own allow.

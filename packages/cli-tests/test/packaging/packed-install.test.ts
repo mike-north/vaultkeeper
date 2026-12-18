@@ -164,6 +164,12 @@ describe('packed-install smoke test', () => {
     )
     expect(importResult.stdout.trim()).toBe('import-ok')
 
+    // Drive the CJS SDK and the installed CLI against independent custody
+    // observers so success and refusal both exercise the published artifacts.
+    const fixture = path.join(__dirname, 'keeper-custody.cjs.fixture')
+    await writeFile(path.join(projectDir, 'keeper-custody.cjs'), await readFile(fixture))
+    await execFileAsync(process.execPath, ['keeper-custody.cjs'], { cwd: projectDir })
+
     // A dry run drives the installed SDK's lazy WASM import and binding.
     const store = path.join(projectDir, 'file')
     await mkdir(store)

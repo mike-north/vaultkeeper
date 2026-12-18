@@ -367,15 +367,9 @@ export type HostBackendCapabilities = Record<string, unknown>
  * their own execution. The Rust core does not guard against reentrant calls;
  * violating this can deadlock or corrupt in-flight state.
  *
- * **Phase 0 scope**: the current `JsSecretBackend` scaffold
- * (`crates/vaultkeeper-wasm/src/wasm_impl.rs`) only dispatches
- * `type`/`displayName`/`isAvailable`/`store`/`retrieve`/`delete`/`exists`/`list`.
- * `getCapabilities`, `generateSigningKey`, `getPublicKey`, and `signWithKey`
- * are published here as the forward-looking contract shape, but are not yet
- * called from Rust — the capability trait (issue #242) and signing trait
- * (issue #237) they depend on had not landed when this contract was
- * published. Registry dispatch (making a `JsSecretBackend` reachable via
- * `BackendRegistry`) is also a later phase.
+ * The Node SDK's HostCustody port uses store, delete and exists with live
+ * capability metadata. Retrieval, availability, listing and the optional
+ * signing callbacks describe the broader custody adapter contract.
  *
  * @public
  */

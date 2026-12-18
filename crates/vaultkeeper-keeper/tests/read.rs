@@ -66,8 +66,9 @@ impl SecretBackend for Backend {
         self.0.lock().unwrap().events.push(format!("delete:{id}"));
         Ok(())
     }
-    async fn exists(&self, _: &str) -> Result<bool, VaultError> {
-        unreachable!()
+    async fn exists(&self, id: &str) -> Result<bool, VaultError> {
+        self.0.lock().unwrap().events.push(format!("exists:{id}"));
+        Ok(id == "asset-a")
     }
     fn as_presence_capable(&self) -> Option<&dyn PresenceCapableBackend> {
         Some(self)
@@ -154,6 +155,8 @@ async fn administration_admits_each_custody_call_once() {
     keeper.store_secret("asset-a", &value, true).await.unwrap();
     keeper.store_secret("asset-b", &value, false).await.unwrap();
     keeper.delete_secret("asset-b", false).await.unwrap();
+    assert!(keeper.secret_exists("asset-a").await.unwrap());
+    assert!(!keeper.secret_exists("asset-b").await.unwrap());
     let (kind, _, capabilities) = keeper.inspect_capabilities().await.unwrap();
     assert_eq!(kind, "test");
     assert!(capabilities.presence_per_use);
@@ -169,6 +172,10 @@ async fn administration_admits_each_custody_call_once() {
             "store:asset-b",
             "decision",
             "delete:asset-b",
+            "decision",
+            "exists:asset-a",
+            "decision",
+            "exists:asset-b",
             "decision",
             "probe",
         ]

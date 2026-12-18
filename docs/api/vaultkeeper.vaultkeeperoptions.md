@@ -58,7 +58,7 @@ _(Optional)_ Inject a [SecretBackend](./vaultkeeper.secretbackend.md) instance d
 
 This is the primary hook for tests and embedders that want to store and retrieve secrets without registering a backend globally or hand assembling a full [VaultConfig](./vaultkeeper.vaultconfig.md)<!-- -->. When set, this backend instance is used for every `store()`<!-- -->/`retrieve()`<!-- -->/`setup()` call.
 
-\*\*Precedence with `config`<!-- -->/`configDir`<!-- -->:\*\* - `backend` always wins over the backend that `config.backends` (or the config loaded from `configDir`<!-- -->) would otherwise resolve — the `backends` array is never consulted when `backend` is set. - Other config fields (`keyRotation`<!-- -->, `defaults`<!-- -->, `developmentMode`<!-- -->) still come from `config`<!-- -->, or from the config loaded from `configDir`<!-- -->, when either is provided. - If `backend` is set and `config` is omitted, a minimal built-in default config is used instead of loading one from `configDir` — so a caller that only needs an injected backend never has to construct a [VaultConfig](./vaultkeeper.vaultconfig.md) or touch `configDir` at all.
+\*\*Precedence with `config`<!-- -->/`configDir`<!-- -->:\*\* - `backend` always wins over the backend that `config.backends` (or the config loaded from `configDir`<!-- -->) would otherwise resolve — the `backends` array is never consulted when `backend` is set. - Other config fields (`keyRotation`<!-- -->, `defaults`<!-- -->, `developmentMode`<!-- -->) still come from `config`<!-- -->, or from the config loaded from `configDir`<!-- -->, when either is provided. - If `backend` is set and `config` is omitted, a minimal built-in default config is used instead of loading one from `configDir` — so a caller with an injected backend can initialize without constructing a [VaultConfig](./vaultkeeper.vaultconfig.md) or accessing disk. Keeper-governed custody operations still record their decisions under `configDir`<!-- -->.
 
 
 </td></tr>
@@ -96,7 +96,7 @@ string \| undefined
 
 </td><td>
 
-_(Optional)_ Override the config directory.
+_(Optional)_ Override the directory for configuration, key state, and keeper audit records.
 
 
 </td></tr>

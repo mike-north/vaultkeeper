@@ -58,8 +58,8 @@ export class DeviceNotPresentError extends VaultError {
 }
 
 /**
- * Thrown when the user explicitly denies an authorization request for a
- * secret access operation (e.g. cancels an OS permission dialog).
+ * Thrown when an operation lacks authorization, including when the user
+ * declines access or the keeper cannot acknowledge its audit decision.
  *
  * @public
  */

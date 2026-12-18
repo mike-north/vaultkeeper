@@ -16,6 +16,8 @@ import {
   TokenExpiredError,
   AccessorConsumedError,
   KeyRevokedError,
+  HostCustody,
+  VaultError,
 } from '@vaultkeeper/wasm'
 import { createVaultKeeper } from '../../wasm/vaultkeeper_wasm.js'
 
@@ -25,6 +27,48 @@ async function auditFixture(t: TestContext) {
   t.after(() => rm(dir, { recursive: true, force: true }))
   return { dir, path: join(dir, 'keeper-audit-node.jsonl') }
 }
+
+await test('a backend may transfer the custody bytes after committing a write', async (t) => {
+  const { dir } = await auditFixture(t)
+  let stored: Uint8Array | undefined
+  const custody = new HostCustody(
+    {
+      type: 'test',
+      displayName: 'Test',
+      store: (_id, value) => {
+        assert.ok(value.buffer instanceof ArrayBuffer)
+        stored = structuredClone(value, { transfer: [value.buffer] })
+        return Promise.resolve()
+      },
+      delete: () => Promise.resolve(),
+      exists: () => Promise.resolve(false),
+    },
+    dir,
+  )
+  await custody.store('secret', new Uint8Array([1, 2, 3]))
+  assert.deepEqual(stored, new Uint8Array([1, 2, 3]))
+})
+
+await test('capability inspection preserves the backend report and its extensions', async (t) => {
+  const { dir } = await auditFixture(t)
+  const report = {
+    presencePerUse: true,
+    presenceEnforcedOperations: ['store'] as const,
+    vendor: { mode: 'touch' },
+  }
+  const custody = new HostCustody(
+    {
+      type: 'test',
+      displayName: 'Test',
+      store: () => Promise.resolve(),
+      delete: () => Promise.resolve(),
+      exists: () => Promise.resolve(false),
+      getCapabilities: () => Promise.resolve(report),
+    },
+    dir,
+  )
+  assert.strictEqual(await custody.getCapabilities(), report)
+})
 
 /** Each test owns its vault so both the audit file and the admission ledger are isolated. */
 async function fixture(t: TestContext) {
@@ -543,4 +587,20 @@ await test('a record after a torn append starts on its own line', async (t) => {
   await writeFile(path, '{"torn":', { mode: 0o600 })
   assert.equal(appendKeeperAudit(dir, '{"next":true}\n'), true)
   assert.equal(await readFile(path, 'utf8'), '{"torn":\n{"next":true}\n')
+})
+
+void test('a backend with unreadable metadata fails with a typed error (regression)', async () => {
+  const custody = new HostCustody(
+    {
+      get type(): string {
+        throw new TypeError('unreadable')
+      },
+      displayName: 'broken',
+      store: () => Promise.resolve(),
+      delete: () => Promise.resolve(),
+      exists: () => Promise.resolve(false),
+    },
+    tmpdir(),
+  )
+  await assert.rejects(custody.exists('name'), VaultError)
 })

@@ -46,7 +46,7 @@ A macOS write refused because the temporary file could inherit a read grant.
 
 </td><td>
 
-Thrown when the user explicitly denies an authorization request for a secret access operation (e.g. cancels an OS permission dialog).
+Thrown when an operation lacks authorization, including when the user declines access or the keeper cannot acknowledge its audit decision.
 
 
 </td></tr>
