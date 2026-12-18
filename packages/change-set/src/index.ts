@@ -232,15 +232,17 @@ export function buildStatement(
   if (
     !fields(metadata, approval, optional) ||
     !approvalFields(metadata) ||
-    metadata.scope !== 'user' ||
-    subjects.length < 1 ||
-    subjects.length > 4096
+    metadata.scope !== 'user'
   )
     throw new TypeError('Invalid approval fields')
-  const sorted = mapDense(subjects, (value) => {
-    if (!subject(value) || !validId(value.id)) throw new TypeError('Invalid subject')
-    return { id: value.id, digest: value.digest }
-  }).sort((a, b) => Buffer.compare(Buffer.from(a.id), Buffer.from(b.id)))
+  const snapshot = mapDense(subjects, (value) => value)
+  if (snapshot.length < 1 || snapshot.length > 4096) throw new TypeError('Invalid approval fields')
+  const sorted = snapshot
+    .map((value) => {
+      if (!subject(value) || !validId(value.id)) throw new TypeError('Invalid subject')
+      return { id: value.id, digest: value.digest }
+    })
+    .sort((a, b) => Buffer.compare(Buffer.from(a.id), Buffer.from(b.id)))
   if (new Set(sorted.map((value) => value.id)).size !== sorted.length) {
     throw new TypeError('Duplicate subject identifier')
   }
@@ -295,7 +297,7 @@ function revocationFields(body: RecordValue): boolean {
 export function buildRevocation(metadata: unknown): string {
   if (!fields(metadata, revocation)) throw new TypeError('Invalid revocation')
   const body = copyRecord(metadata)
-  if (!revocationEntries(body.revokes)) throw new TypeError('Invalid revocation')
+  if (!array(body.revokes)) throw new TypeError('Invalid revocation')
   body.revokes = mapDense(body.revokes, (entry) => (object(entry) ? copyRecord(entry) : entry))
   if (!revocationFields(body)) throw new TypeError('Invalid revocation')
   return canonical({ ...body, v: 1, typ: 'vk.revocation' }, MAX_PAYLOAD_DEPTH)
@@ -418,6 +420,17 @@ function snapshotConfig(input: unknown): ConfigSnapshot {
     (minimumSequences !== undefined && !plainObject(minimumSequences))
   ) {
     throw new TypeError(error)
+  }
+
+  if (
+    revocations !== undefined &&
+    Reflect.ownKeys(revocations).some(
+      (key) =>
+        key !== 'length' &&
+        (typeof key !== 'string' || !/^(?:0|[1-9][0-9]*)$/u.test(key) || Number(key) >= 0xffffffff),
+    )
+  ) {
+    throw new TypeError('Invalid revocation array')
   }
 
   const sequences: [string, number][] = []

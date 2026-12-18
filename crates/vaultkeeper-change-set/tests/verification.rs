@@ -194,3 +194,22 @@ fn rejects_duplicate_pin_fields() {
     let config = format!(r#"{{"pins":[{input}],"now":0}}"#);
     assert!(serde_json::from_str::<vaultkeeper_change_set::VerificationConfig>(&config).is_err());
 }
+
+#[test]
+fn rejects_duplicate_minimum_sequence_targets() {
+    let input = r#"{"pins":[],"now":0,"minimumSequences":{"target":1,"target":0}}"#;
+    assert!(serde_json::from_str::<vaultkeeper_change_set::VerificationConfig>(input).is_err());
+}
+
+#[test]
+fn validates_ignored_revocation_fields_in_raw_json() {
+    for (extra, valid) in [(r#""valid""#, true), (r#"{"nested":"\uD800"}"#, false)] {
+        let input = format!(
+            r#"{{"pins":[],"now":0,"revocations":[{{"payload":"","jws":"","extra":{extra}}}]}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<vaultkeeper_change_set::VerificationConfig>(&input).is_ok(),
+            valid
+        );
+    }
+}

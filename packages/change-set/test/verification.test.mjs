@@ -138,3 +138,51 @@ test('reads each minimum sequence once and enforces the captured minimum', () =>
     test(`builder rejects sparse ${name}`, () => assert.throws(build, TypeError))
   }
 }
+
+test('rejects non-index properties on verification revocation arrays', () => {
+  const { id, digest } = vector.seal.subject
+  for (const revocations of [
+    Object.assign([], {
+      *[Symbol.iterator]() {
+        yield vector.revocations[0]
+      },
+    }),
+    Object.assign([], { extra: true }),
+  ]) {
+    assert.throws(
+      () =>
+        verifySeal(vector.seal, id, Buffer.from(digest, 'base64url'), {
+          ...vector.config,
+          revocations,
+        }),
+      TypeError,
+    )
+  }
+})
+
+function changingLength(entries, laterLength) {
+  let reads = 0
+  return new Proxy(entries, {
+    get(target, key, receiver) {
+      if (key === 'length' && reads++ > 0) return laterLength
+      return Reflect.get(target, key, receiver)
+    },
+  })
+}
+
+test('builds approvals from a single subject snapshot', () => {
+  const { fields, subjects } = tree
+  const entries = [{ ...subjects[0] }]
+  assert.equal(
+    buildStatement(fields, changingLength(entries, 4097)).payload,
+    buildStatement(fields, entries).payload,
+  )
+})
+
+test('builds revocations from a single entry snapshot', () => {
+  const { v, typ, ...metadata } = JSON.parse(vector.revocations[0].payload)
+  assert.equal(
+    buildRevocation({ ...metadata, revokes: changingLength(metadata.revokes, 1025) }),
+    buildRevocation(metadata),
+  )
+})

@@ -311,7 +311,7 @@ struct VerificationConfigFields {
     assurance: Option<Value>,
     #[serde(default, deserialize_with = "deserialize_revocations")]
     revocations: Vec<SignedStatement>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_minimum_sequences")]
     minimum_sequences: BTreeMap<String, i64>,
 }
 
@@ -348,14 +348,59 @@ fn deserialize_revocations<'de, D: serde::Deserializer<'de>>(
 ) -> Result<Vec<SignedStatement>, D::Error> {
     struct Revocation(SignedStatement);
 
+    #[derive(Deserialize)]
+    struct RevocationFields {
+        payload: String,
+        jws: String,
+        // Validate ignored JSON values, including strings, during deserialization.
+        #[serde(flatten)]
+        _extra: serde_json::Map<String, Value>,
+    }
+
     impl<'de> Deserialize<'de> for Revocation {
         fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            deserialize_map!(deserializer, SignedStatement, SignedStatement::deserialize).map(Self)
+            let fields = deserialize_map!(
+                deserializer,
+                RevocationFields,
+                RevocationFields::deserialize
+            )?;
+            Ok(Self(SignedStatement {
+                payload: fields.payload,
+                jws: fields.jws,
+            }))
         }
     }
 
     Vec::<Revocation>::deserialize(deserializer)
         .map(|entries| entries.into_iter().map(|entry| entry.0).collect())
+}
+
+fn deserialize_minimum_sequences<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, i64>, D::Error> {
+    struct MinimumSequencesVisitor;
+
+    impl<'de> Visitor<'de> for MinimumSequencesVisitor {
+        type Value = BTreeMap<String, i64>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an object with unique minimum sequence targets")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut sequences = BTreeMap::new();
+            while let Some((target, minimum)) = map.next_entry()? {
+                if sequences.insert(target, minimum).is_some() {
+                    return Err(serde::de::Error::custom(
+                        "invalid verification config: duplicate minimum sequence target",
+                    ));
+                }
+            }
+            Ok(sequences)
+        }
+    }
+
+    deserializer.deserialize_map(MinimumSequencesVisitor)
 }
 
 impl VerificationConfig {
