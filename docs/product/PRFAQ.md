@@ -14,7 +14,7 @@
 ### vaultkeeper brings policy-enforced secret custody to every developer — using the credential store you already own
 
 **Developers can now get — and go beyond — the secret-handling posture that previously
-required a business-tier subscription: scoped tokens, expiring grants, per-use approval, and
+required a business-tier subscription: scoped tokens, expiring access, per-use approval, and
 per-invocation policy that no subscription tier offers at any price. Locally, offline, and
 free, on top of macOS Keychain, 1Password, a YubiKey, or an encrypted file.**
 
@@ -93,7 +93,7 @@ vaultkeeper's resolution step evaluates *policy* — who is asking, with what tr
 can offer both at once: strong defaults with low-friction day-to-day use. The concrete differences:
 
 1. **Policy at resolution, per invocation** — a CEL expression per secret over who is asking, what for and
-   when, plus use limits and per-use presence — evaluated for each use, not just each grant (policy as
+   when, plus use limits and per-use presence — evaluated for each use, not just when access is issued (policy as
    expressive as your rules, not as coarse as a permission checkbox).
 2. **Works with the store you already use, with no lock-in** — the same policy over Keychain,
    1Password, YubiKey, DPAPI, the Linux Secret Service, or a file. Script against vaultkeeper
