@@ -69,8 +69,8 @@ whether it is an agent. In this design an actor comes to supervise by enrolling 
 | Verified                     | By lookup in the keeper that issued it | By signature, by a keeper it names that pins the owner key |
 | Can give authority to others | No                                     | Only by enrollment (§4.3)                                  |
 
-Holding an actor token releases no secret by itself. Only `secret:read` (§4.1) releases a value, and that
-release goes through the use flow and policy like any other. A `use` scope (§4.4) lets the holder ask for a placeholder, and
+Holding an actor token releases no secret by itself. Under a token, only `secret:read` and `secret:share`
+(§4.1) release material, and each release goes through the use flow and policy like any other. A `use` scope (§4.4) lets the holder ask for a placeholder, and
 what that placeholder does still goes through the use flow like any other caller's.
 
 ## §3 The owner key
@@ -140,16 +140,26 @@ target reaches nothing.
 
 These scopes are agreed (2026-12-17). Which of them ship first is open (§9).
 
-| Scope                     | Lets the holder                       |
-| ------------------------- | ------------------------------------- |
-| `approval-request:list`   | See pending approval requests         |
-| `approval-request:decide` | Approve or refuse them                |
-| `lease:revoke`            | End leases                            |
-| `lease:extend`            | Extend leases                         |
-| `pod:register`            | Enroll a pod keeper's key             |
-| `pod:unseal`              | Unlock a pod keeper's vault           |
-| `secret:share`            | Send named secrets to a named pod     |
-| `secret:read`             | Read named secrets, subject to policy |
+| Scope                     | Lets the holder                       | Target                       |
+| ------------------------- | ------------------------------------- | ---------------------------- |
+| `approval-request:list`   | See pending approval requests         | Secrets or pods they concern |
+| `approval-request:decide` | Approve or refuse them                | Secrets or pods they concern |
+| `lease:revoke`            | End leases                            | Secrets leased, or pods      |
+| `lease:extend`            | Extend leases                         | Secrets leased, or pods      |
+| `pod:register`            | Enroll a pod keeper's key             | Named pods                   |
+| `pod:unseal`              | Unlock a pod keeper's vault           | Named pods                   |
+| `secret:share`            | Send named secrets to a named pod     | Named secrets and pods       |
+| `secret:read`             | Read named secrets, subject to policy | Named secrets                |
+
+Rules this spec proposes for them:
+
+- `pod:register` is an enrollment under §4.3. It never adds a keeper to an owner token's keeper list or to the
+  keys trusted to sign shares, which only the owner does (§4.5).
+- `lease:extend` is a new decision through the use flow under the keeper's current policy, with every
+  obligation of issue, presence included. It applies only to a live lease, never adds uses or budget, never
+  passes the extender's own token expiry, and is recorded (spec 003 KP4).
+- `secret:read` and `secret:share` are uses through the use flow. The chain rules of §4.4 apply, and a metered
+  link refuses them (§4.5).
 
 **Issuing tokens belongs to the owner key and is never a scope.** There is no policy noun, so no token lets
 its holder change the keeper's policy. That is the owner's edit window (spec 003 §5.5.6).
@@ -298,7 +308,7 @@ This spec uses "issue" and does not use "grant" or "mint", which spec 001 §3.3 
 
 | #   | Question                                                                                                                                                                  | Recommendation                                                       |
 | --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
-| 1   | Which agreed scopes ship first (§4.1)?                                                                                                                                    | `approval-request:list` and `:decide`, then `secret:read`.           |
+| 1   | Which agreed scopes ship first (§4.1)?                                                                                                                                    | `enroll` (already in the first set), then `approval-request:*`.      |
 | 2   | May an enrolled key enroll further, with every other rule unchanged? A lead agent that runs workers which run their own helpers needs it.                                 | Yes. The model shows authority still only narrows.                   |
 | 3   | May either owner key remove the other? If so, one stolen key can lock out the real owner.                                                                                 | Removing an owner key needs a second owner key or the recovery path. |
 | 4   | Second owner key or recovery path?                                                                                                                                        | A second hardware key, kept elsewhere.                               |
@@ -310,11 +320,13 @@ This spec uses "issue" and does not use "grant" or "mint", which spec 001 §3.3 
 | 10  | Which units come first? Money needs a price table that goes stale.                                                                                                        | Uses and model tokens.                                               |
 | 11  | When a remote keeper's token ends, can its unspent share be issued again? It can keep spending until it expires.                                                          | Not until expiry, and only from a report it signed.                  |
 | 12  | What are the `noun:verb` names, if any, for `enroll`, `use`, approving change sets, asking for revocation statements and ending a token (§4.1, §5)?                       | Name each before the token API is built.                             |
+| 13  | Who holds a pod's store key, and how is `pod:unseal` decided while the pod's policy is inside the locked vault?                                                           | The sending keeper releases it as a use under its own policy.        |
 
 ## §10 Verification
 
 A TLA+ model in [`005-formal/`](005-formal/README.md) checks that authority only narrows (AT1, AT2): no chain of
 tokens and enrollments, however signed, gets a key an operation, target, policy or number of uses beyond what
 the owner issued. Configurations that break a keeper rule on purpose fail; the model's README lists them. The model
-checks bounded sizes; its README gives the argument for longer chains. Loss of an owner key (§3.3) is not modeled yet, and neither is a provider's usage report being wrong. A second model in the same folder checks the accounting
+checks bounded sizes; its README gives the argument for longer chains. It predates the `noun:verb` scopes of
+§4.1 and does not cover `lease:extend`, `secret:read` or `pod:unseal`. Loss of an owner key (§3.3) is not modeled yet, and neither is a provider's usage report being wrong. A second model in the same folder checks the accounting
 of §4.5: reserving, settling, set-aside shares, restart and the overshoot bound.

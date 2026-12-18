@@ -131,7 +131,8 @@ tool such as `security` or `ykman`. Custody makes no network request and shows n
 ### 2.4 The trust anchor
 
 The keeper reads files that decide what it allows: its configuration, including the keys it pins, and the pin
-set. Its policy is in the vault and not in a file (§5.5.6). An agent running as the same user, unsandboxed, can write any of them. A file that
+set. An agent running as the same user, unsandboxed, can write any of these files. Its policy is in the vault
+and not in a file (§5.5.6). A file that
 is checked against a key kept in another writable file proves nothing, because both can be replaced together.
 
 The **trust anchor** is the signing key that the check starts from. It is a custody capability: a key that
@@ -196,7 +197,7 @@ Notes on the tiers:
   membership for whoever builds the release, and none for users. A stable Team ID also lets tools such as
   Santa allow the binary by publisher.
 - **Password entry.** How often the Dedicated keychain password is entered depends on the keeper shape
-  (§10, question 1). It must be entered where the agent cannot read it.
+  (§6.3): with the daemon, once at its start. It must be entered where the agent cannot read it.
 - **Dedicated keychain interfaces.** macOS has deprecated the programming interfaces for file keychains.
   Confirm that what the tier needs still works before building on it.
 - **Signing suite.** The anchor is a signing key and follows §7. The Secure Enclave offers ML-DSA only from
@@ -212,7 +213,7 @@ Notes on the tiers:
 |---|---|---|
 | Request | Value | Who asks, which asset and operation, which sink, the evidence offered, and the time. |
 | Decision | Value | Allow with obligations, deny, or step-up with the evidence it would accept. Always a reason code (§5.3). |
-| Policy | Value | Tiers joined by severity: the native floor, the baseline, and narrowing supplied with the request. A tier other than the floor is a CEL expression over the attempt context (§5.5). |
+| Policy | Value | Tiers joined by severity: the native floor, the baseline, and narrowing supplied with the request. A tier other than the floor is a CEL expression over the attempt context (§5.5). Each asset has its own policy, and there is none for a set of assets (§4.1). |
 | Lease | Aggregate | Scope, holder binding, expiry, budget (limit, reserved, spent), evidence at issue, status (§6). |
 | Pin set | Aggregate | Approved hashes for each executable. A first use is recorded only after the operation succeeds. |
 | Approval request | Aggregate | Nonce, request digest, expiry, status. |
@@ -280,8 +281,22 @@ caller therefore cannot be satisfied over a pipe: the caller fields are absent, 
 value over a pipe means that variable allows **any reader**, which is any process of the same user that can open
 it. Documentation says so where it offers the mode. Every read that releases a value is a use (§5).
 
-Proposed: a read returns a variable's placeholder unless its policy allows any reader. How a placeholder read
-this way is later resolved (spec 005 §4.4) is open (§10).
+Rules this spec proposes:
+
+- A read returns a variable's placeholder unless the owner has marked that variable as readable by any reader
+  and its policy allows the attempt. The mark is kept with the variable's policy in the vault. Without it the
+  floor denies a value to a pipe, so a policy written for a launched child never releases one by accident.
+- A pipe read has its own `sink` class, `env-pipe`. Each variable is decided on its own: a denied variable
+  yields its placeholder and does not refuse the read. DL2 governs a launch, not a pipe read.
+- The keeper creates the pipe itself, with mode 0600 set explicitly, in a directory only the user can enter. It
+  serves nothing to a node it did not create, checks on the open descriptor that it is its own pipe, and never
+  writes a value to anything else.
+- Concurrent reads are not supported: two readers can split one stream and each get part of the file, possibly
+  with no error. What was written counts as used (§5.2 rule 3).
+- With no daemon running, a reader that opens a left-over pipe waits. Pipes are removed at stop and at start.
+
+A named pipe of this kind exists on macOS and Linux. What Windows does is open (§10). How a placeholder read
+this way is later resolved (spec 005 §4.4) is open too.
 
 ## §5 The use flow (NORMATIVE)
 
@@ -371,9 +386,10 @@ is in the context. Material never is.
 | Field | Present for | Holds |
 |---|---|---|
 | `contextVersion` | All | The version of this shape. A policy written for a version the engine does not know is refused. |
-| `kind` | All | `fetch`, `exec`, `reveal` or `sign`. |
+| `kind` | All | `fetch`, `exec`, `reveal` or `sign`. A pipe read is a `reveal` to the `env-pipe` sink. |
 | `now` | All | The keeper's clock at step 3. |
-| `caller` | All | `exeHash`, `exePath`, `trustTier`, `user`. What the keeper established about who is asking. |
+| `caller` | All but a pipe read (§4.4) | `exeHash`, `exePath`, `trustTier`, `user`. What the keeper established about who is asking. |
+| `actor` | When an actor token was presented | The holder's key id and the token chain (spec 005 §4). Proposed. |
 | `asset` | All | `backend`, `kind` (secret or signing key), `name`. |
 | `sink` | All | The class of sink the material is headed for. |
 | `lease` | When a token was presented | `issuedAt`, `expiresAt`, `ageSeconds`, and `uses` where the keeper counts them. |
@@ -453,8 +469,8 @@ lease with a key made by the keeper at start and held in memory.
 
 #### 5.5.6 Storage and authoring (DECIDED 2026-12-17)
 
-**Property.** What the keeper allows changes only through input it accepted while the owner had a window open.
-At every other time there is nothing on disk to edit.
+**Property sought.** Through the keeper's own interfaces, policy changes only by input it accepted while a
+window the owner opened was open.
 
 - Policy is stored **encrypted in the vault**. The keeper daemon loads it, evaluates it in memory, and reads no
   policy file.
@@ -466,21 +482,39 @@ At every other time there is nothing on disk to edit.
   controls who is running during the window, for example by pausing agents or starting none. vaultkeeper does
   not claim to tell those processes apart.
 
-Rules this spec proposes so that the property holds:
+Rules this spec proposes:
 
-- The keeper opens a window only on a request signed by an owner key (spec 005 §3). Otherwise a process could
-  open its own window, and the owner would not control when policy can change.
-- A window has a bounded lifetime. Closing it, expiry, or a keeper restart removes the pipe.
-- Input is applied as a whole or not at all, after it passes the checks of §5.5.1 and §5.5.3. Anything else
-  leaves the previous policy in force (KP3).
-- The keeper never reads a regular file found at the pipe's path. It treats that as a failed edit, keeps the
-  previous policy, removes the file and says so.
+- **Scope.** Each asset has its own policy document, with the 4 KB limit of §5.5.3. A use is decided by joining
+  the floor, that asset's document and any narrowing (KP2). An asset with none is decided by the floor and
+  narrowing. One window edits one asset's policy and accepts one submission.
+- **Opening.** The keeper opens a window only on a request signed by an owner key (spec 005 §3). The request
+  names its type, this keeper, a fresh value from the keeper and the window's lifetime, and is accepted once.
+  This holds only as far as the custody of the owner key keeps an agent from signing with it.
+- **The pipe.** The keeper creates a new pipe for each window, by exclusive create, mode 0600, in a new
+  directory of mode 0700. Anything already at the path fails the open. It opens without following links and
+  checks on the descriptor that the node is its own pipe. Closing the window, expiry or a restart closes every
+  descriptor, discards input not yet applied and removes the pipe. No pipe or descriptor is reused.
+- **Input.** A submission is the bytes up to the point where every writer has closed, within a size cap.
+  Anything unterminated is discarded. It is applied whole or not at all. It must pass the checks of §5.5.1 and
+  the size limit of §5.5.3. Anything else leaves the previous policy in force (KP3).
+- **Signing.** When the window closes, the keeper shows the change and the owner signs it before it is stored,
+  so input added by another process is seen. Loading verifies that signature as in §5.5.3.
+- **Effect.** A changed policy ends every lease on that asset.
+- **Failing closed.** A restarted daemon denies everything until the vault is unlocked and policy is loaded.
+  Its sealed configuration records which assets have a policy and each one's digest. A missing or different
+  one is a configuration error (TA2), so deleting or rolling back a stored policy refuses rather than loosens.
+- The keeper never reads a regular file found at the pipe's path. It treats that as a failed edit, removes the
+  file and says so.
 
-**Open risk: editors that save by renaming.** Many editors save by writing a temporary file and renaming it
-over the original. That replaces the pipe with a regular file, so the keeper receives nothing and the policy
-text is left on disk until the keeper removes it. Some editors may also be unable to read and write a pipe at
-all. This is to be tried with common editors before the pipe is built. A FUSE file system is the fallback,
-because it can accept a rename, at the price of an extra install.
+**What this does not do.** Someone who can rewrite both the stored policy and the sealed configuration, or make
+the owner key sign, can change policy without a window. The limits of seals in §2.4 apply.
+
+**Open risk: editors and pipes.** Many editors save by writing a temporary file and renaming it over the
+original. That replaces the pipe with a regular file, so the keeper receives nothing and the policy text is on
+disk until the keeper removes it. A pipe also carries one direction at a time, so how the editor first reads
+the current text and then writes it back, without the keeper reading its own output, is not settled. Both are
+to be tried with common editors before the pipe is built. A FUSE file system is the fallback, because it can
+accept a rename, at the price of an extra install.
 
 ## §6 Leases (DECIDED 2026-12-14)
 
@@ -587,7 +621,7 @@ in the backend's capability descriptor, not in this spec.
 |---|---|---|---|
 | `vaultkeeper-custody` | Custody | Backend traits, capability descriptors, all backends, the host ports for files and helper tools. | Nothing in the workspace. |
 | `vaultkeeper-keeper` | Keeper | The pure policy module, the ledger, approvals, the audit log, the pin set. | Custody. |
-| `vaultkeeper-delivery` | Delivery | Profiles, resolution, sinks, `run` as supervisor, delegated fetch and exec, both ends of the keeper channel. | Keeper. |
+| `vaultkeeper-delivery` | Delivery | Profiles, resolution, sinks, `run` and its channel to the daemon, delegated fetch and exec, both ends of the keeper channel. | Keeper. |
 | `vaultkeeper-cli` | All | One command tree over the three. | Delivery. |
 | `vaultkeeper-wasm` | All | One engine for Node. | Delivery. |
 | `@vaultkeeper/custody` (npm) | Custody | A thin typed wrapper over the engine, for consumers that need custody alone. | The engine. |
@@ -613,16 +647,16 @@ Retiring the TypeScript CLI in favour of the native one is already planned (#248
 this order.
 
 **Order from here (agreed with the owner 2026-12-17).** This takes precedence over the numbering above where
-the two differ.
+the two differ. "Step" elsewhere in this spec means the numbered list above.
 
-1. The TypeScript cutover (step 4 above).
-2. Signing.
-3. The keeper daemon with its token API (spec 005).
-4. The proxies of spec 005.
-5. Pod vaults (spec 005 §6).
+- **A.** The TypeScript cutover (step 4).
+- **B.** Signing.
+- **C.** The keeper daemon with its token API (spec 005). It includes what remains of step 3.
+- **D.** The proxies of spec 005.
+- **E.** Pod vaults (spec 005 §6).
 
-The pipes of §4.4 and §5.5.6 need the daemon, so they cannot come before item 3. Where they fall after that is
-not decided.
+The pipes of §4.4 and §5.5.6 need the daemon, so they cannot come before C. Where they fall after that, where
+step 5 falls, and how the daemon gets policy before the edit window exists are not decided (§10).
 
 ### 8.3 What this supersedes in spec 001
 
@@ -675,9 +709,11 @@ reference.
 | 2 | Is there a caller that needs a lease redeemed where no keeper is running? | None was found. If one exists, add an encrypted export to custody and do not call it a lease. | §6.5 |
 | 3 | Decided 2026-12-17: a set is a grouping only, with policy per variable (§4.1). Are backend-side collections an optional capability? | Yes. | §8.2 step 5. Not specified here. |
 | 4 | Does embedded use, with no daemon and no policy to write, remain the default (AD1)? | Yes. The daemon is what a user starts to get actors, policy and limits that several processes share. | §1.1, §8.2 step 3 |
-| 5 | Is a policy written through an edit window still a signed document, and who signs it? | Yes. When the window closes, the keeper shows the change and the owner signs it, so an edit made by another process during the window is seen. | §5.5.6 |
+| 5 | Ratify that an edit-window policy is shown and signed by the owner at close (§5.5.6)? | Yes. | §5.5.6 |
 | 6 | If the named pipe fails with common editors, is FUSE acceptable despite the install? | Try the pipe first. | §5.5.6 |
-| 7 | How is a placeholder read from an environment pipe later resolved, given that the reader is unknown? | Settle it with the channel binding of spec 005 §4.4. | §4.4 |
+| 7 | How is a placeholder read from an environment pipe later resolved, given that the reader is unknown? | Settle it with the way a placeholder is bound to its caller, still to be designed. | §4.4 |
+| 8 | How does the daemon get policy before the edit window exists, and where does the window fall in the order? | Floor only, with the window built right after the daemon. | §8.2 |
+| 9 | How are policy written and environments delivered on Windows, which has no such pipe? | Not before macOS and Linux work. | §4.4, §5.5.6 |
 
 Not covered by this spec, and left to their own: approval of a change set with one signature (spec 004), policy named
 by reference and looked up (§5.5.4), and remote approval.
