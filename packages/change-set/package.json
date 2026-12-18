@@ -1,0 +1,24 @@
+{
+  "name": "@vaultkeeper/change-set",
+  "version": "0.7.0",
+  "description": "Offline verification of Vaultkeeper change-set seals",
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "exports": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=24.7"
+  },
+  "scripts": {
+    "build": "tsc",
+    "check:typecheck": "tsc --noEmit",
+    "check:lint-ts": "eslint src",
+    "test": "node --test test/*.test.mjs"
+  }
+}
