@@ -33,6 +33,7 @@ three states.
 | Policy is stored encrypted in the vault. The keeper loads and evaluates it in memory, and there is no policy file. | 2026-12-17 | §5.5.6 |
 | Policy is written through a short-lived named-pipe edit window, the model of the 1Password Environments `.env` pipe. The owner controls the window. | 2026-12-17 | §5.5.6 |
 | An environment is delivered as a `.env` file on a named pipe. The keeper serves each read, and nothing is written to disk. | 2026-12-17 | §4.4 |
+| Both delivery modes are supported: delegated use, and real values in variables for programs that only read variables. | 2026-12-17 | §4.4 |
 | The build order is the TypeScript cutover, signing, the keeper daemon with its token API, the proxies of spec 005, then pod vaults. | 2026-12-17 | §8.2 |
 
 **Proposed by this spec.** The building blocks and invariants (§2 to §4), the use flow and obligations (§5), the
@@ -268,15 +269,19 @@ An environment (spec 001 §3.3.1 r.8) is delivered as a `.env` file that is a na
 Environments does it. The keeper daemon writes the content when a reader opens the pipe, each time, so a read
 sees the current values and policy. Nothing is written to disk.
 
-**What a read returns (tentative, not confirmed by the owner).** Each variable's placeholder by default. A real
-value only where that variable's own policy allows direct delivery to the reading process. Every read that
-releases a value is a use (§5).
+**Two ways of delivery (decided 2026-12-17).** A program gets either delegated use, where it never holds the
+value (a delegated command or fetch, or a placeholder), or the value itself in its variables, because a program
+that only reads variables offers no way to delegate. Both are supported, for a launched child's environment and
+for the pipe. The property sought: **every program that reads variables can be served, and no value reaches a
+reader unless that variable's own policy allows it.**
 
-A named pipe does not tell the keeper who opened it. So under the tentative rule a policy that depends on the
-caller cannot be satisfied over a pipe: the caller fields are absent, which is a deny (KP3), and the read
-returns the placeholder. A variable delivered as a real value over a pipe is readable by any process of the
-same user that can open it. How a reader is identified, if at all, and how a placeholder read this way is later
-resolved (spec 005 §4.4) are open (§10).
+**The limit over a pipe.** A named pipe does not tell the keeper who opened it. A policy that depends on the
+caller therefore cannot be satisfied over a pipe: the caller fields are absent, which is a deny (KP3). So a real
+value over a pipe means that variable allows **any reader**, which is any process of the same user that can open
+it. Documentation says so where it offers the mode. Every read that releases a value is a use (§5).
+
+Proposed: a read returns a variable's placeholder unless its policy allows any reader. How a placeholder read
+this way is later resolved (spec 005 §4.4) is open (§10).
 
 ## §5 The use flow (NORMATIVE)
 
@@ -672,7 +677,7 @@ reference.
 | 4 | Does embedded use, with no daemon and no policy to write, remain the default (AD1)? | Yes. The daemon is what a user starts to get actors, policy and limits that several processes share. | §1.1, §8.2 step 3 |
 | 5 | Is a policy written through an edit window still a signed document, and who signs it? | Yes. When the window closes, the keeper shows the change and the owner signs it, so an edit made by another process during the window is seen. | §5.5.6 |
 | 6 | If the named pipe fails with common editors, is FUSE acceptable despite the install? | Try the pipe first. | §5.5.6 |
-| 7 | What may a read of an environment pipe return, given that the reader cannot be identified? | Placeholders, and a real value only for a variable whose policy says any reader may have it. | §4.4 |
+| 7 | How is a placeholder read from an environment pipe later resolved, given that the reader is unknown? | Settle it with the channel binding of spec 005 §4.4. | §4.4 |
 
 Not covered by this spec, and left to their own: approval of a change set with one signature (spec 004), policy named
 by reference and looked up (§5.5.4), and remote approval.
