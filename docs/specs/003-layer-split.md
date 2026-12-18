@@ -325,7 +325,12 @@ starts the program with the variables set.
 | Concurrent use | Readers can split one stream. | Each launch has its own connection. |
 | Platforms | macOS, Linux. | macOS, Linux. Windows needs a named-pipe equivalent with its own peer check. |
 
-**Limits of the socket's identity.** It identifies a process, not a person or a task. A task or agent-session
+**Limits of the socket's identity.** It identifies the process that connected, not a person or a task, and not
+whoever holds the connection afterwards. A process of the same user can present another executable's identity,
+for example by connecting, passing the connection to a child and then running an allowed program. So caller
+policy separates cooperating callers and is not a boundary against a hostile one (the soft wall of §1.1). The
+program to be started is as `run` reports it, trusted only as far as the connecting process is the genuine
+`vaultkeeper` binary, which anyone can run with any program. A task or agent-session
 name sent by the caller is a claim, shown as one. Telling sessions apart reliably needs something each session
 holds, such as an actor token or a channel it inherited. A process id can be reused and an executable can be
 replaced between the check and the use. A process of the same user can read the environment of the started
@@ -542,16 +547,17 @@ Rules this spec proposes:
 - **Signing.** When the window closes, the keeper shows the change and the owner signs it before it is stored,
   so input added by another process is seen. The signature is the owner key's, and loading verifies it as in
   §5.5.3. A complete submission received before the close is kept for this step. The same signing act covers
-  the new digest in the sealed configuration (below).
+  the new digest record (below).
 - **Effect.** A changed policy ends every lease on that asset.
 - **Failing closed.** A restarted daemon denies everything until the vault is unlocked and policy is loaded.
-  Its sealed configuration records which assets have a policy and each one's digest. A missing or different
+  A digest record, a statement of its own signed by the owner
+  key and checked against that key, lists which assets have a policy and each one's digest. A missing or different
   one is a configuration error (TA2), so deleting or rolling back a stored policy refuses rather than loosens.
 - The keeper never reads a regular file found at the pipe's path. It treats that as a failed edit, removes the
   file and says so.
 
-**What this does not do.** Someone who can rewrite both the stored policy and the sealed configuration, or make
-the owner key sign, can change policy without a window. The limits of seals in §2.4 apply.
+**What this does not do.** Someone who can restore an older stored policy together with its older digest record,
+or make the owner key sign, can change policy without a window. The limits of seals in §2.4 apply.
 
 **Open risk: editors and pipes.** Many editors save by writing a temporary file and renaming it over the
 original. That replaces the pipe with a regular file, so the keeper receives nothing and the policy text is on
