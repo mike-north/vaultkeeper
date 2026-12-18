@@ -298,8 +298,8 @@ and authenticating vault key ID internally. `VaultKeeper::sign_with_handle` cons
 the handle for one attempt, using the trusted embedder as the JWS destination.
 Redeem again for another attempt. The Rust raw-backend JWS helper and public
 signing-handle claims resolution are removed. `verify_detached_jws` remains an
-offline verification operation. The native CLI and `@vaultkeeper/wasm` expose no
-signature-producing command or method.
+offline verification operation. The native CLI exposes no signature-producing
+command. The `@vaultkeeper/wasm` `HostCustody.sign` method returns a detached JWS.
 
 `SigningKeeper::sign` binds the authorization to the configured backend, key
 reference, public-key fingerprint, suite, SHA-384 payload digest, sink and
@@ -321,8 +321,9 @@ capability probe. A probe establishes no presence evidence, and a failed or
 insufficient probe prevents the requested operation.
 
 The root `@vaultkeeper/wasm` export `HostCustody` takes a configured
-`HostCustodyBackend` and a Node audit directory. It drives only store, delete,
-existence and capability inspection. It opens no sealed-token state. Capability
+`HostCustodyBackend` and a Node audit directory. It drives store, delete,
+existence, capability inspection, signing-key enrollment, public-key lookup and
+signing. It opens no sealed-token state. Capability
 inspection can be instance-wide or scoped to a named read or signing operation;
 scoped inspection records the target and operation in its digest. Store accepts
 bytes in the host backend's encoding, and the callback may use those

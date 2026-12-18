@@ -51,6 +51,59 @@ afterEach(async () => {
 })
 
 describe('VaultKeeper signing integration', () => {
+  it('audits a detached signature as a backend failure', async () => {
+    const backend = new FileBackend(storageDir)
+    vi.spyOn(backend, 'signForKey').mockImplementation(() => {
+      const signature = Buffer.alloc(16)
+      structuredClone(signature.buffer, { transfer: [signature.buffer] })
+      return Promise.resolve({ signature })
+    })
+    const vault = await VaultKeeper.init({ skipDoctor: true, backend, configDir: storageDir })
+    await vault.createSigningKey('approval', 'ML-DSA-87')
+    const token = await vault.authorizeSigningKey('approval')
+    await expect(vault.sign(token, { payload: 'test' })).rejects.toBeInstanceOf(
+      AuthorizationDeniedError,
+    )
+    const audit = await fs.readFile(path.join(storageDir, 'keeper-audit-node.jsonl'), 'utf8')
+    expect(audit).toContain('"outcome":"backend-failed"')
+  })
+
+  it('does not expose a backend error to the caller', async () => {
+    const backend = new FileBackend(storageDir)
+    const vault = await VaultKeeper.init({ skipDoctor: true, backend, configDir: storageDir })
+    await vault.createSigningKey('approval', 'ML-DSA-87')
+    const token = await vault.authorizeSigningKey('approval')
+    vi.spyOn(backend, 'signForKey').mockRejectedValue(new Error('private backend detail'))
+    const error: unknown = await vault.sign(token, { payload: 'test' }).catch((e: unknown) => e)
+    expect(error).toBeInstanceOf(AuthorizationDeniedError)
+    expect(String(error)).not.toContain('private backend detail')
+    expect(error instanceof Error && error.cause).toBeUndefined()
+  })
+
+  it('returns the audit refusal when recording a backend failure fails', async () => {
+    const backend = new FileBackend(storageDir)
+    const vault = await VaultKeeper.init({ skipDoctor: true, backend, configDir: storageDir })
+    await vault.createSigningKey('approval', 'ML-DSA-87')
+    const token = await vault.authorizeSigningKey('approval')
+    vi.spyOn(backend, 'signForKey').mockImplementation(async () => {
+      const audit = path.join(storageDir, 'keeper-audit-node.jsonl')
+      await fs.rm(audit)
+      await fs.mkdir(audit)
+      throw new Error('private backend detail')
+    })
+    await expect(vault.sign(token, { payload: 'test' })).rejects.toThrow(
+      'audit record was not acknowledged',
+    )
+  })
+
+  it('audits a suite containing an unpaired surrogate as a refusal', async () => {
+    const vault = await createVault()
+    await expect(vault.createSigningKey('approval', '\ud800')).rejects.toBeInstanceOf(
+      InvalidAlgorithmError,
+    )
+    const audit = await fs.readFile(path.join(storageDir, 'keeper-audit-node.jsonl'), 'utf8')
+    expect(audit).toContain('"decision":"deny"')
+  })
   it.each([undefined, null, 42])(
     'rejects malformed suite %s with the typed error',
     async (suite) => {

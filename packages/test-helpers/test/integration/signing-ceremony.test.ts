@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach } from 'vitest'
 import * as crypto from 'node:crypto'
 import { TestVault } from '../../src/index.js'
-import { VaultKeeper, SigningKeyNotFoundError } from 'vaultkeeper'
+import { VaultKeeper, AuthorizationDeniedError } from 'vaultkeeper'
 
 /**
  * Acceptance criterion 5: TestVault's createSigningKey -> authorizeSigningKey
@@ -77,14 +77,14 @@ describe('TestVault.signCeremony', () => {
     expect(verified).toBe(true)
   })
 
-  it('fails fast with SigningKeyNotFoundError if authorize/sign runs after the key is removed', async () => {
+  it('returns a keeper refusal if the key is removed before signing', async () => {
     await vault.keeper.createSigningKey('short-lived', 'ML-DSA-87')
     const token = await vault.keeper.authorizeSigningKey('short-lived')
     // Simulate the key vanishing between authorize and sign (e.g. rotated
     // away) via fault injection targeting the sign-time backend call.
     vault.backend.injectFault('signForKey', 'key-absent')
     await expect(vault.keeper.sign(token, { payload: 'x' })).rejects.toBeInstanceOf(
-      SigningKeyNotFoundError,
+      AuthorizationDeniedError,
     )
   })
 })

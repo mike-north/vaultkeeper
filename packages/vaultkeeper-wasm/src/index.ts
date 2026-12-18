@@ -113,7 +113,7 @@ import type {
 } from './types.js'
 
 import { createNodeHost } from './node-host.js'
-import { InvalidAlgorithmError, InvalidTokenError, VaultError, mapWasmError } from './errors.js'
+import { InvalidTokenError, VaultError, mapWasmError } from './errors.js'
 import { appendKeeperAudit, auditDirectory } from './node-audit.js'
 import { Buffer } from 'node:buffer'
 import { types } from 'node:util'
@@ -255,11 +255,9 @@ export class HostCustody {
 
   /** Enroll a key after the keeper records the decision and checks the suite. */
   async enrollSigningKey(id: string, suite: string): Promise<HostSigningPublicKey> {
-    // JSON cannot preserve malformed suite values for the keeper to validate.
-    if (typeof suite !== 'string') {
-      throw new InvalidAlgorithmError('Unsupported signing algorithm.', undefined, ['ML-DSA-87'])
-    }
-    const { result } = await this.#run({ operation: 'enroll', suite }, id)
+    // Invalid UTF-16 and non-string values must still reach the audited refusal.
+    const safeSuite = typeof suite === 'string' ? Buffer.from(suite).toString('utf8') : ''
+    const { result } = await this.#run({ operation: 'enroll', suite: safeSuite }, id)
     return this.#decodePublicKey(result)
   }
 
@@ -277,11 +275,15 @@ export class HostCustody {
     payload: Uint8Array,
     requirePresence = false,
   ): Promise<string> {
-    if (!types.isUint8Array(payload) || typeof kid !== 'string' || typeof suite !== 'string') {
+    if (!types.isUint8Array(payload) || typeof kid !== 'string') {
       throw new VaultError('Signing requires a key fingerprint, suite and Uint8Array payload.')
     }
     const { result } = await this.#run(
-      { operation: 'sign', kid, suite },
+      {
+        operation: 'sign',
+        kid,
+        suite: typeof suite === 'string' ? Buffer.from(suite).toString('utf8') : '',
+      },
       id,
       payload,
       requirePresence,
@@ -460,7 +462,7 @@ export class HostCustody {
       )
       return { result, capabilities }
     } catch (error) {
-      if (failure !== undefined) {
+      if (failure !== undefined && typeof select === 'function') {
         const wrapped = new VaultError('The host custody call failed. Check the backend and retry.')
         wrapped.cause = failure.cause
         throw wrapped

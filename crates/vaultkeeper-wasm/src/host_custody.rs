@@ -175,6 +175,11 @@ impl SigningBackend for JsSecretBackend {
             return Err(invalid_signing_callback());
         }
         let signature: Uint8Array = signature.unchecked_into();
+        // A detached view reports zero length, and copying it throws across
+        // the WASM boundary. No supported signature can be empty.
+        if signature.length() == 0 {
+            return Err(invalid_signing_callback());
+        }
         let version = signing_field(&result, "version")?;
         let evidence = signing_field(&result, "evidence")?;
         let mut outcome = CustodyOutcome::new(signature.to_vec());
@@ -230,8 +235,6 @@ fn decode_metadata<T: serde::de::DeserializeOwned>(value: &JsValue) -> Result<T,
 }
 
 /// Separate signing operations share the host's configured backend and audit sink.
-#[derive(Deserialize)]
-#[serde(tag = "operation", rename_all = "camelCase")]
 enum SigningOperation {
     Enroll { suite: String },
     PublicKey,
@@ -250,8 +253,27 @@ pub async fn run_host_signing(
     require_presence: bool,
 ) -> Result<JsValue, JsValue> {
     let payload = zeroize::Zeroizing::new(payload);
-    let command = serde_json::from_str(&command)
-        .map_err(|_| JsError::new("The host signing request is invalid."))?;
+    // JavaScript JSON permits unpaired UTF-16 surrogates. Decode through the
+    // host so they become invalid suite strings handled by the audited keeper.
+    let invalid = || JsError::new("The host signing request is invalid.");
+    let command = JSON::parse(&command).map_err(|_| invalid())?;
+    let field = |name: &str| {
+        Reflect::get(&command, &name.into())
+            .ok()
+            .and_then(|value| value.as_string())
+            .ok_or_else(invalid)
+    };
+    let command = match field("operation")?.as_str() {
+        "enroll" => SigningOperation::Enroll {
+            suite: field("suite")?,
+        },
+        "publicKey" => SigningOperation::PublicKey,
+        "sign" => SigningOperation::Sign {
+            kid: field("kid")?,
+            suite: field("suite")?,
+        },
+        _ => return Err(invalid().into()),
+    };
     let backend = JsSecretBackend::new(host)?;
     let record = get_method(&audit_host, "recordAudit")?;
     let keeper = SigningKeeper::new(
