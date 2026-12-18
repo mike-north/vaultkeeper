@@ -33,6 +33,21 @@ export async function useKeeperCustody<T>(
   // The SDK owns this UTF-16 copy until the engine finishes the read.
   let readBytes: Buffer | undefined
   let backendType = 'custom'
+  /** Transfer only SDK-owned errors across the host boundary. */
+  const preserveTypedFailure = async <T>(callback: () => Promise<T>): Promise<T> => {
+    try {
+      return await callback()
+    } catch (error) {
+      if (error instanceof VaultError) {
+        const wrapped = new engine.VaultError(
+          'The host custody call failed. Check the backend and retry.',
+        )
+        wrapped.cause = error
+        throw wrapped
+      }
+      throw new engine.VaultError('The host custody call failed. Check the backend and retry.')
+    }
+  }
   const custody = new engine.HostCustody(
     {
       // Read lazily, inside the engine's typed error boundary.
@@ -51,18 +66,14 @@ export async function useKeeperCustody<T>(
       },
       delete: (id) => backend.delete(id),
       exists: (id) => backend.exists(id),
-      retrieve: async (id) => {
-        try {
+      retrieve: (id) =>
+        preserveTypedFailure(async () => {
           const value = await backend.retrieve(id)
           if (typeof value !== 'string') throw new VaultError('The custody value must be a string.')
           readBytes = Buffer.from(value, 'utf16le')
           return readBytes
-        } catch (error) {
-          if (error instanceof SecretNotFoundError) return null
-          throw error
-        }
-      },
-      getCapabilities: () => getBackendCapabilities(backend),
+        }),
+      getCapabilities: () => preserveTypedFailure(() => getBackendCapabilities(backend)),
       // Resolve host members only inside the keeper's audited callback.
       get signing(): HostSigningBackend {
         if (!isSigningBackend(backend)) {

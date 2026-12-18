@@ -385,6 +385,7 @@ export class HostCustody {
     let failure: { cause: unknown } | undefined
     let capabilities: HostCustodyCapabilities | undefined
     let scopedProbe = false
+    let readOperation = false
     const invoke = async <T>(callback: () => Promise<T>): Promise<T> => {
       try {
         return await callback()
@@ -423,11 +424,13 @@ export class HostCustody {
       },
       delete: (authorizedId: string) => invoke(() => this.backend.delete(originalId(authorizedId))),
       exists: (authorizedId: string) => invoke(() => this.backend.exists(originalId(authorizedId))),
-      retrieve: async (authorizedId: string) => {
-        const result = this.backend.retrieve?.(originalId(authorizedId))
-        if (result === undefined) throw new VaultError('The host backend has no secret read port.')
-        return result
-      },
+      retrieve: (authorizedId: string) =>
+        invoke(async () => {
+          const result = this.backend.retrieve?.(originalId(authorizedId))
+          if (result === undefined)
+            throw new VaultError('The host backend has no secret read port.')
+          return result
+        }),
       getCapabilities: () =>
         invoke(async () => {
           const reported: HostCustodyCapabilities = (await this.backend.getCapabilities?.()) ?? {
@@ -503,6 +506,7 @@ export class HostCustody {
         return { result, capabilities }
       }
       const operation = select(wasm.HostCustodyOperation)
+      readOperation = operation === wasm.HostCustodyOperation.Retrieve
       scopedProbe =
         operation === wasm.HostCustodyOperation.ReadCapabilities ||
         operation === wasm.HostCustodyOperation.SignCapabilities
@@ -516,7 +520,12 @@ export class HostCustody {
       )
       return { result, capabilities }
     } catch (error) {
-      if (!scopedProbe && failure !== undefined && typeof select === 'function') {
+      if (failure !== undefined && typeof select === 'function') {
+        if (failure.cause instanceof VaultError) throw failure.cause
+        // Reads and probes expose only an explicit typed bridge envelope.
+        if (readOperation || scopedProbe) {
+          throw mapWasmError(error)
+        }
         const wrapped = new VaultError('The host custody call failed. Check the backend and retry.')
         wrapped.cause = failure.cause
         throw wrapped

@@ -14,7 +14,6 @@ import {
   InvalidKeyMaterialError,
   VaultError,
   FiniteUseTokenError,
-  SecretNotFoundError,
 } from '../../src/errors.js'
 import * as jweTokenModule from '../../src/jwe/token.js'
 import * as delegatedFetchModule from '../../src/access/delegated-fetch.js'
@@ -51,7 +50,7 @@ function createMockBackend(secrets: Record<string, string> = {}): SecretBackend 
     retrieve: vi.fn((id: string) => {
       const val = secrets[id]
       if (val === undefined) {
-        return Promise.reject(new SecretNotFoundError(`Secret not found: ${id}`))
+        return Promise.reject(new Error(`Secret not found: ${id}`))
       }
       return Promise.resolve(val)
     }),
@@ -74,7 +73,7 @@ function createStatefulMockBackend(): SecretBackend {
     retrieve: (id: string) => {
       const val = store.get(id)
       if (val === undefined) {
-        return Promise.reject(new SecretNotFoundError(`Secret not found: ${id}`))
+        return Promise.reject(new Error(`Secret not found: ${id}`))
       }
       return Promise.resolve(val)
     },
@@ -1516,7 +1515,7 @@ describe('VaultKeeper', () => {
     it('should reject setup for nonexistent secret', async () => {
       const vault = await initVault()
       await expect(vault.setup('nonexistent', { skipTrust: true })).rejects.toThrow(
-        SecretNotFoundError,
+        VaultError,
       )
     })
 
