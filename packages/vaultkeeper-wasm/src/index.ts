@@ -386,6 +386,8 @@ export class HostCustody {
     let capabilities: HostCustodyCapabilities | undefined
     let scopedProbe = false
     let readOperation = false
+    // Restore host errors only after the keeper's failure record is acknowledged.
+    const signingAudit = { failureRecorded: false }
     const invoke = async <T>(callback: () => Promise<T>): Promise<T> => {
       try {
         return await callback()
@@ -471,7 +473,21 @@ export class HostCustody {
         process.platform === 'win32' ? 'win32' : 'posix',
         process.cwd(),
       )
-      const audit = { recordAudit: (line: string) => appendKeeperAudit(directory, line) }
+      const audit = {
+        recordAudit: (line: string) => {
+          const acknowledged = appendKeeperAudit(directory, line)
+          const record: unknown = JSON.parse(line)
+          if (
+            typeof select !== 'function' &&
+            record !== null &&
+            typeof record === 'object' &&
+            'outcome' in record &&
+            record.outcome === 'backend-failed'
+          )
+            signingAudit.failureRecorded = true
+          return acknowledged
+        },
+      }
       if (typeof select !== 'function') {
         // Resolve the port only during an audited keeper callback: even a lazy
         // backend property can fail and must follow the callback failure path.
@@ -520,6 +536,13 @@ export class HostCustody {
       )
       return { result, capabilities }
     } catch (error) {
+      if (
+        signingAudit.failureRecorded &&
+        failure?.cause instanceof VaultError &&
+        failure.cause.cause instanceof Error
+      ) {
+        throw failure.cause
+      }
       if (failure !== undefined && typeof select === 'function') {
         if (failure.cause instanceof VaultError) throw failure.cause
         // Reads and probes expose only an explicit typed bridge envelope.

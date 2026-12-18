@@ -33,19 +33,20 @@ export async function useKeeperCustody<T>(
   // The SDK owns this UTF-16 copy until the engine finishes the read.
   let readBytes: Buffer | undefined
   let backendType = 'custom'
+  /** Keep only SDK errors as causes; foreign failures never cross the boundary. */
+  const bridgeFailure = (error: unknown): never => {
+    const wrapped = new engine.VaultError(
+      'The host custody call failed. Check the backend and retry.',
+    )
+    if (error instanceof VaultError) wrapped.cause = error
+    throw wrapped
+  }
   /** Transfer only SDK-owned errors across the host boundary. */
   const preserveTypedFailure = async <T>(callback: () => Promise<T>): Promise<T> => {
     try {
       return await callback()
     } catch (error) {
-      if (error instanceof VaultError) {
-        const wrapped = new engine.VaultError(
-          'The host custody call failed. Check the backend and retry.',
-        )
-        wrapped.cause = error
-        throw wrapped
-      }
-      throw new engine.VaultError('The host custody call failed. Check the backend and retry.')
+      return bridgeFailure(error)
     }
   }
   const custody = new engine.HostCustody(
@@ -76,19 +77,26 @@ export async function useKeeperCustody<T>(
       getCapabilities: () => preserveTypedFailure(() => getBackendCapabilities(backend)),
       // Resolve host members only inside the keeper's audited callback.
       get signing(): HostSigningBackend {
-        if (!isSigningBackend(backend)) {
-          throw new VaultError('The host backend does not support signing custody.')
+        try {
+          if (!isSigningBackend(backend)) {
+            throw new VaultError('The host backend does not support signing custody.')
+          }
+        } catch (error) {
+          return bridgeFailure(error)
         }
         return {
-          signingSuites: () => backend.signingSuites(),
-          generateSigningKey: (id, suite) => backend.generateSigningKey(id, suite),
-          getPublicKey: (id) => backend.getPublicKey(id),
+          signingSuites: () => preserveTypedFailure(() => backend.signingSuites()),
+          generateSigningKey: (id, suite) =>
+            preserveTypedFailure(() => backend.generateSigningKey(id, suite)),
+          getPublicKey: (id) => preserveTypedFailure(() => backend.getPublicKey(id)),
           signForKey: (id, kid, suite, data) =>
-            backend.signForKey(
-              id,
-              kid,
-              suite,
-              Buffer.from(data.buffer, data.byteOffset, data.byteLength),
+            preserveTypedFailure(() =>
+              backend.signForKey(
+                id,
+                kid,
+                suite,
+                Buffer.from(data.buffer, data.byteOffset, data.byteLength),
+              ),
             ),
         }
       },

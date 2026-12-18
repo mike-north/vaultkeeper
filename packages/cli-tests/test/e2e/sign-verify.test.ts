@@ -108,11 +108,11 @@ describe('key export (AC2)', () => {
     expect(result.stdout).toContain('-----END PUBLIC KEY-----')
   })
 
-  it('a missing signing key exits 1 with a keeper refusal', async () => {
+  it('a missing signing key exits 1 with a typed error', async () => {
     const e = await newEnv()
     const result = await e.run(['key', 'export', '--name', 'nope', '--skip-doctor'])
     expect(result.exitCode).toBe(1)
-    expect(result.stderr).toContain('AuthorizationDeniedError')
+    expect(result.stderr).toContain('SigningKeyNotFoundError')
   })
 })
 

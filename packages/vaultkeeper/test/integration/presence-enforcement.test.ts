@@ -214,7 +214,7 @@ describe('presence-gated signing (AC7)', () => {
     await vault.sign(token, { payload: 'a' }, { requirePresencePerUse: true })
     await expect(
       vault.sign(token, { payload: 'b' }, { requirePresencePerUse: true }),
-    ).rejects.toBeInstanceOf(AuthorizationDeniedError)
+    ).rejects.toBeInstanceOf(PresenceTimeoutError)
   })
 
   it('signing against a non-capable backend refuses before any signForKey', async () => {

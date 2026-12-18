@@ -51,6 +51,21 @@ afterEach(async () => {
 })
 
 describe('VaultKeeper signing integration', () => {
+  it('preserves a typed signing callback accessor failure', async () => {
+    const backend = new FileBackend(storageDir)
+    const vault = await VaultKeeper.init({ skipDoctor: true, backend, configDir: storageDir })
+    await vault.createSigningKey('approval', 'ML-DSA-87')
+    const token = await vault.authorizeSigningKey('approval')
+    const failure = new InvalidAlgorithmError('unavailable', 'suite', [])
+    Object.defineProperty(backend, 'signForKey', {
+      get: () => {
+        throw failure
+      },
+    })
+    await expect(vault.sign(token, { payload: 'test' })).rejects.toBe(failure)
+    const audit = await fs.readFile(path.join(storageDir, 'keeper-audit-node.jsonl'), 'utf8')
+    expect(audit.match(/"outcome":"backend-failed"/g)).toHaveLength(1)
+  })
   it('audits and redacts a signing callback accessor failure after authorization', async () => {
     const backend = new FileBackend(storageDir)
     const vault = await VaultKeeper.init({ skipDoctor: true, backend, configDir: storageDir })

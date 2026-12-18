@@ -78,7 +78,9 @@ The public half of the newly enrolled key.
 
 {<!-- -->InvalidAlgorithmError<!-- -->} If `algorithm` is not supported.
 
-{<!-- -->AuthorizationDeniedError<!-- -->} If a signing key already exists under `name`<!-- -->.
+{<!-- -->SigningKeyAlreadyExistsError<!-- -->} If a signing key already exists under `name`<!-- -->.
+
+{<!-- -->VaultError<!-- -->} If the backend raises a typed vault error; foreign failures are redacted.
 
 {<!-- -->VaultError<!-- -->} If `name` is empty or contains `':'`<!-- -->.
 

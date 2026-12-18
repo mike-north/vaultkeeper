@@ -1072,7 +1072,8 @@ export class VaultKeeper {
    * @returns The public half of the newly enrolled key.
    * @throws {SigningNotSupportedError} If the active backend cannot sign.
    * @throws {InvalidAlgorithmError} If `algorithm` is not supported.
-   * @throws {AuthorizationDeniedError} If a signing key already exists under `name`.
+   * @throws {SigningKeyAlreadyExistsError} If a signing key already exists under `name`.
+   * @throws {VaultError} If the backend raises a typed vault error; foreign failures are redacted.
    * @throws {VaultError} If `name` is empty or contains `':'`.
    * @public
    */
@@ -1091,7 +1092,8 @@ export class VaultKeeper {
    * @param name - Caller-facing signing key name. Must not contain `':'`.
    * @returns The public key material (SPKI PEM, algorithm, kid).
    * @throws {SigningNotSupportedError} If the active backend cannot sign.
-   * @throws {AuthorizationDeniedError} If no signing key exists under `name`.
+   * @throws {SigningKeyNotFoundError} If no signing key exists under `name`.
+   * @throws {VaultError} If the backend raises a typed vault error; foreign failures are redacted.
    * @throws {VaultError} If `name` is empty or contains `':'`.
    * @public
    */
@@ -1115,9 +1117,8 @@ export class VaultKeeper {
    * @param name - Caller-facing signing key name. Must not contain `':'`.
    * @returns An opaque {@link CapabilityToken} usable with `sign()` on this instance.
    * @throws {SigningNotSupportedError} If the active backend cannot sign.
-   * @throws {AuthorizationDeniedError} If the backend cannot complete the
-   *   authorized key lookup, for example because no signing key exists under
-   *   `name`. The backend's own error text is not exposed.
+   * @throws {SigningKeyNotFoundError} If no signing key exists under `name`.
+   * @throws {VaultError} If the backend raises a typed vault error; foreign failures are redacted.
    * @throws {VaultError} If `name` is empty or contains `':'`.
    * @public
    */
@@ -1155,10 +1156,8 @@ export class VaultKeeper {
    * @throws {AuthorizationDeniedError} If `token` is invalid, was issued by
    *   another vault instance, or is the wrong kind of capability. This check
    *   runs before selecting or invoking a signing backend.
-   * @throws {AuthorizationDeniedError} If the backend cannot complete the
-   *   authorized operation, for example because the referenced key no longer
-   *   exists or the backend cannot sign. The failure is audited and the
-   *   backend's own error text is not exposed.
+   * @throws {SigningKeyNotFoundError} If the referenced key no longer exists.
+   * @throws {VaultError} If the backend raises a typed vault error; foreign failures are redacted.
    * @throws {@link NotCapableError} If `options.requirePresencePerUse` is set
    *   and the active backend is not presence-per-use capable.
    * @public

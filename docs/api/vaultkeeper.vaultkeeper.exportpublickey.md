@@ -58,7 +58,9 @@ The public key material (SPKI PEM, algorithm, kid).
 
 {<!-- -->SigningNotSupportedError<!-- -->} If the active backend cannot sign.
 
-{<!-- -->AuthorizationDeniedError<!-- -->} If no signing key exists under `name`<!-- -->.
+{<!-- -->SigningKeyNotFoundError<!-- -->} If no signing key exists under `name`<!-- -->.
+
+{<!-- -->VaultError<!-- -->} If the backend raises a typed vault error; foreign failures are redacted.
 
 {<!-- -->VaultError<!-- -->} If `name` is empty or contains `':'`<!-- -->.
 
