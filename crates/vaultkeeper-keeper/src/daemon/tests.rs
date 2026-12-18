@@ -1,4 +1,5 @@
 use super::*;
+use std::io::Write;
 use std::net::Shutdown;
 use std::os::unix::fs::PermissionsExt;
 use tempfile::{TempDir, tempdir_in};
