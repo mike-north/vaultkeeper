@@ -77,6 +77,8 @@ limits:        none
 requirements:  none
 ```
 
+The first version is configuration values only. It accepts no user-written condition, in celscript or CEL.
+
 A request names no lifetime. `issue` grants `N`. `use` is the floor, plus the lease being live. This is the full
 model with every list empty, so nothing in it has to be undone later.
 
