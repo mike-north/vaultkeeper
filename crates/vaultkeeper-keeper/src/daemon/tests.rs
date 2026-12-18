@@ -20,7 +20,17 @@ fn raw(path: &Path, bytes: &[u8]) -> Response {
             assert_eq!(error.kind(), io::ErrorKind::NotConnected);
         }
     }
-    serde_json::from_slice(&read_frame(&mut stream).unwrap()).unwrap()
+    read_response(&mut stream)
+}
+
+fn read_response(stream: &mut UnixStream) -> Response {
+    let mut header = [0; 4];
+    stream.read_exact(&mut header).unwrap();
+    let length = u32::from_be_bytes(header) as usize;
+    assert!(length <= MAX_FRAME);
+    let mut body = vec![0; length];
+    stream.read_exact(&mut body).unwrap();
+    serde_json::from_slice(&body).unwrap()
 }
 
 fn json(path: &Path, body: &[u8]) -> Response {
@@ -53,18 +63,14 @@ fn negotiates_version_and_reports_same_instance() {
         matches!(exchange(&path, &Request::Status { version: 1 }).unwrap(),
         Response::Status { instance_id: id, .. } if id == instance_id)
     );
-    assert_eq!(
-        exchange(&path, &Request::Hello { versions: vec![2] }).unwrap(),
-        Response::Error {
-            code: ErrorCode::UnsupportedVersion
-        }
-    );
-    assert_eq!(
-        exchange(&path, &Request::Status { version: 2 }).unwrap(),
-        Response::Error {
-            code: ErrorCode::UnsupportedVersion
-        }
-    );
+    for request in [
+        Request::Hello { versions: vec![2] },
+        Request::Status { version: 2 },
+    ] {
+        let error = exchange(&path, &request).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(error.to_string(), "UnsupportedVersion");
+    }
     daemon.stop().unwrap();
     assert!(!path.exists());
 }
@@ -200,16 +206,21 @@ fn shutdown_unlinks_socket_in_renamed_directory() {
 
 #[test]
 fn shutdown_reports_unlink_failure() {
+    if effective_uid() == 0 {
+        let _ = writeln!(
+            io::stderr(),
+            "skipped shutdown_reports_unlink_failure: root can unlink from a read-only directory"
+        );
+        return;
+    }
     let (_root, path) = endpoint();
     let daemon = Daemon::start(&path).unwrap();
     let parent = path.parent().unwrap();
     fs::set_permissions(parent, fs::Permissions::from_mode(0o500)).unwrap();
     let result = daemon.stop();
     fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
-    if effective_uid() != 0 {
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-        assert!(path.exists());
-    }
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    assert!(path.exists());
 }
 
 #[test]
@@ -220,4 +231,143 @@ fn retries_transient_accept_errors() {
     assert!(!transient_accept_error(&io::Error::from_raw_os_error(
         libc::EBADF
     )));
+}
+
+#[test]
+fn rejects_second_daemon_on_same_path() {
+    let (_root, path) = endpoint();
+    let daemon = Daemon::start(&path).unwrap();
+    assert!(
+        matches!(Daemon::start(&path), Err(error) if error.kind() == io::ErrorKind::AddrInUse && error.to_string() == "daemon directory is locked")
+    );
+    daemon.stop().unwrap();
+    Daemon::start(&path).unwrap().stop().unwrap();
+}
+
+#[test]
+fn rejects_nonprivate_directory_and_nonsocket_entry() {
+    let (_root, path) = endpoint();
+    let directory = path.parent().unwrap();
+    fs::create_dir(directory).unwrap();
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        matches!(Daemon::start(&path), Err(error) if error.kind() == io::ErrorKind::PermissionDenied)
+    );
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(&path, b"keep").unwrap();
+    assert!(
+        matches!(Daemon::start(&path), Err(error) if error.kind() == io::ErrorKind::AlreadyExists)
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"keep");
+}
+
+#[test]
+fn replies_to_silent_client() {
+    let (_root, path) = endpoint();
+    let _daemon = Daemon::start(&path).unwrap();
+    assert_eq!(raw(&path, b""), ErrorCode::ReadTimeout.response());
+}
+
+#[test]
+fn rejects_incomplete_and_extra_request_fields() {
+    let (_root, path) = endpoint();
+    let _daemon = Daemon::start(&path).unwrap();
+    for body in [
+        br#"{"op":"status"}"#.as_slice(),
+        br#"{"op":"status","version":1,"extra":false}"#,
+    ] {
+        assert_eq!(json(&path, body), ErrorCode::MalformedRequest.response());
+    }
+}
+
+#[test]
+fn replies_busy_at_connection_limit() {
+    let (_root, path) = endpoint();
+    let (accepted, seen) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = std::sync::Mutex::new(released);
+    let daemon = Daemon::start_with_checker(&path, move |_| {
+        accepted.send(()).unwrap();
+        let _ = released.lock().unwrap().recv();
+        Ok(effective_uid())
+    })
+    .unwrap();
+    let release_on_drop = release;
+    let _clients: Vec<_> = (0..MAX_CONNECTIONS)
+        .map(|_| {
+            let client = UnixStream::connect(&path).unwrap();
+            seen.recv_timeout(TIMEOUT).unwrap();
+            client
+        })
+        .collect();
+    assert_eq!(
+        raw(&path, b""),
+        serde_json::from_str(r#"{"op":"error","code":"busy"}"#).unwrap()
+    );
+    let error = exchange(&path, &Request::Status { version: 1 }).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Other);
+    assert_eq!(error.to_string(), "Busy");
+    drop(release_on_drop);
+    daemon.stop().unwrap();
+}
+
+#[test]
+fn accepts_future_error_code() {
+    assert_eq!(
+        serde_json::from_str::<Response>(r#"{"op":"error","code":"futureCode"}"#).unwrap(),
+        serde_json::from_str::<Response>(r#"{"op":"error","code":"unknown"}"#).unwrap()
+    );
+}
+
+#[test]
+fn exchange_times_out_when_listen_backlog_is_full() {
+    let (_root, path) = endpoint();
+    fs::create_dir(path.parent().unwrap()).unwrap();
+    let listener = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+    let address = SockAddr::unix(&path).unwrap();
+    listener.bind(&address).unwrap();
+    listener.listen(0).unwrap();
+    let _queued = UnixStream::connect(&path).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let client = thread::spawn(move || {
+        let _ = tx.send(exchange(&path, &Request::Status { version: 1 }));
+    });
+    let result = rx.recv_timeout(TIMEOUT * 3);
+    drop(listener);
+    client.join().unwrap();
+    let error = result.unwrap().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(error.to_string(), "daemon connect timed out");
+}
+
+#[test]
+fn wait_reports_fatal_accept_error() {
+    let (_root, path) = endpoint();
+    let daemon = Daemon::start_with_accept(&path, peer_uid, |_| {
+        Err(io::Error::from_raw_os_error(libc::EBADF))
+    })
+    .unwrap();
+    assert!(!daemon.is_finished());
+    let _client = UnixStream::connect(&path).unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    while !daemon.is_finished() {
+        assert!(Instant::now() < deadline, "accept loop did not finish");
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(daemon.wait().unwrap_err().raw_os_error(), Some(libc::EBADF));
+    assert!(!path.exists());
+}
+
+#[test]
+fn rejects_overlong_descriptor_relative_path() {
+    let directory = tempfile::Builder::new()
+        .prefix("")
+        .tempdir_in("/tmp")
+        .unwrap();
+    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let path = directory.path().join("s".repeat(94));
+    assert!(SockAddr::unix(&path).is_ok());
+    assert!(
+        matches!(Daemon::start(&path), Err(error) if error.kind() == io::ErrorKind::InvalidInput && error.to_string() == "descriptor-relative socket path is too long")
+    );
 }

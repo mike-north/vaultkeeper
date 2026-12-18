@@ -10,22 +10,20 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const VERSION: u32 = 1;
 const MAX_FRAME: usize = 4096;
 const MAX_CONNECTIONS: usize = 16;
-const ACCEPT_BACKOFF: Duration = Duration::from_millis(10);
+const ACCEPT_BACKOFF_MS: libc::c_int = 10;
 const TIMEOUT: Duration = Duration::from_secs(1);
 
 /// A single request on a fresh connection.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
+#[non_exhaustive]
 pub enum Request {
     Hello { versions: Vec<u32> },
     Status { version: u32 },
@@ -34,6 +32,7 @@ pub enum Request {
 /// The daemon's reply before closing the connection.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[non_exhaustive]
 pub enum Response {
     Hello {
         version: u32,
@@ -52,6 +51,7 @@ pub enum Response {
 /// Machine-readable failures. Replies never echo request data.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub enum ErrorCode {
     PeerDenied,
     FrameTooLarge,
@@ -60,6 +60,9 @@ pub enum ErrorCode {
     MalformedRequest,
     UnknownRequest,
     UnsupportedVersion,
+    Busy,
+    #[serde(other)]
+    Unknown,
 }
 
 impl ErrorCode {
@@ -70,12 +73,17 @@ impl ErrorCode {
 
 /// Owns a running daemon. Dropping the handle stops and joins its worker.
 pub struct Daemon {
-    stopping: Arc<AtomicBool>,
+    wake: UnixStream,
     worker: Option<JoinHandle<io::Result<()>>>,
 }
 
 impl Daemon {
     /// Bind within a dedicated private directory. Its parent must already exist.
+    ///
+    /// Keep all ancestors under a trusted root such as `$XDG_RUNTIME_DIR`
+    /// or a directory only the daemon user controls. Only the final directory
+    /// is opened with `O_NOFOLLOW`. Intermediate symlinks are followed.
+    ///
     /// Requires Linux or Android with procfs available.
     pub fn start(path: &Path) -> io::Result<Self> {
         Self::start_with_checker(path, peer_uid)
@@ -85,65 +93,82 @@ impl Daemon {
         path: &Path,
         peer_uid: impl Fn(&UnixStream) -> io::Result<libc::uid_t> + Send + Sync + 'static,
     ) -> io::Result<Self> {
+        Self::start_with_accept(path, peer_uid, UnixListener::accept)
+    }
+
+    fn start_with_accept(
+        path: &Path,
+        peer_uid: impl Fn(&UnixStream) -> io::Result<libc::uid_t> + Send + Sync + 'static,
+        accept: impl Fn(&UnixListener) -> io::Result<(UnixStream, std::os::unix::net::SocketAddr)>
+        + Send
+        + 'static,
+    ) -> io::Result<Self> {
         let path = std::path::absolute(path)?;
         let uid = effective_uid();
         let (listener, endpoint) = bind(path, uid)?;
         let instance_id = uuid::Uuid::new_v4().to_string();
         let started = Instant::now();
-        let stopping = Arc::new(AtomicBool::new(false));
-        let stop = Arc::clone(&stopping);
+        let (wake, shutdown) = UnixStream::pair()?;
         let worker = thread::Builder::new()
             .name("vaultkeeper-daemon".into())
             .spawn(move || {
                 let peer_uid = Arc::new(peer_uid);
                 let instance_id: Arc<str> = instance_id.into();
                 let mut connections = Vec::<(UnixStream, JoinHandle<()>)>::new();
-                let result = loop {
-                    connections.retain(|(_, worker)| !worker.is_finished());
-                    if stop.load(Ordering::Relaxed) {
-                        break Ok(());
-                    }
-                    match listener.accept() {
-                        Ok((mut stream, _)) if connections.len() < MAX_CONNECTIONS => {
-                            let control = match stream.try_clone() {
-                                Ok(control) => control,
-                                Err(_) => {
-                                    thread::park_timeout(ACCEPT_BACKOFF);
+                let result = (|| {
+                    let mut descriptors = [poll_descriptor(&shutdown), poll_descriptor(&listener)];
+                    loop {
+                        poll(&mut descriptors, -1)?;
+                        if descriptors[0].revents != 0 {
+                            return Ok(());
+                        }
+                        if descriptors[1].revents & libc::POLLNVAL != 0 {
+                            return Err(io::Error::from_raw_os_error(libc::EBADF));
+                        }
+                        match accept(&listener) {
+                            Ok((mut stream, _)) => {
+                                connections.retain(|(_, worker)| !worker.is_finished());
+                                if connections.len() >= MAX_CONNECTIONS {
+                                    send_response(&mut stream, ErrorCode::Busy.response());
                                     continue;
                                 }
-                            };
-                            let peer_uid = Arc::clone(&peer_uid);
-                            let instance_id = Arc::clone(&instance_id);
-                            match thread::Builder::new().spawn(move || {
-                                let response = if peer_uid(&stream).ok() == Some(uid) {
-                                    respond(&mut stream, &instance_id, started)
-                                } else {
-                                    ErrorCode::PeerDenied.response()
+                                let control = match stream.try_clone() {
+                                    Ok(control) => control,
+                                    Err(_) => {
+                                        if poll(&mut descriptors[..1], ACCEPT_BACKOFF_MS)? {
+                                            return Ok(());
+                                        }
+                                        continue;
+                                    }
                                 };
-                                if stream.set_write_timeout(Some(TIMEOUT)).is_ok() {
-                                    let _ = write_frame(&mut stream, &response);
-                                }
-                                let _ = stream.shutdown(std::net::Shutdown::Write);
-                            }) {
-                                Ok(worker) => connections.push((control, worker)),
-                                Err(_) => {
-                                    thread::park_timeout(ACCEPT_BACKOFF);
+                                let peer_uid = Arc::clone(&peer_uid);
+                                let instance_id = Arc::clone(&instance_id);
+                                match thread::Builder::new().spawn(move || {
+                                    let response = if peer_uid(&stream).ok() == Some(uid) {
+                                        respond(&mut stream, &instance_id, started)
+                                    } else {
+                                        ErrorCode::PeerDenied.response()
+                                    };
+                                    send_response(&mut stream, response);
+                                }) {
+                                    Ok(worker) => connections.push((control, worker)),
+                                    Err(_) => {
+                                        if poll(&mut descriptors[..1], ACCEPT_BACKOFF_MS)? {
+                                            return Ok(());
+                                        }
+                                    }
                                 }
                             }
+                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                            Err(error) if transient_accept_error(&error) => {
+                                if poll(&mut descriptors[..1], ACCEPT_BACKOFF_MS)? {
+                                    return Ok(());
+                                }
+                            }
+                            Err(error) => return Err(error),
                         }
-                        Ok(_) => {}
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                            thread::park_timeout(ACCEPT_BACKOFF);
-                        }
-                        Err(error) if transient_accept_error(&error) => {
-                            // No logging here: a stalled or closed stderr must not block
-                            // or panic the accept thread (it would hang `stop`).
-                            let _ = error;
-                            thread::park_timeout(ACCEPT_BACKOFF);
-                        }
-                        Err(error) => break Err(error),
                     }
-                };
+                })();
                 drop(listener);
                 for (stream, _) in &connections {
                     let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -151,23 +176,37 @@ impl Daemon {
                 for (_, worker) in connections {
                     let _ = worker.join();
                 }
-                endpoint.cleanup().and(result)
+                let cleanup = endpoint.cleanup();
+                result.and(cleanup)
             })?;
         Ok(Self {
-            stopping,
+            wake,
             worker: Some(worker),
         })
     }
 
     /// Request shutdown and wait for the socket to be removed.
-    pub fn stop(mut self) -> io::Result<()> {
+    pub fn stop(self) -> io::Result<()> {
+        self.signal_stop();
+        self.wait()
+    }
+
+    /// Whether the daemon worker has finished, including endpoint cleanup.
+    pub fn is_finished(&self) -> bool {
+        self.worker.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    /// Wait for the daemon to exit and return any accept or cleanup error.
+    pub fn wait(mut self) -> io::Result<()> {
         self.join()
     }
 
+    fn signal_stop(&self) {
+        let _ = self.wake.shutdown(std::net::Shutdown::Write);
+    }
+
     fn join(&mut self) -> io::Result<()> {
-        self.stopping.store(true, Ordering::Relaxed);
         if let Some(worker) = self.worker.take() {
-            worker.thread().unpark();
             return worker
                 .join()
                 .map_err(|_| io::Error::other("daemon worker panicked"))?;
@@ -178,7 +217,38 @@ impl Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        let _ = self.join();
+        if self.worker.is_some() {
+            self.signal_stop();
+            let _ = self.join();
+        }
+    }
+}
+
+fn poll_descriptor(fd: &impl AsRawFd) -> libc::pollfd {
+    libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    }
+}
+
+fn poll(descriptors: &mut [libc::pollfd], timeout_ms: libc::c_int) -> io::Result<bool> {
+    loop {
+        // SAFETY: The slice is writable and contains the supplied number of pollfds.
+        let ready = unsafe {
+            libc::poll(
+                descriptors.as_mut_ptr(),
+                descriptors.len() as libc::nfds_t,
+                timeout_ms,
+            )
+        };
+        if ready >= 0 {
+            return Ok(ready != 0);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
     }
 }
 
@@ -334,6 +404,12 @@ fn bind(path: PathBuf, uid: libc::uid_t) -> io::Result<(UnixListener, Endpoint)>
     }
 
     let anchored_path = descriptor_path(&directory).join(name);
+    let address = SockAddr::unix(&anchored_path).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "descriptor-relative socket path is too long",
+        )
+    })?;
     let mut endpoint = Endpoint {
         directory,
         name: socket_name,
@@ -344,7 +420,7 @@ fn bind(path: PathBuf, uid: libc::uid_t) -> io::Result<(UnixListener, Endpoint)>
         Ok(identity) => {
             let probe = Socket::new(Domain::UNIX, Type::STREAM, None)?;
             probe.set_nonblocking(true)?;
-            match probe.connect(&SockAddr::unix(&anchored_path)?) {
+            match probe.connect(&address) {
                 Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {}
                 Ok(()) => return Err(io::ErrorKind::AddrInUse.into()),
                 Err(error) => return Err(error),
@@ -499,36 +575,80 @@ fn read_until(
     Ok(())
 }
 
+fn send_response(stream: &mut UnixStream, response: Response) {
+    if stream.set_write_timeout(Some(TIMEOUT)).is_ok() {
+        let _ = write_frame(stream, &response);
+    }
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+}
+
 fn write_frame(stream: &mut UnixStream, message: &impl Serialize) -> io::Result<()> {
-    let body = serde_json::to_vec(message)?;
-    if body.len() > MAX_FRAME {
+    let mut frame = vec![0; 4];
+    serde_json::to_writer(&mut frame, message)?;
+    let length = frame.len() - 4;
+    if length > MAX_FRAME {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    stream.write_all(&(body.len() as u32).to_be_bytes())?;
-    stream.write_all(&body)
+    frame[..4].copy_from_slice(&(length as u32).to_be_bytes());
+    stream.write_all(&frame)
 }
 
 /// Send one request and read one reply.
+///
+/// Daemon error replies return `io::ErrorKind::Other` with the error code
+/// as the message. A full listener backlog is subject to a connect timeout.
 ///
 /// This helper does not authenticate the server. Use it only for hello and
 /// status until server authentication is added for sensitive requests.
 /// SO_PEERCRED identifies the connector at connect time. Its UID does not
 /// establish who sent an individual request.
 pub fn exchange(path: &Path, request: &Request) -> io::Result<Response> {
-    let mut stream = UnixStream::connect(path)?;
-    stream.set_write_timeout(Some(TIMEOUT))?;
-    write_frame(&mut stream, request)?;
-    let body = read_frame(&mut stream).map_err(|code| {
-        io::Error::new(
-            if code == ErrorCode::ReadTimeout {
-                io::ErrorKind::TimedOut
-            } else {
-                io::ErrorKind::InvalidData
-            },
-            format!("{code:?}"),
-        )
+    let address = SockAddr::unix(path)?;
+    let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+    socket.set_write_timeout(Some(TIMEOUT))?;
+    socket.connect(&address).map_err(|error| {
+        if error.kind() == io::ErrorKind::WouldBlock {
+            io::Error::new(io::ErrorKind::TimedOut, "daemon connect timed out")
+        } else {
+            error
+        }
     })?;
-    Ok(serde_json::from_slice(&body)?)
+    let mut stream: UnixStream = socket.into();
+    // An immediate rejection can arrive before the request has been written.
+    let write_error = match write_frame(&mut stream, request) {
+        Ok(()) => None,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            Some(error)
+        }
+        Err(error) => return Err(error),
+    };
+    let body = match read_frame(&mut stream) {
+        Ok(body) => body,
+        Err(code) => {
+            return Err(write_error.unwrap_or_else(|| {
+                io::Error::new(
+                    if code == ErrorCode::ReadTimeout {
+                        io::ErrorKind::TimedOut
+                    } else {
+                        io::ErrorKind::InvalidData
+                    },
+                    format!("{code:?}"),
+                )
+            }));
+        }
+    };
+    match serde_json::from_slice(&body)? {
+        Response::Error { code } => Err(io::Error::other(format!("{code:?}"))),
+        response => match write_error {
+            Some(error) => Err(error),
+            None => Ok(response),
+        },
+    }
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
