@@ -125,9 +125,11 @@ impl Daemon {
                         if descriptors[1].revents & libc::POLLNVAL != 0 {
                             return Err(io::Error::from_raw_os_error(libc::EBADF));
                         }
+                        // Reap before accepting so finished workers free descriptors
+                        // even when accept fails with EMFILE.
+                        connections.retain(|(_, worker)| !worker.is_finished());
                         match accept(&listener) {
                             Ok((mut stream, _)) => {
-                                connections.retain(|(_, worker)| !worker.is_finished());
                                 if connections.len() >= MAX_CONNECTIONS {
                                     send_response(&mut stream, ErrorCode::Busy.response());
                                     continue;
@@ -606,13 +608,22 @@ pub fn exchange(path: &Path, request: &Request) -> io::Result<Response> {
     let address = SockAddr::unix(path)?;
     let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
     socket.set_write_timeout(Some(TIMEOUT))?;
-    socket.connect(&address).map_err(|error| {
-        if error.kind() == io::ErrorKind::WouldBlock {
-            io::Error::new(io::ErrorKind::TimedOut, "daemon connect timed out")
-        } else {
-            error
+    let connect_deadline = Instant::now() + TIMEOUT;
+    loop {
+        match socket.connect(&address) {
+            Ok(()) => break,
+            Err(error)
+                if error.kind() == io::ErrorKind::Interrupted
+                    && Instant::now() < connect_deadline => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "daemon connect timed out",
+                ));
+            }
+            Err(error) => return Err(error),
         }
-    })?;
+    }
     let mut stream: UnixStream = socket.into();
     // An immediate rejection can arrive before the request has been written.
     let write_error = match write_frame(&mut stream, request) {
