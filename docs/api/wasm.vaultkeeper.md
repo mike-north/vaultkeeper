@@ -44,7 +44,7 @@ Description
 
 Decrypt and validate a JWE token after checking for published token key changes.
 
-The returned `claims` never contain the raw secret value. Read the secret through the one-time [SecretAccessor](./wasm.secretaccessor.md) on `result.secret`<!-- -->.
+The returned `claims` never contain the raw secret value. Read the secret through the one-time [SecretAccessor](./wasm.secretaccessor.md) on `result.secret`<!-- -->, which requires audit acknowledgement and checks token expiry at release.
 
 
 </td></tr>
@@ -88,7 +88,7 @@ Create a new VaultKeeper instance.
 
 </td><td>
 
-Delete a secret via the file backend.
+Delete a secret via the file backend after keeper audit acknowledgement.
 
 
 </td></tr>
@@ -130,7 +130,7 @@ Run doctor preflight checks.
 
 </td><td>
 
-Retrieve a secret via the file backend.
+Retrieve a UTF-8 secret via the file backend after keeper audit acknowledgement.
 
 
 </td></tr>
@@ -158,7 +158,7 @@ Emergency key revocation — removes previous key and generates a new current ke
 
 </td><td>
 
-Rotate the encryption key.
+Rotate the encryption key after keeper audit acknowledgement.
 
 
 </td></tr>
@@ -186,7 +186,7 @@ Create a JWE token encapsulating a secret.
 
 </td><td>
 
-Store a secret via the file backend.
+Store a secret via the file backend after keeper audit acknowledgement.
 
 
 </td></tr>

@@ -8,7 +8,7 @@
 //! the *same* config dir the CLI subprocess under test is pointed at (the
 //! same pattern `cli_integration.rs`'s `session_mint` tests use to enroll a
 //! signing key before spawning the CLI) — the persisted key material is what
-//! lets the subprocess's own `authorize()` decrypt it.
+//! lets the subprocess authenticate it before keeper release.
 
 #![cfg(unix)]
 
@@ -308,6 +308,89 @@ fn assert_exhausted(output: &Output, limit: u64) {
     );
 }
 
+/// Both launcher verbs require an acknowledged record before handing a token
+/// to the child, even without a profile or overlay.
+#[tokio::test]
+async fn sealed_token_release_requires_a_working_audit_sink() {
+    for verb in ["run", "exec"] {
+        let dir = TempDir::new().unwrap();
+        write_config(&dir);
+        let (token, counter_id) = mint_token_with_limit(&dir, "sealed-audit-secret", Some(1)).await;
+        let audit = dir.path().join("keeper-audit.jsonl");
+        fs::create_dir(&audit).unwrap();
+
+        let refused = run_finite_token(&dir, &token, verb)
+            .args(["--", "sh", "-c", "printf '%s' \"$VAULTKEEPER_SECRET\""])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(refused.status.code(), Some(1));
+        assert!(refused.stdout.is_empty());
+        assert!(
+            stderr.contains("audit") && stderr.contains("retry"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("sealed-audit-secret") && !stderr.contains(&token));
+
+        let counter = dir
+            .path()
+            .join("token-usage")
+            .join(format!("{counter_id}.json"));
+        assert!(
+            !counter.exists(),
+            "the audit decision failed before admission"
+        );
+        fs::remove_dir(&audit).unwrap();
+        let released = run_finite_token(&dir, &token, verb)
+            .args([
+                "--", "sh", "-c",
+                "grep -q '\"outcome\":\"released\"' \"$VAULTKEEPER_CONFIG_DIR/keeper-audit.jsonl\" && printf '%s' \"$VAULTKEEPER_SECRET\"",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            released.status.success(),
+            "{}",
+            String::from_utf8_lossy(&released.stderr)
+        );
+        assert_eq!(released.stdout, b"sealed-audit-secret");
+        assert_eq!(fs::read_to_string(counter).unwrap(), r#"{"uses":1}"#);
+        let records = fs::read_to_string(audit).unwrap();
+        assert!(!records.contains("sealed-audit-secret") && !records.contains(&token));
+    }
+}
+
+/// First publication needs write and search on the config directory. Once
+/// the audit file exists, an unlimited token can append with search alone.
+#[cfg(unix)]
+#[tokio::test]
+async fn sealed_token_audit_creates_and_appends_in_non_listable_config_directory() {
+    let dir = TempDir::new().unwrap();
+    write_config(&dir);
+    let token = mint_token(&dir, "sealed-audit-secret").await;
+    let audit = dir.path().join("keeper-audit.jsonl");
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o300)).unwrap();
+    let can_list = fs::read_dir(dir.path()).is_ok();
+    let first = admit(&dir, &token, "run").output();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o100)).unwrap();
+    let second = admit(&dir, &token, "exec").output();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    if can_list {
+        return; // A privileged process does not exercise the permission boundary.
+    }
+    for output in [first, second] {
+        let output = output.unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let records = fs::read_to_string(audit).unwrap();
+    assert_eq!(records.matches("\"outcome\":\"released\"").count(), 2);
+    assert!(!dir.path().join("token-usage").exists());
+}
+
 /// An inaccessible durability handle must not spend the only admission.
 #[cfg(unix)]
 #[tokio::test]
@@ -369,7 +452,11 @@ async fn finite_use_budget_survives_restart_and_serializes_concurrent_admission(
         .unwrap();
     gate.lock().unwrap();
     let mut children: Vec<_> = (0..8)
-        .map(|_| admit(&dir, &token, "run").spawn().unwrap())
+        .map(|n| {
+            admit(&dir, &token, if n % 2 == 0 { "run" } else { "exec" })
+                .spawn()
+                .unwrap()
+        })
         .collect();
     tokio::time::sleep(Duration::from_millis(750)).await;
     let exited_while_locked = children
@@ -395,6 +482,25 @@ async fn finite_use_budget_survives_restart_and_serializes_concurrent_admission(
         "admission must wait for the ledger writer"
     );
     assert_exhausted(&admit(&dir, &token, "exec").output().unwrap(), 3);
+    let records = fs::read_to_string(dir.path().join("keeper-audit.jsonl")).unwrap();
+    let releases: Vec<_> = records
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|record| record["outcome"] == "released")
+        .map(|record| {
+            record["attemptId"]
+                .as_str()
+                .expect("release attempt ID")
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(releases.len(), 3);
+    let distinct: std::collections::HashSet<_> = releases.iter().collect();
+    assert_eq!(
+        distinct.len(),
+        3,
+        "each admitted release has a distinct attempt ID"
+    );
 }
 
 /// A revocation completed while admission waits must deny both launcher verbs
@@ -457,6 +563,8 @@ async fn queued_finite_token_is_refused_after_key_revocation() {
         !ledger.join(format!("{fingerprint}.json")).exists(),
         "revocation must leave the durable budget unspent"
     );
+    let records = fs::read_to_string(dir.path().join("keeper-audit.jsonl")).unwrap();
+    assert!(!records.contains("\"outcome\":\"released\""));
 }
 
 #[test]
@@ -596,6 +704,8 @@ async fn corrupt_usage_state_fails_closed_without_echoing_its_contents() {
     assert!(stderr.contains("Token usage state") && stderr.contains("is corrupt"));
     assert!(!stderr.contains("contents-must-stay-private"));
     assert_eq!(fs::read(state).unwrap(), contents);
+    let records = fs::read_to_string(dir.path().join("keeper-audit.jsonl")).unwrap();
+    assert_eq!(records.matches("\"outcome\":\"released\"").count(), 1);
 }
 
 #[tokio::test]
@@ -834,6 +944,8 @@ async fn run_token_combines_with_set_into_the_same_environment() {
         .unwrap();
     assert!(store.wait().unwrap().success());
 
+    let audit = dir.path().join("keeper-audit.jsonl");
+    let provisioned = fs::read_to_string(&audit).unwrap();
     let output = Command::new(vk_bin())
         .env("VAULTKEEPER_CONFIG_DIR", dir.path())
         .args([
@@ -856,6 +968,64 @@ async fn run_token_combines_with_set_into_the_same_environment() {
         output.stdout,
         b"token=token-value extra=extra-secret-value".as_slice()
     );
+
+    // The token and the custody-backed overlay are separate keeper releases.
+    let contents = fs::read_to_string(&audit).unwrap();
+    assert!(!contents.contains("extra-secret-value") && !contents.contains("token-value"));
+    let records: Vec<serde_json::Value> = contents
+        .strip_prefix(&provisioned)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 4);
+    for pair in records.as_chunks::<2>().0 {
+        assert_eq!(pair[0]["decision"], "allow");
+        assert_eq!(pair[0]["outcome"], "decision");
+        assert_eq!(pair[1]["outcome"], "released");
+        assert_eq!(pair[0]["requestDigest"], pair[1]["requestDigest"]);
+    }
+    assert_ne!(records[0]["requestDigest"], records[2]["requestDigest"]);
+    assert!(records[0]["attemptId"].is_string());
+    assert_eq!(records[0]["attemptId"], records[1]["attemptId"]);
+    assert!(records[2].get("attemptId").is_none());
+
+    // An unsafe audit file prevents launch even with a valid token and overlay.
+    fs::remove_file(&audit).unwrap();
+    fs::create_dir(&audit).unwrap();
+    let dry_run = Command::new(vk_bin())
+        .env("VAULTKEEPER_CONFIG_DIR", dir.path())
+        .args([
+            "run",
+            "--token",
+            &token,
+            "--set",
+            "EXTRA=extra-secret",
+            "--dry-run",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(dry_run.status.success());
+    assert!(audit.is_dir(), "planning leaves the audit path untouched");
+    let output = Command::new(vk_bin())
+        .env("VAULTKEEPER_CONFIG_DIR", dir.path())
+        .args([
+            "run",
+            "--token",
+            &token,
+            "--set",
+            "EXTRA=extra-secret",
+            "--",
+            "echo",
+            "child-launched",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("nothing was released"));
 }
 
 // ─── AC4: exec still works; deprecation notice on stderr only ────

@@ -1,4 +1,4 @@
-//! Detached-payload Compact JWS assembly and verification (ML-DSA-87).
+//! Offline verification of detached-payload Compact JWS (ML-DSA-87).
 //!
 //! The signature format is the documented, stable contract: a
 //! detached-payload Compact JWS (RFC 7515 §7.2.2 + RFC 7797 `b64:false`,
@@ -12,33 +12,16 @@
 //! bytes differ between the two: Rust signs with the FIPS 204 deterministic
 //! variant, Node with the hedged one. Both are valid ML-DSA signatures.)
 //!
-//! Signing is performed by a caller-supplied [`SigningBackend`] so the
-//! private key never enters this module — only the resulting signature bytes
-//! do (see [`create_detached_jws`]).
+//! The keeper assembles and releases signatures. This module verifies them offline.
 //!
 //! @see https://www.rfc-editor.org/rfc/rfc7515 (JWS)
 //! @see https://www.rfc-editor.org/rfc/rfc7797 (Unencoded Payload Option)
 
-use base64ct::{Base64UrlUnpadded, Encoding};
-use serde::Serialize;
-
-use crate::backend::SigningBackend;
 use crate::errors::VaultError;
-use crate::types::{SigningAlgorithm, SigningPublicKey, VerifyRequest};
+use crate::types::{SigningAlgorithm, VerifyRequest};
+use base64ct::{Base64UrlUnpadded, Encoding};
 
 use super::ml_dsa;
-
-/// The protected header shape, serialized in field order `alg, b64, crit,
-/// kid` to match the TypeScript reference's `JSON.stringify({ alg, b64,
-/// crit, kid })` byte-for-byte (a `derive`d struct serializes fields in
-/// declaration order, never a `BTreeMap`/`Value`, which could reorder keys).
-#[derive(Debug, Serialize)]
-struct ProtectedHeader<'a> {
-    alg: &'static str,
-    b64: bool,
-    crit: [&'static str; 1],
-    kid: &'a str,
-}
 
 /// Build the RFC 7797 (`b64:false`) JWS Signing Input:
 /// `ASCII(BASE64URL(UTF8(protected)) || '.') || payload`, with the payload
@@ -49,70 +32,6 @@ fn signing_input(protected_b64: &str, payload: &[u8]) -> Vec<u8> {
     input.push(b'.');
     input.extend_from_slice(payload);
     input
-}
-
-/// Assemble a detached-payload Compact JWS over `payload`, delegating the raw
-/// signature to `backend.sign_with_key(backend_key_id, ..)`. The private key
-/// never leaves the backend — this function only ever sees the resulting
-/// signature bytes.
-///
-/// `key` is the public half of the signing key (as returned by
-/// [`SigningBackend::get_public_key`]). Its `algorithm` becomes the JWS
-/// `alg` header and its `kid` the `kid` header, so the header always names
-/// the algorithm the key actually signs with.
-///
-/// `key.kid` and `backend_key_id` are deliberately two separate values, not
-/// one reused for both purposes. Mirrors the TypeScript `VaultKeeper.sign`
-/// (`packages/vaultkeeper/src/vault.ts`), which calls
-/// `createDetachedJws(claims, payload, (data) =>
-/// backend.signWithKey(claims.backendRef, data))`:
-///
-/// - `kid` is the JWS protected-header value — the stable identifier
-///   *derived from the public key material*
-///   (`base64url(sha384(spkiDer))`, see `SigningPublicKey::kid` /
-///   `ml_dsa::kid_for_verifying_key`) that a verifier uses to select the
-///   right key.
-/// - `backend_key_id` is the backend's own (possibly opaque/namespaced)
-///   identifier for where the private key is stored — the value passed to
-///   [`SigningBackend::generate_signing_key`]/[`SigningBackend::get_public_key`]/
-///   [`SigningBackend::sign_with_key`].
-///
-/// A backend is free to store a key under an id that has no relationship to
-/// its derived `kid` (e.g. a caller-chosen name); conflating the two would
-/// make it impossible to emit the correct, key-derived `kid` for a signing
-/// key stored under an arbitrary name, and could silently embed the wrong
-/// `kid` for the key actually used.
-///
-/// # Errors
-/// Propagates whatever [`VaultError`] `backend.sign_with_key` returns (e.g.
-/// [`VaultError::SigningKeyNotFound`]).
-pub async fn create_detached_jws<B>(
-    backend: &B,
-    key: &SigningPublicKey,
-    backend_key_id: &str,
-    payload: &[u8],
-) -> Result<String, VaultError>
-where
-    B: SigningBackend + ?Sized,
-{
-    let header = ProtectedHeader {
-        alg: key.algorithm.jose_alg(),
-        b64: false,
-        crit: ["b64"],
-        kid: &key.kid,
-    };
-    // `serde_json::to_vec` on a struct (never a `Value`/map) preserves
-    // declaration field order and emits compact JSON with no extra
-    // whitespace — identical byte output to `JSON.stringify` on the
-    // equivalent JS object literal.
-    let header_json = serde_json::to_vec(&header).map_err(|e| VaultError::Other(e.to_string()))?;
-    let protected_b64 = Base64UrlUnpadded::encode_string(&header_json);
-
-    let input = signing_input(&protected_b64, payload);
-    let signature = backend.sign_with_key(backend_key_id, &input).await?;
-    let signature_b64 = Base64UrlUnpadded::encode_string(&signature);
-
-    Ok(format!("{protected_b64}..{signature_b64}"))
 }
 
 /// Check the protected header's shape and return the algorithm it names, or
@@ -193,6 +112,8 @@ pub fn verify_detached_jws(request: &VerifyRequest) -> Result<bool, VaultError> 
     // parse — the documented contract is an SPKI *public* key only.
     let verifying_key = match algorithm {
         SigningAlgorithm::MlDsa87 => ml_dsa::parse_public_key_pem(&request.public_key)?,
+        // A newly added custody algorithm requires explicit JWS support.
+        _ => return Ok(false),
     };
 
     let Ok(signature_bytes) = Base64UrlUnpadded::decode_vec(signature_b64) else {
@@ -207,23 +128,9 @@ pub fn verify_detached_jws(request: &VerifyRequest) -> Result<bool, VaultError> 
 mod tests {
     use super::*;
 
-    const TEST_PUBLIC_KEY_PEM: &str =
-        include_str!("../../tests/fixtures/signing/ml-dsa-87-test-key.spki.pem");
-
-    #[test]
-    fn protected_header_serializes_in_field_order_matching_jose() {
-        let header = ProtectedHeader {
-            alg: SigningAlgorithm::MlDsa87.jose_alg(),
-            b64: false,
-            crit: ["b64"],
-            kid: "my-key",
-        };
-        let json = serde_json::to_string(&header).unwrap();
-        assert_eq!(
-            json,
-            r#"{"alg":"ML-DSA-87","b64":false,"crit":["b64"],"kid":"my-key"}"#
-        );
-    }
+    const TEST_PUBLIC_KEY_PEM: &str = include_str!(
+        "../../../vaultkeeper-custody/tests/fixtures/signing/ml-dsa-87-test-key.spki.pem"
+    );
 
     #[test]
     fn signing_input_is_protected_dot_payload_unencoded() {

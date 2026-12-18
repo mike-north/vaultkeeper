@@ -1,10 +1,12 @@
 //! vaultkeeper-core: unified, policy-enforced secret storage.
 //!
-//! This crate contains all business logic for vaultkeeper. It is platform-agnostic —
-//! OS interactions go through the [`HostPlatform`] trait injected by the caller.
+//! This crate handles vault orchestration and policy. It re-exports the
+//! custody backends and their [`backend::HostPlatform`] port so the caller
+//! can supply a host for both layers.
 
 pub mod access;
-pub mod backend;
+pub use vaultkeeper_custody::SecretValue;
+pub use vaultkeeper_custody::backend;
 pub mod config;
 pub mod doctor;
 pub mod errors;
@@ -25,7 +27,7 @@ pub use backend::{
     get_backend_capabilities, is_presence_capable_backend,
 };
 pub use errors::{ExecutableTrustRequiredReason, VaultError};
-pub use identity::{HANDLE_TABLE_MAX_SIZE, HandleId, HandleTable, StoredClaims};
+pub use identity::{HANDLE_TABLE_MAX_SIZE, HandleId, HandleTable};
 pub use resolve::{ResolveOptions, ResolvedEnv, resolve_profile};
 pub use run::{
     FILE_ONLY_DEGRADATION_NOTICE, RunPlan, SetEntry, apply_set_overlay,
@@ -34,7 +36,7 @@ pub use run::{
 pub use types::{
     BackendConfig, ClaimsKind, ExecRequest, ExecResult, FetchRequest, KeyStatus, LeasePresence,
     PreflightCheck, PreflightCheckStatus, PreflightResult, ScopedPreflightCheck, SecretAccessor,
-    SigningAlgorithm, SigningClaims, SigningPublicKey, TrustTier, VaultClaims, VaultConfig,
-    VaultResponse, VerifyRequest,
+    SigningAlgorithm, SigningPublicKey, TrustTier, VaultClaims, VaultConfig, VaultResponse,
+    VerifyRequest,
 };
 pub use vault::{VaultKeeper, enforce_presence_requirement};

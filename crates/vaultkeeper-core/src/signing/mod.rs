@@ -6,11 +6,14 @@
 //! ML-DSA-87` only. Classical signature algorithms are not supported.
 //!
 //! - [`ml_dsa`] holds the raw key-parsing and signature primitives.
-//! - [`jws`] holds the pure JWS assembly/verification logic; it never parses
-//!   or holds private key material — signing is delegated to a caller's
-//!   [`crate::backend::SigningBackend`].
+//! - [`jws`] verifies the signature offline with public key material.
+//! - [`crate::VaultKeeper::sign_with_handle`] delegates signing to the keeper.
+//!
+//! ```compile_fail
+//! use vaultkeeper_core::signing::create_detached_jws;
+//! ```
 
 mod jws;
-pub mod ml_dsa;
 
-pub use jws::{create_detached_jws, verify_detached_jws};
+pub use jws::verify_detached_jws;
+pub use vaultkeeper_custody::signing::ml_dsa;

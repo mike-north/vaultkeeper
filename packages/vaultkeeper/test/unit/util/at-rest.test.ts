@@ -23,6 +23,16 @@ function spyOnDecipherUpdates() {
 }
 
 describe('encryptGcm / decryptGcm', () => {
+  it('rejects authenticated non-UTF-8 plaintext', () => {
+    const iv = Buffer.alloc(12)
+    const cipher = crypto.createCipheriv('aes-256-gcm', KEY, iv)
+    const ciphertext = Buffer.concat([cipher.update(Buffer.from([0xff])), cipher.final()])
+    const envelope = [iv, cipher.getAuthTag(), ciphertext]
+      .map((part) => part.toString('base64'))
+      .join(':')
+    expect(() => decryptGcm(KEY, envelope)).toThrow(/UTF-8.*binary/i)
+  })
+
   it('round-trips plaintext through encrypt then decrypt', () => {
     const encrypted = encryptGcm(KEY, 'hunter2')
     expect(decryptGcm(KEY, encrypted, '/entries/a.enc')).toBe('hunter2')
@@ -109,6 +119,18 @@ describe('encryptGcm / decryptGcm', () => {
 })
 
 describe('encryptEntry / decryptEntry', () => {
+  it('rejects invalid UTF-8 in an authenticated ID-bound entry and preserves a BOM', () => {
+    const iv = Buffer.alloc(12)
+    const cipher = crypto.createCipheriv('aes-256-gcm', KEY, iv)
+    cipher.setAAD(Buffer.from('vaultkeeper:file-entry:v2\0id'))
+    const ciphertext = Buffer.concat([cipher.update(Buffer.from([0x61, 0xff])), cipher.final()])
+    const envelope = [
+      'v2',
+      ...[iv, cipher.getAuthTag(), ciphertext].map((part) => part.toString('base64')),
+    ].join(':')
+    expect(() => decryptEntry(KEY, 'id', envelope)).toThrow(/UTF-8.*binary/i)
+    expect(decryptEntry(KEY, 'id', encryptEntry(KEY, 'id', '\ufeffvalue'))).toBe('\ufeffvalue')
+  })
   it('round-trips under the id it was sealed for', () => {
     const encrypted = encryptEntry(KEY, 'alpha', 'hunter2')
     expect(encrypted.startsWith('v2:')).toBe(true)
@@ -123,7 +145,7 @@ describe('encryptEntry / decryptEntry', () => {
 
   it('refuses an older envelope with a migrate instruction', () => {
     const legacy = encryptGcm(KEY, 'hunter2')
-    expect(() => decryptEntry(KEY, 'alpha', legacy)).toThrow(/Migrate the store/u)
+    expect(() => decryptEntry(KEY, 'alpha', legacy)).toThrow('vaultkeeper migrate')
   })
 
   it('rejects a v2 envelope that is not exactly four strict parts', () => {

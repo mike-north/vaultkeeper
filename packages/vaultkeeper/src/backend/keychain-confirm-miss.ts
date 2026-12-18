@@ -1,6 +1,6 @@
 /**
  * Read-only native Keychain miss confirmation for the system JXA runner.
- * Keep in sync with crates/vaultkeeper-core/src/backend/keychain-confirm-miss.js.
+ * Keep in sync with crates/vaultkeeper-custody/src/backend/keychain-confirm-miss.js.
  * @internal
  */
 export const KEYCHAIN_CONFIRM_MISS_SCRIPT = `// Confirms an ordinary security(1) miss against each keychain in the effective search list.

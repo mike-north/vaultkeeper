@@ -10,6 +10,7 @@ import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import * as os from 'node:os'
 import { execCommand, execCommandFull } from '../util/exec.js'
+import { decodeSecret } from '../util/decode-secret.js'
 import { DecryptionError, SecretNotFoundError, toFilesystemError } from '../errors.js'
 import type { ListableBackend } from './types.js'
 
@@ -136,12 +137,7 @@ export class DpapiBackend implements ListableBackend {
         throw new DecryptionError('DPAPI decrypt output was not valid base64', entryPath)
       }
 
-      // Preserve a leading BOM when it is part of the credential.
-      try {
-        return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(secretBuf)
-      } catch {
-        throw new DecryptionError('Decrypted DPAPI entry was not valid UTF-8', entryPath)
-      }
+      return decodeSecret(secretBuf, entryPath)
     } finally {
       secretBuf.fill(0)
     }

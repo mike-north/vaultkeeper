@@ -254,7 +254,7 @@ fn unreachable_file_alias(error: &std::io::Error) -> bool {
 
 /// Report the symbolic codes callers use to tell absence and impossible
 /// generated filenames apart from other I/O failures.
-fn io_error_code(error: &std::io::Error) -> Option<String> {
+pub(crate) fn io_error_code(error: &std::io::Error) -> Option<String> {
     if error.kind() == std::io::ErrorKind::NotFound {
         return Some("ENOENT".to_string());
     }
@@ -1043,6 +1043,14 @@ fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<bool> {
     std::fs::rename(from, to).map(|()| true)
 }
 
+/// Install empty owner-only state without overwriting a concurrent creator.
+/// The audit sink always requires ACL protection, including when key commands
+/// have explicitly opted out of their own ACL check.
+#[cfg(unix)]
+pub(crate) fn publish_empty_private_file(path: &Path) -> Result<(), VaultError> {
+    publish_local_file(path, b"", 0o600, true, false).map(|_| ())
+}
+
 /// Write a private stage, then select a single winner without exposing a
 /// partial destination. Ordinary storage also supports guarded rename.
 fn publish_local_file(
@@ -1051,6 +1059,26 @@ fn publish_local_file(
     mode: u32,
     allow_rename: bool,
     dangerously_skip_acl_check: bool,
+) -> Result<bool, VaultError> {
+    publish_local_file_from(
+        path,
+        content,
+        mode,
+        allow_rename,
+        dangerously_skip_acl_check,
+        None,
+    )
+}
+
+/// A recovery write keeps the private stage in the recovery inventory even
+/// when it installs into the primary directory.
+fn publish_local_file_from(
+    path: &Path,
+    content: &[u8],
+    mode: u32,
+    allow_rename: bool,
+    dangerously_skip_acl_check: bool,
+    stage_parent: Option<&Path>,
 ) -> Result<bool, VaultError> {
     use std::io::ErrorKind;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1079,6 +1107,7 @@ fn publish_local_file(
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     create_dir_all_secure(parent).map_err(error)?;
+    let stage_parent = stage_parent.unwrap_or(parent);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -1122,7 +1151,7 @@ fn publish_local_file(
             {
                 continue;
             }
-            let dir = parent.join(name);
+            let dir = stage_parent.join(name);
             match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
                 Ok(()) => {}
                 Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
@@ -1136,7 +1165,7 @@ fn publish_local_file(
         };
         #[cfg(not(target_os = "macos"))]
         let (stage, stage_dir): (PathBuf, Option<PathBuf>) =
-            (parent.join(publication_stage_name(ticket)), None);
+            (stage_parent.join(publication_stage_name(ticket)), None);
         match options.open(&stage) {
             Ok(file) => break (stage, file, stage_dir),
             Err(err) if stage_dir.is_none() && err.kind() == ErrorKind::AlreadyExists => continue,
@@ -1628,6 +1657,13 @@ fn write_file_secure_unix(
 
 #[async_trait::async_trait]
 impl HostPlatform for NativeHostPlatform {
+    fn unix_time_secs(&self) -> Option<u64> {
+        std::time::UNIX_EPOCH
+            .elapsed()
+            .ok()
+            .map(|duration| duration.as_secs())
+    }
+
     /// The passphrase comes from `VAULTKEEPER_PASSPHRASE`. A plain key file is
     /// used only when `VAULTKEEPER_DEV_PLAIN_KEY=1`, for development.
     fn key_unlock(&self) -> vaultkeeper_core::backend::KeyUnlock {
@@ -1705,6 +1741,15 @@ impl HostPlatform for NativeHostPlatform {
         settle_key_read(path, || checked_file_read(path, max_len, false))
     }
 
+    async fn read_regular_file_snapshot(
+        &self,
+        path: &Path,
+        max_len: u64,
+        follow: bool,
+    ) -> Result<Vec<u8>, VaultError> {
+        checked_file_read(path, max_len, follow)
+    }
+
     async fn publish_file_if_absent(
         &self,
         path: &Path,
@@ -1750,6 +1795,22 @@ impl HostPlatform for NativeHostPlatform {
         publish_local_file(path, content, mode, false, self.dangerously_skip_acl_check)
     }
 
+    async fn publish_recovered_entry(
+        &self,
+        path: &Path,
+        content: &[u8],
+        backup_directory: &Path,
+    ) -> Result<bool, VaultError> {
+        publish_local_file_from(
+            path,
+            content,
+            0o600,
+            false,
+            self.dangerously_skip_acl_check,
+            Some(backup_directory),
+        )
+    }
+
     async fn file_exists(&self, path: &Path) -> Result<bool, VaultError> {
         // `Path::exists()` swallows every error (including EACCES) and
         // reports `false`, which would let a permission failure masquerade
@@ -1776,7 +1837,8 @@ impl HostPlatform for NativeHostPlatform {
                 message: format!("Failed to resolve {}: {e}", path.display()),
                 path: path.display().to_string(),
                 permission: "read".to_string(),
-                code: None,
+                // Recovery uses the name limit to verify absence in the parent inventory.
+                code: io_error_code(&e),
             }),
         }
     }
@@ -1823,10 +1885,20 @@ impl HostPlatform for NativeHostPlatform {
             // A failed entry read means the enumeration is incomplete. Callers
             // that derive inventories from names must not mistake it for absence.
             let entry = entry.map_err(|e| list_directory_error(path, &e))?;
-            // Names that are not UTF-8 cannot be addressed through this API.
-            if let Ok(name) = entry.file_name().into_string() {
-                names.push(name);
-            }
+            // An unaddressable name makes an inventory incomplete.
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| VaultError::Filesystem {
+                    message: format!(
+                        "Directory contains a non-UTF-8 filename: {}",
+                        path.display()
+                    ),
+                    path: path.display().to_string(),
+                    permission: "read".into(),
+                    code: Some("EINVAL".into()),
+                })?;
+            names.push(name);
         }
         Ok(names)
     }
@@ -1872,6 +1944,30 @@ impl HostPlatform for NativeHostPlatform {
     ) -> Result<(PathBuf, Box<dyn Send>), VaultError> {
         let (directory, guard) = trust_lock::acquire(path, nonce).await?;
         Ok((directory, Box::new(guard)))
+    }
+
+    async fn lock_file_store(
+        &self,
+        directory: &Path,
+        wait: bool,
+    ) -> Result<Option<Box<dyn vaultkeeper_core::backend::FileStoreGuard>>, VaultError> {
+        let directory = directory.to_owned();
+        let guard = tokio::task::spawn_blocking(move || {
+            let error = |source: std::io::Error| VaultError::Filesystem {
+                message: format!(
+                    "Failed to lock file store {}: {source}",
+                    directory.display()
+                ),
+                path: directory.display().to_string(),
+                permission: if wait { "write" } else { "lock" }.into(),
+                code: io_error_code(&source),
+            };
+            create_dir_all_secure(&directory).map_err(error)?;
+            PublicationLock::acquire_file_store(&directory, wait, error)
+        })
+        .await
+        .map_err(|error| VaultError::Other(format!("File store lock failed: {error}")))??;
+        Ok(Some(Box::new(guard)))
     }
 
     /// Claim the key-state lock file `path` with `content` as its marker.
@@ -2291,6 +2387,7 @@ fn write_lock_file_contents(
 mod tests {
     use super::*;
     use std::fs;
+    use vaultkeeper_core::SecretValue;
 
     #[test]
     fn same_dir_matches_alternate_spellings_of_one_directory() {
@@ -2793,7 +2890,7 @@ mod tests {
         // 3. A native writer opens the key and seals a record.
         let writer = {
             let backend = open();
-            tokio::spawn(async move { backend.store("secret", "value").await })
+            tokio::spawn(async move { backend.store("secret", &"value".into()).await })
         };
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         // 4. The rename installs K_R and releases `.vkl`.
@@ -2803,7 +2900,10 @@ mod tests {
 
         writer.await.unwrap().unwrap();
         assert_eq!(fs::read(&key).unwrap(), [2u8; 32]);
-        assert_eq!(open().retrieve("secret").await.unwrap(), "value");
+        assert_eq!(
+            open().retrieve("secret").await.unwrap().as_bytes(),
+            b"value"
+        );
     }
 
     /// The native fallback refuses to replace an existing destination.
@@ -3906,6 +4006,25 @@ mod tests {
         dir
     }
 
+    /// Recovery must distinguish an impossible backup path from other resolution failures.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn canonicalize_reports_overlong_paths_without_hiding_other_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = NativeHostPlatform::new(dir.path().to_path_buf());
+        let overlong = dir.path().join("x".repeat(300));
+        assert!(matches!(
+            host.canonicalize_path(&overlong).await,
+            Err(VaultError::Filesystem { code: Some(code), .. }) if code == "ENAMETOOLONG"
+        ));
+        let cycle = dir.path().join("cycle");
+        std::os::unix::fs::symlink(&cycle, &cycle).unwrap();
+        assert!(matches!(
+            host.canonicalize_path(&cycle).await,
+            Err(VaultError::Filesystem { .. })
+        ));
+    }
+
     /// A store whose directory leaves room only for its shortest entry name
     /// (`61.enc`, the entry for ID `a`, at `PATH_MAX - 1` bytes) still stores,
     /// reads, and deletes. Its ordinary 19-byte stage name does not fit there,
@@ -3935,7 +4054,7 @@ mod tests {
             .unwrap()
         };
         let shallow = dir.path().join("s");
-        open(&shallow).store("b", "other").await.unwrap();
+        open(&shallow).store("b", &"other".into()).await.unwrap();
         let parent = deep_dir(dir.path(), PATH_MAX - 1 - "/s/61.enc".len());
         let custom = parent.join("s");
         fs::rename(&shallow, &custom).unwrap();
@@ -3950,11 +4069,17 @@ mod tests {
         );
 
         let backend = open(&custom);
-        backend.store("a", "first").await.unwrap();
-        backend.store("a", "second").await.unwrap();
+        backend.store("a", &"first".into()).await.unwrap();
+        backend.store("a", &"second".into()).await.unwrap();
         assert!(entry.exists());
-        assert_eq!(open(&custom).retrieve("a").await.unwrap(), "second");
-        assert_eq!(open(&custom).retrieve("b").await.unwrap(), "other");
+        assert_eq!(
+            open(&custom).retrieve("a").await.unwrap().as_bytes(),
+            b"second"
+        );
+        assert_eq!(
+            open(&custom).retrieve("b").await.unwrap().as_bytes(),
+            b"other"
+        );
         backend.delete("a").await.unwrap();
         assert!(!open(&custom).exists("a").await.unwrap());
 
@@ -4025,14 +4150,14 @@ mod tests {
         };
         let id = "i".repeat(125);
         let backend = open();
-        backend.store(&id, "value").await.unwrap();
+        backend.store(&id, &"value".into()).await.unwrap();
         let longest = fs::read_dir(&custom)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().len())
             .max()
             .unwrap();
         assert_eq!(longest, 254);
-        assert_eq!(open().retrieve(&id).await.unwrap(), "value");
+        assert_eq!(open().retrieve(&id).await.unwrap().as_bytes(), b"value");
         backend.delete(&id).await.unwrap();
         assert!(!open().exists(&id).await.unwrap());
     }
@@ -4067,7 +4192,8 @@ mod tests {
                     let (barrier, backend) = (Arc::clone(&barrier), open());
                     tokio::spawn(async move {
                         barrier.wait().await;
-                        backend.store(&format!("s{i}"), &format!("v{i}")).await
+                        let value = SecretValue::from(format!("v{i}").into_bytes());
+                        backend.store(&format!("s{i}"), &value).await
                     })
                 })
                 .collect();
@@ -4078,8 +4204,12 @@ mod tests {
             let reopened = open();
             for i in 0..4 {
                 assert_eq!(
-                    reopened.retrieve(&format!("s{i}")).await.unwrap(),
-                    format!("v{i}"),
+                    reopened
+                        .retrieve(&format!("s{i}"))
+                        .await
+                        .unwrap()
+                        .as_bytes(),
+                    format!("v{i}").as_bytes(),
                     "round {round}"
                 );
             }
@@ -4205,8 +4335,8 @@ mod tests {
         fs::write(storage.join(".key"), [0]).unwrap();
 
         let backend = FileBackend::new(Arc::new(NativeHostPlatform::new(root)));
-        backend.store("a", "secret").await.unwrap();
-        assert_eq!(backend.retrieve("a").await.unwrap(), "secret");
+        backend.store("a", &"secret".into()).await.unwrap();
+        assert_eq!(backend.retrieve("a").await.unwrap().as_bytes(), b"secret");
     }
 
     /// A configured file store is writable by whoever controls that
@@ -4252,7 +4382,10 @@ mod tests {
         symlink(&wrap, &enc).unwrap();
 
         for (id, link) in [("victim", &sec), ("other", &enc)] {
-            let error = backend.store(id, "attacker-chosen").await.unwrap_err();
+            let error = backend
+                .store(id, &"attacker-chosen".into())
+                .await
+                .unwrap_err();
             assert!(
                 matches!(&error, VaultError::Filesystem { code: Some(code), .. } if code == "ELOOP"),
                 "store through {} must be refused, got {error:?}",
@@ -4292,7 +4425,7 @@ mod tests {
         let backend = FileBackend::from_config(host, &config).unwrap();
         for result in [
             backend.retrieve("victim").await.map(drop),
-            backend.store("victim", "value").await,
+            backend.store("victim", &"value".into()).await,
         ] {
             assert!(
                 matches!(result, Err(VaultError::Filesystem { code: Some(code), .. }) if code == "EMLINK")
@@ -4301,8 +4434,11 @@ mod tests {
         assert_eq!(fs::read(&outside).unwrap(), b"not a secret envelope");
         assert_eq!(fs::read(&entry).unwrap(), b"not a secret envelope");
         fs::remove_file(&entry).unwrap();
-        backend.store("victim", "value").await.unwrap();
-        assert_eq!(backend.retrieve("victim").await.unwrap(), "value");
+        backend.store("victim", &"value".into()).await.unwrap();
+        assert_eq!(
+            backend.retrieve("victim").await.unwrap().as_bytes(),
+            b"value"
+        );
     }
 
     /// Mutation must inspect links even when ownership follows from the name
@@ -4319,7 +4455,7 @@ mod tests {
                 let config = dir.path().join("config");
                 let storage = config.join("file");
                 let backend = FileBackend::new(Arc::new(NativeHostPlatform::new(config)));
-                backend.store("victim", "original").await.unwrap();
+                backend.store("victim", &"original".into()).await.unwrap();
                 let established = storage.join("76696374696d.enc");
                 let entry = established.with_extension(suffix);
                 if entry != established {
@@ -4330,7 +4466,7 @@ mod tests {
                 fs::hard_link(&entry, &outside).unwrap();
                 let mutate = || async {
                     if operation == "store" {
-                        backend.store("victim", "new").await
+                        backend.store("victim", &"new".into()).await
                     } else {
                         backend.delete("victim").await
                     }
@@ -4383,7 +4519,7 @@ mod tests {
             let mut host = NativeHostPlatform::new(config);
             host.legacy_file_store_dir = Some(legacy.clone());
             let backend = FileBackend::new(Arc::new(host));
-            backend.store("victim", "original").await.unwrap();
+            backend.store("victim", &"original".into()).await.unwrap();
             let established = storage.join("76696374696d.enc");
             let current = established.with_extension("sec");
             let old = if fallback {
@@ -4399,9 +4535,11 @@ mod tests {
             fs::hard_link(&old, &outside).unwrap();
             let original = fs::read(&old).unwrap();
             let err = backend.delete("victim").await.unwrap_err();
+            let resolved = fs::canonicalize(&old).unwrap();
             assert!(
-                matches!(err, VaultError::Filesystem { code: Some(code), path, .. }
-                if code == "EMLINK" && Path::new(&path) == old)
+                matches!(&err, VaultError::Filesystem { code: Some(code), path, .. }
+                if code == "EMLINK" && fs::canonicalize(path).is_ok_and(|actual| actual == resolved)),
+                "{err:?}"
             );
             assert_eq!(fs::read(&old).unwrap(), original);
             assert_eq!(fs::read(&outside).unwrap(), original);
@@ -4423,7 +4561,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let host = Arc::new(NativeHostPlatform::new(dir.path().to_path_buf()));
         let backend = Arc::new(FileBackend::new(host));
-        backend.store("victim", "original").await.unwrap();
+        backend.store("victim", &"original".into()).await.unwrap();
         let storage = dir.path().join("file");
         let lock =
             PublicationLock::acquire(&storage, |err| VaultError::Other(err.to_string())).unwrap();
@@ -4432,7 +4570,7 @@ mod tests {
         fs::hard_link(&stage, &entry).unwrap();
         let updating = {
             let backend = Arc::clone(&backend);
-            tokio::spawn(async move { backend.store("victim", "new").await })
+            tokio::spawn(async move { backend.store("victim", &"new".into()).await })
         };
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         let finished_early = updating.is_finished();
@@ -4440,7 +4578,7 @@ mod tests {
         drop(lock);
         assert!(!finished_early);
         updating.await.unwrap().unwrap();
-        assert_eq!(backend.retrieve("victim").await.unwrap(), "new");
+        assert_eq!(backend.retrieve("victim").await.unwrap().as_bytes(), b"new");
     }
 
     /// Non-Unix (Windows) sanity check: `create_dir_all_secure` still
@@ -5110,10 +5248,17 @@ mod tests {
             &ProfileDefaults { ttl_seconds: 60, trust_tier: TrustTier::Dev },
         ).unwrap();
         let backend = InMemoryBackend::new();
-        backend.store("shared", "profile-value").await.unwrap();
+        backend
+            .store("shared", &"profile-value".into())
+            .await
+            .unwrap();
+        let keeper = vaultkeeper_keeper::Keeper::new(
+            Box::new(backend),
+            crate::native_audit::NativeAudit::new(dir.path()),
+        );
         writer.revoke_key(&host).await.unwrap();
         let mut options = ResolveOptions {
-            backend: &backend,
+            keeper: &keeper,
             vault: &mut reader,
             host: &host,
             executable_identity: None,
@@ -5424,22 +5569,19 @@ mod tests {
     }
 
     /// Issue #459 regression: a lock left by a crashed holder turns stale
-    /// while many writers are queued on it. Every waiter observes the same
-    /// stale marker at about the same time, so several of them try to take
-    /// it over at once. Before takeover was made atomic, one taker could
-    /// delete the fresh lock another writer had just created, admitting two
-    /// holders, and a revocation whose call returned `Ok` was lost (about 1
-    /// in 250 iterations of this shape on the native host). Every revocation
-    /// that reports success must be on disk afterwards. The native host runs
-    /// behind [`SlowLockIo`], which widens the race windows.
+    /// while many writers are queued. Without the OS lock, several waiters
+    /// can observe the same stale marker and try to take it over at once.
+    /// Before takeover was made atomic, one taker could delete the fresh lock
+    /// another writer had just created, admitting two holders and losing a
+    /// revocation whose call returned `Ok`. [`SlowLockIo`] widens the marker
+    /// race windows.
     ///
     /// The native host holds its OS-level lock (`keys.enc.oslock`) around
-    /// the marker protocol, so these 48 writers never run the protocol at
-    /// the same time and no revocation can be lost, not even in the residual
-    /// fence-to-rename window documented on `LockFence` (before the OS lock,
-    /// this shape lost one revocation in about 1,540 iterations). The default
-    /// 25 iterations therefore cannot fail on that window. Set
-    /// `VAULTKEEPER_LOCK_STRESS_ITERATIONS` to run it longer.
+    /// the marker protocol and state update, closing the fence-to-rename
+    /// window among these 48 writers. Every acknowledged revocation must be
+    /// on disk afterwards. A waiter can exhaust its OS-lock wait budget,
+    /// which must report a timeout before it modifies state. Set
+    /// `VAULTKEEPER_LOCK_STRESS_ITERATIONS` to run more rounds.
     ///
     /// It also checks that every iteration lets at least one writer through
     /// and leaves no lock and no `.stale`/`.rel` aside file behind (a phantom
@@ -5545,41 +5687,64 @@ mod tests {
                 }));
             }
             let mut succeeded = Vec::new();
+            let mut failed = Vec::new();
             for task in tasks {
                 let (jti, outcome) = task.await.unwrap();
                 match outcome {
                     Ok(_) => succeeded.push(jti),
-                    // Fencing may refuse a writer that lost its lock; that is
-                    // reported, so it is not a lost revocation.
-                    Err(VaultError::Filesystem { permission, .. }) if permission == "lock" => {}
-                    Err(other) => panic!("iteration {iteration}: unexpected error {other:?}"),
+                    Err(error) => failed.push((jti, error)),
                 }
             }
 
             let revocation = load_revocation_for_validation(host.as_ref(), 0)
                 .await
-                .unwrap();
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "iteration {iteration}: cannot read persisted revocations: {error:?}; \
+                         writer errors: {failed:#?}"
+                    )
+                });
             for jti in &succeeded {
                 assert!(
                     revocation.is_jti_revoked(jti),
                     "iteration {iteration}: {jti} was reported revoked but is not on disk \
-                     ({} of {writers} writers succeeded)",
+                     ({} of {writers} writers succeeded); writer errors: {failed:#?}",
                     succeeded.len()
                 );
             }
+            // Native waiters may time out before entering the marker protocol.
+            // This fixture expects no fence or release failures under the OS
+            // lock. Marker-only writers can report lock errors.
+            let os_lock_path = dir.path().join("keys.enc.oslock").display().to_string();
+            for (jti, error) in &failed {
+                let expected = match error {
+                    VaultError::Filesystem {
+                        permission,
+                        path,
+                        code,
+                        ..
+                    } if permission == "lock" => {
+                        !os_lock || (path == &os_lock_path && code.as_deref() == Some("EEXIST"))
+                    }
+                    _ => false,
+                };
+                assert!(
+                    expected,
+                    "iteration {iteration}: unexpected error for {jti}; writer errors: {failed:#?}"
+                );
+                if os_lock {
+                    assert!(
+                        !revocation.is_jti_revoked(jti),
+                        "iteration {iteration}: {jti} timed out on the OS lock and was found on disk; \
+                         writer errors: {failed:#?}"
+                    );
+                }
+            }
             assert!(
                 !succeeded.is_empty(),
-                "iteration {iteration}: no writer got past the stale lock"
+                "iteration {iteration}: no writer got past the stale lock; \
+                 writer errors: {failed:#?}"
             );
-            if os_lock {
-                // Under the OS lock no writer can lose its marker to a
-                // mistaken taker, so fencing never has to refuse one.
-                assert_eq!(
-                    succeeded.len(),
-                    writers,
-                    "iteration {iteration}: a writer failed under the OS lock"
-                );
-            }
             // Every writer has finished: no lock, and no aside file a taker
             // or releaser moved it to, may be left behind (a phantom lock
             // would block the next writer until it went stale).
@@ -5592,8 +5757,16 @@ mod tests {
                 .collect();
             assert!(
                 leftovers.is_empty(),
-                "iteration {iteration}: lock files left behind: {leftovers:?}"
+                "iteration {iteration}: lock files left behind: {leftovers:?}; writer errors: {failed:#?}"
             );
+            // No writer may still hold a lock: one more write gets through.
+            mutate_revocation_state(host.as_ref(), |state| {
+                state.revoke_jti("jti-after".to_string(), 9_999_999_999)
+            })
+            .await
+            .unwrap_or_else(|error| {
+                panic!("iteration {iteration}: a lock was never released: {error:?}")
+            });
         }
     }
 
@@ -6021,9 +6194,12 @@ mod tests {
             assert!(!backend.exists(id).await.unwrap());
 
             let value = "s3cret-value \t\r\n";
-            backend.store(id, value).await.unwrap();
+            backend.store(id, &value.into()).await.unwrap();
             assert!(backend.exists(id).await.unwrap());
-            assert_eq!(backend.retrieve(id).await.unwrap(), value);
+            assert_eq!(
+                backend.retrieve(id).await.unwrap().as_bytes(),
+                value.as_bytes()
+            );
 
             backend.delete(id).await.unwrap();
             assert!(!backend.exists(id).await.unwrap());
@@ -6072,13 +6248,13 @@ mod tests {
             symlink(&target, &record).unwrap();
 
             YubikeyBackend::new(host.clone(), false)
-                .store("z", "value")
+                .store("z", &"value".into())
                 .await
                 .unwrap();
 
             let reopened = YubikeyBackend::new(host, false);
             assert_eq!(reopened.list().await.unwrap(), ["z"]);
-            assert_eq!(reopened.retrieve("z").await.unwrap(), "value");
+            assert_eq!(reopened.retrieve("z").await.unwrap().as_bytes(), b"value");
             assert!(fs::symlink_metadata(record).unwrap().is_file());
             assert_eq!(fs::read(target).unwrap(), b"keep this file");
         }
@@ -6094,7 +6270,7 @@ mod tests {
             let record = storage.join("7a.enc");
             let target = storage.join("legacy-target");
             YubikeyBackend::new(host.clone(), false)
-                .store("z", "value")
+                .store("z", &"value".into())
                 .await
                 .unwrap();
             fs::rename(&record, &target).unwrap();
@@ -6112,7 +6288,7 @@ mod tests {
                     .any(|name| name == "7a.enc")
             );
             let reopened = YubikeyBackend::new(host, false);
-            assert_eq!(reopened.retrieve("z").await.unwrap(), "value");
+            assert_eq!(reopened.retrieve("z").await.unwrap().as_bytes(), b"value");
             assert_eq!(reopened.list().await.unwrap(), ["z"]);
             reopened.delete("z").await.unwrap();
             assert!(reopened.list().await.unwrap().is_empty());
@@ -6127,7 +6303,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let host = Arc::new(NativeHostPlatform::new(dir.path().to_path_buf()));
             let backend = YubikeyBackend::new(host.clone(), false);
-            backend.store("z", "old value").await.unwrap();
+            backend.store("z", &"old value".into()).await.unwrap();
             let storage = dir.path().join("yubikey");
             let canonical = storage.join("7a.enc");
             let uppercase = storage.join("7A.ENC");
@@ -6139,14 +6315,20 @@ mod tests {
             if case_sensitive {
                 assert!(reopened.list().await.unwrap().is_empty());
             } else {
-                assert_eq!(reopened.retrieve("z").await.unwrap(), "old value");
+                assert_eq!(
+                    reopened.retrieve("z").await.unwrap().as_bytes(),
+                    b"old value"
+                );
                 assert_eq!(reopened.list().await.unwrap(), ["z"]);
             }
-            backend.store("z", "new value").await.unwrap();
+            backend.store("z", &"new value".into()).await.unwrap();
 
             let reopened = YubikeyBackend::new(host, false);
             assert_eq!(reopened.list().await.unwrap(), ["z"]);
-            assert_eq!(reopened.retrieve("z").await.unwrap(), "new value");
+            assert_eq!(
+                reopened.retrieve("z").await.unwrap().as_bytes(),
+                b"new value"
+            );
             reopened.delete("z").await.unwrap();
             assert!(reopened.list().await.unwrap().is_empty());
             if case_sensitive {
@@ -6163,9 +6345,9 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let host = Arc::new(NativeHostPlatform::new(dir.path().to_path_buf()));
             let backend = YubikeyBackend::new(host.clone(), false);
-            backend.store("z", "first").await.unwrap();
-            backend.store("z", "second").await.unwrap();
-            backend.store("\u{fffd}", "third").await.unwrap();
+            backend.store("z", &"first".into()).await.unwrap();
+            backend.store("z", &"second".into()).await.unwrap();
+            backend.store("\u{fffd}", &"third".into()).await.unwrap();
 
             let storage = dir.path().join("yubikey");
             let mut names: Vec<_> = fs::read_dir(&storage)
@@ -6185,7 +6367,7 @@ mod tests {
                 serde_json::from_slice(&fs::read(storage.join("metadata.json")).unwrap()).unwrap();
             assert!(index["entries"]["z"].is_string());
             assert!(index["entries"]["\u{fffd}"].is_string());
-            assert_eq!(backend.retrieve("z").await.unwrap(), "second");
+            assert_eq!(backend.retrieve("z").await.unwrap().as_bytes(), b"second");
         }
 
         /// Ordinary inventory is independent of an index link whose target cannot be resolved.
@@ -6196,8 +6378,8 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let host = Arc::new(NativeHostPlatform::new(dir.path().to_path_buf()));
             let backend = YubikeyBackend::new(host.clone(), false);
-            backend.store("alpha", "first value").await.unwrap();
-            backend.store("beta", "second value").await.unwrap();
+            backend.store("alpha", &"first value".into()).await.unwrap();
+            backend.store("beta", &"second value".into()).await.unwrap();
             let storage = dir.path().join("yubikey");
             let overlong_target = "a".repeat(300);
             let index = storage.join("metadata.json");
@@ -6212,8 +6394,14 @@ mod tests {
             symlink(overlong_target, storage.join("ff.enc")).unwrap();
 
             let reopened = YubikeyBackend::new(host, false);
-            assert_eq!(reopened.retrieve("alpha").await.unwrap(), "first value");
-            assert_eq!(reopened.retrieve("beta").await.unwrap(), "second value");
+            assert_eq!(
+                reopened.retrieve("alpha").await.unwrap().as_bytes(),
+                b"first value"
+            );
+            assert_eq!(
+                reopened.retrieve("beta").await.unwrap().as_bytes(),
+                b"second value"
+            );
             assert_eq!(reopened.list().await.unwrap(), ["alpha", "beta"]);
 
             // An unreadable record is reported without hiding the others.
@@ -6235,8 +6423,8 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let host = Arc::new(NativeHostPlatform::new(dir.path().to_path_buf()));
             let backend = YubikeyBackend::new(host.clone(), false);
-            backend.store("alpha", "first value").await.unwrap();
-            backend.store("beta", "second value").await.unwrap();
+            backend.store("alpha", &"first value".into()).await.unwrap();
+            backend.store("beta", &"second value".into()).await.unwrap();
             let storage = dir.path().join("yubikey");
             let beta = storage.join("62657461.enc");
             fs::write(
@@ -6285,9 +6473,15 @@ mod tests {
             symlink("a".repeat(300), &unrelated).unwrap();
             let reopened = YubikeyBackend::new(host, false);
             assert!(reopened.exists(id).await.unwrap());
-            assert_eq!(reopened.retrieve(id).await.unwrap(), "legacy value");
-            reopened.store(id, "new value").await.unwrap();
-            assert_eq!(reopened.retrieve(id).await.unwrap(), "new value");
+            assert_eq!(
+                reopened.retrieve(id).await.unwrap().as_bytes(),
+                b"legacy value"
+            );
+            reopened.store(id, &"new value".into()).await.unwrap();
+            assert_eq!(
+                reopened.retrieve(id).await.unwrap().as_bytes(),
+                b"new value"
+            );
             reopened.delete(id).await.unwrap();
             assert!(!reopened.exists(id).await.unwrap());
             assert!(matches!(
@@ -6306,7 +6500,7 @@ mod tests {
             let host = Arc::new(NativeHostPlatform::new(dir.path().to_path_buf()));
             let id = "a\u{fffd}b";
             YubikeyBackend::new(host.clone(), false)
-                .store(id, "value")
+                .store(id, &"value".into())
                 .await
                 .unwrap();
             let record = dir.path().join("yubikey/61efbfbd62.vk3");
@@ -6342,14 +6536,20 @@ mod tests {
             let host = Arc::new(NativeHostPlatform::new(config));
             let backend = YubikeyBackend::new(host.clone(), false);
             let id = "\u{fffd}";
-            backend.store("alpha", "first value").await.unwrap();
-            backend.store(id, "replacement").await.unwrap();
+            backend.store("alpha", &"first value".into()).await.unwrap();
+            backend.store(id, &"replacement".into()).await.unwrap();
 
             let reopened = YubikeyBackend::new(host, false);
             assert_eq!(reopened.list().await.unwrap(), ["alpha", id]);
             assert!(reopened.exists(id).await.unwrap());
-            assert_eq!(reopened.retrieve("alpha").await.unwrap(), "first value");
-            assert_eq!(reopened.retrieve(id).await.unwrap(), "replacement");
+            assert_eq!(
+                reopened.retrieve("alpha").await.unwrap().as_bytes(),
+                b"first value"
+            );
+            assert_eq!(
+                reopened.retrieve(id).await.unwrap().as_bytes(),
+                b"replacement"
+            );
             reopened.delete(id).await.unwrap();
             assert!(!reopened.exists(id).await.unwrap());
             assert_eq!(reopened.list().await.unwrap(), ["alpha"]);
@@ -6386,16 +6586,22 @@ mod tests {
             let id = "\u{fffd}";
             assert_eq!(backend.list().await.unwrap(), [id]);
             assert!(backend.exists(id).await.unwrap());
-            backend.store(id, "new value").await.unwrap();
+            backend.store(id, &"new value".into()).await.unwrap();
 
             let reopened = YubikeyBackend::new(host, false);
             assert_eq!(reopened.list().await.unwrap(), [id]);
-            assert_eq!(reopened.retrieve(id).await.unwrap(), "new value");
+            assert_eq!(
+                reopened.retrieve(id).await.unwrap().as_bytes(),
+                b"new value"
+            );
             reopened.delete(id).await.unwrap();
             assert!(reopened.list().await.unwrap().is_empty());
-            reopened.store(id, "new credential").await.unwrap();
+            reopened.store(id, &"new credential".into()).await.unwrap();
             assert_eq!(reopened.list().await.unwrap(), [id]);
-            assert_eq!(reopened.retrieve(id).await.unwrap(), "new credential");
+            assert_eq!(
+                reopened.retrieve(id).await.unwrap().as_bytes(),
+                b"new credential"
+            );
         }
 
         /// A legacy credential is addressable when the exact filename would exceed PATH_MAX.
@@ -6460,12 +6666,12 @@ mod tests {
 
             let host = Arc::new(NativeHostPlatform::new(config));
             YubikeyBackend::new(host.clone(), false)
-                .store("z", "value")
+                .store("z", &"value".into())
                 .await
                 .unwrap();
             let reopened = YubikeyBackend::new(host, false);
             assert_eq!(reopened.list().await.unwrap(), ["z"]);
-            assert_eq!(reopened.retrieve("z").await.unwrap(), "value");
+            assert_eq!(reopened.retrieve("z").await.unwrap().as_bytes(), b"value");
         }
     }
 
@@ -6827,7 +7033,7 @@ mod tests {
             &config,
         )
         .unwrap();
-        backend.store("kept", "value").await.unwrap();
+        backend.store("kept", &"value".into()).await.unwrap();
         // `<hex("a")>.sec`; kept short for the socket path length limit.
         let _listener = std::os::unix::net::UnixListener::bind(store.join("61.sec")).unwrap();
 
@@ -6930,8 +7136,14 @@ mod tests {
         };
         let native = || Arc::new(NativeHostPlatform::new(config_dir.clone()));
         let (victim, other) = (dir.path().join("victim"), dir.path().join("other"));
-        open(&victim, native()).store("a", "victim").await.unwrap();
-        open(&other, native()).store("a", "other").await.unwrap();
+        open(&victim, native())
+            .store("a", &"victim".into())
+            .await
+            .unwrap();
+        open(&other, native())
+            .store("a", &"other".into())
+            .await
+            .unwrap();
         // `<hex("a")>` is `61`; a store apart from signing uses the `.enc` name.
         let entry = |store: &Path| store.join("61.enc");
         assert!(entry(&victim).is_file() && entry(&other).is_file());
@@ -6966,7 +7178,14 @@ mod tests {
             "a linked entry must be refused, got {error:?}"
         );
         assert_eq!(swapped().list().await.unwrap(), Vec::<String>::new());
-        assert_eq!(open(&other, native()).retrieve("a").await.unwrap(), "other");
+        assert_eq!(
+            open(&other, native())
+                .retrieve("a")
+                .await
+                .unwrap()
+                .as_bytes(),
+            b"other"
+        );
     }
 
     /// Issues #467/#471: a FIFO planted at an entry name makes `retrieve`
@@ -7000,7 +7219,9 @@ mod tests {
                 .unwrap()
         };
         let (setup, store) = backend();
-        runtime().block_on(setup.store("kept", "value")).unwrap();
+        runtime()
+            .block_on(setup.store("kept", &"value".into()))
+            .unwrap();
         // `<hex("a")>.sec` and `<hex("b")>.enc`.
         mkfifo(&store.join("61.sec"));
         mkfifo(&store.join("62.enc"));

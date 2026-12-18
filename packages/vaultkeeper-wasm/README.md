@@ -86,6 +86,19 @@ This package ships a committed `.wasm` binary — no `wasm-pack` install step re
 Await token operations, backend operations, and preflight checks. A runtime guard rejects an
 un-awaited `setup()` promise passed to `authorize()`.
 
+`retrieve()` and `secret.read()` require a writable, owner-only `keeper-audit-node.jsonl` in
+the vault configuration directory, separate from the native CLI audit file. The Node sink
+uses `/bin/chmod` to remove macOS ACLs; on Windows it relies on the vault directory's
+protection, like the host's other private files. A host that cannot write a record
+refuses to release the secret. Records are written synchronously, so they stay durable under
+Node's permission model, which disables `fsync`. The
+`dangerouslySkipAclCheck` key-publication option does not bypass audit protections.
+
+`authorize()` checks published keys and admits the token. The synchronous accessor
+checks expiry and the vault's observed key state again at release. Custom WASM bridges
+must implement `recordAudit(line: string): true` and return `true` only after durable,
+synchronous acceptance of the complete JSON line. A missing sink is a typed refusal.
+
 | Method                                    | Kind      | What it does                                              |
 | ----------------------------------------- | --------- | --------------------------------------------------------- |
 | `createVaultKeeper(options?, configDir?)` | **async** | Load the WASM module and construct a vault instance       |
@@ -119,6 +132,11 @@ only key files) runs `/bin/chmod -N` to clear inherited ACLs from its staging di
 filesystem-only grants on macOS, those writes fail with `FilesystemError`. Node's permission model
 also disables `fsync`, so under `--permission` staged files are published without being flushed to
 disk first. The same applies on filesystems that reject `fsync` (`EINVAL`, `ENOSYS`, `ENOTSUP`).
+
+Keeper audit acknowledgement requires syncing the record and, on POSIX, opening and syncing its
+directory. A directory that cannot be opened causes an `AuthorizationDeniedError`. Node's
+permission model disables `fsync`, so directory-entry durability is not guaranteed under it;
+Windows does not sync directories.
 
 ## Doctor / preflight checks
 

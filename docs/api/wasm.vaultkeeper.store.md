@@ -4,7 +4,7 @@
 
 ## VaultKeeper.store() method
 
-Store a secret via the file backend.
+Store a secret via the file backend after keeper audit acknowledgement.
 
 **Signature:**
 
@@ -65,6 +65,8 @@ string
 Promise&lt;void&gt;
 
 ## Exceptions
+
+[AuthorizationDeniedError](./wasm.authorizationdeniederror.md) If the keeper cannot acknowledge the store record.
 
 TypeError If `id` or `secret` is not a string (guards the WASM boundary against a native memory fault).
 

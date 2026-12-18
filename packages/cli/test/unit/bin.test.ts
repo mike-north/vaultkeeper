@@ -3,7 +3,7 @@
  *
  * bin.ts executes side effects at module scope (parseArgs, main()), so it
  * cannot be imported safely into the test process. These tests spawn a child
- * process via tsx to exercise the real entry-point behaviour end-to-end.
+ * process against the built entry point to exercise CLI behaviour end-to-end.
  */
 import { describe, it, expect } from 'vitest'
 import { execFile } from 'node:child_process'
@@ -12,8 +12,8 @@ import { fileURLToPath } from 'node:url'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
-const BIN_PATH = path.resolve(__dirname, '../../src/bin.ts')
-const TSX_BIN = path.resolve(__dirname, '../../node_modules/.bin/tsx')
+const BIN_PATH = path.resolve(__dirname, '../../dist/bin.js')
+const NODE_BIN = process.execPath
 
 interface CliResult {
   stdout: string
@@ -22,8 +22,10 @@ interface CliResult {
 }
 
 function runCli(args: string[]): Promise<CliResult> {
+  const env = { ...process.env }
+  if (env.NO_COLOR !== undefined) delete env.FORCE_COLOR
   return new Promise((resolve) => {
-    execFile(TSX_BIN, [BIN_PATH, ...args], { timeout: 15000 }, (error, stdout, stderr) => {
+    execFile(NODE_BIN, [BIN_PATH, ...args], { timeout: 15000, env }, (error, stdout, stderr) => {
       const exitCode = error !== null ? (typeof error.code === 'number' ? error.code : 1) : 0
       resolve({ stdout, stderr, exitCode })
     })

@@ -3,16 +3,8 @@
 /**
  * Result of a successful [`WasmVaultKeeper::authorize`] call.
  *
- * Holds the validated claims (with the raw secret redacted) and the raw
- * secret behind a one-time read. The secret is deliberately not part of the
- * `claims` shape — callers must opt in explicitly via the exported
- * `readSecret()` method, which yields the value exactly once.
- *
- * Also carries the underlying core capability handle id (`handleId`, issue
- * #241 AC6) so a caller can additionally use `WasmVaultKeeper`'s
- * handle-based entry points (`resolveSecretClaims`/`releaseHandle`)
- * directly — the primitives a future engine swap builds on instead of this
- * eager wrapper.
+ * Carries redacted metadata and a one-use request bound to a vault-local
+ * handle. The handle can also be used for metadata lookup or cancellation.
  */
 class WasmAuthorization {
     static __wrap(ptr) {
@@ -61,41 +53,16 @@ class WasmAuthorization {
         }
     }
     /**
-     * Read the raw secret value exactly once. Subsequent calls throw an
-     * `accessor-consumed` error. This is the explicit, deliberately-named
-     * escape hatch for flows that must touch the plaintext secret.
-     *
-     * The Rust side never clones the secret to produce this value: the
-     * plaintext is moved out of the `Zeroizing<String>` wrapper (leaving it
-     * holding an empty string, which is a no-op to scrub on drop) rather
-     * than copied out. The one residual, unprotected copy this cannot close
-     * is on the far side of the `wasm-bindgen`-generated FFI glue itself —
-     * returning an owned `String` from a `#[wasm_bindgen]` method has that
-     * glue copy the bytes into a fresh JS string and then free this Rust
-     * `String` via ordinary (non-zeroizing) `Drop`. That hand-off is
-     * generated code we do not control, and JS strings are immutable and
-     * cannot be scrubbed by this crate regardless — the same trust boundary
-     * already noted for a dishonest/misbehaving JS host elsewhere in this
-     * file (see `JsHostPlatform`'s "No-reentrancy contract").
+     * Consume the keeper release request synchronously. The JS string is
+     * created from a borrow so the original Rust allocation is scrubbed.
      * @returns {string}
      */
     readSecret() {
-        let deferred2_0;
-        let deferred2_1;
-        try {
-            const ret = wasm.wasmauthorization_readSecret(this.__wbg_ptr);
-            var ptr1 = ret[0];
-            var len1 = ret[1];
-            if (ret[3]) {
-                ptr1 = 0; len1 = 0;
-                throw takeFromExternrefTable0(ret[2]);
-            }
-            deferred2_0 = ptr1;
-            deferred2_1 = len1;
-            return getStringFromWasm0(ptr1, len1);
-        } finally {
-            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        const ret = wasm.wasmauthorization_readSecret(this.__wbg_ptr);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
         }
+        return takeFromExternrefTable0(ret[0]);
     }
     /**
      * The authorization response (key status, optional rotated token).
@@ -109,8 +76,7 @@ class WasmAuthorization {
         return takeFromExternrefTable0(ret[0]);
     }
     /**
-     * Whether the secret is still available to read (i.e. `readSecret()` has
-     * not yet been called).
+     * Whether a read attempt remains pending. Release still checks eligibility.
      * @returns {boolean}
      */
     get secretAvailable() {
@@ -143,21 +109,8 @@ class WasmVaultKeeper {
         wasm.__wbg_wasmvaultkeeper_free(ptr, 0);
     }
     /**
-     * Decrypt a JWE token, validate its claims, and return a
-     * [`WasmAuthorization`].
-     *
-     * The returned object's `claims` **never** contains the raw secret value
-     * (`val` is redacted) — `vaultkeeper_core::VaultKeeper::authorize` (issue
-     * #241) never returns it either; it stays behind a core-side capability
-     * handle. This call performs the one-time `read_secret` against that
-     * handle immediately, internally, and caches the result on the returned
-     * `WasmAuthorization` exactly as this method always has, so the
-     * `@vaultkeeper/wasm` public shape (`claims`, `response`,
-     * `secretAvailable`, `readSecret()`) is unchanged. The handle itself is
-     * also retained (exposed as `WasmAuthorization.handleId`) so a caller
-     * can additionally use the handle-based entry points below
-     * (`resolveSecretClaims`/`releaseHandle`) — the primitives a future
-     * engine swap would build directly on instead of this eager wrapper.
+     * Admit a sealed token and expose redacted metadata. Only the opaque
+     * capability handle leaves core storage until synchronous keeper release.
      * @param {string} jwe
      * @returns {Promise<WasmAuthorization>}
      */
@@ -179,7 +132,7 @@ class WasmVaultKeeper {
         return takeFromExternrefTable0(ret[0]);
     }
     /**
-     * Delete a secret via the file backend.
+     * Delete a secret after keeper acknowledgement for the configured file backend.
      * @param {string} id
      * @returns {Promise<void>}
      */
@@ -218,11 +171,7 @@ class WasmVaultKeeper {
         return ret[0] !== 0;
     }
     /**
-     * Resolve the non-secret claims behind a capability handle id (issue
-     * #241 AC6 — a new, handle-based entry point for the future engine
-     * swap, alongside the eager `authorize()`/`WasmAuthorization` wrapper
-     * above). Returns the claims as JSON, with `val` always absent. Refuses
-     * a signing-key handle.
+     * Resolve non-secret claims for a live secret handle. The `val` field is absent.
      * @param {string} handle_id
      * @returns {any}
      */
@@ -236,7 +185,8 @@ class WasmVaultKeeper {
         return takeFromExternrefTable0(ret[0]);
     }
     /**
-     * Retrieve a secret via the file backend.
+     * Retrieve a file-backed secret through the keeper, then decode for the
+     * SDK's text boundary while the custody allocation remains zeroizing.
      * @param {string} id
      * @returns {Promise<string>}
      */
@@ -283,7 +233,7 @@ class WasmVaultKeeper {
         return ret;
     }
     /**
-     * Store a secret via the file backend.
+     * Store a secret after keeper acknowledgement for the configured file backend.
      *
      * The resolved configuration selects the file store for every operation.
      * @param {string} id
@@ -353,7 +303,7 @@ exports.__testExec = __testExec;
  * Diagnostic-only export exercising `HostPlatform::http_fetch` directly
  * through the real `JsHostPlatform` bridge (issue #239 AC2 — "land the
  * primitive with direct tests"). No core consumer calls `http_fetch` yet
- * (see the trait default in `crates/vaultkeeper-core/src/backend/types.rs`),
+ * (see the trait default in `crates/vaultkeeper-custody/src/backend/types.rs`),
  * so this is the only way to exercise the bridge end-to-end today. Not part
  * of the SDK's public TypeScript API (`packages/vaultkeeper-wasm/src/index.ts`
  * does not re-export it).
@@ -455,11 +405,8 @@ function __testJsSecretBackendRetrieve(host, id) {
 exports.__testJsSecretBackendRetrieve = __testJsSecretBackendRetrieve;
 
 /**
- * Diagnostic-only export exercising `JsSecretBackend::store`. `secret` is a
- * UTF-8 string on this side of the boundary — the core `SecretBackend`
- * trait's `store`/`retrieve` are `&str`/`String`-based — but crosses to the
- * JS mock as a `Uint8Array`, exactly as a real `JsSecretBackend::store` call
- * would.
+ * Diagnostic-only export exercising `JsSecretBackend::store`. Its text input
+ * reaches the host via the same `Uint8Array` contract as other custody values.
  * @param {any} host
  * @param {string} id
  * @param {string} secret
@@ -589,6 +536,31 @@ function allVaultErrorCodes() {
 exports.allVaultErrorCodes = allVaultErrorCodes;
 
 /**
+ * Authenticate a candidate under its original entry id before choosing a
+ * primary or backup. Keep key and plaintext scoped to this call.
+ *
+ * # Errors
+ * The transferred key is an invalid length.
+ * @param {Uint8Array} key
+ * @param {string} id
+ * @param {string} envelope
+ * @param {boolean} marked
+ * @returns {boolean}
+ */
+function authenticatesStoreRecovery(key, id, envelope, marked) {
+    const ptr0 = passStringToWasm0(id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(envelope, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.authenticatesStoreRecovery(key, ptr0, len0, ptr1, len1, marked);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] !== 0;
+}
+exports.authenticatesStoreRecovery = authenticatesStoreRecovery;
+
+/**
  * Factory function to create a WasmVaultKeeper.
  * @param {any} host
  * @param {any} options
@@ -623,28 +595,27 @@ exports.init = init;
  * version this build does not know.
  * @param {Uint8Array} key
  * @param {string} vault_json
+ * @param {boolean} marked
  * @returns {string}
  */
-function migrateStoreVault(key, vault_json) {
-    let deferred4_0;
-    let deferred4_1;
+function migrateStoreVault(key, vault_json, marked) {
+    let deferred3_0;
+    let deferred3_1;
     try {
-        const ptr0 = passArray8ToWasm0(key, wasm.__wbindgen_malloc);
+        const ptr0 = passStringToWasm0(vault_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
-        const ptr1 = passStringToWasm0(vault_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len1 = WASM_VECTOR_LEN;
-        const ret = wasm.migrateStoreVault(ptr0, len0, ptr1, len1);
-        var ptr3 = ret[0];
-        var len3 = ret[1];
+        const ret = wasm.migrateStoreVault(key, ptr0, len0, marked);
+        var ptr2 = ret[0];
+        var len2 = ret[1];
         if (ret[3]) {
-            ptr3 = 0; len3 = 0;
+            ptr2 = 0; len2 = 0;
             throw takeFromExternrefTable0(ret[2]);
         }
-        deferred4_0 = ptr3;
-        deferred4_1 = len3;
-        return getStringFromWasm0(ptr3, len3);
+        deferred3_0 = ptr2;
+        deferred3_1 = len2;
+        return getStringFromWasm0(ptr2, len2);
     } finally {
-        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
     }
 }
 exports.migrateStoreVault = migrateStoreVault;
@@ -660,11 +631,9 @@ exports.migrateStoreVault = migrateStoreVault;
  * @param {string} vault_json
  */
 function verifyStoreVault(key, vault_json) {
-    const ptr0 = passArray8ToWasm0(key, wasm.__wbindgen_malloc);
+    const ptr0 = passStringToWasm0(vault_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
     const len0 = WASM_VECTOR_LEN;
-    const ptr1 = passStringToWasm0(vault_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len1 = WASM_VECTOR_LEN;
-    const ret = wasm.verifyStoreVault(ptr0, len0, ptr1, len1);
+    const ret = wasm.verifyStoreVault(key, ptr0, len0);
     if (ret[1]) {
         throw takeFromExternrefTable0(ret[0]);
     }
@@ -851,7 +820,7 @@ function __wbg_get_imports() {
                     const a = state0.a;
                     state0.a = 0;
                     try {
-                        return wasm_bindgen__convert__closures_____invoke__h271ed91ec25ed0d5(a, state0.b, arg0, arg1);
+                        return wasm_bindgen__convert__closures_____invoke__h1d09f6aac4bd3d03(a, state0.b, arg0, arg1);
                     } finally {
                         state0.a = a;
                     }
@@ -873,7 +842,7 @@ function __wbg_get_imports() {
                     const a = state0.a;
                     state0.a = 0;
                     try {
-                        return wasm_bindgen__convert__closures_____invoke__h271ed91ec25ed0d5(a, state0.b, arg0, arg1);
+                        return wasm_bindgen__convert__closures_____invoke__h1d09f6aac4bd3d03(a, state0.b, arg0, arg1);
                     } finally {
                         state0.a = a;
                     }
@@ -966,12 +935,12 @@ function __wbg_get_imports() {
         },
         __wbindgen_cast_0000000000000001: function(arg0, arg1) {
             // Cast intrinsic for `Closure(Closure { dtor_idx: 11, function: Function { arguments: [Externref], shim_idx: 12, ret: Boolean, inner_ret: Some(Boolean) }, mutable: false }) -> Externref`.
-            const ret = makeClosure(arg0, arg1, wasm.wasm_bindgen__closure__destroy__he5f729133403373b, wasm_bindgen__convert__closures_____invoke__h07fc0396c2a99cdc);
+            const ret = makeClosure(arg0, arg1, wasm.wasm_bindgen__closure__destroy__h6a6602eeb6d69d7a, wasm_bindgen__convert__closures_____invoke__he9acb17c8b792cb8);
             return ret;
         },
         __wbindgen_cast_0000000000000002: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { dtor_idx: 339, function: Function { arguments: [Externref], shim_idx: 340, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm.wasm_bindgen__closure__destroy__hde7db3f37276f53c, wasm_bindgen__convert__closures_____invoke__h7f0932f474648314);
+            // Cast intrinsic for `Closure(Closure { dtor_idx: 436, function: Function { arguments: [Externref], shim_idx: 437, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            const ret = makeMutClosure(arg0, arg1, wasm.wasm_bindgen__closure__destroy__h1722208547e491cb, wasm_bindgen__convert__closures_____invoke__h8760ba3086f56474);
             return ret;
         },
         __wbindgen_cast_0000000000000003: function(arg0) {
@@ -1017,20 +986,20 @@ function __wbg_get_imports() {
     };
 }
 
-function wasm_bindgen__convert__closures_____invoke__h07fc0396c2a99cdc(arg0, arg1, arg2) {
-    const ret = wasm.wasm_bindgen__convert__closures_____invoke__h07fc0396c2a99cdc(arg0, arg1, arg2);
+function wasm_bindgen__convert__closures_____invoke__he9acb17c8b792cb8(arg0, arg1, arg2) {
+    const ret = wasm.wasm_bindgen__convert__closures_____invoke__he9acb17c8b792cb8(arg0, arg1, arg2);
     return ret !== 0;
 }
 
-function wasm_bindgen__convert__closures_____invoke__h7f0932f474648314(arg0, arg1, arg2) {
-    const ret = wasm.wasm_bindgen__convert__closures_____invoke__h7f0932f474648314(arg0, arg1, arg2);
+function wasm_bindgen__convert__closures_____invoke__h8760ba3086f56474(arg0, arg1, arg2) {
+    const ret = wasm.wasm_bindgen__convert__closures_____invoke__h8760ba3086f56474(arg0, arg1, arg2);
     if (ret[1]) {
         throw takeFromExternrefTable0(ret[0]);
     }
 }
 
-function wasm_bindgen__convert__closures_____invoke__h271ed91ec25ed0d5(arg0, arg1, arg2, arg3) {
-    wasm.wasm_bindgen__convert__closures_____invoke__h271ed91ec25ed0d5(arg0, arg1, arg2, arg3);
+function wasm_bindgen__convert__closures_____invoke__h1d09f6aac4bd3d03(arg0, arg1, arg2, arg3) {
+    wasm.wasm_bindgen__convert__closures_____invoke__h1d09f6aac4bd3d03(arg0, arg1, arg2, arg3);
 }
 
 const WasmAuthorizationFinalization = (typeof FinalizationRegistry === 'undefined')
@@ -1216,13 +1185,6 @@ function makeMutClosure(arg0, arg1, dtor, f) {
     };
     CLOSURE_DTORS.register(real, state, state);
     return real;
-}
-
-function passArray8ToWasm0(arg, malloc) {
-    const ptr = malloc(arg.length * 1, 1) >>> 0;
-    getUint8ArrayMemory0().set(arg, ptr / 1);
-    WASM_VECTOR_LEN = arg.length;
-    return ptr;
 }
 
 function passArrayJsValueToWasm0(array, malloc) {

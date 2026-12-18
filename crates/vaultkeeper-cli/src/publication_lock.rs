@@ -6,12 +6,15 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use vaultkeeper_core::backend::FileStoreGuard;
 use vaultkeeper_core::errors::VaultError;
+
+use crate::host::io_error_code;
 
 const LOCK: &str = ".vkl";
 
 /// Wall-clock budget for acquiring the lock. Matches the revocation-state
-/// lock's `LOCK_WAIT_BUDGET_MS` in `vaultkeeper-core/src/keys/storage.rs`.
+/// lock's `LOCK_WAIT_BUDGET_MS` in `vaultkeeper-custody/src/marker_lock.rs`.
 const LOCK_WAIT_BUDGET: Duration = Duration::from_millis(10_000);
 /// Ceiling of the pause after the first contended attempt.
 const RETRY_PAUSE_MS: u64 = 2;
@@ -65,6 +68,34 @@ impl PublicationLock {
         budget: Duration,
         map_io: impl Fn(io::Error) -> VaultError,
     ) -> Result<Self, VaultError> {
+        Self::acquire_named(path, LOCK, Some(budget), map_io)
+    }
+
+    /// Protect a whole file-store transaction, which may also take the
+    /// publication lock when creating a store key or recovery copy.
+    pub(crate) fn acquire_file_store(
+        path: &Path,
+        wait: bool,
+        map_io: impl Fn(io::Error) -> VaultError,
+    ) -> Result<Self, VaultError> {
+        Self::acquire_named(
+            path,
+            ".vkg",
+            Some(if wait {
+                LOCK_WAIT_BUDGET
+            } else {
+                Duration::ZERO
+            }),
+            map_io,
+        )
+    }
+
+    fn acquire_named(
+        path: &Path,
+        lock: &str,
+        budget: Option<Duration>,
+        map_io: impl Fn(io::Error) -> VaultError,
+    ) -> Result<Self, VaultError> {
         let dir = LockDirectory::open(path).map_err(&map_io)?;
         let scope = local_owner_scope();
         let mut stage = loop {
@@ -92,19 +123,43 @@ impl PublicationLock {
                 ),
             )
             .map_err(&map_io)?;
-        let started = Instant::now();
+        let mut started = Instant::now();
+        let mut holder = None;
         let mut attempt: u32 = 0;
         loop {
-            match stage.dir.rename(&stage.name, LOCK) {
+            match stage.dir.rename(&stage.name, lock) {
                 Ok(()) => {
-                    stage.name = LOCK.to_owned();
+                    stage.name = lock.to_owned();
                     return Ok(stage);
                 }
                 Err(error) if dir_occupied(&error) => {
-                    reclaim_lock(&stage.dir, scope).map_err(&map_io)?;
+                    reclaim_named_lock(&stage.dir, lock, scope).map_err(&map_io)?;
+                    // A new owner is progress through the queue, so each owner
+                    // gets its own budget rather than charging earlier writers.
+                    if lock == ".vkg" && budget != Some(Duration::ZERO) {
+                        let current =
+                            fs::read_dir(stage.dir.path.join(lock))
+                                .ok()
+                                .and_then(|entries| {
+                                    let names: Vec<_> = entries
+                                        .filter_map(Result::ok)
+                                        .map(|entry| entry.file_name())
+                                        .collect();
+                                    (names.len() == 1).then(|| names[0].clone())
+                                });
+                        if let Some(current) = current
+                            && holder.as_ref() != Some(&current)
+                        {
+                            holder = Some(current);
+                            started = Instant::now();
+                        }
+                    }
                     let waited = started.elapsed();
-                    if waited >= budget {
-                        return Err(stage.dir.timeout_error(waited));
+                    // Try once again after checking whether the holder died.
+                    if budget.is_some_and(|budget| waited >= budget)
+                        && (budget != Some(Duration::ZERO) || attempt != 0)
+                    {
+                        return Err(stage.dir.timeout_error(lock, waited));
                     }
                     std::thread::sleep(Duration::from_millis(retry_pause_ms(
                         attempt,
@@ -121,6 +176,47 @@ impl PublicationLock {
 impl Drop for PublicationLock {
     fn drop(&mut self) {
         self.dir.remove_owned_lock(&self.name, &self.owner);
+    }
+}
+
+#[async_trait::async_trait]
+impl FileStoreGuard for PublicationLock {
+    async fn release(self: Box<Self>) -> Result<(), VaultError> {
+        let path = self.dir.path.join(&self.name);
+        self.dir
+            .remove(&format!("{}/{}", self.name, self.owner), false)
+            .map_err(|error| VaultError::Filesystem {
+                message: format!(
+                    "Failed to release file store lock at {}: {error}",
+                    path.display()
+                ),
+                path: path.display().to_string(),
+                permission: "lock".into(),
+                code: io_error_code(&error),
+            })?;
+        self.dir
+            .remove(&self.name, true)
+            .or_else(|error| {
+                // A successor may have installed its nonempty lock already.
+                if matches!(
+                    error.kind(),
+                    ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty | ErrorKind::AlreadyExists
+                ) {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            })
+            .map_err(|error| VaultError::Filesystem {
+                message: format!(
+                    "Failed to release file store lock at {}: {error}",
+                    path.display()
+                ),
+                path: path.display().to_string(),
+                permission: "lock".into(),
+                code: io_error_code(&error),
+            })?;
+        Ok(())
     }
 }
 
@@ -150,8 +246,8 @@ fn valid_owner_name(owner: &str) -> bool {
 
 impl LockDirectory {
     /// Best-effort description of whoever holds `.vkl`, for the timeout message.
-    fn describe_owner(&self) -> String {
-        let lock_path = self.path.join(LOCK);
+    fn describe_owner(&self, lock: &str) -> String {
+        let lock_path = self.path.join(lock);
         match fs::symlink_metadata(&lock_path) {
             Ok(metadata) if !metadata.is_dir() => return "a non-directory entry".to_owned(),
             Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -173,7 +269,7 @@ impl LockDirectory {
         let Some(owner) = name.to_str().filter(|owner| valid_owner_name(owner)) else {
             return "an entry vaultkeeper did not create".to_owned();
         };
-        match self.read_marker(LOCK, owner) {
+        match self.read_marker(lock, owner) {
             Ok(details) => match parse_marker(&details) {
                 Some((pid, scope, _)) => format!("held by PID {pid} in scope \"{scope}\""),
                 None => "an unreadable owner marker".to_owned(),
@@ -184,8 +280,8 @@ impl LockDirectory {
 
     /// The typed error for a `.vkl` that stayed occupied for the whole budget,
     /// modeled on the revocation-state lock's timeout message.
-    fn timeout_error(&self, waited: Duration) -> VaultError {
-        let lock_path = self.path.join(LOCK);
+    fn timeout_error(&self, lock: &str, waited: Duration) -> VaultError {
+        let lock_path = self.path.join(lock);
         VaultError::Filesystem {
             message: format!(
                 "Timed out waiting for the publication lock at {} after {}ms ({}). \
@@ -193,7 +289,7 @@ impl LockDirectory {
                  using {}, the lock was abandoned and can be deleted",
                 lock_path.display(),
                 waited.as_millis(),
-                self.describe_owner(),
+                self.describe_owner(lock),
                 self.path.display()
             ),
             path: lock_path.display().to_string(),
@@ -204,8 +300,8 @@ impl LockDirectory {
 }
 
 /// Reclaim only an empty directory or the exact marker of a verified-dead local process.
-fn reclaim_lock(dir: &LockDirectory, scope: &str) -> io::Result<()> {
-    let lock_path = dir.path.join(LOCK);
+fn reclaim_named_lock(dir: &LockDirectory, lock: &str, scope: &str) -> io::Result<()> {
+    let lock_path = dir.path.join(lock);
     match fs::symlink_metadata(&lock_path) {
         Ok(metadata) if !metadata.is_dir() => return Ok(()),
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
@@ -218,7 +314,7 @@ fn reclaim_lock(dir: &LockDirectory, scope: &str) -> io::Result<()> {
         Err(error) => return Err(error),
     };
     let Some(entry) = entries.next().transpose()? else {
-        let _ = dir.remove(LOCK, true);
+        let _ = dir.remove(lock, true);
         return Ok(());
     };
     if entries.next().is_some() || scope.is_empty() {
@@ -233,13 +329,13 @@ fn reclaim_lock(dir: &LockDirectory, scope: &str) -> io::Result<()> {
     }
     // A marker that cannot be read (gone, a planted symlink, unreadable) never
     // proves its owner dead. A stuck lock surfaces as the typed timeout error.
-    let Ok(details) = dir.read_marker(LOCK, owner) else {
+    let Ok(details) = dir.read_marker(lock, owner) else {
         return Ok(());
     };
     if let Some((pid, owner_scope, owner_identity)) = parse_marker(&details)
         && owner_can_be_reclaimed(pid, owner_scope, owner_identity, scope)
     {
-        dir.remove_owned_lock(LOCK, owner);
+        dir.remove_owned_lock(lock, owner);
     }
     Ok(())
 }
@@ -581,7 +677,7 @@ impl LockDirectory {
 
 /// Open a directory for relative mutation without requiring listing permission.
 #[cfg(unix)]
-fn open_searchable_directory(path: &Path) -> io::Result<fs::File> {
+pub(crate) fn open_searchable_directory(path: &Path) -> io::Result<fs::File> {
     use std::os::fd::FromRawFd;
 
     let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
@@ -613,6 +709,76 @@ mod tests {
     /// Acquire with a short budget so a stuck-lock test fails fast.
     fn acquire_briefly(path: &Path) -> Result<PublicationLock, VaultError> {
         PublicationLock::acquire_within(path, Duration::from_millis(50), io_error)
+    }
+
+    /// A release failure reports a symbolic code, never a platform number.
+    #[tokio::test]
+    async fn a_release_failure_reports_a_symbolic_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = PublicationLock::acquire_file_store(dir.path(), true, io_error).unwrap();
+        fs::remove_file(dir.path().join(".vkg").join(&lock.owner)).unwrap();
+        let error = Box::new(lock).release().await.unwrap_err();
+        assert!(matches!(
+            error,
+            VaultError::Filesystem { code: Some(code), .. } if code == "ENOENT"
+        ));
+    }
+
+    /// Progress by other writers renews the wait for a store transaction.
+    #[test]
+    fn store_wait_budget_tracks_each_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = PublicationLock::acquire_file_store(dir.path(), true, io_error).unwrap();
+        let path = dir.path().to_owned();
+        let waiter = std::thread::spawn(move || {
+            PublicationLock::acquire_named(
+                &path,
+                ".vkg",
+                Some(Duration::from_millis(150)),
+                io_error,
+            )
+        });
+        std::thread::sleep(Duration::from_millis(90));
+        fs::write(dir.path().join(".vkg").join("successorMarkerX"), "unknown").unwrap();
+        fs::remove_file(dir.path().join(".vkg").join(&first.owner)).unwrap();
+        std::thread::sleep(Duration::from_millis(90));
+        fs::remove_file(dir.path().join(".vkg").join("successorMarkerX")).unwrap();
+        drop(first);
+        assert!(waiter.join().unwrap().is_ok());
+    }
+
+    /// An unprovable owner is retained and reported with a safe recovery path.
+    #[test]
+    fn store_wait_reports_an_unprovable_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join(".vkg");
+        fs::create_dir(&lock).unwrap();
+        fs::write(lock.join("foreignOwnerMark"), "1\nforeign-scope").unwrap();
+        let result = PublicationLock::acquire_named(
+            dir.path(),
+            ".vkg",
+            Some(Duration::from_millis(50)),
+            io_error,
+        );
+        match result {
+            Err(VaultError::Filesystem { path, message, .. }) => {
+                assert_eq!(path, lock.display().to_string());
+                assert!(message.contains("can be deleted"));
+                assert!(lock.exists());
+            }
+            _ => panic!("expected a store-lock timeout"),
+        }
+    }
+
+    /// A failed owner removal must be reported to a completed transaction.
+    #[tokio::test]
+    async fn file_store_release_reports_owner_removal_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = PublicationLock::acquire_file_store(dir.path(), true, io_error).unwrap();
+        let marker = dir.path().join(".vkg").join(&guard.owner);
+        fs::remove_file(&marker).unwrap();
+        fs::create_dir(&marker).unwrap();
+        assert!(Box::new(guard).release().await.is_err());
     }
 
     /// Assert the typed, actionable error for a `.vkl` that never clears.
@@ -662,7 +828,7 @@ mod tests {
         drop(original);
         let successor = PublicationLock::acquire(dir.path(), io_error).unwrap();
         successor.dir.remove_owned_lock(LOCK, &old_owner);
-        reclaim_lock(&successor.dir, local_owner_scope()).unwrap();
+        reclaim_named_lock(&successor.dir, LOCK, local_owner_scope()).unwrap();
         assert!(dir.path().join(LOCK).join(&successor.owner).is_file());
     }
 

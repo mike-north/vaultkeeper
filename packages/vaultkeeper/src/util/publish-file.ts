@@ -93,8 +93,8 @@ interface KeyPublicationPolicy {
 async function openStage(
   destination: string,
   keyPolicy: KeyPublicationPolicy | undefined,
+  dir: string,
 ): Promise<{ stage: string; file: fs.FileHandle; stageDir: string | undefined }> {
-  const dir = path.dirname(destination)
   const destinationName = path.basename(destination).toLowerCase()
   const useStagingDirectory = keyPolicy !== undefined && platform() === 'darwin'
   let compact = false
@@ -227,13 +227,23 @@ export function publishKeyFile(
   description: string,
   mode: PublicationMode,
   dangerouslySkipAclCheck = false,
+  stageDirectory?: string,
 ): Promise<boolean> {
-  return publishFile(destination, content, description, mode, { dangerouslySkipAclCheck })
+  return publishFile(
+    destination,
+    content,
+    description,
+    mode,
+    { dangerouslySkipAclCheck },
+    undefined,
+    stageDirectory,
+  )
 }
 
 /**
  * Publish a complete file. Replacement is reserved for updates to existing state.
  * A supplied destination check runs with the stage ready, before replacing its target.
+ * A supplied stage directory is owned by the caller and shares the destination's filesystem.
  *
  * @internal
  */
@@ -244,12 +254,13 @@ export async function publishFile(
   mode: PublicationMode = 'atomic',
   keyPolicy?: KeyPublicationPolicy,
   beforeReplace?: () => Promise<void>,
+  stageDirectory = path.dirname(destination),
 ): Promise<boolean> {
   let stage: string | undefined
   let stageDir: string | undefined
   let errorPath = destination
   try {
-    const opened = await openStage(destination, keyPolicy)
+    const opened = await openStage(destination, keyPolicy, stageDirectory)
     stage = opened.stage
     stageDir = opened.stageDir
     errorPath = stage

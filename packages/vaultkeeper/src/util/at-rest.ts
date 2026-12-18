@@ -20,6 +20,7 @@ import { constants as fsConstants } from 'node:fs'
 import * as crypto from 'node:crypto'
 import * as path from 'node:path'
 import { toFilesystemError, DecryptionError, FilesystemError } from '../errors.js'
+import { decodeSecret } from './decode-secret.js'
 
 import { decodeKeyFile, encodeKeyFile } from './key-unlock.js'
 import {
@@ -70,7 +71,7 @@ export function encryptGcm(key: Buffer, plaintext: string): string {
 export function decryptGcm(key: Buffer, encoded: string, path = ''): string {
   const plaintext = decryptGcmBuffer(key, encoded, path)
   try {
-    return plaintext.toString('utf8')
+    return decodeSecret(plaintext, path)
   } finally {
     plaintext.fill(0)
   }
@@ -124,13 +125,13 @@ export function encryptEntry(key: Buffer, id: string, plaintext: string): string
 export function decryptEntry(key: Buffer, id: string, encoded: string, path = ''): string {
   if (!encoded.startsWith(`${ENTRY_V2_PREFIX}:`)) {
     throw new DecryptionError(
-      'The secret is stored in an older file store format. Migrate the store before reading it',
+      'The secret is stored in an older file store format. Run `vaultkeeper migrate --offline` before reading it',
       path,
     )
   }
   const plaintext = decryptGcmBuffer(key, encoded, path, id)
   try {
-    return plaintext.toString('utf8')
+    return decodeSecret(plaintext, path)
   } finally {
     plaintext.fill(0)
   }
@@ -287,11 +288,16 @@ function decryptGcmBuffer(key: Buffer, encoded: string, path: string, entryId?: 
  */
 export interface KeyReadOptions {
   readonly noFollow?: boolean
+  /** Refuse staging aliases and keep the decoded key out of the process cache. */
+  readonly readOnly?: boolean
 }
 
 /** Keep the caller's write policy with key enrollment and repair. */
 interface KeyWriteOptions extends KeyReadOptions {
   readonly dangerouslySkipAclCheck?: boolean
+  /** An earlier no-follow probe found no key. Enrollment still uses an
+   * exclusive publish and reopens a key installed before it could publish. */
+  readonly keyWasMissing?: boolean
 }
 
 /**
@@ -300,7 +306,7 @@ interface KeyWriteOptions extends KeyReadOptions {
  * @internal
  */
 export async function readWrapKey(keyPath: string, options: KeyReadOptions = {}): Promise<Buffer> {
-  const key = await readKeyIfPresent(keyPath, options)
+  const key = await readKeyIfPresent(keyPath, options, options.readOnly !== true)
   if (key === undefined) throw new DecryptionError('Missing key material', keyPath)
   return key
 }
@@ -332,7 +338,7 @@ async function readKeyIfPresent(
   }
   const stored = result.data
   try {
-    return decodeKeyFile(stored, keyPath)
+    return decodeKeyFile(stored, keyPath, undefined, options.readOnly !== true)
   } finally {
     stored.fill(0)
   }
@@ -515,8 +521,9 @@ export async function replaceFile(
   content: string | Buffer,
   resource: string,
   beforeReplace?: () => Promise<void>,
+  stageDirectory?: string,
 ): Promise<void> {
-  await publishFile(dest, content, resource, 'replace', undefined, beforeReplace)
+  await publishFile(dest, content, resource, 'replace', undefined, beforeReplace, stageDirectory)
 }
 
 /**
@@ -771,7 +778,8 @@ export async function openWrapKeyUnlessSealed(
   let reason: string
   let malformed: boolean
   try {
-    const existing = await readKeyForWrite(keyPath, options)
+    const existing =
+      options.keyWasMissing === true ? undefined : await readKeyForWrite(keyPath, options)
     if (existing !== undefined) return existing
     reason = 'Missing key material'
     malformed = false

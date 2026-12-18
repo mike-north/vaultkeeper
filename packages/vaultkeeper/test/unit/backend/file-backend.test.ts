@@ -85,6 +85,25 @@ import { encryptEntry, entryIdFromPath } from '../../../src/util/at-rest.js'
 
 const mockFs = vi.mocked(fs)
 
+/** Fail record publication without intercepting the independent lock rename. */
+function refuseRecordPublication(error: Error): void {
+  mockFs.rename.mockImplementation((_source, destination) => {
+    return /\.(?:enc|sec)$/u.test(String(destination)) ? Promise.reject(error) : Promise.resolve()
+  })
+}
+
+/** Fault one record unlink and allow lock cleanup to proceed. */
+function refuseFirstRecordDelete(error: Error): void {
+  let refused = false
+  mockFs.unlink.mockImplementation((file) => {
+    if (!refused && /\.(?:enc|sec)$/u.test(String(file))) {
+      refused = true
+      return Promise.reject(error)
+    }
+    return Promise.resolve()
+  })
+}
+
 /** Genuine regular-file metadata for the modeled entries. */
 const regularFile = statSync(fileURLToPath(import.meta.url))
 
@@ -201,8 +220,9 @@ describe('FileBackend', () => {
         expect.objectContaining({ recursive: true }),
       )
       // The link must publish the private sibling opened exclusively for this key.
-      const [stage] = mockFs.open.mock.calls.find(([, flags]) => flags === 'wx') ?? []
       const keyPath = path.join(defaultStorageDir, '.key')
+      const [stage] =
+        mockFs.link.mock.calls.find(([, destination]) => destination === keyPath) ?? []
       expect(typeof stage).toBe('string')
       expect(path.dirname(String(stage))).toBe(defaultStorageDir)
       expect(stage).not.toBe(keyPath)
@@ -228,8 +248,13 @@ describe('FileBackend', () => {
 
       await backend.store('my-secret', 'secret-value')
 
-      expect(mockFs.link).not.toHaveBeenCalled()
-      expect(mockFs.rename).toHaveBeenCalledTimes(1)
+      expect(mockFs.link).not.toHaveBeenCalledWith(
+        expect.anything(),
+        expect.stringMatching(/\.key$/u),
+      )
+      expect(
+        mockFs.rename.mock.calls.filter(([, dest]) => /\.(?:enc|sec)$/u.test(String(dest))),
+      ).toHaveLength(1)
     })
 
     // Regression: issue #60 — BackendConfig.path was silently ignored.
@@ -259,7 +284,7 @@ describe('FileBackend', () => {
       const keyBuffer = Buffer.alloc(32, 0xcd)
       mockFiles((filePath) => (filePath.endsWith('.key') ? keyBuffer : undefined))
       const permError = Object.assign(new Error('permission denied'), { code: 'EACCES' })
-      mockFs.rename.mockRejectedValueOnce(permError)
+      refuseRecordPublication(permError)
 
       let caught: unknown
       try {
@@ -284,7 +309,7 @@ describe('FileBackend', () => {
       const keyBuffer = Buffer.alloc(32, 0xcd)
       mockFiles((filePath) => (filePath.endsWith('.key') ? keyBuffer : undefined))
       const permError = Object.assign(new Error('permission denied'), { code: 'EACCES' })
-      mockFs.rename.mockRejectedValueOnce(permError)
+      refuseRecordPublication(permError)
 
       let caught: unknown
       try {
@@ -308,7 +333,7 @@ describe('FileBackend', () => {
       const keyBuffer = Buffer.alloc(32, 0xcd)
       mockFiles((filePath) => (filePath.endsWith('.key') ? keyBuffer : undefined))
       const noSpaceError = Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
-      mockFs.rename.mockRejectedValueOnce(noSpaceError)
+      refuseRecordPublication(noSpaceError)
 
       let caught: unknown
       try {
@@ -534,7 +559,7 @@ describe('FileBackend', () => {
 
       await expect(customBackend.delete('shared')).rejects.toBeInstanceOf(FilesystemError)
 
-      expect(mockFs.unlink).not.toHaveBeenCalled()
+      expect(mockFs.unlink).not.toHaveBeenCalledWith(expect.stringMatching(/\.(?:enc|sec)$/u))
     })
 
     // Unlink failures must identify the blocked cleanup and leave the delete retryable.
@@ -548,7 +573,7 @@ describe('FileBackend', () => {
         if (filePath === established) return Buffer.from('damaged envelope')
         return filePath === path.join(signingDir, '736861726564.sec') ? 'current' : undefined
       })
-      mockFs.unlink.mockRejectedValueOnce(permError)
+      refuseFirstRecordDelete(permError)
 
       await expect(customBackend.delete('shared')).rejects.toMatchObject({
         name: 'FilesystemError',
@@ -556,7 +581,10 @@ describe('FileBackend', () => {
         code: 'EACCES',
         message: `Failed to delete older secret file at ${established}: Permission denied. Check the file and directory permissions and retry deletion.`,
       })
-      expect(mockFs.unlink.mock.calls).toEqual([[established]])
+      const recordDeletes = mockFs.unlink.mock.calls.filter(([file]) =>
+        /\.(?:enc|sec)$/u.test(String(file)),
+      )
+      expect(recordDeletes).toEqual([[established]])
     })
 
     // Regression: issue #115 — a non-ENOENT unlink error (e.g. EPERM/EACCES)
@@ -565,7 +593,7 @@ describe('FileBackend', () => {
     it('should rethrow non-ENOENT filesystem errors as a typed FilesystemError', async () => {
       const permError = Object.assign(new Error('EPERM'), { code: 'EPERM' })
       mockExistingSecret()
-      mockFs.unlink.mockRejectedValueOnce(permError)
+      refuseFirstRecordDelete(permError)
 
       let caught: unknown
       try {
@@ -590,7 +618,7 @@ describe('FileBackend', () => {
     it('should describe a non-ENOENT unlink failure as a delete, not a write', async () => {
       const permError = Object.assign(new Error('EPERM'), { code: 'EPERM' })
       mockExistingSecret()
-      mockFs.unlink.mockRejectedValueOnce(permError)
+      refuseFirstRecordDelete(permError)
 
       let caught: unknown
       try {
@@ -614,7 +642,7 @@ describe('FileBackend', () => {
       // The primary path has no entry, so the delete falls through to the
       // legacy path, where unlinking fails with EPERM.
       mockExistingSecret((filePath) => !filePath.startsWith(defaultStorageDir))
-      mockFs.unlink.mockRejectedValueOnce(permError)
+      refuseFirstRecordDelete(permError)
 
       let caught: unknown
       try {

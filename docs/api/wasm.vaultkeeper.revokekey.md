@@ -17,5 +17,5 @@ Promise&lt;void&gt;
 
 ## Remarks
 
-Persists the new key state to the config directory before resolving, so a later process picks up the revocation — this is why revocation is async here (it was synchronous before key persistence existed).
+Persists the new key state to the config directory before resolving, so a later process picks up the revocation — this is why revocation is async here (it was synchronous before key persistence existed). The keeper attempts to record revocation and allows it to proceed when audit recording fails.
 

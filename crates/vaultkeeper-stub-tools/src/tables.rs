@@ -25,7 +25,7 @@ pub const YKMAN_DEVICE_AVAILABLE_FLAG: &str = "device_available";
 pub const YKMAN_DEFAULT_HMAC_RESPONSE: &str = "deadbeefcafe01234567deadbeefcafe01234567";
 
 /// `ykman` — ports the `TestHost` seed from issue #293's `YubikeyBackend`
-/// tests (`crates/vaultkeeper-core/src/backend/yubikey.rs`) onto the
+/// tests (`crates/vaultkeeper-custody/src/backend/yubikey.rs`) onto the
 /// generalized [`crate::BehaviorTable`] format: `--version`, `list`
 /// (present/absent device, keyed by [`YKMAN_DEVICE_AVAILABLE_FLAG`]), and
 /// `otp calculate 2 <hex>` (a fixed HMAC response regardless of the
@@ -106,7 +106,7 @@ pub fn ykman(hmac_response: &str) -> BehaviorTable {
 
 /// `secret-tool` (GNOME Keyring / Linux Secret Service) — models the
 /// argv/stdin shape `SecretToolBackend`
-/// (`crates/vaultkeeper-core/src/backend/secret_tool.rs`) actually drives:
+/// (`crates/vaultkeeper-custody/src/backend/secret_tool.rs`) actually drives:
 /// `store --label <label> -- vk-id <id>` (secret on stdin), `lookup --
 /// vk-id <id>`, `clear -- vk-id <id>`.
 pub fn secret_tool() -> BehaviorTable {
@@ -372,7 +372,7 @@ pub fn op() -> BehaviorTable {
 
 /// `security` (macOS Keychain) — a minimal probe/version table. The real
 /// `KeychainBackend` creates items through `security -i` with a credential on stdin
-/// (see `crates/vaultkeeper-core/src/backend/keychain.rs`); modeling that
+/// (see `crates/vaultkeeper-custody/src/backend/keychain.rs`); modeling that
 /// interactive-script mode is out of scope for this table (`secret-tool` and
 /// `ykman`/`op` above already exercise every StubTool axis end to end).
 /// Kept here so `vk-stub-security` exists and is table-driven like every

@@ -7,7 +7,11 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-aes-gcm = { workspace = true, features = ["alloc"] }
+# Enable clearing of the expanded AES key and GCM authentication state.
+aes = { version = "0.8", features = ["zeroize"] }
+aes-gcm = { workspace = true, features = ["alloc", "zeroize"] }
+ghash = { version = "0.5", features = ["zeroize"] }
+polyval = { version = "0.6", features = ["zeroize"] }
 base64ct = { workspace = true }
 zeroize = { workspace = true, features = ["alloc"] }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }

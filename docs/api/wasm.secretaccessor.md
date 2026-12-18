@@ -54,7 +54,7 @@ boolean
 
 </td><td>
 
-Whether the secret is still available (i.e. `read()` has not run).
+Whether a release attempt remains pending. The read still checks eligibility.
 
 
 </td></tr>
@@ -80,7 +80,7 @@ Description
 
 </td><td>
 
-Invoke `fn` with the raw secret exactly once and return its result. The secret must not be retained beyond `fn`<!-- -->'s execution.
+Invoke `fn` synchronously with the raw secret after audit acknowledgement and a final expiry check. The secret must not be retained beyond `fn`<!-- -->'s execution.
 
 
 </td></tr>

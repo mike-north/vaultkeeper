@@ -21,13 +21,10 @@ use vaultkeeper_core::errors::{
     ALL_ERROR_CODES, all_variants_for_parity_test, vault_error_code, vault_error_fields,
 };
 
-/// Every `VaultError` variant must map to a code that is in `ALL_ERROR_CODES`,
-/// and every code in `ALL_ERROR_CODES` must be produced by some variant.
-/// `all_variants_for_parity_test()` is defined to hold exactly one instance
-/// per variant, so a passing set-equality check here also proves there are no
-/// duplicate codes and no variant was left out of the fixture list.
+/// Every `VaultError` maps to a known WASM code through the exhaustive mapping.
+/// The parity fixture provides one representative error for each code.
 #[test]
-fn every_variant_maps_to_a_table_code_and_vice_versa() {
+fn parity_examples_cover_every_table_code() {
     let variants = all_variants_for_parity_test();
     let produced_codes: BTreeSet<&'static str> = variants.iter().map(vault_error_code).collect();
     let table_codes: BTreeSet<&'static str> = ALL_ERROR_CODES.iter().copied().collect();

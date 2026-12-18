@@ -595,6 +595,19 @@ Any other read failure (e.g. `EACCES`<!-- -->, `EISDIR`<!-- -->) is a genuinely 
 </td></tr>
 <tr><td>
 
+[migrateFileStore(options)](./vaultkeeper.migratefilestore.md)
+
+
+</td><td>
+
+Authenticate and upgrade entries in the configured file store.
+
+Uses the first enabled file backend path, or the file directory under the selected configuration directory. The former account-home store is outside this operation. A failed upgrade retains the encrypted backup and attempts to restore every replaced entry. The format marker commits the upgrade.
+
+
+</td></tr>
+<tr><td>
+
 [platformNativeBackendType()](./vaultkeeper.platformnativebackendtype.md)
 
 
@@ -731,6 +744,28 @@ Returned by [VaultKeeper.approveExecutable()](./vaultkeeper.vaultkeeper.approvee
 Request for delegated HTTP fetch.
 
 String values in `url`<!-- -->, `headers`<!-- -->, and `body` may include the placeholder `{{secret}}` (single-token mode) or `{{secret:name}}` (multi-token mode), which are replaced with actual secret values immediately before the request is sent.
+
+
+</td></tr>
+<tr><td>
+
+[FileStoreMigrationOptions](./vaultkeeper.filestoremigrationoptions.md)
+
+
+</td><td>
+
+Selects the file store and whether to apply its format upgrade.
+
+
+</td></tr>
+<tr><td>
+
+[FileStoreMigrationReport](./vaultkeeper.filestoremigrationreport.md)
+
+
+</td><td>
+
+The result of authenticating a file store for a format upgrade.
 
 
 </td></tr>

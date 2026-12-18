@@ -21,6 +21,7 @@ export const KNOWN_COMMANDS: readonly string[] = [
   'dev-mode',
   'store',
   'delete',
+  'migrate',
   'key',
   'sign',
   'verify',

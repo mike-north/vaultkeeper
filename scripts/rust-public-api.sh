@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regenerates or checks the committed vaultkeeper-core public-API listing
+# Regenerates or checks the committed custody, keeper and core public-API listings
 # (docs/specs/001 §3.1). Wired as `pnpm check:rust-api` / `pnpm
 # generate:rust-api` (see root package.json) — the same regeneration-diff
 # pattern as `check:api-report`/`generate:api-report` for the TS packages.
@@ -20,7 +20,6 @@ fi
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 toolchain_env="${repo_root}/crates/vaultkeeper-core/rust-api-toolchain.env"
-committed_file="${repo_root}/crates/vaultkeeper-core/public-api.txt"
 
 # Parse KEY=VALUE pairs without evaluating the file, mirroring how the CI
 # job loads it via $GITHUB_ENV (also non-evaluating).
@@ -61,8 +60,14 @@ fi
 
 fresh_file="$(mktemp)"
 stderr_file="$(mktemp)"
-atomic_tmp="${committed_file}.tmp"
-trap 'rm -f "${fresh_file}" "${stderr_file}" "${atomic_tmp}"' EXIT
+atomic_tmp=""
+cleanup() {
+  rm -f "${fresh_file}" "${stderr_file}"
+  if [[ -n "${atomic_tmp}" ]]; then
+    rm -f "${atomic_tmp}"
+  fi
+}
+trap cleanup EXIT
 
 # -sss omits blanket impls, auto trait impls (Send/Sync/Unpin/...), and
 # auto-derived impls — noise that changes with the compiler/dependency
@@ -72,32 +77,33 @@ trap 'rm -f "${fresh_file}" "${stderr_file}" "${atomic_tmp}"' EXIT
 # stderr is captured (not discarded) so that a failure still surfaces its
 # diagnostic output below; on success it's suppressed to keep the normal
 # rustdoc-build chatter out of `check`/`generate` output.
-if ! cargo "+${RUST_API_NIGHTLY_TOOLCHAIN}" public-api \
-  --manifest-path "${repo_root}/crates/vaultkeeper-core/Cargo.toml" \
-  -p vaultkeeper-core \
-  -sss \
-  > "${fresh_file}" 2>"${stderr_file}"; then
-  echo "::error::cargo public-api failed:" >&2
-  cat "${stderr_file}" >&2
-  exit 1
-fi
+status=0
+for crate in vaultkeeper-custody vaultkeeper-keeper vaultkeeper-core; do
+  committed_file="${repo_root}/crates/${crate}/public-api.txt"
+  if ! cargo "+${RUST_API_NIGHTLY_TOOLCHAIN}" public-api \
+    --manifest-path "${repo_root}/crates/${crate}/Cargo.toml" \
+    -p "${crate}" \
+    -sss \
+    > "${fresh_file}" 2>"${stderr_file}"; then
+    echo "::error::cargo public-api failed for ${crate}:" >&2
+    cat "${stderr_file}" >&2
+    exit 1
+  fi
 
-if [[ "${mode}" == "generate" ]]; then
-  # Write to a same-directory temp file and rename into place so a reader
-  # (or an interrupted run) never observes a partially written
-  # public-api.txt — cp truncates the destination in place before writing
-  # the new content, so a failure or concurrent read mid-copy could see a
-  # truncated or mixed file; mv within the same directory is a single
-  # filesystem rename.
-  cp "${fresh_file}" "${atomic_tmp}"
-  mv "${atomic_tmp}" "${committed_file}"
-  echo "Wrote ${committed_file}"
-  exit 0
-fi
+  if [[ "${mode}" == "generate" ]]; then
+    # Same-directory rename keeps each listing complete for concurrent readers.
+    atomic_tmp="$(mktemp "${committed_file}.XXXXXX")"
+    cp "${fresh_file}" "${atomic_tmp}"
+    chmod 0644 "${atomic_tmp}"
+    mv "${atomic_tmp}" "${committed_file}"
+    atomic_tmp=""
+    echo "Wrote ${committed_file}"
+  elif diff -u "${committed_file}" "${fresh_file}"; then
+    echo "crates/${crate}/public-api.txt is up to date."
+  else
+    echo "::error::crates/${crate}/public-api.txt is stale. Regenerate the Rust API listings with pnpm generate:rust-api." >&2
+    status=1
+  fi
+done
 
-if ! diff -u "${committed_file}" "${fresh_file}"; then
-  echo "::error::crates/vaultkeeper-core/public-api.txt is stale — the crate's public API has changed. Regenerate it: pnpm generate:rust-api, then commit the result. Per docs/specs/001 §3.5, a diff touching this listing is a surface change and requires a spec update in the same PR." >&2
-  exit 1
-fi
-
-echo "crates/vaultkeeper-core/public-api.txt is up to date."
+exit "${status}"

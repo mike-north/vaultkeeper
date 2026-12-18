@@ -25,7 +25,6 @@ aes-gcm = "0.10"
 sha2 = "0.10"
 base64ct = { version = "1", features = ["alloc"] }
 getrandom = "0.3"
-rand = "0.9"
 uuid = { version = "1", features = ["v4"] }
 # ML-DSA-87 (FIPS 204) for detached-JWS signing — the CNSA 2.0 post-quantum
 # signature parameter set. Replaces Ed25519 outright (Ed25519 is broken by a
@@ -63,6 +62,8 @@ clap = { version = "4", features = ["derive"] }
 libc = "0.2"
 
 # Internal
+vaultkeeper-custody = { path = "crates/vaultkeeper-custody", version = "0.7.0" }
+vaultkeeper-keeper = { path = "crates/vaultkeeper-keeper", version = "0.7.0" }
 vaultkeeper-core = { path = "crates/vaultkeeper-core", version = "0.7.0" }
 vaultkeeper-store-format = { path = "crates/vaultkeeper-store-format", version = "0.7.0" }
 
@@ -95,4 +96,8 @@ serial_test = "3"
 codegen-units = 1
 
 [profile.release.package.vaultkeeper-core]
+codegen-units = 1
+
+# Backend code also contributes to the WASM artifact after the crate split.
+[profile.release.package.vaultkeeper-custody]
 codegen-units = 1

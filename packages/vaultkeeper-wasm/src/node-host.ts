@@ -29,8 +29,14 @@ import { homedir, platform as osPlatform } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { lockTrustManifest } from '../host/trust-lock.js'
+import { appendKeeperAudit } from './node-audit.js'
 import { LockingNotSupportedError, VaultError } from './errors.js'
-import { PublicationLockTimeoutError, withPublicationLock } from './publication-lock.js'
+import {
+  PublicationLockTimeoutError,
+  LOCK_WAIT_BUDGET_MS,
+  acquirePublicationLock,
+  withPublicationLock,
+} from './publication-lock.js'
 import type {
   ExecOptions,
   FileFingerprint,
@@ -695,6 +701,9 @@ function legacyFileStoreDirFor(home: string): string | undefined {
  * Override with `VAULTKEEPER_CONFIG_DIR` environment variable.
  * Pass dangerouslySkipAclCheck in options to permit writes with a warning
  * when the host cannot remove inherited macOS ACLs from its staging directory.
+ * With the Node permission model on macOS, the audit sink requires
+ * --allow-child-process to maintain audit file privacy even when the custody
+ * staging option is set.
  *
  * @public
  */
@@ -708,7 +717,32 @@ export function createNodeHost(
     ? legacyFileStoreDirFor(homedir())
     : undefined
 
+  // The filesystem-backed host keeps an owner guard across the Rust
+  // transaction, including any asynchronous I/O and rollback.
+  const filesystemOwnership = {
+    async lockFileStore(
+      directory: string,
+      wait: boolean,
+    ): Promise<{ release: () => Promise<void> }> {
+      await makeOwnerOnlyDir(directory)
+      const release = await acquirePublicationLock(
+        directory,
+        wait ? LOCK_WAIT_BUDGET_MS : 0,
+        '.vkg',
+      ).catch((error: unknown) => {
+        throw toHostFilesystemError(error, directory)
+      })
+      return { release }
+    },
+  }
   const host: WasmHostPlatform = {
+    ...filesystemOwnership,
+    recordAudit(line) {
+      // The receiver is the active host, including hosts composed by spreading
+      // this one and overriding configDir.
+      return appendKeeperAudit(this.configDir(), line)
+    },
+
     async exec(
       cmd: string,
       args: string[],
@@ -1051,7 +1085,9 @@ export function createNodeHost(
 
     async listDir(path: string): Promise<string[]> {
       try {
-        return await readdir(path)
+        const entries = await readdir(path, { encoding: 'buffer' })
+        const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+        return entries.map((entry) => decoder.decode(entry))
       } catch (err) {
         // Only a missing directory is empty. Anything else (EACCES, ENOTDIR)
         // may hide sealed records that key repair must not overlook.
@@ -1120,7 +1156,7 @@ export function createNodeHost(
      * Issue #239: bridges `HostPlatform::http_fetch` to Node's global
      * `fetch` (stable since Node 20, this package's minimum supported
      * version). No core consumer calls this yet — see the trait default's
-     * doc comment (`crates/vaultkeeper-core/src/backend/types.rs`).
+     * doc comment (`crates/vaultkeeper-custody/src/backend/types.rs`).
      */
     async httpFetch(request: HttpFetchRequest): Promise<HttpFetchResponse> {
       // `exactOptionalPropertyTypes` forbids assigning `body: undefined`

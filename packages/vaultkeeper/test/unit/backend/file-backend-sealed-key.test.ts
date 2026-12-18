@@ -16,7 +16,7 @@ let storageDir: string
 let keyPath: string
 
 beforeEach(async () => {
-  storageDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-file-sealed-'))
+  storageDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'vk-file-sealed-')))
   keyPath = path.join(storageDir, '.key')
 })
 

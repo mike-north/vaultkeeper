@@ -3,6 +3,7 @@
 //! Matches the command surface and output format of the TypeScript CLI.
 
 mod host;
+mod native_audit;
 mod publication_lock;
 mod usage;
 
@@ -11,9 +12,7 @@ use host::NativeHostPlatform;
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use vaultkeeper_core::backend::{
-    FileBackend, HostPlatform, PresenceOperation, SecretBackend, get_backend_capabilities,
-};
+use vaultkeeper_core::backend::{FileBackend, HostPlatform};
 use vaultkeeper_core::config;
 use vaultkeeper_core::profile::{EntrySource, MaterializeMode};
 use vaultkeeper_core::resolve::{ResolveOptions, resolve_profile};
@@ -22,7 +21,9 @@ use vaultkeeper_core::run::{
     file_only_degradation_applies, parse_set_flag, render_dry_run, render_token_dry_run,
     validate_as_var_name,
 };
-use vaultkeeper_core::vault::{MintLeaseOptions, enforce_presence_requirement};
+use vaultkeeper_core::vault::MintLeaseOptions;
+use vaultkeeper_core::{SecretValue, VaultError};
+use vaultkeeper_keeper::{Keeper, SigningKeeper};
 use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Parser)]
@@ -114,6 +115,15 @@ enum Commands {
     },
     /// Run preflight checks
     Doctor,
+    /// Upgrade the file store to the current format
+    Migrate {
+        /// Authenticate and count entries without changing records or backups
+        #[arg(long)]
+        dry_run: bool,
+        /// Confirm all older writers have been stopped
+        #[arg(long)]
+        offline: bool,
+    },
     /// Pre-record a script hash in the TOFU manifest
     Approve {
         /// Path to the executable
@@ -316,6 +326,7 @@ async fn main() {
                 .await
             }
             Commands::Doctor => cmd_doctor(&host).await,
+            Commands::Migrate { dry_run, offline } => cmd_migrate(&host, dry_run, offline).await,
             Commands::Approve { path } => cmd_approve(&host, &path).await,
             Commands::DevMode { path, enable } => cmd_dev_mode(&host, &path, enable).await,
             Commands::Config { action } => cmd_config(action).await,
@@ -335,19 +346,50 @@ fn print_help() {
     Cli::command().print_help().ok();
 }
 
-/// Load the file backend's storage location before operations that do not
-/// otherwise initialize a vault. Invalid parsed configuration is rejected.
-async fn configured_file_backend(host: &Arc<NativeHostPlatform>) -> Result<FileBackend, i32> {
+/// Resolve the configured store for commands that have no open vault, and
+/// transfer custody to the keeper before any administrative dispatch.
+async fn configured_secret_keeper(
+    host: &Arc<NativeHostPlatform>,
+) -> Result<Keeper<native_audit::NativeAudit>, i32> {
     let config = vaultkeeper_core::config::load_config(host.as_ref())
         .await
         .map_err(|e| {
             eprintln!("Error: {e}");
             1
         })?;
-    FileBackend::from_config(host.clone(), &config).map_err(|e| {
+    secret_keeper(host, &config).map_err(|e| {
         eprintln!("Error: {e}");
         1
     })
+}
+
+/// Migrate the file store without initializing vault keys or other backends.
+async fn cmd_migrate(host: &Arc<NativeHostPlatform>, dry_run: bool, offline: bool) -> i32 {
+    let backend = match vaultkeeper_core::config::load_config(host.as_ref())
+        .await
+        .and_then(|config| FileBackend::from_config(host.clone(), &config))
+    {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            return 1;
+        }
+    };
+    let audit = native_audit::NativeAudit::new(host.config_dir());
+    match vaultkeeper_keeper::migrate_file_store(backend, &audit, dry_run, offline).await {
+        Ok(report) => {
+            let action = if dry_run { "Would migrate" } else { "Migrated" };
+            println!(
+                "{action}: {}, already current: {}",
+                report.migrated, report.already_current
+            );
+            0
+        }
+        Err(error) => {
+            eprintln!("Error: {error}");
+            1
+        }
+    }
 }
 
 async fn cmd_store(
@@ -356,21 +398,31 @@ async fn cmd_store(
     raw: bool,
     require_presence_per_use: bool,
 ) -> i32 {
-    // Read secret from stdin
-    let mut secret = Zeroizing::new(String::new());
-    if let Err(e) = io::stdin().read_to_string(&mut secret) {
+    // CLI input is still text, including in raw mode. Keep the input in a
+    // zeroizing allocation even when it fails UTF-8 validation.
+    let mut input = Zeroizing::new(Vec::new());
+    if let Err(e) = io::stdin().read_to_end(&mut input) {
         eprintln!("Error: Failed to read stdin: {e}");
         return 1;
     }
+    let Ok(secret) = std::str::from_utf8(&input) else {
+        let error = VaultError::InvalidSecretEncoding {
+            message: "Cannot store secret from stdin because this command requires UTF-8 text. \
+                      Supply UTF-8 text or encode the binary value as text."
+                .to_owned(),
+        };
+        eprintln!("Error: {error}");
+        return 1;
+    };
     // Line mode consumes only the final line terminator supplied by tools such
     // as echo; raw mode retains it for credentials where it is significant.
     let secret = if raw {
-        secret.as_str()
+        secret
     } else {
         secret
             .strip_suffix("\r\n")
             .or_else(|| secret.strip_suffix('\n'))
-            .unwrap_or(&secret)
+            .unwrap_or(secret)
     };
 
     // Apply the token validator's nonblank requirement without changing the
@@ -379,27 +431,19 @@ async fn cmd_store(
         eprintln!("Error: No secret provided on stdin");
         return 1;
     }
+    let secret_len = secret.len();
+    input.truncate(secret_len);
+    let secret = SecretValue::from(input);
 
-    let backend = match configured_file_backend(host).await {
-        Ok(backend) => backend,
+    let keeper = match configured_secret_keeper(host).await {
+        Ok(keeper) => keeper,
         Err(code) => return code,
     };
 
-    // Non-bypassable presence gate (issue #242): refuses before the backend is
-    // ever touched when the flag is set and the active backend can't force a
-    // fresh per-use action for `store`. A no-op when the flag is unset.
-    if let Err(e) = enforce_presence_requirement(
-        &backend,
-        PresenceOperation::Store,
-        Some(require_presence_per_use),
-    )
-    .await
+    if let Err(e) = keeper
+        .store_secret(name, &secret, require_presence_per_use)
+        .await
     {
-        eprintln!("Error: {e}");
-        return 1;
-    }
-
-    if let Err(e) = backend.store(name, secret).await {
         eprintln!("Error: {e}");
         return 1;
     }
@@ -413,24 +457,12 @@ async fn cmd_delete(
     name: &str,
     require_presence_per_use: bool,
 ) -> i32 {
-    let backend = match configured_file_backend(host).await {
-        Ok(backend) => backend,
+    let keeper = match configured_secret_keeper(host).await {
+        Ok(keeper) => keeper,
         Err(code) => return code,
     };
 
-    // Non-bypassable presence gate (issue #242): see cmd_store.
-    if let Err(e) = enforce_presence_requirement(
-        &backend,
-        PresenceOperation::Delete,
-        Some(require_presence_per_use),
-    )
-    .await
-    {
-        eprintln!("Error: {e}");
-        return 1;
-    }
-
-    match backend.delete(name).await {
+    match keeper.delete_secret(name, require_presence_per_use).await {
         Ok(()) => {}
         Err(vaultkeeper_core::VaultError::SecretNotFound { .. }) => {
             // Idempotent delete — treat as success
@@ -663,24 +695,13 @@ async fn cmd_run_profile(
         return 1;
     }
 
-    let mut vault = match vaultkeeper_core::VaultKeeper::init(
-        host.as_ref(),
-        Some(vaultkeeper_core::vault::VaultKeeperOptions {
-            skip_doctor: true,
-            ..Default::default()
-        }),
-    )
-    .await
-    {
+    let mut vault = match init_vault(host).await {
         Ok(v) => v,
-        Err(e) => {
-            stderr_diag(&format!("Error: {e}"));
-            return 1;
-        }
+        Err(code) => return code,
     };
 
-    let backend = match FileBackend::from_config(host.clone(), &cfg) {
-        Ok(backend) => backend,
+    let keeper = match secret_keeper(host, &cfg) {
+        Ok(keeper) => keeper,
         Err(e) => {
             stderr_diag(&format!("Error: {e}"));
             return 1;
@@ -695,7 +716,7 @@ async fn cmd_run_profile(
     }
 
     let mut resolve_options = ResolveOptions {
-        backend: &backend,
+        keeper: &keeper,
         vault: &mut vault,
         host: host.as_ref(),
         // `run` does not yet perform executable-trust verification of the
@@ -717,6 +738,19 @@ async fn cmd_run_profile(
     };
 
     launch_and_wait(&command, Zeroizing::new(ResolvedEnvMap(resolved))).await
+}
+
+/// Give the keeper the configured custody instance for both profile reads
+/// and administration, without exposing it to command handlers.
+fn secret_keeper(
+    host: &Arc<NativeHostPlatform>,
+    cfg: &vaultkeeper_core::VaultConfig,
+) -> Result<Keeper<native_audit::NativeAudit>, VaultError> {
+    let backend = FileBackend::from_config(host.clone(), cfg)?;
+    Ok(Keeper::new(
+        Box::new(backend),
+        native_audit::NativeAudit::new(host.config_dir()),
+    ))
 }
 
 /// `run --token`/`exec` — redeem an already-minted JWE directly (never mints,
@@ -783,39 +817,22 @@ async fn cmd_run_token(
 
     // Initialize VaultKeeper with doctor checks skipped — matches `exec`'s
     // historical fast-path and `run --profile`'s own init call.
-    let mut vault = match vaultkeeper_core::VaultKeeper::init(
-        host.as_ref(),
-        Some(vaultkeeper_core::vault::VaultKeeperOptions {
-            skip_doctor: true,
-            ..Default::default()
-        }),
-    )
-    .await
-    {
+    let mut vault = match init_vault(host).await {
         Ok(v) => v,
-        Err(e) => {
-            stderr_diag(&format!("Error: {e}"));
-            return 1;
-        }
+        Err(code) => return code,
     };
 
-    // Decrypt and validate the JWE token.
-    let (handle, claims, _response) = match vault.authorize(host.as_ref(), token).await {
+    // Authenticate the JWE without creating a handle that delivery can read.
+    let pending = match vault
+        .authorize_native_token(host.as_ref(), token, as_var)
+        .await
+    {
         Ok(r) => r,
         Err(e) => {
             stderr_diag(&format!("Error: Failed to authorize token: {e}"));
             return 1;
         }
     };
-
-    // A signing-key lease carries no secret value to inject (see
-    // `cmd_exec`'s identical historical check — `authorize` itself already
-    // rejects a signing-key JWE before returning, so this is defense in
-    // depth, not the only guard).
-    if claims.kty == Some(vaultkeeper_core::ClaimsKind::SigningKey) {
-        stderr_diag("Error: token does not authorize a secret value");
-        return 1;
-    }
 
     // Validate the --set overlay before spending a use: a deterministic
     // user error (an unreadable config or an --as/--set collision) must not
@@ -825,7 +842,6 @@ async fn cmd_run_token(
         let cfg = match vaultkeeper_core::config::load_config(host.as_ref()).await {
             Ok(c) => c,
             Err(e) => {
-                vault.release_handle(&handle);
                 stderr_diag(&format!("Error: {e}"));
                 return 1;
             }
@@ -839,24 +855,16 @@ async fn cmd_run_token(
         };
         let plan = apply_set_overlay(empty_profile, &set_entries, &defaults);
         if let Err(e) = vaultkeeper_core::run::check_as_var_collision(as_var, &plan) {
-            vault.release_handle(&handle);
             stderr_diag(&format!("Error: {e}"));
             return 1;
         }
     }
 
-    // Reserve the durable budget before the process-local handle can expose
-    // its secret.
-    if let Err(e) = usage::reserve(host.as_ref(), token, &claims, vault.key_manager_mut()).await {
-        vault.release_handle(&handle);
-        stderr_diag(&format!("Error: Failed to authorize token: {e}"));
-        return 1;
-    }
-
-    let secret = match vault.read_secret(&handle) {
+    let audit = native_audit::NativeAudit::new(host.config_dir());
+    let secret = match pending.release(&audit, &usage::NativeAdmission).await {
         Ok(s) => s,
         Err(e) => {
-            stderr_diag(&format!("Error: Failed to read secret: {e}"));
+            stderr_diag(&format!("Error: Failed to authorize token: {e}"));
             return 1;
         }
     };
@@ -868,7 +876,9 @@ async fn cmd_run_token(
     // that reaches `launch_and_wait` (see that function's doc comment for
     // why the wrapper is needed at all).
     let mut env = Zeroizing::new(ResolvedEnvMap(std::collections::HashMap::new()));
-    env.insert(as_var.to_string(), secret.to_string());
+    let value = std::str::from_utf8(secret.as_bytes()).expect("JWE claims carry UTF-8 text");
+    env.insert(as_var.to_string(), value.to_owned());
+    drop(secret);
 
     if !set_entries.is_empty() {
         let cfg = match vaultkeeper_core::config::load_config(host.as_ref()).await {
@@ -890,8 +900,8 @@ async fn cmd_run_token(
             stderr_diag(&format!("Error: {e}"));
             return 1;
         }
-        let backend = match FileBackend::from_config(host.clone(), &cfg) {
-            Ok(backend) => backend,
+        let keeper = match secret_keeper(host, &cfg) {
+            Ok(keeper) => keeper,
             Err(e) => {
                 stderr_diag(&format!("Error: {e}"));
                 return 1;
@@ -909,7 +919,7 @@ async fn cmd_run_token(
         }
 
         let mut resolve_options = ResolveOptions {
-            backend: &backend,
+            keeper: &keeper,
             vault: &mut vault,
             host: host.as_ref(),
             executable_identity: None,
@@ -1362,8 +1372,8 @@ async fn cmd_config(action: ConfigAction) -> i32 {
 
 /// `backend capabilities` — resolves the active backend (the same `FileBackend`
 /// instance `store`/`delete` use) and reports its
-/// [`vaultkeeper_core::backend::BackendCapabilities`] via
-/// `get_backend_capabilities`, so a caller can check ahead of time whether the
+/// [`vaultkeeper_core::backend::BackendCapabilities`] through the keeper,
+/// so a caller can check ahead of time whether the
 /// configured backend qualifies for `--require-presence-per-use` (issue #262).
 ///
 /// Mirrors the TypeScript CLI's `vaultkeeper backend capabilities` command:
@@ -1394,18 +1404,17 @@ struct BackendCapabilityRow<'a> {
 }
 
 async fn cmd_backend_capabilities(host: &Arc<NativeHostPlatform>, json: bool) -> i32 {
-    let backend = FileBackend::new(host.clone());
-
-    let capabilities = match get_backend_capabilities(&backend).await {
-        Ok(c) => c,
+    let keeper = match configured_secret_keeper(host).await {
+        Ok(keeper) => keeper,
+        Err(code) => return code,
+    };
+    let (backend_type, display_name, capabilities) = match keeper.inspect_capabilities().await {
+        Ok(probe) => probe,
         Err(e) => {
             eprintln!("Error: {e}");
             return 1;
         }
     };
-
-    let backend_type = backend.backend_type();
-    let display_name = backend.display_name();
 
     if json {
         let rows = [BackendCapabilityRow {
@@ -1473,20 +1482,9 @@ async fn cmd_change_key(host: &NativeHostPlatform, change: KeyChange) -> i32 {
             return 1;
         }
     };
-    let mut vault = match vaultkeeper_core::VaultKeeper::init(
-        host,
-        Some(vaultkeeper_core::vault::VaultKeeperOptions {
-            skip_doctor: true,
-            ..Default::default()
-        }),
-    )
-    .await
-    {
+    let mut vault = match init_vault(host).await {
         Ok(v) => v,
-        Err(e) => {
-            eprintln!("Error: {e}");
-            return 1;
-        }
+        Err(code) => return code,
     };
 
     let (result, confirmation) = match change {
@@ -1523,17 +1521,19 @@ async fn cmd_session(host: &Arc<NativeHostPlatform>, action: SessionAction) -> i
     }
 }
 
+/// The command surface always opens a vault with keeper-managed key writes.
 async fn init_vault(host: &NativeHostPlatform) -> Result<vaultkeeper_core::VaultKeeper, i32> {
-    vaultkeeper_core::VaultKeeper::init(
+    vaultkeeper_core::VaultKeeper::init_governed(
         host,
         Some(vaultkeeper_core::vault::VaultKeeperOptions {
             skip_doctor: true,
             ..Default::default()
         }),
+        Arc::new(native_audit::NativeAudit::new(host.config_dir())),
     )
     .await
     .map_err(|e| {
-        eprintln!("Error: {e}");
+        stderr_diag(&format!("Error: {e}"));
         1
     })
 }
@@ -1639,6 +1639,22 @@ async fn cmd_session_mint(host: &Arc<NativeHostPlatform>, profile: &str, entry: 
         return 1;
     }
 
+    // The native issuer uses file custody. A lease for this backend cannot
+    // satisfy a profile that requires a fresh action for every signature.
+    if profile_entry.require_presence_per_use {
+        let error = VaultError::NotCapable {
+            message: format!(
+                "Signing lease for profile '{profile}' entry '{entry}' was refused \
+                              because the file backend cannot prove fresh presence per signature. \
+                              Use a profile that permits file-backed signing, if your policy allows it."
+            ),
+            backend_type: "file".into(),
+            capability: "presencePerUse".into(),
+        };
+        eprintln!("Error: {error}");
+        return 1;
+    }
+
     let ttl_seconds = profile_entry
         .ttl_seconds
         .unwrap_or(vaultkeeper_core::profile::SIGNING_LEASE_DEFAULT_TTL_SECONDS);
@@ -1669,8 +1685,12 @@ async fn cmd_session_mint(host: &Arc<NativeHostPlatform>, profile: &str, entry: 
         interactive,
     };
 
+    let signer = SigningKeeper::new(
+        Box::new(backend),
+        native_audit::NativeAudit::new(host.config_dir()),
+    );
     match vault
-        .mint_signing_lease(host.as_ref(), &backend, &options)
+        .mint_signing_lease(host.as_ref(), &signer, &options)
         .await
     {
         Ok(jwe) => {

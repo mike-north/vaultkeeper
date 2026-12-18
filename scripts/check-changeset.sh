@@ -13,10 +13,10 @@ HEAD="${2:?head sha required}"
 # Paths whose changes reach users through a release. Tests, docs, private
 # packages (cli-tests) and dev-only crates (conformance, stub-tools) are left out.
 PKGS='(vaultkeeper|cli|vaultkeeper-wasm|test-helpers|cli-test-helpers)'
-PUBLISHED_RE="^(packages/${PKGS}/(src/|package\\.json\$)|packages/vaultkeeper-wasm/(wasm|host)/|Cargo\\.(toml|lock)\$|crates/(vaultkeeper-core|vaultkeeper-cli|vaultkeeper-wasm)/(src/|Cargo\\.toml\$))"
+PUBLISHED_RE="^(packages/${PKGS}/(src/|package\\.json\$)|packages/vaultkeeper-wasm/(wasm|host)/|Cargo\\.(toml|lock)\$|crates/(vaultkeeper-core|vaultkeeper-custody|vaultkeeper-keeper|vaultkeeper-cli|vaultkeeper-wasm)/(src/|Cargo\\.toml\$))"
 # Rust changes ship under @vaultkeeper/wasm's version (scripts/version.sh), so
 # they need a changeset that bumps that package.
-RUST_RE='^(Cargo\.(toml|lock)$|crates/(vaultkeeper-core|vaultkeeper-cli|vaultkeeper-wasm)/)'
+RUST_RE='^(Cargo\.(toml|lock)$|crates/(vaultkeeper-core|vaultkeeper-custody|vaultkeeper-keeper|vaultkeeper-cli|vaultkeeper-wasm)/)'
 
 MERGE_BASE="$(git merge-base "$BASE" "$HEAD")"
 CHANGED="$(git -c core.quotePath=false diff --no-renames --name-only "$MERGE_BASE" "$HEAD")"

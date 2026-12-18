@@ -15,6 +15,9 @@ export interface ApprovalContext {
     detail: string;
 }
 
+// @internal
+export function _authenticatesStoreRecovery(key: Uint8Array, id: string, envelope: string, marked: boolean): Promise<boolean>;
+
 // @public
 export class AuthorizationDeniedError extends VaultError {
     constructor(message: string);
@@ -224,6 +227,9 @@ export class MaterializeModeUnsupportedError extends VaultError {
     constructor(message: string, mode?: string);
     readonly mode?: string;
 }
+
+// @internal
+export function _migrateStoreVault(key: Uint8Array, vaultJson: string, marked?: boolean): Promise<string>;
 
 // @public
 export class NotCapableError extends VaultError {
@@ -448,6 +454,9 @@ export interface VaultResponse {
     rotatedJwt?: string | null;
 }
 
+// @internal
+export function _verifyStoreVault(key: Uint8Array, vaultJson: string): Promise<void>;
+
 // @public
 export interface WasmHostPlatform {
     canonicalizePath?(path: string): Promise<string>;
@@ -483,6 +492,7 @@ export interface WasmHostPlatform {
     publishFileIfAbsent?(path: string, content: Uint8Array): Promise<boolean>;
     readFile(path: string): Promise<Uint8Array>;
     readRegularFile?(path: string, maxBytes: number): Promise<Uint8Array>;
+    recordAudit(line: string): true;
     renameFile(from: string, to: string): Promise<void>;
     tryCreateLockFile?(path: string, content: Uint8Array): Promise<void>;
     writeFile(path: string, content: Uint8Array, mode: number): Promise<void>;

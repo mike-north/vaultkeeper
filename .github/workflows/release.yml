@@ -92,6 +92,20 @@ jobs:
       - name: Test
         run: cargo test
 
+      - name: Validate crate packages
+        shell: bash
+        run: |
+          # Resolve unpublished workspace dependencies locally before npm publication.
+          # Older recovery commits may not have every crate or may forbid publication.
+          packages=(-p vaultkeeper-core -p vaultkeeper-cli)
+          for layer in store-format custody keeper; do
+            manifest="crates/vaultkeeper-${layer}/Cargo.toml"
+            if [ -f "$manifest" ] && ! grep -Eq '^publish[[:space:]]*=[[:space:]]*false' "$manifest"; then
+              packages+=(-p "vaultkeeper-${layer}")
+            fi
+          done
+          cargo package "${packages[@]}" --no-verify
+
       - name: Build release binary
         run: cargo build --release
 
@@ -230,6 +244,9 @@ jobs:
       contents: read
     outputs:
       source: ${{ steps.release-state.outputs.source }}
+      store-format-missing: ${{ steps.release-state.outputs.store-format-missing }}
+      custody-missing: ${{ steps.release-state.outputs.custody-missing }}
+      keeper-missing: ${{ steps.release-state.outputs.keeper-missing }}
       core-missing: ${{ steps.release-state.outputs.core-missing }}
       cli-missing: ${{ steps.release-state.outputs.cli-missing }}
     steps:
@@ -258,7 +275,7 @@ jobs:
     # `release` may have failed after the WASM npm publish; crates-state's verified outputs
     # still decide. rust, ci, and crates-state must have passed, and an empty source means
     # nothing was verified.
-    if: ${{ !cancelled() && needs.rust.result == 'success' && needs.ci.result == 'success' && needs.crates-state.result == 'success' && needs.crates-state.outputs.source != '' && (needs.crates-state.outputs.core-missing == 'true' || needs.crates-state.outputs.cli-missing == 'true') }}
+    if: ${{ !cancelled() && needs.rust.result == 'success' && needs.ci.result == 'success' && needs.crates-state.result == 'success' && needs.crates-state.outputs.source != '' && (needs.crates-state.outputs.store-format-missing == 'true' || needs.crates-state.outputs.custody-missing == 'true' || needs.crates-state.outputs.keeper-missing == 'true' || needs.crates-state.outputs.core-missing == 'true' || needs.crates-state.outputs.cli-missing == 'true') }}
     runs-on: ubuntu-latest
     environment: crates-publish
     # cargo publish authenticates with the CARGO_TOKEN secret, not OIDC, so read access suffices.
@@ -278,98 +295,54 @@ jobs:
         with:
           save-if: ${{ github.event_name == 'push' }}
 
-      # Only vaultkeeper-core can be pre-verified here. Packaging
-      # vaultkeeper-cli requires vaultkeeper-core to already exist on the
-      # crates.io index (its manifest carries `vaultkeeper-core = { path =
-      # "...", version = "<X>" }`, and `cargo package` — even with --no-verify —
-      # resolves that dependency against the registry). At release time the
-      # just-bumped core version has not been published yet, so packaging
-      # cli here always failed with "no matching package named
-      # vaultkeeper-core found". cli packaging is instead exercised by its
-      # own publish step below, which retries to absorb index propagation
-      # after core is published.
-      - name: Verify vaultkeeper-core packaging
-        if: needs.crates-state.outputs.core-missing == 'true'
+      # Cargo resolves versioned path dependencies against the registry during
+      # packaging. Publish each dependency first and retry while its index entry propagates.
+      - name: Publish missing crates in dependency order
+        shell: bash
         run: |
-          cargo package -p vaultkeeper-store-format --no-verify
-          cargo package -p vaultkeeper-core --no-verify
-
-      # vaultkeeper-core depends on vaultkeeper-store-format, so it goes first.
-      - name: Publish vaultkeeper-store-format
-        if: needs.crates-state.outputs.core-missing == 'true'
-        run: |
-          set +e
-          OUTPUT=$(cargo publish -p vaultkeeper-store-format --no-verify 2>&1)
-          STATUS=$?
-          set -e
-          echo "$OUTPUT"
-          if [ $STATUS -ne 0 ]; then
-            case "$OUTPUT" in
-              *"already uploaded"*|*"already exists on crates.io index"*)
-                echo "vaultkeeper-store-format: already published, skipping."
-                ;;
-              *)
-                echo "vaultkeeper-store-format: publish failed."
-                exit $STATUS
-                ;;
+          for layer in store-format custody keeper core cli; do
+            case "$layer" in
+              store-format) missing="$STORE_FORMAT_MISSING" ;;
+              custody) missing="$CUSTODY_MISSING" ;;
+              keeper) missing="$KEEPER_MISSING" ;;
+              core) missing="$CORE_MISSING" ;;
+              cli) missing="$CLI_MISSING" ;;
             esac
-          fi
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_TOKEN }}
-
-      - name: Publish vaultkeeper-core
-        if: needs.crates-state.outputs.core-missing == 'true'
-        run: |
-          set +e
-          OUTPUT=$(cargo publish -p vaultkeeper-core --no-verify 2>&1)
-          STATUS=$?
-          set -e
-          echo "$OUTPUT"
-          if [ $STATUS -ne 0 ]; then
-            case "$OUTPUT" in
-              *"already uploaded"*|*"already exists on crates.io index"*)
-                echo "vaultkeeper-core: already published, skipping."
-                ;;
-              *)
-                echo "vaultkeeper-core: publish failed."
-                exit $STATUS
-                ;;
-            esac
-          fi
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_TOKEN }}
-
-      - name: Publish vaultkeeper-cli (with retry for index propagation)
-        if: needs.crates-state.outputs.cli-missing == 'true'
-        run: |
-          attempts=0
-          max_attempts=6
-          delay=15
-          while [ "$attempts" -lt "$max_attempts" ]; do
-            attempts=$((attempts + 1))
-            echo "Attempt ${attempts}/${max_attempts}..."
-            set +e
-            OUTPUT=$(cargo publish -p vaultkeeper-cli --no-verify 2>&1)
-            STATUS=$?
-            set -e
-            echo "$OUTPUT"
-            if [ $STATUS -eq 0 ]; then
-              echo "vaultkeeper-cli published successfully."
-              exit 0
+            if [ "$missing" != 'true' ]; then
+              continue
             fi
-            case "$OUTPUT" in
-              *"already uploaded"*|*"already exists on crates.io index"*)
-                echo "vaultkeeper-cli: already published, skipping."
-                exit 0
-                ;;
-            esac
-            if [ "$attempts" -ge "$max_attempts" ]; then
-              echo "Failed to publish vaultkeeper-cli after ${max_attempts} attempts."
-              exit $STATUS
-            fi
-            echo "Retrying in ${delay}s..."
-            sleep "$delay"
-            delay=$((delay * 2))
+
+            crate="vaultkeeper-${layer}"
+            max_attempts=6
+            delay=15
+            for ((attempt=1; attempt<=max_attempts; attempt++)); do
+              echo "${crate}: attempt ${attempt}/${max_attempts}"
+              if output=$(cargo publish -p "$crate" --no-verify 2>&1); then
+                echo "$output"
+                break
+              else
+                status=$?
+              fi
+              echo "$output"
+              case "$output" in
+                *"already uploaded"*|*"already exists on crates.io index"*)
+                  echo "${crate}: already published, skipping."
+                  break
+                  ;;
+              esac
+              if [ "$attempt" -eq "$max_attempts" ]; then
+                echo "Failed to publish ${crate} after ${max_attempts} attempts."
+                exit "$status"
+              fi
+              echo "Retrying in ${delay}s..."
+              sleep "$delay"
+              delay=$((delay * 2))
+            done
           done
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_TOKEN }}
+          STORE_FORMAT_MISSING: ${{ needs.crates-state.outputs.store-format-missing }}
+          CUSTODY_MISSING: ${{ needs.crates-state.outputs.custody-missing }}
+          KEEPER_MISSING: ${{ needs.crates-state.outputs.keeper-missing }}
+          CORE_MISSING: ${{ needs.crates-state.outputs.core-missing }}
+          CLI_MISSING: ${{ needs.crates-state.outputs.cli-missing }}

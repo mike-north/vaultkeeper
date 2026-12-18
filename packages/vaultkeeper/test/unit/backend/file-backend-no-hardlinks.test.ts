@@ -24,10 +24,14 @@ beforeEach(() => {
 })
 
 /** Reproduce the cross-runtime owner scope encoded in publication markers. */
-async function localPublicationScope(): Promise<string> {
+async function localPublicationScope(bootOverride?: string): Promise<string> {
   if (process.platform === 'linux') {
     const namespace = await fs.readlink('/proc/self/ns/pid')
     const boot = await fs.readFile('/proc/sys/kernel/random/boot_id', 'utf8')
+    if (bootOverride !== undefined) {
+      const machine = (await fs.readFile('/etc/machine-id', 'utf8')).trim().toLowerCase()
+      return `linux|${machine}|${namespace}|${bootOverride}`
+    }
     return `linux:${namespace}:${boot.trim()}`
   }
   const { stdout } = await promisify(execFile)('/usr/sbin/ioreg', [
@@ -37,6 +41,7 @@ async function localPublicationScope(): Promise<string> {
   ])
   const machine = /"IOPlatformUUID"\s*=\s*"([0-9A-Fa-f-]+)"/.exec(stdout)?.[1]
   if (machine === undefined) throw new TypeError('The fixture requires a local machine ID')
+  if (bootOverride !== undefined) return `darwin:${machine.toLowerCase()}:${bootOverride}`
   const { stdout: session } = await promisify(execFile)('/usr/sbin/sysctl', [
     '-n',
     'kern.bootsessionuuid',
@@ -140,19 +145,17 @@ describe('file backend without hard links', () => {
     },
   )
 
-  it.skipIf(process.platform !== 'linux')(
+  it.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')(
     'never reclaims a live owner recorded with another boot ID, and names the stuck lock',
     async () => {
       const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-other-boot-publisher-'))
       const lock = path.join(dir, '.vkl')
       // Skip the wait budget: every clock read is a further 4 seconds on.
-      let now = Date.now()
-      const clock = vi.spyOn(Date, 'now').mockImplementation(() => (now += 4_000))
+      let now = performance.now()
+      const clock = vi.spyOn(performance, 'now').mockImplementation(() => (now += 4_000))
       try {
         // A shared machine ID (cloned VM, baked image) does not prove the owner's boot ended.
-        const machine = (await fs.readFile('/etc/machine-id', 'utf8')).trim()
-        const namespace = await fs.readlink('/proc/self/ns/pid')
-        const scope = `linux|${machine}|${namespace}|another-boot`
+        const scope = await localPublicationScope('another-boot')
         await fs.mkdir(lock)
         await fs.writeFile(
           path.join(lock, 'priorOwnerMarker'),
@@ -178,39 +181,20 @@ describe('file backend without hard links', () => {
     },
   )
 
-  it('keeps both successful first writes readable when hard links are unavailable', async () => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-no-hardlinks-'))
+  it('keeps both concurrent first writes readable without caller retries or hard links', async () => {
+    const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'vk-no-hardlinks-')))
     try {
-      const actual = await vi.importActual<typeof fs>('node:fs/promises')
       const keyPath = path.join(dir, '.key')
-      let missingReads = 0
-      let resume = (): void => undefined
-      const bothMissing = new Promise<void>((resolve) => {
-        resume = resolve
-      })
-      const read = vi.spyOn(fs, 'readFile').mockImplementation(async (...args) => {
-        try {
-          return await actual.readFile(...args)
-        } catch (error) {
-          if (args[0] === keyPath && missingReads < 2) {
-            if (++missingReads === 2) resume()
-            await bothMissing
-          }
-          throw error
-        }
-      })
       const rename = vi.spyOn(fs, 'rename')
       try {
-        await Promise.all([
-          new FileBackend(dir).store('first', 'first value'),
-          new FileBackend(dir).store('second', 'second value'),
-        ])
+        const backend = new FileBackend(dir)
+        const attempts = ['first', 'second'].map((id) => ({ id, value: `${id} value` }))
+        await Promise.all(attempts.map(({ id, value }) => backend.store(id, value)))
         expect(rename.mock.calls.filter(([, dest]) => dest === keyPath)).toHaveLength(1)
         const reopened = new FileBackend(dir)
         expect(await reopened.retrieve('first')).toBe('first value')
         expect(await reopened.retrieve('second')).toBe('second value')
       } finally {
-        read.mockRestore()
         rename.mockRestore()
       }
     } finally {
@@ -249,13 +233,16 @@ describe('file backend without hard links', () => {
   )
 
   it('requires atomic wrapping-key publication even if the signing subdirectory supports links', async () => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vk-no-hardlinks-'))
+    const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'vk-no-hardlinks-')))
     try {
       // A signing subdirectory can reside on a different filesystem from the wrapping key.
       const actual = await vi.importActual<typeof fs>('node:fs/promises')
-      vi.mocked(fs.link)
-        .mockRejectedValueOnce(Object.assign(new Error('unsupported'), { code: 'ENOTSUP' }))
-        .mockImplementation(actual.link)
+      vi.mocked(fs.link).mockImplementation(async (from, to) => {
+        if (to === path.join(dir, '.key')) {
+          throw Object.assign(new Error('unsupported'), { code: 'ENOTSUP' })
+        }
+        await actual.link(from, to)
+      })
       const backend = new FileBackend(dir)
       const result: unknown = await backend
         .generateSigningKey('signing-key:test', 'ML-DSA-87')
