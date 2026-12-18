@@ -20,6 +20,7 @@ import { decodeProtectedHeader, flattenedVerify } from 'jose'
 import { VaultKeeper } from '../../src/index.js'
 import {
   AuthorizationDeniedError,
+  BackendLockedError,
   InvalidAlgorithmError,
   InvalidKeyMaterialError,
   NotCapableError,
@@ -51,6 +52,49 @@ afterEach(async () => {
 })
 
 describe('VaultKeeper signing integration', () => {
+  it.each(['suite', 'publicKey', 'outcome'] as const)(
+    'preserves typed and redacts foreign lazy %s failures',
+    async (field) => {
+      for (const typed of [true, false]) {
+        const backend = new FileBackend(storageDir)
+        const vault = await VaultKeeper.init({ skipDoctor: true, backend, configDir: storageDir })
+        await vault.createSigningKey('approval', 'ML-DSA-87')
+        const token = await vault.authorizeSigningKey('approval')
+        const failure = typed ? new BackendLockedError('unlock', true) : new Error('private detail')
+        const lazy = () => {
+          throw failure
+        }
+        if (field === 'suite') {
+          const suites = ['ML-DSA-87'] as const
+          Object.defineProperty(suites, 0, { get: lazy })
+          vi.spyOn(backend, 'signingSuites').mockResolvedValue(suites)
+        } else if (field === 'publicKey') {
+          const key = await backend.getPublicKey('signing-key:approval')
+          Object.defineProperty(key, 'kid', { get: lazy })
+          vi.spyOn(backend, 'getPublicKey').mockResolvedValue(key)
+        } else {
+          const outcome = { signature: Buffer.alloc(1) }
+          Object.defineProperty(outcome, 'signature', { get: lazy })
+          vi.spyOn(backend, 'signForKey').mockResolvedValue(outcome)
+        }
+        const attempt =
+          field === 'suite'
+            ? vault.createSigningKey('second', 'ML-DSA-87')
+            : vault.sign(token, { payload: 'test' })
+        const error: unknown = await attempt.catch((e: unknown) => e)
+        if (typed) expect(error).toBe(failure)
+        else {
+          expect(error).toBeInstanceOf(Error)
+          expect(String(error)).not.toContain('private detail')
+          expect(error instanceof Error && error.cause).toBeUndefined()
+        }
+        const audit = await fs.readFile(path.join(storageDir, 'keeper-audit-node.jsonl'), 'utf8')
+        expect(audit.match(/"outcome":"backend-failed"/g)).toHaveLength(1)
+        await fs.rm(storageDir, { recursive: true, force: true })
+        await fs.mkdir(storageDir)
+      }
+    },
+  )
   it('preserves a typed signing callback accessor failure', async () => {
     const backend = new FileBackend(storageDir)
     const vault = await VaultKeeper.init({ skipDoctor: true, backend, configDir: storageDir })

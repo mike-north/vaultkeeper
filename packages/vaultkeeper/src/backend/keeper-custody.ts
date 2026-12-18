@@ -80,13 +80,9 @@ export async function useKeeperCustody<T>(
         }),
       getCapabilities: () =>
         preserveTypedFailure(async () => {
-          // Resolve host-owned accessors and array elements before crossing the boundary.
-          const capabilities = await getBackendCapabilities(backend)
-          const presencePerUse = capabilities.presencePerUse
-          const operations = capabilities.presenceEnforcedOperations
-          return operations === undefined
-            ? { presencePerUse }
-            : { presencePerUse, presenceEnforcedOperations: [...operations] }
+          // Clone extension data as well as known fields before the host can mutate it.
+          // A malformed scope stays malformed in the clone, so the keeper refuses it itself.
+          return structuredClone(await getBackendCapabilities(backend))
         }),
       // Resolve host members only inside the keeper's audited callback.
       get signing(): HostSigningBackend {
@@ -98,18 +94,35 @@ export async function useKeeperCustody<T>(
           return bridgeFailure(error)
         }
         return {
-          signingSuites: () => preserveTypedFailure(() => backend.signingSuites()),
+          signingSuites: () =>
+            preserveTypedFailure(async () => structuredClone(await backend.signingSuites())),
           generateSigningKey: (id, suite) =>
             preserveTypedFailure(() => backend.generateSigningKey(id, suite)),
-          getPublicKey: (id) => preserveTypedFailure(() => backend.getPublicKey(id)),
+          getPublicKey: (id) =>
+            preserveTypedFailure(async () => {
+              const key = await backend.getPublicKey(id)
+              return structuredClone({
+                publicKeyPem: key.publicKeyPem,
+                algorithm: key.algorithm,
+                kid: key.kid,
+              })
+            }),
           signForKey: (id, kid, suite, data) =>
             preserveTypedFailure(() =>
-              backend.signForKey(
-                id,
-                kid,
-                suite,
-                Buffer.from(data.buffer, data.byteOffset, data.byteLength),
-              ),
+              backend
+                .signForKey(
+                  id,
+                  kid,
+                  suite,
+                  Buffer.from(data.buffer, data.byteOffset, data.byteLength),
+                )
+                .then((outcome) =>
+                  structuredClone({
+                    signature: outcome.signature,
+                    ...(outcome.version === undefined ? {} : { version: outcome.version }),
+                    ...(outcome.evidence === undefined ? {} : { evidence: outcome.evidence }),
+                  }),
+                ),
             ),
         }
       },

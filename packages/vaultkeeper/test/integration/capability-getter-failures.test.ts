@@ -10,7 +10,7 @@ import { BackendLockedError } from '../../src/errors.js'
 it.each(['setup', 'sign'] as const)(
   '%s preserves typed capability getter failures and redacts foreign ones',
   async (entry) => {
-    for (const field of ['presencePerUse', 'presenceEnforcedOperations'] as const) {
+    for (const field of ['presencePerUse', 'presenceEnforcedOperations', 'extension'] as const) {
       for (const typed of [true, false]) {
         const dir = await mkdtemp(join(tmpdir(), 'vk-cap-getter-'))
         try {
@@ -26,6 +26,7 @@ it.each(['setup', 'sign'] as const)(
             presenceEnforcedOperations: ['read', 'sign'],
           }
           Object.defineProperty(capabilities, field, {
+            enumerable: true,
             get: () => {
               throw failure
             },
@@ -58,3 +59,36 @@ it.each(['setup', 'sign'] as const)(
   },
   30000,
 )
+
+it('retains extension capabilities in the public report', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'vk-cap-extension-'))
+  try {
+    const backend = new FileBackend(dir)
+    const vault = await VaultKeeper.init({ skipDoctor: true, backend, configDir: dir })
+    Object.defineProperty(backend, 'getCapabilities', {
+      value: () => Promise.resolve({ presencePerUse: false, extension: { values: [1, 2] } }),
+    })
+    expect(await vault.getActiveBackendCapabilities()).toMatchObject({
+      extension: { values: [1, 2] },
+    })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+it('refuses a non-array presence scope', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'vk-cap-scope-'))
+  try {
+    const backend = new FileBackend(dir)
+    const vault = await VaultKeeper.init({ skipDoctor: true, backend, configDir: dir })
+    Object.defineProperty(backend, 'getCapabilities', {
+      value: () =>
+        Promise.resolve({ presencePerUse: true, presenceEnforcedOperations: new Set(['store']) }),
+    })
+    await expect(
+      vault.setup('secret', { skipTrust: true, requirePresencePerUse: true }),
+    ).rejects.toThrow()
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
