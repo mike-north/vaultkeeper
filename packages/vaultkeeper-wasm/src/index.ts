@@ -578,6 +578,16 @@ export class HostCustody {
 }
 
 /**
+ * Supplies an independent copy of the capability key for sealed delivery.
+ * The returned bytes are cleared after each use, including failed decryption.
+ * @public
+ */
+export interface SealedSecretKey {
+  /** Return a fresh, writable copy of the key bytes. */
+  export(): Uint8Array
+}
+
+/**
  * Synchronous delivery of a sealed secret after SDK admission in Node.
  * The trusted SDK supplies the exact original token and a private `dir` /
  * `A256GCM` JWE carrying the admitted claims under a capability-scoped key.
@@ -589,7 +599,7 @@ export class HostSealedSecret {
     private readonly directory: string,
     private readonly jwe: string,
     private readonly sealed: string,
-    private readonly key: { export(): Uint8Array },
+    private readonly key: SealedSecretKey,
     private readonly asset: string,
     private readonly deadline: number,
   ) {}
@@ -599,7 +609,7 @@ export class HostSealedSecret {
     configDir: string,
     jwe: string,
     sealed: string,
-    key: { export(): Uint8Array },
+    key: SealedSecretKey,
     asset: string,
     deadline: number,
   ): Promise<HostSealedSecret> {
@@ -640,7 +650,7 @@ export class HostSealedSecret {
 function openAdmittedSecret(
   jwe: string,
   asset: string,
-  key: { export(): Uint8Array },
+  key: SealedSecretKey,
   deadline: number,
 ): string {
   const [header, encryptedKey, iv, ciphertext, tag] = jwe.split('.')
@@ -653,13 +663,15 @@ function openAdmittedSecret(
   ) {
     throw new VaultError('Invalid admitted sealed secret.')
   }
-  const decipher = createDecipheriv('aes-256-gcm', key.export(), Buffer.from(iv, 'base64url'), {
-    authTagLength: 16,
-  })
-  decipher.setAAD(Buffer.from(header, 'ascii'))
-  decipher.setAuthTag(Buffer.from(tag, 'base64url'))
-  const plaintext = decipher.update(Buffer.from(ciphertext, 'base64url'))
+  const keyBytes = key.export()
+  let plaintext: Buffer | undefined
   try {
+    const decipher = createDecipheriv('aes-256-gcm', keyBytes, Buffer.from(iv, 'base64url'), {
+      authTagLength: 16,
+    })
+    decipher.setAAD(Buffer.from(header, 'ascii'))
+    decipher.setAuthTag(Buffer.from(tag, 'base64url'))
+    plaintext = decipher.update(Buffer.from(ciphertext, 'base64url'))
     decipher.final()
     const claims: unknown = JSON.parse(new TextDecoder().decode(plaintext))
     if (
@@ -678,7 +690,8 @@ function openAdmittedSecret(
     }
     return claims.val
   } finally {
-    plaintext.fill(0)
+    plaintext?.fill(0)
+    keyBytes.fill(0)
   }
 }
 

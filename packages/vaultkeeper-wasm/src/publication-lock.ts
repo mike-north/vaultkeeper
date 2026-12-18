@@ -200,8 +200,8 @@ function parseLinuxOwnerScope(scope: string): LinuxOwnerScope | undefined {
  * @internal
  */
 export function canonicalProcessIdentityEnvironment(
-  environment: NodeJS.ProcessEnv = process.env,
-): NodeJS.ProcessEnv {
+  environment: Record<string, string | undefined> = process.env,
+): Record<string, string | undefined> {
   return { ...environment, TZ: 'UTC', LC_ALL: 'C' }
 }
 

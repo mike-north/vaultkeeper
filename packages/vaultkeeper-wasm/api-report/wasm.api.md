@@ -155,9 +155,7 @@ export interface HostCustodyCapabilities {
 
 // @public
 export class HostSealedSecret {
-    static prepare(configDir: string, jwe: string, sealed: string, key: {
-        export(): Uint8Array;
-    }, asset: string, deadline: number): Promise<HostSealedSecret>;
+    static prepare(configDir: string, jwe: string, sealed: string, key: SealedSecretKey, asset: string, deadline: number): Promise<HostSealedSecret>;
     release(operation: 'read' | 'fetch' | 'exec', now: () => number): string;
 }
 
@@ -348,6 +346,11 @@ export class PresenceTimeoutError extends VaultError {
 // @public
 export class RotationInProgressError extends VaultError {
     constructor(message: string);
+}
+
+// @public
+export interface SealedSecretKey {
+    export(): Uint8Array;
 }
 
 // @public

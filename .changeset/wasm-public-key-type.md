@@ -2,4 +2,4 @@
 '@vaultkeeper/wasm': patch
 ---
 
-Avoid exposing Node.js types in public declarations.
+Allow consumers to type-check the package without Node.js type definitions, and clear exported key bytes after sealed secret delivery.
