@@ -349,9 +349,8 @@ export async function execCommand(
     // The trust gate's non-TTY path fails fast with an approval-required
     // error, which previously masked a simple "secret not found" — a
     // nonexistent secret now reports SecretNotFoundError-style messaging
-    // regardless of TTY (issue #69). This check is side-effect-free (unlike
-    // `setup()`, it never touches the TOFU trust manifest), so it cannot be
-    // used to bypass caller approval.
+    // regardless of TTY (issue #69). The keeper records the probe, which
+    // neither reads material nor touches the TOFU trust manifest.
     if (!(await vault.secretExists(secret))) {
       throw new SecretNotFoundError(secretNotFoundMessage(secret, vault.activeBackendType))
     }

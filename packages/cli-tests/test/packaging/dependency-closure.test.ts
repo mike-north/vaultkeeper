@@ -1,11 +1,11 @@
 /**
  * Dependency-closure tests for the base `vaultkeeper` library.
  *
- * Guards the runtime dependency list against regressions where a plugin
- * backend SDK leaks into dependencies. Two layers:
+ * Guards the spec 001 L4 dependency boundary against regressions where a
+ * plugin-backend SDK leaks back into `dependencies`. Two layers:
  *
  *  1. A static assertion on `packages/vaultkeeper/package.json` — production
- *     `dependencies` contains jose and the WASM SDK, and `@1password/sdk` lives in
+ *     `dependencies` contains the keeper engine and `jose`, and `@1password/sdk` lives in
  *     `peerDependencies` marked optional (never in `dependencies`).
  *  2. A real `npm install <tarball>` into an isolated temp project, asserting
  *     the installed dependency closure contains `jose` and does NOT pull
@@ -124,7 +124,7 @@ afterAll(async () => {
 })
 
 describe('vaultkeeper dependency closure', () => {
-  it('declares jose and the WASM migration dependency', async () => {
+  it('declares only the engine and jose as production dependencies', async () => {
     const pkg = await readVaultkeeperManifest()
     expect(Object.keys(pkg.dependencies ?? {}).sort()).toEqual(['@vaultkeeper/wasm', 'jose'])
   })
@@ -138,10 +138,8 @@ describe('vaultkeeper dependency closure', () => {
 
   it('does not pull @1password/sdk into node_modules on a default install', async () => {
     const packDestination = await makeTempDir('vaultkeeper-closure-pack-')
-    const [tarball, wasmTarball] = await Promise.all([
-      pnpmPack('vaultkeeper', packDestination),
-      pnpmPack('vaultkeeper-wasm', packDestination),
-    ])
+    const tarball = await pnpmPack('vaultkeeper', packDestination)
+    const wasmTarball = await pnpmPack('vaultkeeper-wasm', packDestination)
 
     const projectDir = await makeTempDir('vaultkeeper-closure-install-')
     await writeFile(

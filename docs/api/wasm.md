@@ -176,6 +176,17 @@ Thrown when a filesystem operation fails while reading, writing, or deleting a s
 </td></tr>
 <tr><td>
 
+[HostCustody](./wasm.hostcustody.md)
+
+
+</td><td>
+
+A configured host custody adapter driven by the Rust keeper. Each backend call requires an acknowledged decision in the Node keeper audit log. Opening the adapter does not initialize a vault or its token keys.
+
+
+</td></tr>
+<tr><td>
+
 [IdentityMismatchError](./wasm.identitymismatcherror.md)
 
 
@@ -554,6 +565,28 @@ Options for [WasmHostPlatform.exec()](./wasm.wasmhostplatform.exec.md) (issue \#
 </td><td>
 
 Metadata identifying one published version of a file. Bigints preserve file identity and timestamp precision at the WASM boundary.
+
+
+</td></tr>
+<tr><td>
+
+[HostCustodyBackend](./wasm.hostcustodybackend.md)
+
+
+</td><td>
+
+Host callbacks for keeper-governed administration. The adapter owns the encoding of values and may use store's byte view only until its promise settles. Callbacks must not reenter the vault. Backend identity is static.
+
+
+</td></tr>
+<tr><td>
+
+[HostCustodyCapabilities](./wasm.hostcustodycapabilities.md)
+
+
+</td><td>
+
+Live fresh-action capabilities of a host custody instance. An omitted scope covers all keyed operations when presence is available. This is a capability report and does not attest that a person acted.
 
 
 </td></tr>

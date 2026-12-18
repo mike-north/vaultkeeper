@@ -54,6 +54,10 @@ Promise&lt;boolean&gt;
 
 `true` if the secret exists, `false` otherwise.
 
+## Exceptions
+
+[AuthorizationDeniedError](./vaultkeeper.authorizationdeniederror.md) If the keeper cannot record the probe.
+
 ## Remarks
 
 This is a lightweight precondition check intended to run before any interactive or trust-gating logic (e.g. `exec`<!-- -->'s caller-approval prompt), so a nonexistent secret is reported immediately and unambiguously instead of being masked by an unrelated approval failure — see issue \#69.

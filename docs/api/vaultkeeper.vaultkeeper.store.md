@@ -6,7 +6,7 @@
 
 Store a secret in the configured backend.
 
-This is a convenience method that delegates to the active backend's `store()` method. If a secret with the same name already exists, it is overwritten.
+The keeper records its decision before the active backend receives the write. If a secret with the same name already exists, it is overwritten.
 
 **Signature:**
 
@@ -91,4 +91,6 @@ Promise&lt;void&gt;
 {<!-- -->VaultError<!-- -->} If `name` is empty or contains `':'`<!-- -->.
 
 [NotCapableError](./vaultkeeper.notcapableerror.md) If `options.requirePresencePerUse` is set and the active backend is not presence-per-use capable.
+
+[AuthorizationDeniedError](./vaultkeeper.authorizationdeniederror.md) If the keeper cannot record the decision.
 

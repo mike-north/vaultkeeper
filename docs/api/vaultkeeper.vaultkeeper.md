@@ -168,7 +168,7 @@ The keypair is generated and stored entirely backend-side (see [SigningBackend](
 
 Delete a secret from the configured backend.
 
-This is a convenience method that delegates to the active backend's `delete()` method.
+The keeper records its decision before the active backend receives the deletion.
 
 
 </td></tr>
@@ -402,7 +402,7 @@ The signature is produced backend-side via [SigningBackend.signWithKey()](./vaul
 
 Store a secret in the configured backend.
 
-This is a convenience method that delegates to the active backend's `store()` method. If a secret with the same name already exists, it is overwritten.
+The keeper records its decision before the active backend receives the write. If a secret with the same name already exists, it is overwritten.
 
 
 </td></tr>

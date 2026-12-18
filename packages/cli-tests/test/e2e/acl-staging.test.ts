@@ -75,14 +75,16 @@ it.skipIf(process.platform !== 'darwin')(
       expect(rotated.stderr.match(/may be readable by other users/gu)?.length).toBe(1)
       expect(await fs.readFile(stateFile)).not.toEqual(state)
 
-      // Reinitialize in the same directory to exercise both key and record writes with the flag.
+      // The flag can allow key initialization, but never relaxes the audit
+      // requirements for a custody write.
       await fs.rm(join(cli.configDir, 'file'), { recursive: true })
       await fs.unlink(join(cli.configDir, '.keys.wrap'))
       await fs.unlink(join(cli.configDir, 'keys.enc'))
-      const allowed = runWithoutChmod([...store, '--dangerously-skip-acl-check'])
-      expect(allowed.status, allowed.stderr).toBe(0)
-      expect(allowed.stderr.match(/may be readable by other users/gu)?.length).toBe(3)
-      expect((await fs.stat(join(cli.configDir, 'file', '.key'))).size).toBe(32)
+      const refusedByAudit = runWithoutChmod([...store, '--dangerously-skip-acl-check'])
+      expect(refusedByAudit.status, refusedByAudit.stderr).toBe(1)
+      expect(refusedByAudit.stderr).toMatch(/audit record was not acknowledged/u)
+      expect(refusedByAudit.stderr).toMatch(/may be readable by other users/u)
+      await expect(fs.stat(join(cli.configDir, 'file'))).rejects.toMatchObject({ code: 'ENOENT' })
     } finally {
       await cli.cleanup()
     }

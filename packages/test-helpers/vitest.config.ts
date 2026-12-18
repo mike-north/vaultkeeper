@@ -5,6 +5,7 @@ export default defineConfig({
     // Tests use plain store key files; production requires a passphrase.
     env: { VAULTKEEPER_DEV_PLAIN_KEY: '1' },
     environment: 'node',
+    setupFiles: ['../../scripts/vitest-isolated-home.ts'],
     include: ['test/**/*.test.ts'],
     passWithNoTests: true,
     // Type-level tests (issue #311): `*.test-d.ts` files are compiled with the

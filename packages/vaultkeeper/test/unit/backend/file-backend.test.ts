@@ -79,7 +79,7 @@ vi.mock('node:fs/promises', async () => {
 
 import * as fs from 'node:fs/promises'
 import { FileBackend } from '../../../src/backend/file-backend.js'
-import { getDefaultConfigDir } from '../../../src/config.js'
+import { getDefaultConfigDir, getPlatformDefaultConfigDir } from '../../../src/config.js'
 import { SecretNotFoundError, FilesystemError, DecryptionError } from '../../../src/errors.js'
 import { encryptEntry, entryIdFromPath } from '../../../src/util/at-rest.js'
 
@@ -142,6 +142,7 @@ function publishedEntry(): { dest: string; content: unknown } | undefined {
 
 /** The new (issue #99) default storage dir: `<configDir>/file`. */
 const defaultStorageDir = path.join(getDefaultConfigDir(), 'file')
+const platformStorageDir = path.join(getPlatformDefaultConfigDir(), 'file')
 
 describe('FileBackend', () => {
   let backend: FileBackend
@@ -382,8 +383,8 @@ describe('FileBackend', () => {
     const legacyStorageDir = path.join(os.homedir(), '.vaultkeeper', 'file')
 
     beforeEach(() => {
-      // No explicit storageDir/configDir → legacy fallback is active.
-      legacyBackend = new FileBackend()
+      // Only the platform-default vault has authority over the legacy store.
+      legacyBackend = new FileBackend(undefined, getPlatformDefaultConfigDir())
       vi.clearAllMocks()
       mockFiles(() => undefined)
     })
@@ -394,7 +395,7 @@ describe('FileBackend', () => {
       const encoded = encryptEntry(key, 'legacy-secret', 'legacy-value')
 
       mockFiles((filePath) => {
-        if (filePath.startsWith(defaultStorageDir) || filePath.endsWith('.sec')) {
+        if (filePath.startsWith(platformStorageDir) || filePath.endsWith('.sec')) {
           return undefined
         }
         if (filePath.endsWith('.enc')) {
@@ -637,11 +638,11 @@ describe('FileBackend', () => {
 
     // Same operation-label bug on the legacy-location delete path.
     it('should describe a non-ENOENT unlink failure on the legacy path as a delete', async () => {
-      const legacyBackendForDelete = new FileBackend()
+      const legacyBackendForDelete = new FileBackend(undefined, getPlatformDefaultConfigDir())
       const permError = Object.assign(new Error('EPERM'), { code: 'EPERM' })
       // The primary path has no entry, so the delete falls through to the
       // legacy path, where unlinking fails with EPERM.
-      mockExistingSecret((filePath) => !filePath.startsWith(defaultStorageDir))
+      mockExistingSecret((filePath) => !filePath.startsWith(platformStorageDir))
       refuseFirstRecordDelete(permError)
 
       let caught: unknown

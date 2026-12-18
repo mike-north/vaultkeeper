@@ -1,6 +1,6 @@
 //! The sole custody call site consumes authority bound to the requested asset.
 use super::Authorization;
-use super::administration::{Authorized, CapabilityProbe, Delete, Store};
+use super::administration::{Authorized, CapabilityProbe, Delete, Exists, Store};
 use vaultkeeper_custody::{
     CustodyOutcome, SecretValue, VaultError,
     backend::{BackendCapabilities, SecretBackend, get_backend_capabilities},
@@ -44,6 +44,14 @@ impl GovernedBackend {
         authorization: Authorized<Delete<'_>>,
     ) -> Result<(), VaultError> {
         self.0.delete(authorization.into_request().id).await
+    }
+
+    /// Inspect only the name bound to the acknowledged existence decision.
+    pub(super) async fn exists(
+        &self,
+        authorization: Authorized<Exists<'_>>,
+    ) -> Result<bool, VaultError> {
+        self.0.exists(authorization.into_request().0).await
     }
     pub(super) async fn retrieve(
         &self,

@@ -4,7 +4,7 @@
 
 ## VaultKeeperOptions.configDir property
 
-Override the config directory.
+Override the directory for configuration, key state, and keeper audit records.
 
 **Signature:**
 

@@ -47,12 +47,10 @@ const roundTrip = `
     const { token } = await reopened.authorize(jwe)
     reopened.getSecret(token).read((value) => assert.equal(value.toString(), 'fixture'))
   }
-  const vaultFiles = ['.keys.wrap', 'file', 'keys.enc']
-  if (sdk === 'wasm') {
-    vaultFiles.push('keeper-audit-node.jsonl')
-    assert.equal((await stat(join(dir, 'keeper-audit-node.jsonl'))).mode & 0o777, 0o600)
-  }
-  assert.deepEqual((await readdir(dir)).sort(), vaultFiles.sort())
+  const actualFiles = (await readdir(dir)).sort()
+  const audit = actualFiles.includes('keeper-audit-node.jsonl') ? 'keeper-audit-node.jsonl' : '.vka'
+  assert.deepEqual(actualFiles, ['.keys.wrap', 'file', 'keys.enc', audit].sort())
+  assert.equal((await stat(join(dir, audit))).mode & 0o777, 0o600)
   const records = sdk === 'wasm' ? ['.keep', '.key', '78.enc'] : ['.key', '78.enc']
   assert.deepEqual((await readdir(join(dir, 'file'))).sort(), records)
   for (const file of ['.keys.wrap', 'keys.enc', 'file/.key']) {

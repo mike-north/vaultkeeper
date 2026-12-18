@@ -1,0 +1,158 @@
+/** Packaged entry points must acknowledge decisions before invoking custody. */
+const assert = require('node:assert/strict')
+const { spawnSync } = require('node:child_process')
+const { existsSync, mkdirSync, readFileSync, rmSync } = require('node:fs')
+const { join } = require('node:path')
+const {
+  AuthorizationDeniedError,
+  NotCapableError,
+  SecretNotFoundError,
+  VaultError,
+  VaultKeeper,
+} = require('vaultkeeper')
+
+const auditFile = 'keeper-audit-node.jsonl'
+
+async function sdk() {
+  const configDir = join(process.cwd(), 'sdk')
+  const audit = join(configDir, auditFile)
+  const asset = 'asset\uD800'
+  const calls = []
+  let capabilities = { presencePerUse: true, presenceEnforcedOperations: ['read'] }
+  let blockAuditAfterProbe = false
+  const recordCall = (operation) => {
+    const decisions = readFileSync(audit, 'utf8').trim().split('\n').map(JSON.parse)
+    assert.equal(decisions.at(-1).decision, 'allow')
+    assert.equal(decisions.at(-1).outcome, 'decision')
+    calls.push([operation, decisions.length])
+  }
+  const missing = new SecretNotFoundError('Use the name of a stored secret.')
+  const backend = {
+    type: 'spy',
+    displayName: 'Custody spy',
+    async getCapabilities() {
+      recordCall('probe')
+      if (blockAuditAfterProbe) {
+        rmSync(audit)
+        mkdirSync(audit)
+      }
+      return capabilities
+    },
+    async store(id, value) {
+      recordCall('store')
+      assert.equal(id, asset)
+      assert.equal(value, '\uFEFFvalue\uD800')
+    },
+    async delete(id) {
+      recordCall('delete')
+      assert.equal(id, asset)
+      throw missing
+    },
+    async exists(id) {
+      recordCall('exists')
+      assert.equal(id, asset)
+      return true
+    },
+    async retrieve() {
+      assert.fail('custody administration must never retrieve')
+    },
+    async isAvailable() {
+      assert.fail('custody administration must never probe availability')
+    },
+  }
+  const vault = await VaultKeeper.init({ backend, configDir, skipDoctor: true })
+  mkdirSync(audit, { recursive: true })
+  for (const operation of [
+    () => vault.store(asset, 'sample', { requirePresencePerUse: true }),
+    () => vault.delete(asset),
+    () => vault.secretExists(asset),
+    () => vault.getActiveBackendCapabilities(),
+    () => vault.setup(asset, { skipTrust: true, requirePresencePerUse: true }),
+  ]) {
+    await assert.rejects(
+      operation,
+      (error) =>
+        error instanceof AuthorizationDeniedError &&
+        /audit record was not acknowledged/i.test(error.message),
+    )
+  }
+  assert.deepEqual(calls, [])
+  rmSync(audit, { recursive: true })
+
+  // The capability probe is acknowledged separately. Its read-only answer
+  // denies the write, and a later write must probe again before it can proceed.
+  const presence = { requirePresencePerUse: true }
+  await assert.rejects(() => vault.store(asset, 'sample', presence), NotCapableError)
+  capabilities = { presencePerUse: true }
+  await vault.store(asset, '\uFEFFvalue\uD800', presence)
+  await assert.rejects(
+    () => vault.delete(asset),
+    (error) => error === missing,
+  )
+  assert.equal(await vault.secretExists(asset), true)
+  assert.deepEqual(await vault.getActiveBackendCapabilities(), capabilities)
+  assert.deepEqual(calls, [
+    ['probe', 1],
+    ['probe', 3],
+    ['store', 4],
+    ['delete', 5],
+    ['exists', 6],
+    ['probe', 7],
+  ])
+  assert.equal(JSON.parse(readFileSync(audit, 'utf8').split('\n')[1]).decision, 'deny')
+  assert.doesNotMatch(readFileSync(audit, 'utf8'), /asset\\u|value|sample/)
+
+  // Invalid scopes confer no presence authority. A successful probe also
+  // cannot stand in for the acknowledgement of the actual write.
+  calls.length = 0
+  capabilities = { presencePerUse: true, presenceEnforcedOperations: null }
+  await assert.rejects(
+    () => vault.store(asset, 'sample', presence),
+    (error) => error instanceof VaultError && /valid capability metadata/.test(error.message),
+  )
+  capabilities = { presencePerUse: true }
+  blockAuditAfterProbe = true
+  await assert.rejects(() => vault.store(asset, 'sample', presence), AuthorizationDeniedError)
+  assert.deepEqual(calls, [['probe', 8], ['probe', 9]])
+}
+
+function cli() {
+  const configDir = join(process.cwd(), 'cli')
+  const audit = join(configDir, auditFile)
+  const cliEntry = require.resolve('./node_modules/@vaultkeeper/cli/dist/bin.js')
+  const invoke = (argv, input) =>
+    spawnSync(process.execPath, [cliEntry, ...argv], {
+      env: { ...process.env, VAULTKEEPER_CONFIG_DIR: configDir, VAULTKEEPER_DEV_PLAIN_KEY: '1' },
+      input,
+      encoding: 'utf8',
+    })
+  const store = (id) => invoke(['store', '--skip-doctor', '--name', id], 'fixture value\n')
+  const remove = (id) => invoke(['delete', '--skip-doctor', '--name', id])
+  const probe = () => invoke(['backend', 'capabilities', '--json'])
+  const preflightExec = () => invoke([
+    'exec', '--skip-doctor', '--secret', 'seed', '--env', 'FIXTURE_SECRET', '--caller',
+    process.execPath, '--', process.execPath, '--version',
+  ])
+  const seed = store('seed')
+  assert.equal(seed.status, 0, seed.stderr)
+  assert.ok(existsSync(audit))
+  rmSync(audit)
+  mkdirSync(audit)
+  for (const result of [store('new'), remove('seed'), probe(), preflightExec()]) {
+    assert.equal(result.status, 1, result.stderr)
+    assert.match(result.stderr, /audit record was not acknowledged/i)
+  }
+  rmSync(audit, { recursive: true })
+  assert.equal(remove('seed').status, 0)
+  const absent = remove('new')
+  assert.equal(absent.status, 1)
+  assert.match(absent.stderr, /not found|does not exist|no secret/i)
+  assert.equal(probe().status, 0)
+}
+
+sdk()
+  .then(cli)
+  .catch((error) => {
+    console.error(error)
+    process.exitCode = 1
+  })
