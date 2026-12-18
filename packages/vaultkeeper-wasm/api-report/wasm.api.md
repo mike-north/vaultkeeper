@@ -4,8 +4,6 @@
 
 ```ts
 
-import type { KeyObject } from 'node:crypto';
-
 // @public
 export class AccessorConsumedError extends VaultError {
     constructor(message: string);
@@ -157,7 +155,9 @@ export interface HostCustodyCapabilities {
 
 // @public
 export class HostSealedSecret {
-    static prepare(configDir: string, jwe: string, sealed: string, key: KeyObject, asset: string, deadline: number): Promise<HostSealedSecret>;
+    static prepare(configDir: string, jwe: string, sealed: string, key: {
+        export(): Uint8Array;
+    }, asset: string, deadline: number): Promise<HostSealedSecret>;
     release(operation: 'read' | 'fetch' | 'exec', now: () => number): string;
 }
 

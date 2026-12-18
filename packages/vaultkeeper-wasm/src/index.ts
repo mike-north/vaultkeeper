@@ -118,7 +118,6 @@ import { appendKeeperAudit, auditDirectory } from './node-audit.js'
 import { Buffer } from 'node:buffer'
 import { types } from 'node:util'
 import { createDecipheriv } from 'node:crypto'
-import type { KeyObject } from 'node:crypto'
 import type { HostCustodyOperation } from '../wasm/vaultkeeper_wasm.js'
 
 // The WASM module types
@@ -590,7 +589,7 @@ export class HostSealedSecret {
     private readonly directory: string,
     private readonly jwe: string,
     private readonly sealed: string,
-    private readonly key: KeyObject,
+    private readonly key: { export(): Uint8Array },
     private readonly asset: string,
     private readonly deadline: number,
   ) {}
@@ -600,7 +599,7 @@ export class HostSealedSecret {
     configDir: string,
     jwe: string,
     sealed: string,
-    key: KeyObject,
+    key: { export(): Uint8Array },
     asset: string,
     deadline: number,
   ): Promise<HostSealedSecret> {
@@ -638,7 +637,12 @@ export class HostSealedSecret {
 }
 
 /** Reopen the private delivery ciphertext, preserving JavaScript string code units. */
-function openAdmittedSecret(jwe: string, asset: string, key: KeyObject, deadline: number): string {
+function openAdmittedSecret(
+  jwe: string,
+  asset: string,
+  key: { export(): Uint8Array },
+  deadline: number,
+): string {
   const [header, encryptedKey, iv, ciphertext, tag] = jwe.split('.')
   if (
     header === undefined ||
@@ -649,7 +653,7 @@ function openAdmittedSecret(jwe: string, asset: string, key: KeyObject, deadline
   ) {
     throw new VaultError('Invalid admitted sealed secret.')
   }
-  const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(iv, 'base64url'), {
+  const decipher = createDecipheriv('aes-256-gcm', key.export(), Buffer.from(iv, 'base64url'), {
     authTagLength: 16,
   })
   decipher.setAAD(Buffer.from(header, 'ascii'))
