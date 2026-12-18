@@ -50,13 +50,12 @@ audiences.
 |---|---|---|---|
 | 1 | The plaintext secret, from a file | Everything | Nothing. The status quo being replaced. |
 | 2 | The real secret, resolved at launch | **Any unmodified tool** | No plaintext at rest; exposure bounded to a process lifetime; a policy decision (trust tier, TTL, presence) at every resolution; centralized rotation; kills the copy-paste-into-files habit. |
-| 3 | A **VaultKeeper lease** — a random reference to an expiring, revocable record the keeper holds | vaultkeeper-aware consumers | The secret never enters the consumer's process; the lease is worthless off-box, after expiry and after a keeper restart; usage-limited; revocable. |
+| 3 | A **VaultKeeper lease** — a random reference to an expiring, revocable record the keeper holds | vaultkeeper-aware consumers | For delegated use, the secret never enters the consumer's process; the lease is worthless off-box, after expiry and after a keeper restart; usage-limited; revocable. |
 
 The rung is chosen **per entry** in a profile, and mixing is the permanent steady state, not a
 migration phase. Rung 2's delivery mechanism is the `vaultkeeper run` wrapper — most visibly as
-the `command` in an MCP server config. Rung 3 is first-party-only today *by choice*; opening the
-keeper's socket protocol to any consumer in any language is a named future epic, triggered by an installed
-base worth integrating against.
+the `command` in an MCP server config. Rung 3 starts first-party; the
+keeper's socket protocol opens it to any tool in any language (a 1.0 pillar, §9).
 
 ## 4. Who it serves
 
@@ -78,11 +77,11 @@ base worth integrating against.
   **capabilities**; policy fails closed when a capability is absent rather than silently
   downgrading.
 - **Keeper** — the single point that decides, remembers and records every use. It runs as a background daemon
-  that the CLI installs and starts itself, or for the length of a CI job. The owner authorizes it once. A user
+  that the CLI installs and starts itself, or for the length of a CI job. The owner authorizes the service once; how a CI keeper is authorized is open. A user
   never sets it up or starts it by hand, though after a restart they may have to unlock the vault.
 - **Lease** — a record in the running keeper's memory: who it was issued to, one asset and operation, expiry,
   use limit, state. The holder has only a random reference to it. A restart ends every lease and every counted
-  limit, so losing state removes authority and never grants it.
+  limit, so a restart or crash removes authority and never restores it.
 - **Policy** — a CEL expression over what is known about one attempt, held in an ordinary file, one per asset.
   `vaultkeeper policy apply` records an owner-signed hash of it, and the keeper refuses a file that does not
   match.
@@ -134,8 +133,9 @@ appears to deliver a property is treated as a defect.** Standing consequences:
   signs without a person, any process that can run `policy apply` can change what is enforced.
 - An agent running as the user can go around the keeper by asking the backend directly. Forbidding that with
   tool permissions is a soft wall, and we say so wherever we recommend it.
-- Fail-closed is the default posture: unknown backends report no capabilities; corrupt or
-  missing revocation state refuses lease validation; config naming an unavailable backend is an
+- Fail-closed is the default posture: unknown backends report no capabilities; an unreadable record of ended tokens stops the keeper from
+  starting (a deleted or rolled-back record is not detected, which short expiry bounds); a policy file that does
+  not match its approved hash is refused; config naming an unavailable backend is an
   error, never a silent fallback.
 - Test aids that could forge a security signal (e.g. a presence simulator) must be
   structurally unreachable from production: separate dev-only package, no registry entry,
@@ -175,8 +175,8 @@ pillars are its load-bearing walls. Each is a commitment a reader may hold us to
   TypeScript logic will be retired.
 - **The profile-driven `run` wrapper** — the universal on-ramp for unmodified tools, MCP servers
   first among them.
-- **Session signing leases** — presence-anchored at mint where the key asks for it, non-interactive
-  for the session, with tamper-evident two-axis revocation.
+- **Session signing leases** — presence-anchored at issue where the key asks for it, non-interactive
+  for the session, revocable at once in the keeper and ended by a keeper restart.
 - **Per-process lease boundaries** — redemption checks the presenter, within the limits stated in
   §7.
 - **Backend parity in the native CLI** for every store the library fronts.

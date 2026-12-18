@@ -52,14 +52,13 @@ keys go further still: the private key never leaves the backend at all; consumer
 signatures, never key material.
 
 The same identity primitives serve human and automation signers alike. An agent fleet can hold
-signing identities whose keys are born inside vaultkeeper and cannot be extracted by the processes
-they govern — with human presence, where the key asks for it, proven once at session establishment
+signing identities whose keys vaultkeeper never reveals, and which cannot be extracted at all where the
+backend is hardware or the governed processes run as another user — with human presence, where the key asks for it, proven once at session establishment
 rather than demanded per signature.
 
 vaultkeeper is open source and fully auditable, local-first, with no cloud component: nothing
-about your secrets goes to anyone else's service. It runs wherever your environment already permits
-— as a library inside Node.js where Node is the approved runtime (compatible with binary
-authorization tooling such as Santa), or as a single native binary where you can run one — and
+about your secrets goes to anyone else's service. It runs as a single native binary, or is reached from Node.js through a WebAssembly
+build of the same core; whether a Node-only install can work without the background keeper is still open. And
 a data-driven conformance suite holds every implementation to the same behavior.
 
 ---
@@ -81,7 +80,7 @@ that goes around vaultkeeper to ask your password manager or keychain directly; 
 permissions is a soft wall. A
 same-UID process can read a child's environment on some platforms, attach a debugger, or drive
 vaultkeeper's own APIs. Presence-gated backends (YubiKey touch, Touch ID) are the exception —
-they force a fresh physical action per operation that no same-UID software can fake. We state
+they force a fresh physical action per operation that no same-UID software can fake, though a prompt does not show what it approves. We state
 this plainly because a secrets tool that overclaims is worse than none: vaultkeeper raises the
 floor dramatically without pretending to be a sandbox.
 
@@ -120,7 +119,7 @@ The leak classes that actually happen stop mattering. The check of who is presen
 processes; it does not stop a hostile process running as you.
 
 Signing leases are the same idea for signing keys: holding one lets a process *ask vaultkeeper to
-produce signatures* with a key it never sees — minted at launch, with human presence where the key
+produce signatures* with a key it never sees — issued at launch, with human presence where the key
 asks for it, usable non-interactively until expiry, revocable.
 
 ### How do I adopt this without rewriting my tools?
@@ -145,10 +144,9 @@ neighbors stay put.
    vaultkeeper token instead: one that — under the right conditions — lets operations be performed
    *with* a key the process never has any direct access to. Those "right conditions" are yours to
    define: a time window, a usage count, and — because vaultkeeper sits in the middle of every call
-   — policy **more granular than the target system itself can express**. GitHub's permission model
-   cannot say "may update issues, but only ones carrying this label"; a delegated fetch through
-   vaultkeeper can, because each invocation is evaluated against your policy before the key is ever
-   used. This level requires the consuming tool to speak vaultkeeper — natively, through its SDKs,
+   — policy **more granular than the target system itself can express**. GitHub's permission model cannot say "may comment on issues, but only in this
+   one repository and only with this method"; a delegated fetch through vaultkeeper can, because each call's
+   method, host and path are evaluated against your policy before the key is used. This level requires the consuming tool to speak vaultkeeper — natively, through its SDKs,
    or over the keeper's local socket, which lets any tool in any language trade a lease for what it
    needs in one call.
 
@@ -166,7 +164,7 @@ with that environment.
 
 There is a background keeper, and you do not set it up. The CLI installs and starts it whenever it
 is needed, and in a CI job starts one for the length of the job. The goal is no ceremony. It holds
-leases and counted limits in memory, so a restart ends them and limited grants must be issued again.
+leases and counted limits in memory, so a restart ends them and anything limited must be issued again.
 After a restart you may also have to unlock your vault.
 
 ### How do I change a policy?
@@ -185,7 +183,7 @@ of keychain code, handling a biometric flow, or maintaining the notoriously anno
 test rigs those integrations demand. vaultkeeper carries those tests (and ships test doubles
 so *your* integration tests run hermetically in CI, no hardware, no accounts). Your users
 choose how their secrets are protected; your tool doesn't have to know or care — it can even
-use vaultkeeper entirely under the hood, unbeknownst to the user.
+use vaultkeeper under the hood.
 
 ### Does this work for AI-agent fleets?
 
@@ -194,7 +192,7 @@ operations it may perform on which secrets, narrowed from what its supervisor ho
 credentials but must not *hold* them in any durable way; some agents (e.g. an adjudicator that signs
 policy-change proposals) need signing identities that the agents they govern cannot extract or
 invoke. vaultkeeper's answer: keys born inside a backend and never exported; signatures produced
-backend-side; session-scoped signing leases minted at harness launch; and honest documentation that
+backend-side; session-scoped signing leases issued at harness launch; and honest documentation that
 *non-invocability* additionally requires OS-level isolation between the privileged harness and the
 processes it governs — custody cannot substitute for process isolation, and we say so.
 
@@ -241,7 +239,7 @@ signing and scriptable fault injection (throwing the same typed errors productio
 presence simulator that is structurally unreachable from production code, and backend-flavored
 doubles carrying real data shapes and choreography — every double held to the *same
 conformance corpus* as the real adapter it stands in for. Test artifacts are self-announcing
-(a test-minted lease is unmistakably marked, and production refuses marked artifacts), so test
+(a test-issued lease is unmistakably marked, and production refuses marked artifacts), so test
 data can never pass as real. Manual testing reduces to a minutes-scale, tool-upgrade-triggered
 audit: "does the real adapter still match its double?"
 
