@@ -10,6 +10,7 @@ import {
   NotCapableError,
   SecretNotFoundError,
   VaultError,
+  isSdkError,
 } from '../errors.js'
 import { getBackendCapabilities, isSigningBackend, type SecretBackend } from './types.js'
 
@@ -33,19 +34,22 @@ export async function useKeeperCustody<T>(
   // The SDK owns this UTF-16 copy until the engine finishes the read.
   let readBytes: Buffer | undefined
   let backendType = 'custom'
+  // Only this adapter can associate a fresh rejection identity with a verified SDK error.
+  let typedFailure: { rejection: object; error: VaultError } | undefined
+  /** Retain the SDK error here while the keeper handles the callback failure. */
+  const bridgeFailure = (error: unknown): never => {
+    const rejection = new Error('The host custody call failed. Check the backend and retry.')
+    if (isSdkError(error)) {
+      typedFailure = { rejection, error }
+    }
+    throw rejection
+  }
   /** Transfer only SDK-owned errors across the host boundary. */
   const preserveTypedFailure = async <T>(callback: () => Promise<T>): Promise<T> => {
     try {
       return await callback()
     } catch (error) {
-      if (error instanceof VaultError) {
-        const wrapped = new engine.VaultError(
-          'The host custody call failed. Check the backend and retry.',
-        )
-        wrapped.cause = error
-        throw wrapped
-      }
-      throw new engine.VaultError('The host custody call failed. Check the backend and retry.')
+      return bridgeFailure(error)
     }
   }
   const custody = new engine.HostCustody(
@@ -58,14 +62,15 @@ export async function useKeeperCustody<T>(
       get displayName() {
         return backend.displayName
       },
-      store: async (id, value) => {
-        // Use the same JS code units as the public string API, including isolated
-        // surrogates. The backend remains responsible for its storage encoding.
-        const bytes = Buffer.from(value.buffer, value.byteOffset, value.byteLength)
-        await backend.store(id, bytes.toString('utf16le'))
-      },
-      delete: (id) => backend.delete(id),
-      exists: (id) => backend.exists(id),
+      store: (id, value) =>
+        preserveTypedFailure(async () => {
+          // Use the same JS code units as the public string API, including isolated
+          // surrogates. The backend remains responsible for its storage encoding.
+          const bytes = Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+          await backend.store(id, bytes.toString('utf16le'))
+        }),
+      delete: (id) => preserveTypedFailure(() => backend.delete(id)),
+      exists: (id) => preserveTypedFailure(() => backend.exists(id)),
       retrieve: (id) =>
         preserveTypedFailure(async () => {
           const value = await backend.retrieve(id)
@@ -73,22 +78,65 @@ export async function useKeeperCustody<T>(
           readBytes = Buffer.from(value, 'utf16le')
           return readBytes
         }),
-      getCapabilities: () => preserveTypedFailure(() => getBackendCapabilities(backend)),
+      getCapabilities: () =>
+        preserveTypedFailure(async () => {
+          const report = await getBackendCapabilities(backend)
+          // The two presence fields decide whether a fresh human action is enforced, so
+          // read them by property access, which also runs accessor-defined fields, and
+          // never let cloning drop them. A malformed scope stays malformed, so the
+          // keeper refuses it itself.
+          // Each accessor runs exactly once: the two presence fields are destructured, and
+          // the rest spread reads only the remaining own enumerable (extension) fields.
+          const { presencePerUse, presenceEnforcedOperations, ...extensions } = report
+          return {
+            ...structuredClone(extensions),
+            presencePerUse: structuredClone(presencePerUse),
+            ...(presenceEnforcedOperations === undefined
+              ? {}
+              : { presenceEnforcedOperations: structuredClone(presenceEnforcedOperations) }),
+          }
+        }),
       // Resolve host members only inside the keeper's audited callback.
       get signing(): HostSigningBackend {
-        if (!isSigningBackend(backend)) {
-          throw new VaultError('The host backend does not support signing custody.')
+        try {
+          if (!isSigningBackend(backend)) {
+            throw new VaultError('The host backend does not support signing custody.')
+          }
+        } catch (error) {
+          return bridgeFailure(error)
         }
         return {
-          signingSuites: () => backend.signingSuites(),
-          generateSigningKey: (id, suite) => backend.generateSigningKey(id, suite),
-          getPublicKey: (id) => backend.getPublicKey(id),
+          signingSuites: () =>
+            preserveTypedFailure(async () => structuredClone(await backend.signingSuites())),
+          generateSigningKey: (id, suite) =>
+            preserveTypedFailure(() => backend.generateSigningKey(id, suite)),
+          getPublicKey: (id) =>
+            preserveTypedFailure(async () => {
+              const key = await backend.getPublicKey(id)
+              return structuredClone({
+                publicKeyPem: key.publicKeyPem,
+                algorithm: key.algorithm,
+                kid: key.kid,
+              })
+            }),
           signForKey: (id, kid, suite, data) =>
-            backend.signForKey(
-              id,
-              kid,
-              suite,
-              Buffer.from(data.buffer, data.byteOffset, data.byteLength),
+            preserveTypedFailure(() =>
+              backend
+                .signForKey(
+                  id,
+                  kid,
+                  suite,
+                  Buffer.from(data.buffer, data.byteOffset, data.byteLength),
+                )
+                .then((outcome) => {
+                  // Read each host accessor exactly once.
+                  const { signature, version, evidence } = outcome
+                  return structuredClone({
+                    signature,
+                    ...(version === undefined ? {} : { version }),
+                    ...(evidence === undefined ? {} : { evidence }),
+                  })
+                }),
             ),
         }
       },
@@ -98,6 +146,12 @@ export async function useKeeperCustody<T>(
   try {
     return await operation(custody, () => backendType)
   } catch (error) {
+    if (
+      typedFailure !== undefined &&
+      engine._matchesCustodyFailure(error, typedFailure.rejection)
+    ) {
+      throw typedFailure.error
+    }
     if (error instanceof engine.AuthorizationDeniedError) {
       throw new AuthorizationDeniedError(error.message)
     }
@@ -136,9 +190,6 @@ export async function useKeeperCustody<T>(
       )
     }
     if (error instanceof engine.VaultError) {
-      if (error.cause instanceof VaultError) {
-        throw error.cause
-      }
       throw new VaultError(error.message)
     }
     throw new VaultError(

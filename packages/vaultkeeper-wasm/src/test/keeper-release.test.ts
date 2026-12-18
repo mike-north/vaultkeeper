@@ -155,6 +155,50 @@ await test('a throwing signing port is redacted and recorded as a backend failur
   assert.match(await readFile(path, 'utf8'), /"outcome":"backend-failed"/)
 })
 
+for (const operation of ['read', 'signing'] as const) {
+  await test(`${operation} redacts host VaultErrors without inspecting their causes`, async (t) => {
+    const { dir, path } = await auditFixture(t)
+    for (const cause of ['error', 'getter', 'proxy'] as const) {
+      const failure = new VaultError('HOST-SECRET-A')
+      const getCause = () => {
+        throw new Error('HOST-SECRET-GETTER')
+      }
+      if (cause === 'getter') {
+        Object.defineProperty(failure, 'cause', { get: getCause })
+      } else {
+        failure.cause = new Error('HOST-SECRET-CAUSE')
+      }
+      const rejected =
+        cause === 'proxy' ? new Proxy(failure, { getPrototypeOf: getCause }) : failure
+      const custody = new HostCustody(
+        {
+          type: 'test',
+          displayName: 'Test',
+          store: () => Promise.resolve(),
+          delete: () => Promise.resolve(),
+          exists: () => Promise.resolve(false),
+          retrieve: () => Promise.reject(rejected),
+          get signing(): never {
+            throw rejected
+          },
+        },
+        dir,
+      )
+      const result =
+        operation === 'read' ? custody.retrieve('secret') : custody.getSigningPublicKey('key')
+      await assert.rejects(result, (error: unknown) => {
+        assert.ok(error instanceof VaultError)
+        assert.doesNotMatch(String(error), /HOST-SECRET/)
+        assert.equal(error.cause, undefined)
+        return true
+      })
+    }
+    const log = await readFile(path, 'utf8')
+    assert.equal(log.match(/"outcome":"backend-failed"/g)?.length, 3)
+    assert.doesNotMatch(log, /HOST-SECRET|"outcome":"released"/)
+  })
+}
+
 await test('signing redacts a throwing backend metadata accessor', async (t) => {
   const { dir } = await auditFixture(t)
   const custody = new HostCustody(

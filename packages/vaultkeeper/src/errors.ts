@@ -2,6 +2,16 @@
  * Error hierarchy for vaultkeeper.
  */
 
+/** Identity registry for errors constructed by this SDK, without inspecting host objects. */
+const sdkErrors = new WeakSet()
+
+/** Recognize SDK-constructed errors without invoking properties or proxy traps. @internal */
+export function isSdkError(value: unknown): value is VaultError {
+  return (typeof value === 'object' && value !== null) || typeof value === 'function'
+    ? sdkErrors.has(value)
+    : false
+}
+
 /**
  * Base error for all vaultkeeper errors.
  *
@@ -10,6 +20,7 @@
 export class VaultError extends Error {
   constructor(message: string) {
     super(message)
+    sdkErrors.add(this)
     this.name = 'VaultError'
   }
 }

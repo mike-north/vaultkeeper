@@ -277,6 +277,9 @@ export class LockingNotSupportedError extends VaultError {
     constructor(message: string);
 }
 
+// @internal
+export function _matchesCustodyFailure(error: unknown, rejection: object): boolean;
+
 // @public
 export class MaterializeModeUnsupportedError extends VaultError {
     constructor(message: string, mode?: string);

@@ -455,6 +455,7 @@ failures. `AuditRecord::to_json_line` defines the shared native and WASM record 
 - **Governed signing.** TypeScript uses the keeper to enroll keys, inspect their public identity, and
   release detached JWS signatures. Enrollment requires an acknowledged decision before any custody call
   and checks the requested suite against the backend's advertised suites before generation.
+  SDK typed backend errors retain their identity after a recorded backend failure; foreign errors remain redacted.
   The keeper commits to the key fingerprint, suite, and payload in the attempt digest. It verifies the raw
   signature using a public key whose fingerprint matches that commitment and acknowledges the release
   record before yielding the JWS. A required-presence sign checks the configured backend's signing

@@ -217,6 +217,28 @@ type SigningCommand =
   | { readonly operation: 'publicKey' }
   | { readonly operation: 'sign'; readonly kid: string; readonly suite: string }
 
+/** Correlate a port rejection with its redacted result without storing it on either error. */
+const custodyFailures = new WeakMap<object, VaultError>()
+
+/**
+ * Confirm that a custody failure corresponds to a rejection identity already held by the SDK.
+ * The bridge can compare identities but cannot retrieve the original rejection.
+ *
+ * @internal
+ */
+export function _matchesCustodyFailure(error: unknown, rejection: object): boolean {
+  const mapped = custodyFailures.get(rejection)
+  return mapped !== undefined && mapped === error
+}
+
+/** Administrative callbacks retain their host diagnostics for direct WASM consumers. */
+function administrativeCustodyFailure(cause: unknown): VaultError {
+  if (cause instanceof VaultError) return cause
+  const wrapped = new VaultError('The host custody call failed. Check the backend and retry.')
+  wrapped.cause = cause
+  return wrapped
+}
+
 /**
  * A configured host custody adapter driven by the Rust keeper. Each backend
  * call requires an acknowledged decision in the Node keeper audit log.
@@ -382,15 +404,17 @@ export class HostCustody {
         'The custody request has invalid inputs. Supply a string name and a boolean presence requirement, then retry.',
       )
     }
-    let failure: { cause: unknown } | undefined
+    let failure: { cause: unknown; capabilityProbe: boolean } | undefined
     let capabilities: HostCustodyCapabilities | undefined
     let scopedProbe = false
     let readOperation = false
-    const invoke = async <T>(callback: () => Promise<T>): Promise<T> => {
+    // Read and signing failures require a terminal audit record; probes are authorized before dispatch.
+    const auditState = { failureRecorded: false }
+    const invoke = async <T>(callback: () => Promise<T>, capabilityProbe = false): Promise<T> => {
       try {
         return await callback()
       } catch (cause) {
-        failure = { cause }
+        failure = { cause, capabilityProbe }
         throw new VaultError('The custody callback failed. Check the backend and retry.')
       }
     }
@@ -453,7 +477,7 @@ export class HostCustody {
           // Instance inspection still returns backend-specific extensions.
           capabilities = scopedProbe ? known : reported
           return known
-        }),
+        }, true),
     }
 
     try {
@@ -471,7 +495,20 @@ export class HostCustody {
         process.platform === 'win32' ? 'win32' : 'posix',
         process.cwd(),
       )
-      const audit = { recordAudit: (line: string) => appendKeeperAudit(directory, line) }
+      const audit = {
+        recordAudit: (line: string) => {
+          const acknowledged = appendKeeperAudit(directory, line)
+          const record: unknown = JSON.parse(line)
+          if (
+            record !== null &&
+            typeof record === 'object' &&
+            'outcome' in record &&
+            record.outcome === 'backend-failed'
+          )
+            auditState.failureRecorded = true
+          return acknowledged
+        },
+      }
       if (typeof select !== 'function') {
         // Resolve the port only during an audited keeper callback: even a lazy
         // backend property can fail and must follow the callback failure path.
@@ -520,17 +557,23 @@ export class HostCustody {
       )
       return { result, capabilities }
     } catch (error) {
-      if (failure !== undefined && typeof select === 'function') {
-        if (failure.cause instanceof VaultError) throw failure.cause
-        // Reads and probes expose only an explicit typed bridge envelope.
-        if (readOperation || scopedProbe) {
-          throw mapWasmError(error)
-        }
-        const wrapped = new VaultError('The host custody call failed. Check the backend and retry.')
-        wrapped.cause = failure.cause
-        throw wrapped
+      if (failure === undefined) {
+        throw mapWasmError(error)
       }
-      throw mapWasmError(error)
+      const { cause, capabilityProbe } = failure
+      const needsFailureRecord = readOperation || typeof select !== 'function'
+      const mapped =
+        needsFailureRecord || capabilityProbe
+          ? mapWasmError(error)
+          : administrativeCustodyFailure(cause)
+      if (
+        (!needsFailureRecord || auditState.failureRecorded) &&
+        typeof cause === 'object' &&
+        cause !== null
+      ) {
+        custodyFailures.set(cause, mapped)
+      }
+      throw mapped
     }
   }
 }

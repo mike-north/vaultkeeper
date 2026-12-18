@@ -14,5 +14,5 @@ calls from `sign_with_key` and `sign_with_outcome` to it. Both languages check t
 authorized fingerprint and suite on the same key instance used for signing. The keeper
 governs TypeScript key enrollment and releases signatures only after verification and
 audit acknowledgement. Required-presence signing needs evidence from the signing call.
-Enrolling a duplicate file-backed signing key or exporting a missing one now reports
-`AuthorizationDeniedError` through the keeper boundary.
+SDK typed backend errors retain their identity and fields across the keeper boundary;
+foreign backend errors remain redacted.
