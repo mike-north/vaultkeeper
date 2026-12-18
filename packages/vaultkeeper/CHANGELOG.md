@@ -1,5 +1,66 @@
 # vaultkeeper
 
+## 0.11.0
+
+### Minor Changes
+
+- [#551](https://github.com/mike-north/vaultkeeper/pull/551) [`3495a29`](https://github.com/mike-north/vaultkeeper/commit/3495a2908bfe8883e15137ce25bb992416b74cd7) Thanks [@mike-north](https://github.com/mike-north)! - Require the Rust keeper to acknowledge audit decisions for TypeScript secret writes, deletions, existence checks, and backend capability probes. The TypeScript SDK uses the new WASM host custody API with the application's existing backend. Restore a writable, owner-only Node audit log if a request is refused because its decision could not be recorded.
+
+- [#527](https://github.com/mike-north/vaultkeeper/pull/527) [`a0cd5e8`](https://github.com/mike-north/vaultkeeper/commit/a0cd5e8a358b5fefc51ec2dd299b4a69c92c8876) Thanks [@mike-north](https://github.com/mike-north)! - Allow callers to require unlimited-use tokens during authorization, and reject limited-use tokens in the TypeScript CLI where their budgets cannot be enforced across processes.
+
+- [#539](https://github.com/mike-north/vaultkeeper/pull/539) [`6c72d5f`](https://github.com/mike-north/vaultkeeper/commit/6c72d5fa3ce87d6c853f1424781e6c07cdce1235) Thanks [@mike-north](https://github.com/mike-north)! - Stop older writers and upgrade file store entries with `vaultkeeper migrate --offline`. Add `--dry-run` to preview the authenticated counts. The TypeScript and Rust APIs share a recoverable store lock. Ordinary mutations wait for the current holder, and a competing migration reports a busy store. Migration authenticates replacements from disk before removing the encrypted originals. A retry recovers an interrupted upgrade. A successful deletion removes recovery copies of the requested secret.
+
+- [#516](https://github.com/mike-north/vaultkeeper/pull/516) [`111178e`](https://github.com/mike-north/vaultkeeper/commit/111178e86ae2e002838dab373cc7087887aa4308) Thanks [@mike-north](https://github.com/mike-north)! - File store entries are now versioned (`v2:`) and bound to the id they were written for, so an entry
+  that is moved or copied under another name no longer opens. Entries from earlier versions are
+  upgraded by a forward-only migrator; reading an older entry fails with an instruction to
+  migrate. The migrate command follows in a later release. The migrator lives in the new `vaultkeeper-store-format` crate, which has no file IO.
+
+- [#513](https://github.com/mike-north/vaultkeeper/pull/513) [`979f965`](https://github.com/mike-north/vaultkeeper/commit/979f9658c27415ccb024b7308b86f1aa85874b85) Thanks [@mike-north](https://github.com/mike-north)! - File store keys are now wrapped under a passphrase (Argon2id, AES-256-GCM) instead of resting as a
+  plain key file. Set `VAULTKEEPER_PASSPHRASE` to create and open stores; the TypeScript library, the
+  native CLI and the WASM SDK read the same wrapped format. A plain key file is accepted only with
+  `VAULTKEEPER_DEV_PLAIN_KEY=1` (development), and `doctor` warns when it is set. Existing plain key
+  files need that flag until they are re-created under a passphrase. A missing or wrong passphrase
+  raises `BackendLockedError`.
+
+### Patch Changes
+
+- [#539](https://github.com/mike-north/vaultkeeper/pull/539) [`6c72d5f`](https://github.com/mike-north/vaultkeeper/commit/6c72d5fa3ce87d6c853f1424781e6c07cdce1235) Thanks [@mike-north](https://github.com/mike-north)! - The native `vaultkeeper migrate` command now records an audit entry before it reads or changes the store, and refuses to run when the entry cannot be written.
+
+- [#539](https://github.com/mike-north/vaultkeeper/pull/539) [`6c72d5f`](https://github.com/mike-north/vaultkeeper/commit/6c72d5fa3ce87d6c853f1424781e6c07cdce1235) Thanks [@mike-north](https://github.com/mike-north)! - Bound waits for stalled file-store locks and preserve transaction errors during cleanup.
+
+- [#504](https://github.com/mike-north/vaultkeeper/pull/504) [`cf6ad6f`](https://github.com/mike-north/vaultkeeper/commit/cf6ad6f1e88d2b2f9430dd9c9701af2563223e64) Thanks [@mike-north](https://github.com/mike-north)! - Protect macOS key publication from inherited read permissions. When ACL removal fails, Vaultkeeper explains how to restore private writes. Both CLIs and Node SDKs offer an explicit opt-in that continues with a warning when ACL removal is unavailable.
+
+- [#503](https://github.com/mike-north/vaultkeeper/pull/503) [`3a6ca5f`](https://github.com/mike-north/vaultkeeper/commit/3a6ca5f7111c69aff3c9aaac1194c7419d50a806) Thanks [@mike-north](https://github.com/mike-north)! - Open vaults now pick up token-key changes from other processes. Authorization refuses tokens sealed with revoked keys, and minting uses the replacement key. Rotation still honors its configured grace period. Token operations fail if the vault cannot verify the persisted keys.
+
+  On macOS, rotation and revocation publish replacement key state from a private staging directory with inherited ACLs cleared.
+
+  WASM callers must use `await vault.authorize(jwe)`. Custom WASM hosts must implement `fileFingerprint`, returning `{ dev, ino, size, mtimeNs }` as bigints or `undefined` when the file is absent. `createNodeHost()` supplies it. The raw WASM bindings `resolveSecretClaims` and `releaseHandle` can return an authorization error while a token operation holds the vault. Await the pending operation before retrying.
+
+  Rust callers pass their host and await `VaultKeeper::authorize`, use a mutable vault for `setup`, and provide `HostPlatform::file_fingerprint` with a `FileFingerprintStatus` result for persisted token keys. `resolve_profile` takes mutable `ResolveOptions` with the vault and host so every profile lease checks for key changes before issuance. On a persisted vault, the next token operation reloads disk state and discards unpublished edits made through `key_manager_mut()`.
+
+- [#536](https://github.com/mike-north/vaultkeeper/pull/536) [`d97dab3`](https://github.com/mike-north/vaultkeeper/commit/d97dab321e335131be08a8047d6d1ace94db85a5) Thanks [@mike-north](https://github.com/mike-north)! - Reject stored credentials that cannot be represented as UTF-8 instead of returning replacement characters.
+
+- [#528](https://github.com/mike-north/vaultkeeper/pull/528) [`eb956ca`](https://github.com/mike-north/vaultkeeper/commit/eb956cae45740095df14994944e21079cee4c9e5) Thanks [@mike-north](https://github.com/mike-north)! - Refuse hard-linked file-store records and key files, including when replacing or deleting a record. The refusal explains how to locate the second name and recover the affected file. Operations wait for an active writer to finish removing its staging link before using a newly published file.
+
+- [#539](https://github.com/mike-north/vaultkeeper/pull/539) [`6c72d5f`](https://github.com/mike-north/vaultkeeper/commit/6c72d5fa3ce87d6c853f1424781e6c07cdce1235) Thanks [@mike-north](https://github.com/mike-north)! - Report file store lock release and interrupted migration cleanup failures.
+
+- [#502](https://github.com/mike-north/vaultkeeper/pull/502) [`5d0cce5`](https://github.com/mike-north/vaultkeeper/commit/5d0cce5765a28d71385d77b69f6bec5144968fff) Thanks [@mike-north](https://github.com/mike-north)! - Deleting a secret stored alongside signing identities now clears its older encrypted copy before removing the replacement. Restoring a previous file-store key can no longer recover that deleted secret. Envelopes that authenticate as signing identities are preserved.
+
+  Deletion now leaves both entries intact when the signing wrapping key cannot be read or unlocked, and explains how to retry.
+
+  Missing or invalid signing wrapping material also blocks deletion of an ambiguous older envelope, while entries proven to be secrets or invalid envelopes can still be removed.
+
+- [#518](https://github.com/mike-north/vaultkeeper/pull/518) [`62f52c7`](https://github.com/mike-north/vaultkeeper/commit/62f52c7b79c7ac7adefde6989ac17d9b56aa163f) Thanks [@mike-north](https://github.com/mike-north)! - New native file-backend signing identities are now stored at the signing-only `.sig` name. Secret deletion and storage can no longer remove or overwrite an identity whose enrollment succeeded during the same-name operation. Existing identities stored at `.enc` remain readable, and enrollment continues to refuse existing, unknown, or damaged entries there.
+
+  Releases older than this one can still publish a new identity at `.enc`, where the race remains. `vaultkeeper` before 0.10.0, `@vaultkeeper/cli` before 0.4.0 and `@vaultkeeper/wasm` before 0.6.0 cannot read identities stored at `.sig`.
+
+- [#514](https://github.com/mike-north/vaultkeeper/pull/514) [`6579560`](https://github.com/mike-north/vaultkeeper/commit/657956086ca2e8c941b16b0b1b8c5b41825d5f94) Thanks [@mike-north](https://github.com/mike-north)! - A process now derives a passphrase-wrapped store key once and reuses it while the key file and passphrase are unchanged, so listing a large file store no longer repeats the Argon2id derivation for every entry.
+
+- [#536](https://github.com/mike-north/vaultkeeper/pull/536) [`d97dab3`](https://github.com/mike-north/vaultkeeper/commit/d97dab321e335131be08a8047d6d1ace94db85a5) Thanks [@mike-north](https://github.com/mike-north)! - Report failed external commands by their exit status even when their output is not valid UTF-8.
+
+- Updated dependencies [[`485b7c7`](https://github.com/mike-north/vaultkeeper/commit/485b7c727f18ce54c7a103ce1ee7a643f03ef125), [`b5295ec`](https://github.com/mike-north/vaultkeeper/commit/b5295eccb3e92ff8b002ff8033ed8e2677c7aa78), [`6c72d5f`](https://github.com/mike-north/vaultkeeper/commit/6c72d5fa3ce87d6c853f1424781e6c07cdce1235), [`6c72d5f`](https://github.com/mike-north/vaultkeeper/commit/6c72d5fa3ce87d6c853f1424781e6c07cdce1235), [`62ceed9`](https://github.com/mike-north/vaultkeeper/commit/62ceed92e58243d87b97682ce7f315cec8581e3a), [`d97dab3`](https://github.com/mike-north/vaultkeeper/commit/d97dab321e335131be08a8047d6d1ace94db85a5), [`cf6ad6f`](https://github.com/mike-north/vaultkeeper/commit/cf6ad6f1e88d2b2f9430dd9c9701af2563223e64), [`776e9dc`](https://github.com/mike-north/vaultkeeper/commit/776e9dcf3ca5e6432b6cb9dd2f0e51be2e29143f), [`3a6ca5f`](https://github.com/mike-north/vaultkeeper/commit/3a6ca5f7111c69aff3c9aaac1194c7419d50a806), [`267c9ed`](https://github.com/mike-north/vaultkeeper/commit/267c9ede1e06a02eb786800e199de08a4dfa0b07), [`3495a29`](https://github.com/mike-north/vaultkeeper/commit/3495a2908bfe8883e15137ce25bb992416b74cd7), [`eb956ca`](https://github.com/mike-north/vaultkeeper/commit/eb956cae45740095df14994944e21079cee4c9e5), [`6c72d5f`](https://github.com/mike-north/vaultkeeper/commit/6c72d5fa3ce87d6c853f1424781e6c07cdce1235), [`5d0cce5`](https://github.com/mike-north/vaultkeeper/commit/5d0cce5765a28d71385d77b69f6bec5144968fff), [`69f95d0`](https://github.com/mike-north/vaultkeeper/commit/69f95d08554b874ef16f417020307a2e13e40b9c), [`6c72d5f`](https://github.com/mike-north/vaultkeeper/commit/6c72d5fa3ce87d6c853f1424781e6c07cdce1235), [`62f52c7`](https://github.com/mike-north/vaultkeeper/commit/62f52c7b79c7ac7adefde6989ac17d9b56aa163f), [`e09ed96`](https://github.com/mike-north/vaultkeeper/commit/e09ed96369ef978ec3dc802b2d572845f9710e4c), [`29d5cb8`](https://github.com/mike-north/vaultkeeper/commit/29d5cb81a687225685900b77c49612bc53a56056), [`111178e`](https://github.com/mike-north/vaultkeeper/commit/111178e86ae2e002838dab373cc7087887aa4308), [`6579560`](https://github.com/mike-north/vaultkeeper/commit/657956086ca2e8c941b16b0b1b8c5b41825d5f94), [`979f965`](https://github.com/mike-north/vaultkeeper/commit/979f9658c27415ccb024b7308b86f1aa85874b85), [`d8ebb24`](https://github.com/mike-north/vaultkeeper/commit/d8ebb242f15dcfcd23bdd80420ed03527e750317), [`bf94c3c`](https://github.com/mike-north/vaultkeeper/commit/bf94c3c3c268d5a0a5a993122c941a3f98e5cf0a), [`cc8d1dd`](https://github.com/mike-north/vaultkeeper/commit/cc8d1ddc6aeb5c077752aef3c244f8fc99fdcfe4), [`c2ebf77`](https://github.com/mike-north/vaultkeeper/commit/c2ebf77eaa96109c5f7dc14c7daa05b70ea80f7b)]:
+  - @vaultkeeper/wasm@0.8.0
+
 ## 0.10.1
 
 ### Patch Changes

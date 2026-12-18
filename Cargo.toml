@@ -3,7 +3,7 @@ members = ["crates/*"]
 resolver = "2"
 
 [workspace.package]
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/mike-north/vaultkeeper"
@@ -62,10 +62,10 @@ clap = { version = "4", features = ["derive"] }
 libc = "0.2"
 
 # Internal
-vaultkeeper-custody = { path = "crates/vaultkeeper-custody", version = "0.7.0" }
-vaultkeeper-keeper = { path = "crates/vaultkeeper-keeper", version = "0.7.0" }
-vaultkeeper-core = { path = "crates/vaultkeeper-core", version = "0.7.0" }
-vaultkeeper-store-format = { path = "crates/vaultkeeper-store-format", version = "0.7.0" }
+vaultkeeper-custody = { path = "crates/vaultkeeper-custody", version = "0.8.0" }
+vaultkeeper-keeper = { path = "crates/vaultkeeper-keeper", version = "0.8.0" }
+vaultkeeper-core = { path = "crates/vaultkeeper-core", version = "0.8.0" }
+vaultkeeper-store-format = { path = "crates/vaultkeeper-store-format", version = "0.8.0" }
 
 # Security
 zeroize = "1"
