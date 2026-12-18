@@ -144,8 +144,7 @@ neighbors stay put.
    vaultkeeper token instead: one that — under the right conditions — lets operations be performed
    *with* a key the process never has any direct access to. Those "right conditions" are yours to
    define: a time window, a usage count, and — because vaultkeeper sits in the middle of every call
-   — policy **more granular than the target system itself can express**. GitHub's permission model cannot say "may comment on issues, but only in this
-   one repository and only with this method"; a delegated fetch through vaultkeeper can, because each call's
+   — policy **more granular than the target system itself can express**. GitHub's permission model cannot say "may comment on issues, but not edit, close or label them"; a delegated fetch through vaultkeeper can, because each call's
    method, host and path are evaluated against your policy before the key is used. This level requires the consuming tool to speak vaultkeeper — natively, through its SDKs,
    or over the keeper's local socket, which lets any tool in any language trade a lease for what it
    needs in one call.
@@ -191,7 +190,7 @@ It is one of the primary design cases. Each agent can hold its own key and a tok
 operations it may perform on which secrets, narrowed from what its supervisor holds. Agents need
 credentials but must not *hold* them in any durable way; some agents (e.g. an adjudicator that signs
 policy-change proposals) need signing identities that the agents they govern cannot extract or
-invoke. vaultkeeper's answer: keys born inside a backend and never exported; signatures produced
+invoke. vaultkeeper's answer: keys born inside a backend that vaultkeeper never reveals; signatures produced
 backend-side; session-scoped signing leases issued at harness launch; and honest documentation that
 *non-invocability* additionally requires OS-level isolation between the privileged harness and the
 processes it governs — custody cannot substitute for process isolation, and we say so.
