@@ -34,6 +34,46 @@ pub fn vaultkeeper_keeper::daemon::Daemon::wait(self) -> std::io::error::Result<
 impl core::ops::drop::Drop for vaultkeeper_keeper::daemon::Daemon
 pub fn vaultkeeper_keeper::daemon::Daemon::drop(&mut self)
 pub fn vaultkeeper_keeper::daemon::exchange(&std::path::Path, &vaultkeeper_keeper::daemon::Request) -> std::io::error::Result<vaultkeeper_keeper::daemon::Response>
+pub mod vaultkeeper_keeper::lease
+pub enum vaultkeeper_keeper::lease::LeaseError
+pub vaultkeeper_keeper::lease::LeaseError::DuplicateToken
+pub vaultkeeper_keeper::lease::LeaseError::Ended
+pub vaultkeeper_keeper::lease::LeaseError::Exhausted
+pub vaultkeeper_keeper::lease::LeaseError::InvalidLease
+pub vaultkeeper_keeper::lease::LeaseError::InvalidReservation
+pub vaultkeeper_keeper::lease::LeaseError::Unavailable
+impl core::error::Error for vaultkeeper_keeper::lease::LeaseError
+impl core::fmt::Display for vaultkeeper_keeper::lease::LeaseError
+pub fn vaultkeeper_keeper::lease::LeaseError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub enum vaultkeeper_keeper::lease::LeaseState
+pub vaultkeeper_keeper::lease::LeaseState::Exhausted
+pub vaultkeeper_keeper::lease::LeaseState::Expired
+pub vaultkeeper_keeper::lease::LeaseState::Live
+pub vaultkeeper_keeper::lease::LeaseState::Revoked
+pub struct vaultkeeper_keeper::lease::Lease
+pub vaultkeeper_keeper::lease::Lease::asset: alloc::string::String
+pub vaultkeeper_keeper::lease::Lease::expires_at: u64
+pub vaultkeeper_keeper::lease::Lease::issued_under: alloc::vec::Vec<u8>
+pub vaultkeeper_keeper::lease::Lease::operation: alloc::string::String
+pub vaultkeeper_keeper::lease::Lease::policy: alloc::vec::Vec<u8>
+pub vaultkeeper_keeper::lease::Lease::subject: alloc::string::String
+pub vaultkeeper_keeper::lease::Lease::use_limit: u64
+pub struct vaultkeeper_keeper::lease::LeaseInspection
+pub vaultkeeper_keeper::lease::LeaseInspection::committed: u64
+pub vaultkeeper_keeper::lease::LeaseInspection::lease: vaultkeeper_keeper::lease::Lease
+pub vaultkeeper_keeper::lease::LeaseInspection::state: vaultkeeper_keeper::lease::LeaseState
+pub struct vaultkeeper_keeper::lease::LeaseLedger
+impl vaultkeeper_keeper::lease::LeaseLedger
+pub fn vaultkeeper_keeper::lease::LeaseLedger::inspect(&self, &str, u64) -> core::result::Result<vaultkeeper_keeper::lease::LeaseInspection, vaultkeeper_keeper::lease::LeaseError>
+pub fn vaultkeeper_keeper::lease::LeaseLedger::issue(&self, alloc::string::String, vaultkeeper_keeper::lease::Lease, u64) -> core::result::Result<(), vaultkeeper_keeper::lease::LeaseError>
+pub fn vaultkeeper_keeper::lease::LeaseLedger::new() -> Self
+pub fn vaultkeeper_keeper::lease::LeaseLedger::refund(&self, vaultkeeper_keeper::lease::Reservation) -> core::result::Result<(), vaultkeeper_keeper::lease::LeaseError>
+pub fn vaultkeeper_keeper::lease::LeaseLedger::release<T>(&self, vaultkeeper_keeper::lease::Reservation, impl core::ops::function::FnOnce() -> u64, impl core::ops::function::FnOnce() -> T) -> core::result::Result<T, vaultkeeper_keeper::lease::LeaseError>
+pub fn vaultkeeper_keeper::lease::LeaseLedger::reserve(&self, &str, u64) -> core::result::Result<vaultkeeper_keeper::lease::Reservation, vaultkeeper_keeper::lease::LeaseError>
+pub fn vaultkeeper_keeper::lease::LeaseLedger::revoke(&self, &str) -> core::result::Result<(), vaultkeeper_keeper::lease::LeaseError>
+pub fn vaultkeeper_keeper::lease::LeaseLedger::void(&self, vaultkeeper_keeper::lease::Reservation) -> core::result::Result<(), vaultkeeper_keeper::lease::LeaseError>
+pub fn vaultkeeper_keeper::lease::LeaseLedger::yielded(&self, vaultkeeper_keeper::lease::Reservation) -> core::result::Result<(), vaultkeeper_keeper::lease::LeaseError>
+pub struct vaultkeeper_keeper::lease::Reservation
 #[non_exhaustive] pub enum vaultkeeper_keeper::Decision
 pub vaultkeeper_keeper::Decision::Allow
 pub vaultkeeper_keeper::Decision::Deny
