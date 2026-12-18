@@ -424,23 +424,27 @@ export class HostCustody {
       )
       const audit = { recordAudit: (line: string) => appendKeeperAudit(directory, line) }
       if (typeof select !== 'function') {
-        const signing = this.backend.signing
-        if (signing === undefined) {
-          throw new VaultError('The host backend does not support signing custody.')
+        // Resolve the port only during an audited keeper callback: even a lazy
+        // backend property can fail and must follow the callback failure path.
+        const signing = (): HostSigningBackend => {
+          const port = this.backend.signing
+          if (port === undefined)
+            throw new VaultError('The host backend does not support signing custody.')
+          return port
         }
         const signingHost = {
           ...host,
-          signingSuites: () => invoke(() => signing.signingSuites()),
+          signingSuites: () => invoke(() => signing().signingSuites()),
           generateSigningKey: (authorizedId: string, suite: HostSigningPublicKey['algorithm']) =>
-            invoke(() => signing.generateSigningKey(originalId(authorizedId), suite)),
+            invoke(() => signing().generateSigningKey(originalId(authorizedId), suite)),
           getPublicKey: (authorizedId: string) =>
-            invoke(() => signing.getPublicKey(originalId(authorizedId))),
+            invoke(() => signing().getPublicKey(originalId(authorizedId))),
           signForKey: (
             authorizedId: string,
             kid: string,
             suite: HostSigningPublicKey['algorithm'],
             input: Uint8Array,
-          ) => invoke(() => signing.signForKey(originalId(authorizedId), kid, suite, input)),
+          ) => invoke(() => signing().signForKey(originalId(authorizedId), kid, suite, input)),
         }
         const result: unknown = await wasm.runHostSigning(
           signingHost,

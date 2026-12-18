@@ -49,6 +49,30 @@ await test('a backend may transfer the custody bytes after committing a write', 
   assert.deepEqual(stored, new Uint8Array([1, 2, 3]))
 })
 
+await test('a throwing signing port is redacted and recorded as a backend failure', async (t) => {
+  const { dir, path } = await auditFixture(t)
+  const custody = new HostCustody(
+    {
+      type: 'test',
+      displayName: 'Test',
+      store: () => Promise.resolve(),
+      delete: () => Promise.resolve(),
+      exists: () => Promise.resolve(false),
+      get signing(): never {
+        throw new Error('distinctive private signing detail')
+      },
+    },
+    dir,
+  )
+  await assert.rejects(custody.getSigningPublicKey('key'), (error: unknown) => {
+    assert.ok(error instanceof VaultError)
+    assert.doesNotMatch(String(error), /distinctive private signing detail/)
+    assert.equal(error.cause, undefined)
+    return true
+  })
+  assert.match(await readFile(path, 'utf8'), /"outcome":"backend-failed"/)
+})
+
 await test('capability inspection preserves the backend report and its extensions', async (t) => {
   const { dir } = await auditFixture(t)
   const report = {
