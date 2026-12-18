@@ -287,7 +287,19 @@ fn parse(signed: &SignedStatement, revoke: bool) -> Result<Parsed<'_>, Refusal> 
         return Err(BAD);
     }
     let body: Value = serde_json::from_str(&signed.payload).map_err(|_| BAD)?;
-    if body.get("v").is_none() || body.get("typ").is_none() || canonical(&body) != signed.payload {
+    if canonical(&body) != signed.payload {
+        return Err(BAD);
+    }
+    let valid = if revoke {
+        fields(&body, &[&["v", "typ"][..], REVOCATION].concat(), &[]) && revocation_fields(&body)
+    } else {
+        fields(
+            &body,
+            &[&["v", "typ", "count", "root"][..], APPROVAL].concat(),
+            OPTIONAL,
+        ) && approval_fields(&body)
+    };
+    if !valid {
         return Err(BAD);
     }
     if body["v"] != 1
@@ -299,20 +311,6 @@ fn parse(signed: &SignedStatement, revoke: bool) -> Result<Parsed<'_>, Refusal> 
             }
     {
         return Err("unsupported-version");
-    }
-    let valid = if revoke {
-        fields(&body, &[&["v", "typ"][..], REVOCATION].concat(), &[]) && revocation_fields(&body)
-    } else {
-        fields(
-            &body,
-            &[&["v", "typ", "count", "root"][..], APPROVAL].concat(),
-            OPTIONAL,
-        ) && approval_fields(&body)
-            && integer(&body["count"]).is_some()
-            && hash_bytes(&body["root"]).is_some()
-    };
-    if !valid {
-        return Err(BAD);
     }
     Ok(Parsed {
         body,
@@ -417,8 +415,12 @@ fn proof_root(
 
 fn verify_proof(seal: &Seal, body: &Value) -> Option<()> {
     let count = usize::try_from(integer(&body["count"])?).ok()?;
-    let index = usize::try_from(integer(&seal.proof["index"])?).ok()?;
-    if !(1..=4096).contains(&count) || index >= count || seal.proof["size"] != body["count"] {
+    let index = seal.proof["index"].as_f64()?;
+    if !(1..=4096).contains(&count)
+        || !(0.0..count as f64).contains(&index)
+        || index.fract() != 0.0
+        || seal.proof["size"] != body["count"]
+    {
         return None;
     }
     let siblings = seal.proof["siblings"].as_array()?;
@@ -430,7 +432,7 @@ fn verify_proof(seal: &Seal, body: &Value) -> Option<()> {
         .map(hash_bytes)
         .collect::<Option<Vec<_>>>()?
         .into_iter();
-    let root = proof_root(index, count, leaf(&seal.subject), &mut siblings)?;
+    let root = proof_root(index as usize, count, leaf(&seal.subject), &mut siblings)?;
     (siblings.next().is_none() && hash_bytes(&body["root"])? == root).then_some(())
 }
 
@@ -442,10 +444,10 @@ pub fn verify_seal(
     config: &VerificationConfig,
 ) -> Result<(), VerificationError> {
     let revocations = load_revocations(config)?;
-    let parsed = parse(&seal.statement, false)?;
     if !subject(&seal.subject) || !fields(&seal.proof, &["index", "size", "siblings"], &[]) {
         return Err("seal-malformed".into());
     }
+    let parsed = parse(&seal.statement, false)?;
     let pin = authenticate(&parsed, &config.pins, "approve")?;
     let body = &parsed.body;
     if !pin

@@ -6,6 +6,7 @@ import vector from './verification.json' with { type: 'json' }
 for (const entry of vector.cases) {
   test(entry.name, () => {
     const seal = { ...vector.seal, ...entry.seal }
+    if (entry.proofJson !== undefined) seal.proof = JSON.parse(entry.proofJson)
     const { revocations, ...settings } = entry.config
     const config = {
       ...vector.config,

@@ -12,11 +12,15 @@ fn vectors() -> Value {
 #[test]
 fn shared_seal_verification() {
     let vector = vectors();
+    let mut failures = Vec::new();
     for case in vector["cases"].as_array().unwrap() {
         let mut seal = vector["seal"].clone();
         seal.as_object_mut()
             .unwrap()
             .extend(case["seal"].as_object().unwrap().clone());
+        if let Some(proof) = case["proofJson"].as_str() {
+            seal["proof"] = serde_json::from_str(proof).unwrap();
+        }
         let mut settings = vector["config"].clone();
         settings
             .as_object_mut()
@@ -48,8 +52,15 @@ fn shared_seal_verification() {
             Err(VerificationError::Refused(code)) => Some(code),
             Err(VerificationError::InvalidRevocationSet) => Some("load-error"),
         };
-        assert_eq!(code, case["expected"].as_str(), "{}", case["name"]);
+        let expected = case["expected"].as_str();
+        if code != expected {
+            failures.push(format!(
+                "{}: expected {expected:?}, got {code:?}",
+                case["name"]
+            ));
+        }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]

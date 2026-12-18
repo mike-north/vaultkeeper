@@ -286,18 +286,15 @@ function parse(statement: SignedStatement, revoke: boolean): Parsed | Refusal {
       canonical(body) !== statement.payload
     )
       return 'seal-malformed'
-    if (!Object.hasOwn(body, 'v') || !Object.hasOwn(body, 'typ')) return 'seal-malformed'
-    if (body.v !== 1 || body.typ !== (revoke ? 'vk.revocation' : 'vk.change-set'))
-      return 'unsupported-version'
     if (
       revoke
         ? !fields(body, ['v', 'typ', ...revocation]) || !revocationFields(body)
         : !fields(body, ['v', 'typ', ...approval, 'root', 'count'], optional) ||
-          !approvalFields(body) ||
-          !integer(body.count) ||
-          !decode(body.root, 48)
+          !approvalFields(body)
     )
       return 'seal-malformed'
+    if (body.v !== 1 || body.typ !== (revoke ? 'vk.revocation' : 'vk.change-set'))
+      return 'unsupported-version'
     return { body, header, input: Buffer.from(`${encoded ?? ''}.${statement.payload}`), signature }
   } catch {
     return 'seal-malformed'
@@ -407,10 +404,10 @@ export function verifySeal(
   config: VerificationConfig,
 ): Refusal | null {
   const revocations = loadRevocations(config)
-  const parsed = parse(seal, false)
-  if (typeof parsed === 'string') return parsed
   if (!subject(seal.subject) || !fields(seal.proof, ['index', 'size', 'siblings']))
     return 'seal-malformed'
+  const parsed = parse(seal, false)
+  if (typeof parsed === 'string') return parsed
   const pin = authenticate(parsed, config.pins, 'approve')
   if (typeof pin === 'string') return pin
   const { body } = parsed
@@ -447,7 +444,8 @@ export function verifySeal(
     hashes.push(bytes)
   }
   const root = proofRoot(index, body.count, leaf(seal.subject), hashes)
-  if (root?.toString('base64url') !== body.root || hashes.length !== 0) return 'proof-invalid'
+  if (!root || root.toString('base64url') !== body.root || hashes.length !== 0)
+    return 'proof-invalid'
   if (Buffer.from(digest).toString('base64url') !== seal.subject.digest) return 'digest-mismatch'
   const verifiedSubject = seal.subject
   for (const rev of revocations) {
