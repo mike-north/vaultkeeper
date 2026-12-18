@@ -29,6 +29,7 @@ three states.
 | The trust anchor is a custody capability: sign and verify, with an identity that an agent cannot silently replace. | 2026-12-16 | §2.4 |
 | The keeper is a long-running background daemon, authorized once with the owner key. | 2026-12-17 | §6.3 |
 | The CLI has one mode, talking to the daemon. It installs and starts the daemon itself when needed. The goal is no ceremony, not no daemon. | 2026-12-17 | §1.1, §6.3 |
+| The daemon is long-lived as a user service, or short-lived when the CLI spawns it for a CI job. Both listen on a socket and speak one protocol. | 2026-12-17 | §6.3 |
 | A set of environment variables is only a grouping. Each variable has a readable name, an opaque placeholder and its own policy. There is no set-wide policy. | 2026-12-17 | §4.1 |
 | Counted limits (uses and token budgets) live only in the keeper's memory, and no usage count is persisted. A restart ends them and fails closed. | 2026-12-17 | §6.2 |
 | Policy is an ordinary file on disk. The vault holds only the owner-signed hash of the approved policy, and the keeper refuses a file that does not match. `vaultkeeper policy apply` signs and records a new one. Secrecy of policy is not a goal. | 2026-12-17 | §5.5.6 |
@@ -599,8 +600,12 @@ set the daemon up or start it by hand.** A restart can still ask them to unlock 
 is installed (a launchd agent or a systemd user service) and running, then executes. That covers first use, a
 reboot and a daemon that was removed. Running without a daemon is not a default mode.
 
+**Two lifetimes, one protocol** (decided 2026-12-17). The daemon runs as a service on a Unix socket, or, in a CI
+job, is spawned by the CLI and lives only as long as the job. Both listen on a socket and speak the same
+protocol, so there is one code path and one set of tests. Only who starts it and how long it lives differ.
+
 A daemon that was restarted has an empty ledger (§6.2) and needs the vault unlocked. What an automatic restart
-needs from the owner key, and whether CI or library-only use gets a reduced mode, are open (§10). The embedded
+needs from the owner key, and what library-only use does, are open (§10). The embedded
 and supervisor rows above describe what a keeper in those places would reach, not a mode of the CLI.
 
 ### 6.4 Invariants
@@ -737,7 +742,7 @@ reference.
 | 1 | Decided 2026-12-17: the background daemon (§6.3). | — | — |
 | 2 | Is there a caller that needs a lease redeemed where no keeper is running? | None was found. If one exists, add an encrypted export to custody and do not call it a lease. | §6.5 |
 | 3 | Decided 2026-12-17: a set is a grouping only, with policy per variable (§4.1). Are backend-side collections an optional capability? | Yes. | §8.2 step 5. Not specified here. |
-| 4 | Is there a reduced mode with no daemon for CI or for library-only use? | Decide with the first CI user. A CI runner may have no launchd or systemd user session. | §6.3, §8.2 |
+| 4 | Does code that links the library with no daemon keep working, or must it talk to one? | Decide with the first such consumer. | §6.3, §8.2 |
 | 5 | Where does the hash record live so that a process of the same user cannot put back an older one? | Accept it in the Default tier and say so. Stronger tiers close it. | §5.5.6 |
 | 6 | Does `policy apply` come with the daemon (C)? | Yes. The daemon needs it to enforce anything beyond the floor. | §8.2 |
 | 7 | How is a placeholder read from an environment pipe later resolved, given that the reader is unknown? | Settle it with the way a placeholder is bound to its caller, still to be designed. | §4.4 |
