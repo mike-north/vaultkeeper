@@ -117,6 +117,8 @@ import { InvalidTokenError, VaultError, mapWasmError } from './errors.js'
 import { appendKeeperAudit, auditDirectory } from './node-audit.js'
 import { Buffer } from 'node:buffer'
 import { types } from 'node:util'
+import { createDecipheriv } from 'node:crypto'
+import type { KeyObject } from 'node:crypto'
 import type { HostCustodyOperation } from '../wasm/vaultkeeper_wasm.js'
 
 // The WASM module types
@@ -158,6 +160,8 @@ export interface HostCustodyBackend extends Pick<
 > {
   /** Publish a value using the backend's encoding of the supplied bytes. */
   store(id: string, value: Uint8Array): Promise<void>
+  /** Read the named value as bytes, or return null for an absent secret. */
+  retrieve?(id: string): Promise<Uint8Array | null>
   /** Probe live capabilities. An omitted callback advertises no presence support. */
   getCapabilities?(): Promise<HostCustodyCapabilities>
   /** Signing custody for this configured backend, when supported. */
@@ -235,6 +239,15 @@ export class HostCustody {
       )
     }
     await this.#run((operations) => operations.Store, id, value, requirePresence)
+  }
+
+  /** Return custody bytes after the keeper acknowledges the decision and release. */
+  async retrieve(id: string): Promise<Uint8Array> {
+    const { result } = await this.#run((operations) => operations.Retrieve, id)
+    if (!types.isUint8Array(result)) {
+      throw new VaultError('The keeper returned an invalid secret read result.')
+    }
+    return result
   }
 
   /** Remove a named secret after the keeper acknowledges the deletion. */
@@ -371,6 +384,7 @@ export class HostCustody {
     }
     let failure: { cause: unknown } | undefined
     let capabilities: HostCustodyCapabilities | undefined
+    let scopedProbe = false
     const invoke = async <T>(callback: () => Promise<T>): Promise<T> => {
       try {
         return await callback()
@@ -409,18 +423,34 @@ export class HostCustody {
       },
       delete: (authorizedId: string) => invoke(() => this.backend.delete(originalId(authorizedId))),
       exists: (authorizedId: string) => invoke(() => this.backend.exists(originalId(authorizedId))),
-      getCapabilities: async () => {
-        const reported = await invoke<HostCustodyCapabilities>(
-          () => this.backend.getCapabilities?.() ?? Promise.resolve({ presencePerUse: false }),
-        )
-        const { presencePerUse, presenceEnforcedOperations } = reported
-        // The keeper validates only its known fields; callers receive the
-        // original report, including backend-specific extensions.
-        capabilities = reported
-        return presenceEnforcedOperations === undefined
-          ? { presencePerUse }
-          : { presencePerUse, presenceEnforcedOperations }
+      retrieve: async (authorizedId: string) => {
+        const result = this.backend.retrieve?.(originalId(authorizedId))
+        if (result === undefined) throw new VaultError('The host backend has no secret read port.')
+        return result
       },
+      getCapabilities: () =>
+        invoke(async () => {
+          const reported: HostCustodyCapabilities = (await this.backend.getCapabilities?.()) ?? {
+            presencePerUse: false,
+          }
+          const { presencePerUse, presenceEnforcedOperations } = reported
+          // Validate the array brand without widening its element type.
+          const arrayScope: boolean = Array.isArray(presenceEnforcedOperations)
+          const known =
+            presenceEnforcedOperations === undefined
+              ? { presencePerUse }
+              : {
+                  presencePerUse,
+                  // The keeper classifies malformed scope values as part of its decision.
+                  presenceEnforcedOperations: arrayScope
+                    ? [...presenceEnforcedOperations]
+                    : presenceEnforcedOperations,
+                }
+          // Scoped authorization preflights use the same facts as the keeper.
+          // Instance inspection still returns backend-specific extensions.
+          capabilities = scopedProbe ? known : reported
+          return known
+        }),
     }
 
     try {
@@ -472,23 +502,127 @@ export class HostCustody {
         )
         return { result, capabilities }
       }
+      const operation = select(wasm.HostCustodyOperation)
+      scopedProbe =
+        operation === wasm.HostCustodyOperation.ReadCapabilities ||
+        operation === wasm.HostCustodyOperation.SignCapabilities
       const result: unknown = await wasm.runHostCustody(
         host,
         audit,
-        select(wasm.HostCustodyOperation),
+        operation,
         boundId,
         value,
         requirePresence,
       )
       return { result, capabilities }
     } catch (error) {
-      if (failure !== undefined && typeof select === 'function') {
+      if (!scopedProbe && failure !== undefined && typeof select === 'function') {
         const wrapped = new VaultError('The host custody call failed. Check the backend and retry.')
         wrapped.cause = failure.cause
         throw wrapped
       }
       throw mapWasmError(error)
     }
+  }
+}
+
+/**
+ * Synchronous delivery of a sealed secret after SDK admission in Node.
+ * The trusted SDK supplies the exact original token and a private `dir` /
+ * `A256GCM` JWE carrying the admitted claims under a capability-scoped key.
+ * @public
+ */
+export class HostSealedSecret {
+  private constructor(
+    private readonly wasm: WasmBindings,
+    private readonly directory: string,
+    private readonly jwe: string,
+    private readonly sealed: string,
+    private readonly key: KeyObject,
+    private readonly asset: string,
+    private readonly deadline: number,
+  ) {}
+
+  /** Prepare the synchronous engine and resolve the audit directory. */
+  static async prepare(
+    configDir: string,
+    jwe: string,
+    sealed: string,
+    key: KeyObject,
+    asset: string,
+    deadline: number,
+  ): Promise<HostSealedSecret> {
+    return new HostSealedSecret(
+      await loadWasm(),
+      auditDirectory(configDir, process.platform === 'win32' ? 'win32' : 'posix', process.cwd()),
+      jwe,
+      sealed,
+      key,
+      asset,
+      deadline,
+    )
+  }
+
+  /** Open the admitted ciphertext after acknowledgement and check the deadline using the SDK clock. */
+  release(operation: 'read' | 'fetch' | 'exec', now: () => number): string {
+    const audit = { recordAudit: (line: string) => appendKeeperAudit(this.directory, line) }
+    const result = callSync<unknown>(() =>
+      this.wasm.releaseHostSealedSecret(
+        audit,
+        operation,
+        JSON.stringify(this.asset),
+        this.jwe,
+        () => {
+          if (now() >= this.deadline) return null
+          const value = openAdmittedSecret(this.sealed, this.asset, this.key, this.deadline)
+          return now() >= this.deadline ? null : value
+        },
+      ),
+    )
+    if (typeof result !== 'string')
+      throw new VaultError('The keeper returned an invalid sealed secret.')
+    return result
+  }
+}
+
+/** Reopen the private delivery ciphertext, preserving JavaScript string code units. */
+function openAdmittedSecret(jwe: string, asset: string, key: KeyObject, deadline: number): string {
+  const [header, encryptedKey, iv, ciphertext, tag] = jwe.split('.')
+  if (
+    header === undefined ||
+    encryptedKey !== '' ||
+    iv === undefined ||
+    ciphertext === undefined ||
+    tag === undefined
+  ) {
+    throw new VaultError('Invalid admitted sealed secret.')
+  }
+  const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(iv, 'base64url'), {
+    authTagLength: 16,
+  })
+  decipher.setAAD(Buffer.from(header, 'ascii'))
+  decipher.setAuthTag(Buffer.from(tag, 'base64url'))
+  const plaintext = decipher.update(Buffer.from(ciphertext, 'base64url'))
+  try {
+    decipher.final()
+    const claims: unknown = JSON.parse(new TextDecoder().decode(plaintext))
+    if (
+      typeof claims !== 'object' ||
+      claims === null ||
+      !('val' in claims) ||
+      typeof claims.val !== 'string' ||
+      claims.val.trim() === '' ||
+      ('kty' in claims && claims.kty !== 'secret') ||
+      !('sub' in claims) ||
+      claims.sub !== asset ||
+      !('exp' in claims) ||
+      claims.exp !== deadline
+    ) {
+      throw new VaultError('The sealed secret does not match its admission.')
+    }
+    return claims.val
+  } finally {
+    plaintext.fill(0)
   }
 }
 

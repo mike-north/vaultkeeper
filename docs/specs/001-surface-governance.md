@@ -321,14 +321,19 @@ capability probe. A probe establishes no presence evidence, and a failed or
 insufficient probe prevents the requested operation.
 
 The root `@vaultkeeper/wasm` export `HostCustody` takes a configured
-`HostCustodyBackend` and a Node audit directory. It drives store, delete,
+`HostCustodyBackend` and a Node audit directory. It drives store, retrieve, delete,
 existence, capability inspection, signing-key enrollment, public-key lookup and
 signing. It opens no sealed-token state. Capability
 inspection can be instance-wide or scoped to a named read or signing operation;
 scoped inspection records the target and operation in its digest. Store accepts
 bytes in the host backend's encoding, and the callback may use those
 bytes until it settles. The TypeScript SDK preserves its string-based backend
-API and translates engine refusals to its own error classes. Failure to
+API and translates engine refusals to its own error classes. The optional
+`retrieve(id)` host callback returns a byte view or `null` for a missing secret.
+The keeper records an allow before invoking the read port, takes ownership of
+a snapshot of the returned bytes, and acknowledges release before returning
+bytes to the SDK. The TypeScript SDK uses this port for `setup()` after
+executable trust and any requested live read-capability probe. Failure to
 acknowledge a custody decision surfaces as `AuthorizationDeniedError`.
 
 The native CLI and WASM bridge open sealed-token state with
@@ -362,6 +367,19 @@ consumes the handle. Published keys are loaded at `authorize()` as before. A fai
 withholds the value and voids the release when the sink can accept the void. The charge
 belongs to admission and remains spent. An `attemptId` correlates each WASM read's records.
 
+The TypeScript SDK binds the original JWE to a private ciphertext containing the
+admitted claims under a capability-scoped key. `authorize()` performs the
+existing authentication, key refresh and usage debit. A synchronous call to the keeper
+through `HostSealedSecret` acknowledges the decision and release before the
+adapter reopens the admitted ciphertext. The adapter checks the deadline at
+handoff, and delegated fetch and exec recheck their tokens at dispatch. The
+TypeScript CLI's `run` and `exec` use the same synchronous accessor before
+launch. Failed releases leave the admission debit in effect. The keeper
+length-frames the domain `vaultkeeper-ts-sealed-release-v1`, the operation
+(`read`, `fetch`, or `exec`), the JSON string encoding of the asset, and the
+original compact JWE. The log records the digest and attempt metadata. The
+`HostSealedSecret` adapter takes admission facts from a trusted Node SDK.
+
 An embedded WASM host must implement `WasmHostPlatform.recordAudit(line: string): true`.
 The keeper supplies a schema-versioned JSON line with its newline and no secret value or
 bearer token. The callback returns literal `true` synchronously after durable acceptance.
@@ -383,6 +401,8 @@ readers MUST skip a line that is not a complete JSON record.
 
 The Rust bridge uses `VaultKeeper::authorize_embedded_token` and the move-only `EmbeddedToken`
 for the existing handle system. The keeper's `EmbeddedRelease` gates synchronous handoff.
+`EmbeddedRelease::for_sdk` binds the TypeScript delivery operation and
+`release_to_host` gates the handoff while preserving the host's text encoding.
 `Keeper::read_embedded_secret` gates named custody reads while preserving typed backend
 failures. `AuditRecord::to_json_line` defines the shared native and WASM record encoding.
 

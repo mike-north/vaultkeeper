@@ -150,6 +150,20 @@ Inspect the public key after the keeper records the lookup decision.
 </td></tr>
 <tr><td>
 
+[retrieve(id)](./wasm.hostcustody.retrieve.md)
+
+
+</td><td>
+
+
+</td><td>
+
+Return custody bytes after the keeper acknowledges the decision and release.
+
+
+</td></tr>
+<tr><td>
+
 [sign(id, kid, suite, payload, requirePresence)](./wasm.hostcustody.sign.md)
 
 

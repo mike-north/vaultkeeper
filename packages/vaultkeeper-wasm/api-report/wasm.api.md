@@ -4,6 +4,8 @@
 
 ```ts
 
+import type { KeyObject } from 'node:crypto';
+
 // @public
 export class AccessorConsumedError extends VaultError {
     constructor(message: string);
@@ -134,6 +136,7 @@ export class HostCustody {
     getCapabilities(): Promise<HostCustodyCapabilities>;
     getCapabilitiesFor(id: string, operation: 'read' | 'sign'): Promise<HostCustodyCapabilities>;
     getSigningPublicKey(id: string): Promise<HostSigningPublicKey>;
+    retrieve(id: string): Promise<Uint8Array>;
     sign(id: string, kid: string, suite: string, payload: Uint8Array, requirePresence?: boolean): Promise<string>;
     store(id: string, value: Uint8Array, requirePresence?: boolean): Promise<void>;
 }
@@ -141,6 +144,7 @@ export class HostCustody {
 // @public
 export interface HostCustodyBackend extends Pick<HostSecretBackend, 'type' | 'displayName' | 'delete' | 'exists'> {
     getCapabilities?(): Promise<HostCustodyCapabilities>;
+    retrieve?(id: string): Promise<Uint8Array | null>;
     readonly signing?: HostSigningBackend;
     store(id: string, value: Uint8Array): Promise<void>;
 }
@@ -149,6 +153,12 @@ export interface HostCustodyBackend extends Pick<HostSecretBackend, 'type' | 'di
 export interface HostCustodyCapabilities {
     readonly presenceEnforcedOperations?: readonly ('read' | 'store' | 'delete' | 'sign')[];
     readonly presencePerUse: boolean;
+}
+
+// @public
+export class HostSealedSecret {
+    static prepare(configDir: string, jwe: string, sealed: string, key: KeyObject, asset: string, deadline: number): Promise<HostSealedSecret>;
+    release(operation: 'read' | 'fetch' | 'exec', now: () => number): string;
 }
 
 // @public

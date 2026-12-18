@@ -187,6 +187,17 @@ A configured host custody adapter driven by the Rust keeper. Each backend call r
 </td></tr>
 <tr><td>
 
+[HostSealedSecret](./wasm.hostsealedsecret.md)
+
+
+</td><td>
+
+Synchronous delivery of a sealed secret after SDK admission in Node. The trusted SDK supplies the exact original token and a private `dir` / `A256GCM` JWE carrying the admitted claims under a capability-scoped key.
+
+
+</td></tr>
+<tr><td>
+
 [IdentityMismatchError](./wasm.identitymismatcherror.md)
 
 

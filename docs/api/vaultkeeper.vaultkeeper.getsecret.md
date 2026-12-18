@@ -6,7 +6,7 @@
 
 Create a controlled-direct `SecretAccessor` from a capability token.
 
-The accessor wraps the secret in a single-use, auto-zeroing `Buffer`<!-- -->. The secret is accessible only through the `read()` callback while the JWE is live and is zeroed immediately after the callback returns.
+The accessor wraps the secret in a single-use, auto-zeroing `Buffer`<!-- -->. The secret is accessible only through the `read()` callback while the JWE is live and is zeroed immediately after the callback returns. `read()` synchronously requires keeper audit acknowledgement before the callback.
 
 **Signature:**
 

@@ -55,10 +55,18 @@ export class CapabilityToken {
 
 /** Issuer-bound authority and the data retained at each stage of its lifetime. */
 type CapabilityEntry = { readonly owner: symbol } & (
-  | { readonly kind: 'jwe'; readonly claims: VaultClaims; readonly deadline: number }
+  | {
+      readonly kind: 'jwe'
+      readonly claims: VaultClaims
+      readonly deadline: number
+      readonly release: SecretRelease | undefined
+    }
   | { readonly kind: 'signing'; readonly claims: SigningClaims }
   | { readonly kind: 'expired'; readonly deadline: number }
 )
+
+/** Synchronous, operation-specific handoff for a live secret capability. @internal */
+export type SecretRelease = (operation: 'read' | 'fetch' | 'exec') => string
 
 /** Token identity controls the lifetime of the private authorization record. */
 const claimsStore = new WeakMap<CapabilityToken, CapabilityEntry>()
@@ -76,17 +84,43 @@ function requireCapabilityEntry(token: CapabilityToken, owner: symbol): Capabili
 }
 
 /**
- * Create a capability token that wraps secret `claims`.
- * The claims are stored in a module-private `WeakMap` and cannot be reached
- * without calling `validateCapabilityToken`.
- * @param claims - Authorized secret claims.
+ * Create an issuer-bound capability containing only admission metadata and
+ * the optional keeper handoff. Plaintext stays out of the capability store.
+ * @param claims - Authenticated JWE claims.
  * @param owner - The issuing vault's private identity.
+ * @param release - The keeper handoff for an admitted secret token.
  * @internal
  */
-export function createCapabilityToken(claims: VaultClaims, owner: symbol): CapabilityToken {
+export function createCapabilityToken(
+  claims: VaultClaims,
+  owner: symbol,
+  release?: SecretRelease,
+): CapabilityToken {
   const token = new CapabilityToken()
-  claimsStore.set(token, { kind: 'jwe', owner, claims, deadline: claims.exp })
+  const { val: _value, ...metadata } = claims
+  claimsStore.set(token, { kind: 'jwe', owner, claims: metadata, deadline: claims.exp, release })
   return token
+}
+
+/** Recheck issuer and expiry before entering the synchronous keeper handoff. @internal */
+export function releaseCapabilitySecret(
+  token: CapabilityToken,
+  owner: symbol,
+  operation: Parameters<SecretRelease>[0],
+): string {
+  validateCapabilityToken(token, owner)
+  const entry = requireCapabilityEntry(token, owner)
+  if (entry.kind !== 'jwe' || entry.release === undefined) {
+    throw new AuthorizationDeniedError('This capability token does not authorize a secret value.')
+  }
+  try {
+    return entry.release(operation)
+  } catch (error) {
+    if (error instanceof TokenExpiredError) {
+      claimsStore.set(token, { kind: 'expired', owner, deadline: entry.deadline })
+    }
+    throw error
+  }
 }
 
 /**

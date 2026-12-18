@@ -11,6 +11,7 @@ export enum HostCustodyOperation {
     Capabilities = 3,
     ReadCapabilities = 4,
     SignCapabilities = 5,
+    Retrieve = 6,
 }
 
 /**
@@ -301,6 +302,12 @@ export function init(): void;
  * version this build does not know.
  */
 export function migrateStoreVault(key: Uint8Array, vault_json: string, marked: boolean): string;
+
+/**
+ * Run the Node sealed-token handoff only after synchronous audit acknowledgement.
+ * The Node wrapper holds the authenticated bytes and owns JS text decoding.
+ */
+export function releaseHostSealedSecret(audit_host: any, operation: string, asset: string, jwe: string, handoff: Function): any;
 
 /**
  * Bridge byte payloads and a synchronous audit callback into the keeper.

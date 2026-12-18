@@ -3,9 +3,12 @@ import { Buffer } from 'node:buffer'
 import type { HostCustody, HostSigningBackend } from '@vaultkeeper/wasm'
 import {
   AuthorizationDeniedError,
+  DecryptionError,
+  FilesystemError,
   InvalidAlgorithmError,
   InvalidKeyMaterialError,
   NotCapableError,
+  SecretNotFoundError,
   VaultError,
 } from '../errors.js'
 import { getBackendCapabilities, isSigningBackend, type SecretBackend } from './types.js'
@@ -19,7 +22,7 @@ import { getBackendCapabilities, isSigningBackend, type SecretBackend } from './
 export async function useKeeperCustody<T>(
   backend: SecretBackend,
   configDir: string,
-  operation: (custody: HostCustody) => Promise<T>,
+  operation: (custody: HostCustody, backendType: () => string) => Promise<T>,
 ): Promise<T> {
   // Preserve CommonJS consumers and avoid initializing WASM on key-only paths.
   const engine = await import('@vaultkeeper/wasm').catch(() => {
@@ -27,11 +30,15 @@ export async function useKeeperCustody<T>(
       'Could not load the keeper engine. Reinstall vaultkeeper and its WASM dependency, then retry.',
     )
   })
+  // The SDK owns this UTF-16 copy until the engine finishes the read.
+  let readBytes: Buffer | undefined
+  let backendType = 'custom'
   const custody = new engine.HostCustody(
     {
       // Read lazily, inside the engine's typed error boundary.
       get type() {
-        return backend.type
+        backendType = backend.type
+        return backendType
       },
       get displayName() {
         return backend.displayName
@@ -44,6 +51,17 @@ export async function useKeeperCustody<T>(
       },
       delete: (id) => backend.delete(id),
       exists: (id) => backend.exists(id),
+      retrieve: async (id) => {
+        try {
+          const value = await backend.retrieve(id)
+          if (typeof value !== 'string') throw new VaultError('The custody value must be a string.')
+          readBytes = Buffer.from(value, 'utf16le')
+          return readBytes
+        } catch (error) {
+          if (error instanceof SecretNotFoundError) return null
+          throw error
+        }
+      },
       getCapabilities: () => getBackendCapabilities(backend),
       // Resolve host members only inside the keeper's audited callback.
       get signing(): HostSigningBackend {
@@ -67,10 +85,29 @@ export async function useKeeperCustody<T>(
     configDir,
   )
   try {
-    return await operation(custody)
+    return await operation(custody, () => backendType)
   } catch (error) {
     if (error instanceof engine.AuthorizationDeniedError) {
       throw new AuthorizationDeniedError(error.message)
+    }
+    if (error instanceof engine.SecretNotFoundError) {
+      throw new SecretNotFoundError(error.message)
+    }
+    if (error instanceof engine.DecryptionError) {
+      throw new DecryptionError(error.message, error.path ?? configDir)
+    }
+    if (error instanceof engine.FilesystemError) {
+      // The engine only forwards recognized errno metadata for the requested asset.
+      const cause =
+        error.code === undefined
+          ? undefined
+          : Object.assign(new VaultError(error.message), { code: error.code })
+      throw new FilesystemError(
+        error.message,
+        error.path ?? configDir,
+        error.permission ?? 'read',
+        cause,
+      )
     }
     if (error instanceof engine.InvalidAlgorithmError) {
       throw new InvalidAlgorithmError(error.message, error.algorithm ?? 'unknown', [
@@ -83,7 +120,7 @@ export async function useKeeperCustody<T>(
     if (error instanceof engine.NotCapableError) {
       throw new NotCapableError(
         error.message,
-        error.backendType ?? backend.type,
+        error.backendType ?? backendType,
         error.capability ?? 'presencePerUse',
       )
     }
@@ -96,5 +133,7 @@ export async function useKeeperCustody<T>(
     throw new VaultError(
       'The keeper could not complete the custody request. Check the backend and audit log, then retry.',
     )
+  } finally {
+    readBytes?.fill(0)
   }
 }

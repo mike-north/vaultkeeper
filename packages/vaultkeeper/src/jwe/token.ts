@@ -59,6 +59,7 @@ export async function createToken(
     return await new CompactEncrypt(plaintext).setProtectedHeader(header).encrypt(operationKey)
   } finally {
     operationKey.fill(0)
+    plaintext.fill(0)
   }
 }
 
@@ -209,6 +210,7 @@ export async function decryptToken(key: Uint8Array, jwe: string): Promise<VaultC
 
   let parsed: unknown
   const json = new TextDecoder().decode(plaintext)
+  plaintext.fill(0)
   try {
     parsed = JSON.parse(json)
   } catch {

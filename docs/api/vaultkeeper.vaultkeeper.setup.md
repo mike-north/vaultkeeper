@@ -78,6 +78,8 @@ Compact JWE string
 
 [IdentityMismatchError](./vaultkeeper.identitymismatcherror.md) If `executablePath`<!-- -->'s current hash no longer matches a previously approved value (TOFU conflict).
 
+[AuthorizationDeniedError](./vaultkeeper.authorizationdeniederror.md) If the keeper cannot record the custody read decision or release.
+
 [FilesystemError](./vaultkeeper.filesystemerror.md) If the persisted token key store cannot be checked or read, if `executablePath` cannot be read or hashed for verification, or the trust manifest cannot be read or written while recording the executable.
 
 [DecryptionError](./vaultkeeper.decryptionerror.md) If changed token keys cannot be authenticated or decoded.

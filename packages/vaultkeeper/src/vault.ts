@@ -50,6 +50,7 @@ import {
   CapabilityToken,
   createCapabilityToken,
   createSigningCapabilityToken,
+  releaseCapabilitySecret,
   requireSigningCapabilityClaims,
   validateCapabilityToken,
   isSigningClaims,
@@ -57,6 +58,7 @@ import {
 import { delegatedFetch } from './access/delegated-fetch.js'
 import { delegatedExec } from './access/delegated-exec.js'
 import { createSecretAccessor } from './access/controlled-direct.js'
+import { prepareKeeperSecret } from './access/keeper-secret.js'
 import { verifyDetachedJws } from './access/jws.js'
 import { runDoctor } from './doctor/runner.js'
 import type { RunDoctorOptions } from './doctor/runner.js'
@@ -542,7 +544,7 @@ export class VaultKeeper {
     if (this.#backendInjected && this.#backend !== undefined) {
       // An injected backend wins over config resolution (see init()); report
       // its declared type, falling back to a stable sentinel if it declares none.
-      return VaultKeeper.#resolveBackendTypeHint(this.#backend)
+      return VaultKeeper.#resolveBackendTypeHint(this.#backend.type)
     }
     const firstEnabled = this.#config.backends.find((b) => b.enabled)
     if (firstEnabled === undefined) {
@@ -709,6 +711,8 @@ export class VaultKeeper {
    *   the retired legacy `'dev'` opt-out sentinel (use `skipTrust: true`).
    * @throws {@link IdentityMismatchError} If `executablePath`'s current hash no
    *   longer matches a previously approved value (TOFU conflict).
+   * @throws {@link AuthorizationDeniedError} If the keeper cannot record the
+   *   custody read decision or release.
    * @throws {@link FilesystemError} If the persisted token key store cannot be
    *   checked or read, if `executablePath` cannot be read or hashed
    *   for verification, or the trust manifest cannot be read or written while
@@ -747,12 +751,27 @@ export class VaultKeeper {
       options.requirePresencePerUse,
     )
 
-    const backendType = VaultKeeper.#resolveBackendTypeHint(backend, options.backendType)
     const ttlMinutes = options.ttlMinutes ?? this.#config.defaults.ttlMinutes
     const trustTier = options.trustTier ?? this.#config.defaults.trustTier
     const useLimit = options.useLimit ?? null
 
-    const secretValue = await backend.retrieve(secretName)
+    const { secretValue, backendType } = await useKeeperCustody(
+      backend,
+      this.#configDir,
+      async (custody, getBackendType) => {
+        const bytes = await custody.retrieve(secretName)
+        try {
+          return {
+            secretValue: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString(
+              'utf16le',
+            ),
+            backendType: VaultKeeper.#resolveBackendTypeHint(getBackendType(), options.backendType),
+          }
+        } finally {
+          bytes.fill(0)
+        }
+      },
+    )
 
     // Keep minted issue times at whole-second precision, as in native tokens.
     const now = Math.floor(tokenExpiryTime())
@@ -815,7 +834,7 @@ export class VaultKeeper {
     options: AuthorizeOptions = {},
   ): Promise<{ token: CapabilityToken; vaultResponse: VaultResponse }> {
     const kid = extractKid(jwe)
-    const { claims, vaultResponse } = await this.#withFreshTokenKeys(async () => {
+    const { claims, vaultResponse, release } = await this.#withFreshTokenKeys(async () => {
       const { claims, keyStatus } = await this.#decryptWithKeyResolution(jwe, kid)
       // Callers that cannot enforce a shared budget must reject before accounting
       // or returning any capability, including when a previous key needs refresh.
@@ -829,7 +848,11 @@ export class VaultKeeper {
         const currentKey = this.#keyManager.getCurrentKey()
         vaultResponse.rotatedJwt = await createToken(currentKey.key, claims, { kid: currentKey.id })
       }
-      return { claims, vaultResponse }
+      const release =
+        claims.kty === 'signing-key'
+          ? undefined
+          : await prepareKeeperSecret(this.#configDir, jwe, claims)
+      return { claims, vaultResponse, release }
     })
 
     // Recheck after any refresh. Validation and accounting share a time snapshot
@@ -864,7 +887,10 @@ export class VaultKeeper {
       nextUsageExpiry = Math.min(nextUsageExpiry, expiresAt)
     }
 
-    return { token: createCapabilityToken(claims, this.#capabilityOwner), vaultResponse }
+    return {
+      token: createCapabilityToken(claims, this.#capabilityOwner, release),
+      vaultResponse,
+    }
   }
 
   /**
@@ -912,7 +938,7 @@ export class VaultKeeper {
    * @returns A detached `Response` with best-effort redacted metadata and
    *   the vault metadata (`vaultResponse`).
    * @throws {AuthorizationDeniedError} If the token map is empty, or any token
-   *   is invalid or was not created by this vault instance.
+   *   is invalid, belongs to another vault, or lacks keeper acknowledgement for release.
    * @throws {TokenExpiredError} If any token reaches its JWE deadline before
    *   dispatch.
    * @throws {VaultError} If a named placeholder references an unknown
@@ -926,7 +952,7 @@ export class VaultKeeper {
     token: CapabilityToken | SecretTokenMap,
     request: FetchRequest,
   ): Promise<{ response: Response; vaultResponse: VaultResponse }> {
-    const { secrets, beforeDispatch } = this.#resolveSecrets(token)
+    const { secrets, beforeDispatch } = this.#resolveSecrets(token, 'fetch')
     const response = await delegatedFetch(secrets, request, beforeDispatch)
     return {
       response,
@@ -963,7 +989,7 @@ export class VaultKeeper {
    * @returns The command result (`stdout`, `stderr`, `exitCode`) together with
    *   the vault metadata (`vaultResponse`).
    * @throws {AuthorizationDeniedError} If the token map is empty, or any token
-   *   is invalid or was not created by this vault instance.
+   *   is invalid, belongs to another vault, or lacks keeper acknowledgement for release.
    * @throws {TokenExpiredError} If any token reaches its JWE deadline before
    *   dispatch.
    * @throws {ExecError} If the command cannot be started (e.g. ENOENT),
@@ -974,7 +1000,7 @@ export class VaultKeeper {
     token: CapabilityToken | SecretTokenMap,
     request: ExecRequest,
   ): Promise<{ result: ExecResult; vaultResponse: VaultResponse }> {
-    const { secrets, beforeDispatch } = this.#resolveSecrets(token)
+    const { secrets, beforeDispatch } = this.#resolveSecrets(token, 'exec')
     const result = await delegatedExec(secrets, request, beforeDispatch)
     return {
       result,
@@ -987,7 +1013,8 @@ export class VaultKeeper {
    *
    * The accessor wraps the secret in a single-use, auto-zeroing `Buffer`. The
    * secret is accessible only through the `read()` callback while the JWE
-   * is live and is zeroed immediately after the callback returns.
+   * is live and is zeroed immediately after the callback returns. `read()`
+   * synchronously requires keeper audit acknowledgement before the callback.
    *
    * @param token - A `CapabilityToken` obtained from `authorize()`.
    * @returns A `SecretAccessor` that can be read exactly once.
@@ -999,7 +1026,7 @@ export class VaultKeeper {
   getSecret(token: CapabilityToken): SecretAccessor {
     this.#requireReadableSecret(token)
     return createSecretAccessor(
-      () => this.#requireReadableSecret(token),
+      () => releaseCapabilitySecret(token, this.#capabilityOwner, 'read'),
       () => {
         validateCapabilityToken(token, this.#capabilityOwner)
       },
@@ -1007,7 +1034,7 @@ export class VaultKeeper {
   }
 
   /** Resolve live, same-vault secret claims for direct access. */
-  #requireReadableSecret(token: CapabilityToken): string {
+  #requireReadableSecret(token: CapabilityToken): void {
     const claims = validateCapabilityToken(token, this.#capabilityOwner)
     // Defense in depth: a signing-key token carries no secret and must never be
     // read through the secret-access path.
@@ -1028,16 +1055,6 @@ export class VaultKeeper {
           'it cannot be read with getSecret(). Use sign() instead.',
       )
     }
-    // Distinct from the lease case above: a secret-kind token with no `val`
-    // is malformed (validateClaims requires a non-empty `val` for secret
-    // claims), so report it as such rather than mislabeling it a signing key.
-    if (claims.val === undefined) {
-      throw new AuthorizationDeniedError(
-        'This capability token does not carry a secret value — ' +
-          'it is malformed or was not minted as a secret token.',
-      )
-    }
-    return claims.val
   }
 
   /**
@@ -1245,14 +1262,19 @@ export class VaultKeeper {
     if (require !== true) {
       return
     }
-    const capabilities = await useKeeperCustody(backend, this.#configDir, (custody) =>
-      custody.getCapabilitiesFor(target, operation),
+    const { capabilities, backendType } = await useKeeperCustody(
+      backend,
+      this.#configDir,
+      async (custody, getBackendType) => ({
+        capabilities: await custody.getCapabilitiesFor(target, operation),
+        backendType: getBackendType(),
+      }),
     )
     if (!capabilities.presencePerUse) {
       throw new NotCapableError(
         `This operation required presence-per-use, but the active backend ` +
-          `('${backend.type}') cannot guarantee it. ${PRESENCE_PER_USE_QUALIFYING_BACKENDS}`,
-        backend.type,
+          `('${backendType}') cannot guarantee it. ${PRESENCE_PER_USE_QUALIFYING_BACKENDS}`,
+        backendType,
         'presencePerUse',
       )
     }
@@ -1264,9 +1286,9 @@ export class VaultKeeper {
     if (enforced !== undefined && !enforced.includes(operation)) {
       throw new NotCapableError(
         `This '${operation}' operation required presence-per-use, but the active backend ` +
-          `('${backend.type}') only enforces a fresh per-use action for ` +
+          `('${backendType}') only enforces a fresh per-use action for ` +
           `[${enforced.join(', ')}] — not '${operation}'. ${PRESENCE_PER_USE_QUALIFYING_BACKENDS}`,
-        backend.type,
+        backendType,
         'presencePerUse',
       )
     }
@@ -1489,7 +1511,10 @@ export class VaultKeeper {
   // ---------------------------------------------------------------------------
 
   /** Snapshot at least one of this vault's authorized secrets and recheck their leases at dispatch. */
-  #resolveSecrets(token: CapabilityToken | SecretTokenMap): {
+  #resolveSecrets(
+    token: CapabilityToken | SecretTokenMap,
+    operation: 'fetch' | 'exec',
+  ): {
     secrets: string | Record<string, string>
     beforeDispatch: () => void
   } {
@@ -1512,7 +1537,11 @@ export class VaultKeeper {
 
     if (token instanceof CapabilityToken) {
       capabilities.push(token)
-      return { secrets: this.#requireSecretValue(token), beforeDispatch }
+      this.#validateDelegatedSecret(token)
+      return {
+        secrets: releaseCapabilitySecret(token, this.#capabilityOwner, operation),
+        beforeDispatch,
+      }
     }
     let entries: [string, unknown][]
     try {
@@ -1527,19 +1556,28 @@ export class VaultKeeper {
       )
     }
 
-    const resolved: [string, string][] = []
+    const resolved: [string, CapabilityToken][] = []
     for (const [name, t] of entries) {
       if (!(t instanceof CapabilityToken)) {
         throw new AuthorizationDeniedError(
           `Invalid capability token for secret "${name}" — expected a CapabilityToken from authorize()`,
         )
       }
-      resolved.push([name, this.#requireSecretValue(t)])
+      this.#validateDelegatedSecret(t)
+      resolved.push([name, t])
       capabilities.push(t)
     }
     // Object.fromEntries defines own properties, so a "__proto__" name is kept
     // as a real entry instead of being swallowed by the prototype setter.
-    return { secrets: Object.fromEntries(resolved), beforeDispatch }
+    return {
+      secrets: Object.fromEntries(
+        resolved.map(([name, capability]) => [
+          name,
+          releaseCapabilitySecret(capability, this.#capabilityOwner, operation),
+        ]),
+      ),
+      beforeDispatch,
+    }
   }
 
   /**
@@ -1551,7 +1589,7 @@ export class VaultKeeper {
    * (`kty: 'signing-key'`) — the two capability shapes are discriminated
    * differently but neither ever carries a secret value.
    */
-  #requireSecretClaims(token: CapabilityToken): VaultClaims {
+  #validateDelegatedSecret(token: CapabilityToken): void {
     const claims = validateCapabilityToken(token, this.#capabilityOwner)
     if (isSigningClaims(claims)) {
       throw new AuthorizationDeniedError(
@@ -1565,16 +1603,6 @@ export class VaultKeeper {
           'it cannot be injected into fetch() or exec().',
       )
     }
-    return claims
-  }
-
-  /** Resolve a token to its secret value, rejecting a claims shape with no `val`. */
-  #requireSecretValue(token: CapabilityToken): string {
-    const claims = this.#requireSecretClaims(token)
-    if (claims.val === undefined || claims.val.trim() === '') {
-      throw new AuthorizationDeniedError('This capability token does not authorize a secret value.')
-    }
-    return claims.val
   }
 
   /**
@@ -1639,12 +1667,12 @@ export class VaultKeeper {
    * both paths in sync so no route ever mints a token with an empty `bkd`
    * claim (which {@link validateClaims} rejects, making the token unusable).
    */
-  static #resolveBackendTypeHint(backend: SecretBackend, override?: string): string {
+  static #resolveBackendTypeHint(backendType: string, override?: string): string {
     const trimmedOverride = override?.trim()
     if (trimmedOverride !== undefined && trimmedOverride !== '') {
       return trimmedOverride
     }
-    const declared = backend.type.trim()
+    const declared = backendType.trim()
     return declared === '' ? 'custom' : declared
   }
 

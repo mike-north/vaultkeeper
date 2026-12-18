@@ -69,6 +69,18 @@ async function mintToken(
 }
 
 describe('run --token', () => {
+  it('refuses to launch with a sealed secret when the Node audit log is unavailable', async () => {
+    if (env === undefined) throw new Error('env not initialized')
+    const token = await mintToken(env.configDir, SECRET_NAME, SECRET_VALUE)
+    const audit = path.join(env.configDir, 'keeper-audit-node.jsonl')
+    await fs.rm(audit, { force: true })
+    await fs.mkdir(audit)
+    const result = await env.run(['run', '--token', token, '--', 'sh', '-c', 'echo child-ran'])
+    expect(result.exitCode).toBe(1)
+    expect(result.stdout).not.toContain('child-ran')
+    expect(result.stderr).not.toContain(SECRET_VALUE)
+  })
+
   it('refuses a single-use token in each of two independent CLI processes', async () => {
     if (env === undefined) throw new Error('env not initialized')
     const token = await mintToken(env.configDir, SECRET_NAME, SECRET_VALUE, 1)

@@ -2,7 +2,7 @@
 
 /**
  * An operation can only select its corresponding keeper entry point.
- * @enum {0 | 1 | 2 | 3 | 4 | 5}
+ * @enum {0 | 1 | 2 | 3 | 4 | 5 | 6}
  */
 const HostCustodyOperation = Object.freeze({
     Store: 0, "0": "Store",
@@ -11,6 +11,7 @@ const HostCustodyOperation = Object.freeze({
     Capabilities: 3, "3": "Capabilities",
     ReadCapabilities: 4, "4": "ReadCapabilities",
     SignCapabilities: 5, "5": "SignCapabilities",
+    Retrieve: 6, "6": "Retrieve",
 });
 exports.HostCustodyOperation = HostCustodyOperation;
 
@@ -635,6 +636,31 @@ function migrateStoreVault(key, vault_json, marked) {
 exports.migrateStoreVault = migrateStoreVault;
 
 /**
+ * Run the Node sealed-token handoff only after synchronous audit acknowledgement.
+ * The Node wrapper holds the authenticated bytes and owns JS text decoding.
+ * @param {any} audit_host
+ * @param {string} operation
+ * @param {string} asset
+ * @param {string} jwe
+ * @param {Function} handoff
+ * @returns {any}
+ */
+function releaseHostSealedSecret(audit_host, operation, asset, jwe, handoff) {
+    const ptr0 = passStringToWasm0(operation, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(asset, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ptr2 = passStringToWasm0(jwe, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len2 = WASM_VECTOR_LEN;
+    const ret = wasm.releaseHostSealedSecret(audit_host, ptr0, len0, ptr1, len1, ptr2, len2, handoff);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+exports.releaseHostSealedSecret = releaseHostSealedSecret;
+
+/**
  * Bridge byte payloads and a synchronous audit callback into the keeper.
  * @param {any} host
  * @param {any} audit_host
@@ -737,6 +763,10 @@ function __wbg_get_imports() {
         __wbg___wbindgen_is_object_781bc9f159099513: function(arg0) {
             const val = arg0;
             const ret = typeof(val) === 'object' && val !== null;
+            return ret;
+        },
+        __wbg___wbindgen_is_string_7ef6b97b02428fae: function(arg0) {
+            const ret = typeof(arg0) === 'string';
             return ret;
         },
         __wbg___wbindgen_is_undefined_52709e72fb9f179c: function(arg0) {
@@ -1024,7 +1054,7 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_cast_0000000000000002: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { dtor_idx: 505, function: Function { arguments: [Externref], shim_idx: 506, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { dtor_idx: 506, function: Function { arguments: [Externref], shim_idx: 507, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm.wasm_bindgen__closure__destroy__h1722208547e491cb, wasm_bindgen__convert__closures_____invoke__h8760ba3086f56474);
             return ret;
         },
