@@ -158,11 +158,12 @@ esac
   // this check — --skip-doctor here only removes an unrelated source of
   // flakiness on systems missing an optional dependency, it does not change
   // which path is under test. The outcome is deterministic either way.
-  it('store should exit 2 when stdin is empty (issue #118)', async () => {
+  it('store should exit 2 with a usage hint when stdin is empty (issue #118)', async () => {
     env = await createCliTestEnv()
     const result = await env.runWithStdin(['store', '--name', 'test-secret', '--skip-doctor'], '')
     expect(result.exitCode).toBe(2)
     expect(result.stderr).toContain('No secret provided on stdin')
+    expect(result.stderr).toContain('Usage:')
   })
 
   // Regression: issue #118 — delete previously surfaced the file backend's
