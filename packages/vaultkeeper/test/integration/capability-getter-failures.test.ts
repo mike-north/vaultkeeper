@@ -126,3 +126,25 @@ it('keeps a prototype-getter presence scope so uncovered operations are refused'
     await rm(dir, { recursive: true, force: true })
   }
 }, 30000)
+
+/** Regression: a one-shot accessor must not be read twice while snapshotting a report. */
+it('reads each capability accessor exactly once', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'vk-cap-once-'))
+  try {
+    const backend = new FileBackend(dir)
+    const vault = await VaultKeeper.init({ skipDoctor: true, backend, configDir: dir })
+    let reads = 0
+    const report = {
+      get presencePerUse() {
+        reads += 1
+        if (reads > 1) throw new Error('private detail')
+        return true
+      },
+    }
+    Object.defineProperty(backend, 'getCapabilities', { value: () => Promise.resolve(report) })
+    expect(await vault.getActiveBackendCapabilities()).toMatchObject({ presencePerUse: true })
+    expect(reads).toBe(1)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}, 30000)

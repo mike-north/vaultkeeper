@@ -85,11 +85,11 @@ export async function useKeeperCustody<T>(
           // read them by property access, which also runs accessor-defined fields, and
           // never let cloning drop them. A malformed scope stays malformed, so the
           // keeper refuses it itself.
-          const { presencePerUse, presenceEnforcedOperations } = report
-          // Extension fields are copied as data so the host cannot change them afterwards.
-          const extensions = structuredClone(report)
+          // Each accessor runs exactly once: the two presence fields are destructured, and
+          // the rest spread reads only the remaining own enumerable (extension) fields.
+          const { presencePerUse, presenceEnforcedOperations, ...extensions } = report
           return {
-            ...extensions,
+            ...structuredClone(extensions),
             presencePerUse: structuredClone(presencePerUse),
             ...(presenceEnforcedOperations === undefined
               ? {}
@@ -128,13 +128,15 @@ export async function useKeeperCustody<T>(
                   suite,
                   Buffer.from(data.buffer, data.byteOffset, data.byteLength),
                 )
-                .then((outcome) =>
-                  structuredClone({
-                    signature: outcome.signature,
-                    ...(outcome.version === undefined ? {} : { version: outcome.version }),
-                    ...(outcome.evidence === undefined ? {} : { evidence: outcome.evidence }),
-                  }),
-                ),
+                .then((outcome) => {
+                  // Read each host accessor exactly once.
+                  const { signature, version, evidence } = outcome
+                  return structuredClone({
+                    signature,
+                    ...(version === undefined ? {} : { version }),
+                    ...(evidence === undefined ? {} : { evidence }),
+                  })
+                }),
             ),
         }
       },
