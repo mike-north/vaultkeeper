@@ -44,12 +44,13 @@
 //!    the ephemeral keychain file (`security delete-keychain`) — via an RAII
 //!    guard so this cleanup runs even if an assertion above panics.
 //!
-//! # Gating
+//! # Gating: manual, and only as the dedicated test user
 //!
-//! Only meaningful on `target_os = "macos"` with `security` on PATH (true of
-//! every macOS runner image). Everywhere else the test detects the missing
-//! prerequisite and skips itself with a clear message, mirroring
-//! `secret_tool_conformance.rs`'s Linux/D-Bus gate.
+//! The harness above changes the default keychain and search list, which are
+//! settings of the whole user account: an interrupted or concurrent run can
+//! leave them pointing at a deleted file. These tests therefore never run as
+//! part of `cargo test` or CI, and refuse to run as any user but
+//! [`TEST_USER`]. Run them with `scripts/keychain-tests/run.sh`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -58,6 +59,25 @@ use vaultkeeper_custody::backend::{
     SecretBackend,
 };
 use vaultkeeper_custody::errors::VaultError;
+
+/// The only account allowed to run these tests. Must match
+/// `scripts/keychain-tests/create-test-user.sh`.
+const TEST_USER: &str = "vktest";
+
+/// Panics unless the process belongs to [`TEST_USER`]. Asks `id` by absolute
+/// path, because `$USER` and `$PATH` can be set by the caller.
+fn require_test_user() {
+    let out = Command::new("/usr/bin/id")
+        .arg("-un")
+        .output()
+        .expect("failed to run /usr/bin/id");
+    let user = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && user.trim() == TEST_USER,
+        "these tests change keychain settings and only run as the '{TEST_USER}' user; \
+         use scripts/keychain-tests/run.sh"
+    );
+}
 
 /// Minimal real `HostPlatform` sufficient for `KeychainBackend`, which never
 /// touches the filesystem. File methods are unreachable in practice — they
@@ -241,6 +261,7 @@ static EPHEMERAL_KEYCHAIN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic:
 
 impl EphemeralKeychain {
     fn create() -> Self {
+        require_test_user();
         let seq = EPHEMERAL_KEYCHAIN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir();
         let path = dir.join(format!(
@@ -257,8 +278,9 @@ impl EphemeralKeychain {
             "list-keychains returned no paths — refusing to proceed, since Drop \
              could not restore the session's search list afterwards"
         );
+        // A test user that has never logged in has no default keychain.
         let previous_default =
-            parse_quoted_keychain_paths(&run_security_ok(&["default-keychain"]).stdout)
+            parse_quoted_keychain_paths(&run_security(&["default-keychain"]).stdout)
                 .into_iter()
                 .next();
 
@@ -358,8 +380,12 @@ impl Drop for EphemeralKeychain {
 // "previous" search list/default keychain on drop — serialize them onto one
 // real OS thread instead.
 #[tokio::test]
+#[ignore = "manual: scripts/keychain-tests/run.sh"]
 #[serial_test::serial(keychain_session_state)]
 async fn keychain_backend_conformance_against_real_security_binary() {
+    if cfg!(target_os = "macos") {
+        require_test_user();
+    }
     if !keychain_environment_available() {
         eprintln!(
             "skipping keychain_backend_conformance_against_real_security_binary: \
@@ -467,8 +493,12 @@ async fn keychain_backend_conformance_against_real_security_binary() {
 /// real `security` binary and a real (ephemeral) keychain, not just the
 /// in-memory `TestHost` in `keychain.rs`'s unit tests.
 #[tokio::test]
+#[ignore = "manual: scripts/keychain-tests/run.sh"]
 #[serial_test::serial(keychain_session_state)]
 async fn keychain_backend_list_round_trips_a_quoted_id_against_real_security_binary() {
+    if cfg!(target_os = "macos") {
+        require_test_user();
+    }
     if !keychain_environment_available() {
         eprintln!(
             "skipping keychain_backend_list_round_trips_a_quoted_id_against_real_security_binary: \
