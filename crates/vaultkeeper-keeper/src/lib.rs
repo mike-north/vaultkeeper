@@ -5,6 +5,8 @@
 //! must also prevent untrusted code from reaching custody by other means.
 
 mod audit;
+#[cfg(unix)]
+pub mod daemon;
 mod embedded;
 mod flow;
 mod presence;
