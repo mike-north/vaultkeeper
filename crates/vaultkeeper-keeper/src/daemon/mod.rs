@@ -5,7 +5,7 @@ use socket2::{Domain, SockAddr, Socket, Type};
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -624,7 +624,7 @@ pub fn exchange(path: &Path, request: &Request) -> io::Result<Response> {
             Err(error) => return Err(error),
         }
     }
-    let mut stream: UnixStream = socket.into();
+    let mut stream = UnixStream::from(OwnedFd::from(socket));
     // An immediate rejection can arrive before the request has been written.
     let write_error = match write_frame(&mut stream, request) {
         Ok(()) => None,

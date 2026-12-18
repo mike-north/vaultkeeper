@@ -28,12 +28,12 @@ pub vaultkeeper_keeper::daemon::Response::Status::uptime_seconds: u64
 pub struct vaultkeeper_keeper::daemon::Daemon
 impl vaultkeeper_keeper::daemon::Daemon
 pub fn vaultkeeper_keeper::daemon::Daemon::is_finished(&self) -> bool
-pub fn vaultkeeper_keeper::daemon::Daemon::start(&std::path::Path) -> core::io::error::Result<Self>
-pub fn vaultkeeper_keeper::daemon::Daemon::stop(self) -> core::io::error::Result<()>
-pub fn vaultkeeper_keeper::daemon::Daemon::wait(self) -> core::io::error::Result<()>
+pub fn vaultkeeper_keeper::daemon::Daemon::start(&std::path::Path) -> std::io::error::Result<Self>
+pub fn vaultkeeper_keeper::daemon::Daemon::stop(self) -> std::io::error::Result<()>
+pub fn vaultkeeper_keeper::daemon::Daemon::wait(self) -> std::io::error::Result<()>
 impl core::ops::drop::Drop for vaultkeeper_keeper::daemon::Daemon
 pub fn vaultkeeper_keeper::daemon::Daemon::drop(&mut self)
-pub fn vaultkeeper_keeper::daemon::exchange(&std::path::Path, &vaultkeeper_keeper::daemon::Request) -> core::io::error::Result<vaultkeeper_keeper::daemon::Response>
+pub fn vaultkeeper_keeper::daemon::exchange(&std::path::Path, &vaultkeeper_keeper::daemon::Request) -> std::io::error::Result<vaultkeeper_keeper::daemon::Response>
 #[non_exhaustive] pub enum vaultkeeper_keeper::Decision
 pub vaultkeeper_keeper::Decision::Allow
 pub vaultkeeper_keeper::Decision::Deny
