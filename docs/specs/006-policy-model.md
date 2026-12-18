@@ -38,6 +38,9 @@ Renewal is three different things, and only one is `extend`:
 | Delegated policy | Named assets, for named actors and everyone under them | A holder of `policy:write` |
 | Token-carried policy | Every request whose chain includes that token | Whoever signed the statement |
 
+A delegated policy stays in force when the token of the actor that set it ends, until the owner removes it. It
+only narrows, so keeping it never widens what the owner approved.
+
 A lease has no policy of its own. It records which policies it was issued under, and each redeem is decided
 again.
 
@@ -53,7 +56,8 @@ the model grow: a new kind of rule says how it joins, and nothing else changes.
 | Requirement | presence, or an approval | The union of all of them |
 | Permission | the any-reader mark (spec 003 §4.4) | Counts only in the owner's asset policy |
 
-The floor is evaluated first, then the vault policy. A deny ends the evaluation. A requirement is not a
+The floor is evaluated first, then the vault policy, which holds the ceiling: a limit no asset's policy can
+exceed. A deny ends the evaluation. A requirement is not a
 condition: the CEL expression stays a yes-or-no answer, as spec 003 §5.5.1 has it.
 
 Conditions are authored in celscript, typed TypeScript that compiles to CEL and declares a non-null result
