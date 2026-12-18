@@ -749,6 +749,7 @@ reference.
 | 8 | How are environments delivered on Windows, which has no such pipe or socket peer check? | Not before macOS and Linux work. | §4.4, §4.5 |
 | 9 | Are environments delivered by `run` over a socket, by a named pipe, or both (§4.5)? | `run`; the pipe only as an opt-in for programs it cannot start. | §4.4 |
 | 10 | What does an automatic restart of the daemon need from the owner key and for the vault unlock, and where does the installed service's binary live? A path under an `npx` cache can vanish or be replaced. | Nothing to start it; authority the daemon already holds stays valid until it expires. | §6.3 |
+| 11 | Where the owner key signs without a person, any process that can run `policy apply` can change the policy, so the hash shows only what was last applied. Is that acceptable as the default? A CI daemon also needs a way to get an owner token and unlock its vault. | Accept it in the Default tier and say so; presence on the owner key is the opt-in that makes approval mean the owner. Specify the CI path with the daemon. | §3.2 of spec 005, §5.5.6 |
 
 Not covered by this spec, and left to their own: approval of a change set with one signature (spec 004), policy named
 by reference and looked up (§5.5.4), and remote approval.
