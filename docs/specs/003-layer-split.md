@@ -215,7 +215,7 @@ Notes on the tiers:
 |---|---|---|
 | Request | Value | Who asks, which asset and operation, which sink, the evidence offered, and the time. |
 | Decision | Value | Allow with obligations, deny, or step-up with the evidence it would accept. Always a reason code (§5.3). |
-| Policy | Value | Tiers joined by severity: the native floor, the baseline, and narrowing supplied with the request. A tier other than the floor is a CEL expression over the attempt context (§5.5). Each asset has its own policy, and there is none for a set of assets (§4.1). |
+| Policy | Value | Tiers joined by severity: the native floor, the baseline, and narrowing supplied with the request. The per-asset document of §5.5.6 is the baseline. A tier other than the floor is a CEL expression over the attempt context (§5.5). Each asset has its own policy, and there is none for a set of assets (§4.1). |
 | Lease | Aggregate | Scope, holder binding, expiry, budget (limit, reserved, spent), evidence at issue, status (§6). |
 | Pin set | Aggregate | Approved hashes for each executable. A first use is recorded only after the operation succeeds. |
 | Approval request | Aggregate | Nonce, request digest, expiry, status. |
@@ -488,7 +488,8 @@ drops every lease.
 
 Which key signs a policy document, and how a keeper comes to pin it, is proposed here as a signing key held in
 custody and pinned in the keeper's configuration. It is specified with the keeper's configuration when
-§8.2 step 2 lands. Whether a policy written through an edit window is still signed this way is open (§10).
+§8.2 step 2 lands. A policy written through an edit window is signed by the owner key at close (§5.5.6,
+proposed, §10).
 
 #### 5.5.4 Later stages
 
@@ -539,7 +540,9 @@ Rules this spec proposes:
   Anything unterminated is discarded. It is applied whole or not at all. It must pass the checks of §5.5.1 and
   the size limit of §5.5.3. Anything else leaves the previous policy in force (KP3).
 - **Signing.** When the window closes, the keeper shows the change and the owner signs it before it is stored,
-  so input added by another process is seen. Loading verifies that signature as in §5.5.3.
+  so input added by another process is seen. The signature is the owner key's, and loading verifies it as in
+  §5.5.3. A complete submission received before the close is kept for this step. The same signing act covers
+  the new digest in the sealed configuration (below).
 - **Effect.** A changed policy ends every lease on that asset.
 - **Failing closed.** A restarted daemon denies everything until the vault is unlocked and policy is loaded.
   Its sealed configuration records which assets have a policy and each one's digest. A missing or different

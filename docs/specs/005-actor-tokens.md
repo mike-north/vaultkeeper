@@ -158,6 +158,8 @@ Rules this spec proposes for them:
 - `lease:extend` is a new decision through the use flow under the keeper's current policy, with every
   obligation of issue, presence included. It applies only to a live lease, never adds uses or budget, never
   passes the extender's own token expiry, and is recorded (spec 003 KP4).
+- `secret:share` sends only to a pod keeper whose key an owner token names as a keeper for that pod. A key added
+  by `pod:register` alone never qualifies. The share has its own `sink` class, so policy can restrict it.
 - `secret:read` and `secret:share` are uses through the use flow. The chain rules of §4.4 apply, and a metered
   link refuses them (§4.5).
 
