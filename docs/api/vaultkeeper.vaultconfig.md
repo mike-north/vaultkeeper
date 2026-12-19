@@ -113,6 +113,25 @@ Key rotation policy.
 </td></tr>
 <tr><td>
 
+[policy?](./vaultkeeper.vaultconfig.policy.md)
+
+
+</td><td>
+
+
+</td><td>
+
+{ leaseSeconds?: number \| undefined; } \| undefined
+
+
+</td><td>
+
+_(Optional)_ Keeper lease lifetime configuration; omitted values use the built-in policy.
+
+
+</td></tr>
+<tr><td>
+
 [version](./vaultkeeper.vaultconfig.version.md)
 
 

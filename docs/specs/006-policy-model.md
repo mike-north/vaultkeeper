@@ -85,6 +85,11 @@ limits:        none
 requirements:  none
 ```
 
+The `policy` object in `config.json` optionally carries `leaseSeconds`, an integer from 1 to
+31,536,000 inclusive. An absent value selects 3,600 seconds. Unknown fields in `policy` are
+configuration errors. The keeper computes the exclusive expiry with checked addition in seconds;
+an unrepresentable expiry is refused. The issuance decision reason is `policy-v1-lease-seconds`.
+
 The first version is configuration values only. It accepts no user-written condition, in celscript or CEL.
 
 A request names no lifetime. `issue` grants `N`. `use` is the floor, plus the lease being live. This is the full

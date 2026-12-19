@@ -544,6 +544,9 @@ export interface VaultConfig {
     keyRotation: {
         gracePeriodDays: number;
     };
+    policy?: {
+        leaseSeconds?: number | undefined;
+    } | undefined;
     version: number;
 }
 

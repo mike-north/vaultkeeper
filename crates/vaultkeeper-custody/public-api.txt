@@ -496,10 +496,14 @@ pub fn vaultkeeper_custody::backend::in_memory::InMemoryBackend::signing_suites<
 pub async fn vaultkeeper_custody::backend::get_backend_capabilities(&dyn vaultkeeper_custody::backend::SecretBackend) -> core::result::Result<vaultkeeper_custody::BackendCapabilities, vaultkeeper_custody::errors::VaultError>
 pub fn vaultkeeper_custody::backend::is_presence_capable_backend(&dyn vaultkeeper_custody::backend::SecretBackend) -> bool
 pub mod vaultkeeper_custody::config
+pub struct vaultkeeper_custody::config::PolicyConfig
+pub vaultkeeper_custody::config::PolicyConfig::lease_seconds: core::option::Option<u64>
 pub struct vaultkeeper_custody::config::ValidatedBackendConfigs<'a>
 impl vaultkeeper_custody::backend::file::FileBackendConfig for vaultkeeper_custody::config::ValidatedBackendConfigs<'_>
 pub fn vaultkeeper_custody::config::ValidatedBackendConfigs<'_>::file_backend_entries(&self) -> core::result::Result<vaultkeeper_custody::config::ValidatedBackendConfigs<'_>, vaultkeeper_custody::errors::VaultError>
+pub const vaultkeeper_custody::config::MAX_LEASE_SECONDS: u64
 pub fn vaultkeeper_custody::config::validate_backend_configs(&[vaultkeeper_custody::types::BackendConfig]) -> core::result::Result<vaultkeeper_custody::config::ValidatedBackendConfigs<'_>, vaultkeeper_custody::errors::VaultError>
+pub fn vaultkeeper_custody::config::validate_policy_config(&vaultkeeper_custody::config::PolicyConfig) -> core::result::Result<(), vaultkeeper_custody::errors::VaultError>
 pub mod vaultkeeper_custody::errors
 pub enum vaultkeeper_custody::errors::ExecutableTrustRequiredReason
 pub vaultkeeper_custody::errors::ExecutableTrustRequiredReason::ConflictingChoice

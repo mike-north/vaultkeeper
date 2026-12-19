@@ -527,6 +527,8 @@ export interface VaultConfig {
     /** Default trust tier for executable identity verification. */
     trustTier: TrustTier
   }
+  /** Keeper lease lifetime configuration; omitted values use the built-in policy. */
+  policy?: { leaseSeconds?: number | undefined } | undefined
   /** Development mode configuration. When present, identity checks are relaxed for listed executables. */
   developmentMode?:
     | {

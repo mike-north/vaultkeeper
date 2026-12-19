@@ -61,6 +61,7 @@ pub fn default_config() -> VaultConfig {
             ttl_minutes: 60,
             trust_tier: TrustTier::Dev,
         },
+        policy: None,
         development_mode: None,
     }
 }
@@ -87,6 +88,10 @@ fn validate_vault_config(config: &VaultConfig) -> Result<ValidatedBackendConfigs
     }
 
     let backends = validate_backend_configs(&config.backends)?;
+
+    if let Some(policy) = &config.policy {
+        vaultkeeper_custody::config::validate_policy_config(policy)?;
+    }
 
     if config.key_rotation.grace_period_days == 0
         || config.key_rotation.grace_period_days > MAX_GRACE_PERIOD_DAYS
@@ -124,8 +129,27 @@ pub fn load_config_from_str(json: &str) -> Result<VaultConfig, VaultError> {
         return Ok(default_config());
     }
 
-    let config: VaultConfig = serde_json::from_str(json)
-        .map_err(|e| VaultError::Other(format!("Failed to parse config: {e}")))?;
+    let value: serde_json::Value = serde_json::from_str(json).map_err(|e| {
+        VaultError::Other(format!(
+            "Failed to parse config because its JSON is invalid: {e}; fix the config and retry."
+        ))
+    })?;
+    if let Some(policy) = value.get("policy") {
+        let policy: vaultkeeper_custody::config::PolicyConfig = serde_json::from_value(
+            policy.clone(),
+        )
+        .map_err(|e| {
+            VaultError::Other(format!(
+                "Invalid policy configuration because {e}; fix the policy in the config and retry."
+            ))
+        })?;
+        vaultkeeper_custody::config::validate_policy_config(&policy)?;
+    }
+    let config: VaultConfig = serde_json::from_str(json).map_err(|e| {
+        VaultError::Other(format!(
+            "Failed to parse config because its fields are invalid: {e}; fix the config and retry."
+        ))
+    })?;
 
     validate_config(&config)?;
     Ok(config)

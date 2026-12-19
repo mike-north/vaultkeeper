@@ -467,6 +467,7 @@ mod type_serde {
                 trust_tier: TrustTier::Dev,
             },
             development_mode: None,
+            policy: None,
         };
 
         let json = serde_json::to_string(&cfg).unwrap();
