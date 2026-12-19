@@ -1,4 +1,39 @@
 pub mod vaultkeeper_keeper
+pub mod vaultkeeper_keeper::daemon
+#[non_exhaustive] pub enum vaultkeeper_keeper::daemon::ErrorCode
+pub vaultkeeper_keeper::daemon::ErrorCode::Busy
+pub vaultkeeper_keeper::daemon::ErrorCode::FrameTooLarge
+pub vaultkeeper_keeper::daemon::ErrorCode::MalformedRequest
+pub vaultkeeper_keeper::daemon::ErrorCode::PeerDenied
+pub vaultkeeper_keeper::daemon::ErrorCode::ReadTimeout
+pub vaultkeeper_keeper::daemon::ErrorCode::TruncatedFrame
+pub vaultkeeper_keeper::daemon::ErrorCode::Unknown
+pub vaultkeeper_keeper::daemon::ErrorCode::UnknownRequest
+pub vaultkeeper_keeper::daemon::ErrorCode::UnsupportedVersion
+#[non_exhaustive] pub enum vaultkeeper_keeper::daemon::Request
+pub vaultkeeper_keeper::daemon::Request::Hello
+pub vaultkeeper_keeper::daemon::Request::Hello::versions: alloc::vec::Vec<u32>
+pub vaultkeeper_keeper::daemon::Request::Status
+pub vaultkeeper_keeper::daemon::Request::Status::version: u32
+#[non_exhaustive] pub enum vaultkeeper_keeper::daemon::Response
+pub vaultkeeper_keeper::daemon::Response::Error
+pub vaultkeeper_keeper::daemon::Response::Error::code: vaultkeeper_keeper::daemon::ErrorCode
+pub vaultkeeper_keeper::daemon::Response::Hello
+pub vaultkeeper_keeper::daemon::Response::Hello::daemon_version: alloc::string::String
+pub vaultkeeper_keeper::daemon::Response::Hello::instance_id: alloc::string::String
+pub vaultkeeper_keeper::daemon::Response::Hello::version: u32
+pub vaultkeeper_keeper::daemon::Response::Status
+pub vaultkeeper_keeper::daemon::Response::Status::instance_id: alloc::string::String
+pub vaultkeeper_keeper::daemon::Response::Status::uptime_seconds: u64
+pub struct vaultkeeper_keeper::daemon::Daemon
+impl vaultkeeper_keeper::daemon::Daemon
+pub fn vaultkeeper_keeper::daemon::Daemon::is_finished(&self) -> bool
+pub fn vaultkeeper_keeper::daemon::Daemon::start(&std::path::Path) -> std::io::error::Result<Self>
+pub fn vaultkeeper_keeper::daemon::Daemon::stop(self) -> std::io::error::Result<()>
+pub fn vaultkeeper_keeper::daemon::Daemon::wait(self) -> std::io::error::Result<()>
+impl core::ops::drop::Drop for vaultkeeper_keeper::daemon::Daemon
+pub fn vaultkeeper_keeper::daemon::Daemon::drop(&mut self)
+pub fn vaultkeeper_keeper::daemon::exchange(&std::path::Path, &vaultkeeper_keeper::daemon::Request) -> std::io::error::Result<vaultkeeper_keeper::daemon::Response>
 #[non_exhaustive] pub enum vaultkeeper_keeper::Decision
 pub vaultkeeper_keeper::Decision::Allow
 pub vaultkeeper_keeper::Decision::Deny

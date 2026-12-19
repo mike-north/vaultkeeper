@@ -1470,10 +1470,14 @@ version = "0.7.0"
 dependencies = [
  "async-trait",
  "base64ct",
+ "libc",
  "serde",
  "serde_json",
  "sha2",
+ "socket2",
+ "tempfile",
  "tokio",
+ "uuid",
  "vaultkeeper-custody",
  "zeroize",
 ]
