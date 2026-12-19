@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'crates/**'
+      - '.cargo/**'
       - 'Cargo.*'
       - '.github/workflows/native-binaries.yml'
       - 'scripts/native-binaries-workflow.test.rb'
@@ -195,17 +196,13 @@ jobs:
           test "$(find . -maxdepth 1 -name '*.tar.gz' | wc -l | tr -d ' ')" = 6
           sha256sum vaultkeeper-*.tar.gz > SHA256SUMS
 
-      - uses: actions/attest-build-provenance@v2
-        with:
-          subject-path: artifacts/vaultkeeper-*.tar.gz
-
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.source.outputs.tag }}
           persist-credentials: false
 
-      # Refuse replacement and recheck the remote tag just before attaching.
-      - name: Attach release artifacts
+      # Avoid recording provenance when the release is a draft or the tag moved.
+      - name: Verify release and tag
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.source.outputs.tag }}
@@ -213,6 +210,25 @@ jobs:
         shell: bash
         run: |
           test "$(git rev-parse HEAD)" = "$COMMIT"
+          git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$COMMIT"
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = false
+
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            artifacts/vaultkeeper-*.tar.gz
+            artifacts/SHA256SUMS
+
+      # Recheck immediately before upload as attestation may take time. Existing
+      # assets are never replaced, including after a partial upload.
+      - name: Attach release artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.source.outputs.tag }}
+          COMMIT: ${{ needs.source.outputs.commit }}
+        shell: bash
+        run: |
           git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
           test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$COMMIT"
           test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = false

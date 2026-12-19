@@ -38,13 +38,20 @@ class NativeBinariesWorkflowTest < Minitest::Test
     publish = @jobs.fetch('publish')
     assert_includes Array(publish.fetch('needs')), 'build'
     steps = publish.fetch('steps')
+    verify = steps.index { |step| step['name'] == 'Verify release and tag' }
     attest = steps.index { |step| step['uses']&.start_with?('actions/attest-build-provenance@') }
     attach = steps.index { |step| step['name'] == 'Attach release artifacts' }
+    refute_nil verify
     refute_nil attest
     refute_nil attach
+    assert_operator verify, :<, attest
     assert_operator attest, :<, attach
+    refute steps[verify].key?('continue-on-error')
     refute steps[attach].key?('continue-on-error')
     refute steps[attest].key?('continue-on-error')
+    subjects = steps[attest].fetch('with').fetch('subject-path').lines.map(&:strip)
+    assert_includes subjects, 'artifacts/vaultkeeper-*.tar.gz'
+    assert_includes subjects, 'artifacts/SHA256SUMS'
     refute_match(/always\(\)/, publish.fetch('if'))
   end
 
@@ -55,8 +62,12 @@ class NativeBinariesWorkflowTest < Minitest::Test
     verify = source_steps.find { |step| step['name'] == 'Record and verify source' }.fetch('run')
     assert_includes verify, '"$commit" != "$GITHUB_SHA"'
     assert_includes verify, '"$GITHUB_REF" != "refs/tags/$TAG"'
-    attach = @jobs.fetch('publish').fetch('steps').find { |step| step['name'] == 'Attach release artifacts' }
-    assert_includes attach.fetch('run'), 'refs/tags/$TAG^{commit}'
+    steps = @jobs.fetch('publish').fetch('steps')
+    verify_release = steps.find { |step| step['name'] == 'Verify release and tag' }
+    refute_nil verify_release
+    assert_includes verify_release.fetch('run'), 'refs/tags/$TAG^{commit}'
+    assert_includes verify_release.fetch('run'), 'gh release view "$TAG" --json isDraft --jq .isDraft'
+    attach = steps.find { |step| step['name'] == 'Attach release artifacts' }
     refute_includes attach.fetch('run'), '--clobber'
   end
 
@@ -64,6 +75,7 @@ class NativeBinariesWorkflowTest < Minitest::Test
     triggers = @workflow.fetch(true)
     assert_equal true, triggers.fetch('workflow_dispatch').fetch('inputs').fetch('dry-run').fetch('default')
     assert triggers.key?('pull_request')
+    assert_includes triggers.fetch('pull_request').fetch('paths'), '.cargo/**'
     assert triggers.key?('release')
     refute_match(/pull_request/, @jobs.fetch('publish').fetch('if'))
   end
