@@ -74,6 +74,21 @@ pub fn vaultkeeper_keeper::lease::LeaseLedger::revoke(&self, &str) -> core::resu
 pub fn vaultkeeper_keeper::lease::LeaseLedger::void(&self, vaultkeeper_keeper::lease::Reservation) -> core::result::Result<(), vaultkeeper_keeper::lease::LeaseError>
 pub fn vaultkeeper_keeper::lease::LeaseLedger::yielded(&self, vaultkeeper_keeper::lease::Reservation) -> core::result::Result<(), vaultkeeper_keeper::lease::LeaseError>
 pub struct vaultkeeper_keeper::lease::Reservation
+pub mod vaultkeeper_keeper::policy
+pub struct vaultkeeper_keeper::policy::ExpiryError
+impl vaultkeeper_keeper::policy::ExpiryError
+pub fn vaultkeeper_keeper::policy::ExpiryError::reason_code(&self) -> &'static str
+pub struct vaultkeeper_keeper::policy::LeasePolicy
+impl vaultkeeper_keeper::policy::LeasePolicy
+pub fn vaultkeeper_keeper::policy::LeasePolicy::expiry(&self, u64) -> core::result::Result<u64, vaultkeeper_keeper::policy::ExpiryError>
+pub fn vaultkeeper_keeper::policy::LeasePolicy::lease_seconds(&self) -> u64
+pub fn vaultkeeper_keeper::policy::LeasePolicy::new(core::option::Option<&vaultkeeper_custody::config::PolicyConfig>) -> core::result::Result<Self, vaultkeeper_keeper::policy::PolicyConfigError>
+pub fn vaultkeeper_keeper::policy::LeasePolicy::reason(&self) -> vaultkeeper_keeper::Reason
+pub fn vaultkeeper_keeper::policy::LeasePolicy::reason_code(&self) -> &'static str
+pub struct vaultkeeper_keeper::policy::PolicyConfigError(_)
+impl vaultkeeper_keeper::policy::PolicyConfigError
+pub fn vaultkeeper_keeper::policy::PolicyConfigError::reason_code(&self) -> &'static str
+pub const vaultkeeper_keeper::policy::DEFAULT_LEASE_SECONDS: u64
 #[non_exhaustive] pub enum vaultkeeper_keeper::Decision
 pub vaultkeeper_keeper::Decision::Allow
 pub vaultkeeper_keeper::Decision::Deny
@@ -96,6 +111,7 @@ pub vaultkeeper_keeper::Reason::Allowed
 pub vaultkeeper_keeper::Reason::LeaseEnded
 pub vaultkeeper_keeper::Reason::NotConfigured
 pub vaultkeeper_keeper::Reason::PolicyError
+pub vaultkeeper_keeper::Reason::PolicyV1LeaseSeconds
 pub vaultkeeper_keeper::Reason::PresenceNotProven
 pub vaultkeeper_keeper::Reason::PresenceUnavailable
 pub vaultkeeper_keeper::Reason::SinkNotAllowed

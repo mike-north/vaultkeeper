@@ -482,6 +482,7 @@ pub vaultkeeper_core::types::VaultConfig::backends: alloc::vec::Vec<vaultkeeper_
 pub vaultkeeper_core::types::VaultConfig::defaults: vaultkeeper_core::types::VaultDefaults
 pub vaultkeeper_core::types::VaultConfig::development_mode: core::option::Option<vaultkeeper_core::types::DevelopmentMode>
 pub vaultkeeper_core::types::VaultConfig::key_rotation: vaultkeeper_core::types::KeyRotationPolicy
+pub vaultkeeper_core::types::VaultConfig::policy: core::option::Option<vaultkeeper_custody::config::PolicyConfig>
 pub vaultkeeper_core::types::VaultConfig::version: u32
 impl vaultkeeper_custody::backend::file::FileBackendConfig for vaultkeeper_core::types::VaultConfig
 pub fn vaultkeeper_core::types::VaultConfig::file_backend_entries(&self) -> core::result::Result<vaultkeeper_custody::config::ValidatedBackendConfigs<'_>, vaultkeeper_custody::errors::VaultError>
@@ -661,6 +662,7 @@ pub vaultkeeper_core::VaultConfig::backends: alloc::vec::Vec<vaultkeeper_custody
 pub vaultkeeper_core::VaultConfig::defaults: vaultkeeper_core::types::VaultDefaults
 pub vaultkeeper_core::VaultConfig::development_mode: core::option::Option<vaultkeeper_core::types::DevelopmentMode>
 pub vaultkeeper_core::VaultConfig::key_rotation: vaultkeeper_core::types::KeyRotationPolicy
+pub vaultkeeper_core::VaultConfig::policy: core::option::Option<vaultkeeper_custody::config::PolicyConfig>
 pub vaultkeeper_core::VaultConfig::version: u32
 impl vaultkeeper_custody::backend::file::FileBackendConfig for vaultkeeper_core::types::VaultConfig
 pub fn vaultkeeper_core::types::VaultConfig::file_backend_entries(&self) -> core::result::Result<vaultkeeper_custody::config::ValidatedBackendConfigs<'_>, vaultkeeper_custody::errors::VaultError>

@@ -1,0 +1,13 @@
+[
+  { "name": "empty", "policy": {}, "valid": true },
+  { "name": "one second", "policy": { "leaseSeconds": 1 }, "valid": true },
+  { "name": "integral decimal", "policy": { "leaseSeconds": 1.0 }, "valid": true },
+  { "name": "one year", "policy": { "leaseSeconds": 31536000 }, "valid": true },
+  { "name": "zero", "policy": { "leaseSeconds": 0 }, "valid": false },
+  { "name": "negative", "policy": { "leaseSeconds": -1 }, "valid": false },
+  { "name": "fraction", "policy": { "leaseSeconds": 1.5 }, "valid": false },
+  { "name": "null seconds", "policy": { "leaseSeconds": null }, "valid": false },
+  { "name": "null policy", "policy": null, "valid": false },
+  { "name": "above one year", "policy": { "leaseSeconds": 31536001 }, "valid": false },
+  { "name": "unknown key", "policy": { "leaseSecond": 10 }, "valid": false }
+]
