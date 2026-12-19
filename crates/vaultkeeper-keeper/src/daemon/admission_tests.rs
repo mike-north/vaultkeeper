@@ -1,5 +1,6 @@
 //! Daemon admission contract with kernel facts supplied by a test double.
 
+use super::process::{Binding, Process};
 use super::*;
 use std::io::Write;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};

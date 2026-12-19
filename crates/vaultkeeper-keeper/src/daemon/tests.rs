@@ -1,5 +1,6 @@
 //! Linux socket conformance, including identity read from the real connector.
 
+use super::process::Process;
 use super::*;
 use std::io::Write;
 use std::net::Shutdown;

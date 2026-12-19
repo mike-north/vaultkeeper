@@ -81,8 +81,6 @@ mod process;
 mod token;
 mod wire_json;
 
-#[cfg(test)]
-use process::{Binding, Process};
 use process::{KernelProcesses, Peer, ProcessPlatform};
 use token::TokenRegistry;
 pub use token::{DaemonToken, TokenBinding, TokenInfo};
