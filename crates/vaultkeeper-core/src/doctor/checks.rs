@@ -124,38 +124,43 @@ pub async fn check_powershell(host: &dyn HostPlatform) -> PreflightCheck {
     }
 }
 
-/// Check that macOS security CLI is present (macOS only, for Keychain access).
+/// Fixed location of the macOS `security` CLI. It ships with the OS in a
+/// SIP-protected directory, so presence here is the same fact a `PATH` lookup
+/// would establish.
+const SECURITY_CLI_PATH: &str = "/usr/bin/security";
+
+/// Check that the macOS `security` CLI is present (macOS only, for Keychain
+/// access).
+///
+/// This only checks that the binary exists on disk and never spawns it: any
+/// `security` invocation can reach the user's real keychain (and raise a
+/// password prompt), so a preflight check must not be one.
 pub async fn check_security(host: &dyn HostPlatform) -> PreflightCheck {
     let name = "security".to_string();
-    // `security help` exits non-zero intentionally — if we get any output, it's present.
     match host
-        .exec("security", &["help"], ExecOptions::default())
+        .file_exists(std::path::Path::new(SECURITY_CLI_PATH))
         .await
     {
-        Ok(_) => PreflightCheck {
+        Ok(true) => PreflightCheck {
             name,
             status: PreflightCheckStatus::Ok,
             version: None,
             reason: None,
         },
-        Err(e) => {
-            let msg = e.to_string();
-            if msg.contains("security") {
-                PreflightCheck {
-                    name,
-                    status: PreflightCheckStatus::Ok,
-                    version: None,
-                    reason: None,
-                }
-            } else {
-                PreflightCheck {
-                    name,
-                    status: PreflightCheckStatus::Missing,
-                    version: None,
-                    reason: Some("security command not found in PATH".to_string()),
-                }
-            }
-        }
+        Ok(false) => PreflightCheck {
+            name,
+            status: PreflightCheckStatus::Missing,
+            version: None,
+            reason: Some(format!("security command not found at {SECURITY_CLI_PATH}")),
+        },
+        Err(e) => PreflightCheck {
+            name,
+            status: PreflightCheckStatus::Missing,
+            version: None,
+            reason: Some(format!(
+                "could not verify the security command at {SECURITY_CLI_PATH}: {e}"
+            )),
+        },
     }
 }
 
@@ -258,5 +263,104 @@ mod tests {
         assert!(!version_gte((1, 1, 0), (1, 1, 1)));
         assert!(version_gte((1, 2, 0), (1, 1, 9)));
         assert!(!version_gte((0, 9, 9), (1, 0, 0)));
+    }
+
+    /// Host double whose `exec` panics: a preflight check for the macOS
+    /// `security` CLI must never spawn it, because any invocation can reach the
+    /// user's real keychain.
+    struct NoExecHost {
+        security_present: Result<bool, ()>,
+    }
+
+    #[async_trait::async_trait]
+    impl HostPlatform for NoExecHost {
+        fn key_unlock(&self) -> crate::backend::KeyUnlock {
+            crate::backend::KeyUnlock::development_plain_key()
+        }
+        async fn exec(
+            &self,
+            cmd: &str,
+            _args: &[&str],
+            _options: ExecOptions<'_>,
+        ) -> Result<crate::backend::ExecOutput, crate::errors::VaultError> {
+            panic!("check_security spawned `{cmd}`; it must only look for the binary on disk");
+        }
+        async fn read_regular_file(
+            &self,
+            _path: &std::path::Path,
+            _max_len: u64,
+        ) -> Result<Vec<u8>, crate::errors::VaultError> {
+            unreachable!()
+        }
+        async fn read_file(
+            &self,
+            _path: &std::path::Path,
+        ) -> Result<Vec<u8>, crate::errors::VaultError> {
+            unreachable!()
+        }
+        async fn write_file(
+            &self,
+            _path: &std::path::Path,
+            _content: &[u8],
+            _mode: u32,
+        ) -> Result<(), crate::errors::VaultError> {
+            unreachable!()
+        }
+        async fn file_exists(
+            &self,
+            path: &std::path::Path,
+        ) -> Result<bool, crate::errors::VaultError> {
+            assert_eq!(path, std::path::Path::new("/usr/bin/security"));
+            self.security_present
+                .map_err(|()| crate::errors::VaultError::Other("denied".into()))
+        }
+        async fn delete_file(
+            &self,
+            _path: &std::path::Path,
+        ) -> Result<(), crate::errors::VaultError> {
+            unreachable!()
+        }
+        async fn list_dir(
+            &self,
+            _path: &std::path::Path,
+        ) -> Result<Vec<String>, crate::errors::VaultError> {
+            unreachable!()
+        }
+        fn platform(&self) -> crate::backend::Platform {
+            crate::backend::Platform::Darwin
+        }
+        fn config_dir(&self) -> &std::path::Path {
+            std::path::Path::new("/test/config")
+        }
+    }
+
+    #[tokio::test]
+    async fn check_security_ok_when_binary_present_without_spawning_it() {
+        let host = NoExecHost {
+            security_present: Ok(true),
+        };
+        let result = check_security(&host).await;
+        assert_eq!(result.name, "security");
+        assert_eq!(result.status, PreflightCheckStatus::Ok);
+    }
+
+    #[tokio::test]
+    async fn check_security_missing_when_binary_absent() {
+        let host = NoExecHost {
+            security_present: Ok(false),
+        };
+        let result = check_security(&host).await;
+        assert_eq!(result.status, PreflightCheckStatus::Missing);
+        assert!(result.reason.unwrap().contains("/usr/bin/security"));
+    }
+
+    #[tokio::test]
+    async fn check_security_missing_when_presence_cannot_be_verified() {
+        let host = NoExecHost {
+            security_present: Err(()),
+        };
+        let result = check_security(&host).await;
+        assert_eq!(result.status, PreflightCheckStatus::Missing);
+        assert!(result.reason.unwrap().contains("could not verify"));
     }
 }

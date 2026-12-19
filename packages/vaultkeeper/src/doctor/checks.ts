@@ -2,6 +2,7 @@
  * Individual preflight check functions for each system dependency.
  */
 
+import { access, constants } from 'node:fs/promises'
 import { execCommand } from '../util/exec.js'
 import type { PreflightCheck } from '../types.js'
 
@@ -89,26 +90,28 @@ export async function checkPowershell(): Promise<PreflightCheck> {
 }
 
 /**
- * Check that macOS security CLI is present (macOS only, for Keychain access).
+ * Fixed location of the macOS `security` CLI: it ships with the OS in a
+ * SIP-protected directory, so presence here is what a PATH lookup would find.
+ */
+const SECURITY_CLI_PATH = '/usr/bin/security'
+
+/**
+ * Check that the macOS `security` CLI is present (macOS only, for Keychain
+ * access). Only checks that the binary exists and never spawns it: any
+ * `security` invocation can reach the user's real keychain (and raise a
+ * password prompt), so a preflight check must not be one.
  * @internal
  */
 export async function checkSecurity(): Promise<PreflightCheck> {
   const name = 'security'
   try {
-    // `security help` exits with non-zero but writes to stderr; we only need it to exist
-    await execCommand('security', ['help'])
+    await access(SECURITY_CLI_PATH, constants.X_OK)
     return { name, status: 'ok' }
-  } catch (err) {
-    // security help exits non-zero intentionally — if we got stderr output, it's present
-    const message = err instanceof Error ? err.message : String(err)
-    if (message.includes('security')) {
-      // The command exists but help exits with a non-zero code
-      return { name, status: 'ok' }
-    }
+  } catch {
     return {
       name,
       status: 'missing',
-      reason: 'security command not found in PATH',
+      reason: `security command not found at ${SECURITY_CLI_PATH}`,
     }
   }
 }
