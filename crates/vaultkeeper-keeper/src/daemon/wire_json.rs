@@ -2,6 +2,8 @@
 //!
 //! Validate before dispatch or schema decoding so even an unknown member's
 //! value must be valid JSON, and a member name has only one meaning per object.
+//! The decoder also rejects numbers outside the finite `f64` range, including
+//! in unrecognized members, before an operation can be classified.
 
 use serde::de::{DeserializeSeed, Error, MapAccess, SeqAccess, Visitor};
 use std::collections::HashSet;

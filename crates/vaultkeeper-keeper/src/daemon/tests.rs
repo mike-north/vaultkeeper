@@ -195,6 +195,46 @@ fn unknown_operation_still_requires_an_unambiguous_object() {
     );
 }
 
+/// Numeric decoding applies before an unknown operation is classified.
+#[test]
+fn out_of_range_number_precedes_operation_dispatch() {
+    let (_root, path) = endpoint();
+    let _daemon = Daemon::start(&path).unwrap();
+    for body in [
+        br#"{"op":"challenge","future":{"number":1e400}}"#.as_slice(),
+        br#"{"op":"status","version":1,"extra":-1e400}"#,
+    ] {
+        assert_eq!(json(&path, body), ErrorCode::MalformedRequest.response());
+    }
+    assert_eq!(
+        json(&path, br#"{"op":"challenge","future":{"number":1e3}}"#),
+        ErrorCode::UnknownRequest.response()
+    );
+}
+
+/// Version fields accept unsigned integer tokens, not equivalent values in
+/// other JSON forms, even alongside a supported version in an offer.
+#[test]
+fn version_token_forms() {
+    let (_root, path) = endpoint();
+    let _daemon = Daemon::start(&path).unwrap();
+    for token in ["-0", "-1", "1.0", "1e0", "\"1\"", "4294967296"] {
+        for body in [
+            format!(r#"{{"op":"status","version":{token}}}"#),
+            format!(r#"{{"op":"hello","versions":[1,{token}]}}"#),
+        ] {
+            assert_eq!(
+                json(&path, body.as_bytes()),
+                ErrorCode::MalformedRequest.response()
+            );
+        }
+    }
+    assert_eq!(
+        json(&path, br#"{"op":"hello","versions":[-0]}"#),
+        ErrorCode::MalformedRequest.response()
+    );
+}
+
 /// Arrays count toward the same depth bound as objects, including in metadata
 /// an old daemon does not recognize.
 #[test]

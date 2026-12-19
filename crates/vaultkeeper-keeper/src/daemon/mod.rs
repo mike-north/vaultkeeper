@@ -7,6 +7,8 @@
 //! Whitespace within the frame is permitted. Objects have unique member names
 //! after JSON unescaping. Maximum nesting depth is 32 objects or arrays,
 //! counting the root object. These rules also apply to unrecognized fields.
+//! Numbers whose magnitude exceeds the finite `f64` range, such as `1e400`,
+//! cause `malformedRequest`, including in fields of an unknown operation.
 //!
 //! The client writes its frame, half-closes its write side, and reads the
 //! reply. The daemon waits for request EOF before dispatch. It writes at most
@@ -19,7 +21,11 @@
 //!
 //! The case-sensitive `op` member identifies the operation. `hello` takes a
 //! `versions` array and returns `version`, `daemonVersion` and `instanceId`.
-//! Version identifiers are unsigned 32-bit JSON integers. Zero is unassigned.
+//! Version identifiers are unsigned JSON integer tokens from 0 through
+//! 4294967295. A minus sign (including `-0`), fractional or exponent form,
+//! or string is invalid in a version field and causes `malformedRequest`,
+//! even if a `hello` offer also contains a supported version. Zero is
+//! unassigned and an offer with no supported version gets `unsupportedVersion`.
 //! Treat the offer as a set of versions the caller supports. The daemon selects
 //! the highest mutual version or returns `unsupportedVersion` if there is none.
 //! The `hello` request and the meaning of its reply are stable across versions.
