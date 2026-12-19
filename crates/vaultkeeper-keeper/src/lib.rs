@@ -9,6 +9,7 @@ mod audit;
 pub mod daemon;
 mod embedded;
 mod flow;
+pub mod lease;
 mod presence;
 #[cfg(not(target_arch = "wasm32"))]
 mod sealed;
