@@ -9,7 +9,9 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
-/// Credentials fixed by the kernel when the peer opens the connection.
+/// Kernel observations associated with the peer socket. Linux and Android
+/// capture them at connection setup. macOS reports the peer socket's last
+/// PID at query time and supplies the UID through the peer-credential API.
 #[derive(Clone, Copy)]
 pub(super) struct Peer {
     pub(super) pid: libc::pid_t,

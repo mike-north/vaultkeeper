@@ -8,6 +8,8 @@ pub vaultkeeper_keeper::daemon::ErrorCode::InvalidTokenTarget
 pub vaultkeeper_keeper::daemon::ErrorCode::MalformedRequest
 pub vaultkeeper_keeper::daemon::ErrorCode::PeerDenied
 pub vaultkeeper_keeper::daemon::ErrorCode::ReadTimeout
+pub vaultkeeper_keeper::daemon::ErrorCode::TokenAlreadyIssued
+pub vaultkeeper_keeper::daemon::ErrorCode::TokenLimit
 pub vaultkeeper_keeper::daemon::ErrorCode::TokenNotFound
 pub vaultkeeper_keeper::daemon::ErrorCode::TokenUnavailable
 pub vaultkeeper_keeper::daemon::ErrorCode::TruncatedFrame

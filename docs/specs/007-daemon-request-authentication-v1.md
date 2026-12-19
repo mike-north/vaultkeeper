@@ -13,22 +13,28 @@ unrelated CLI process is a separate bootstrap problem.
 
 The bootstrap grant lasts for the daemon instance. Each child grant expires at its requested positive
 `ttlSeconds` or its issuer's expiry, whichever comes first. Each grant can list or revoke itself and grants it
-issued directly. Revocation ends the selected grant. A process subject is derived from the PID and process start
-stamp in the keeper's namespace and can be used as the subject of a future lease. Lease issuance, redemption and
-custody operations are outside this slice.
+issued directly. Revocation immediately ends the selected grant and every grant descended from it. Issuing a
+replacement starts a new chain. Each issuer has five direct slots and may use only one of them for a given
+child PID and start stamp. The bootstrap grant allows four delegation steps. The resulting tree holds at most
+781 live grants, with independent slots at each issuer. Expiry and revocation free those slots. A process
+subject is derived from the PID and process start stamp in the keeper's namespace and can be used as the subject
+of a future lease.
 
 ## Connecting and checking identity
 
 `hello` and `status` remain public. Other supported operations require both a live handle and a verified kernel
-binding. Refusals at that boundary record the connector PID, UID and a reason code on the daemon's diagnostic
-stream. Keep the connected socket private to the process that opened it. The credential API identifies the
-connector at connection time. A copy of the token alone gives another process no authority. Code running inside
-the bound process can act as that process.
+binding. Each refusal records a reason code and available kernel credentials on the daemon's diagnostic stream.
+The record has the same shape for malformed token encodings and unknown operations. Keep the connected socket
+private to the process using its grant. Linux and Android capture credentials at connection setup. macOS reports
+the PID last associated with the peer socket when the daemon calls `LOCAL_PEERPID`. The UID comes from the
+separate peer-credential API and is recorded for audit.
 
-The daemon verifies the PID and start stamp and compares the native executable path when the OS supplies it.
-The executable observation must match the observation at issuance. On Linux and Android, the process namespace
-visible through procfs must correspond to the listener's peer credentials. On macOS, the kernel's process query
-provides the start stamp and parent across users, and libproc provides the executable path where readable.
+The daemon verifies the PID, start stamp, and executable observation. Detecting an executable change requires
+the daemon to be able to read the executable path. A readable observation must match the one recorded at issue.
+When neither observation contains a path, the binding uses the PID and start stamp. On Linux and Android, the
+process namespace visible through procfs must correspond to the listener's peer credentials. On macOS, the
+kernel's process query provides the start stamp and parent across users, and libproc provides the executable
+path where readable.
 
 Use a dedicated, owner-controlled endpoint directory. The daemon grants traversal with mode `0711` and sets
 the socket mode to `0666`. The launcher's chosen ancestors must permit traversal for the intended peers and
@@ -46,6 +52,7 @@ bindings carry no handles. A page carries up to three records from the live regi
 
 `unauthenticated` covers missing, unknown, expired and revoked handles. `bindingMismatch` covers a live handle
 whose process binding cannot be verified. `invalidTokenTarget` covers an invalid child or lifetime.
-`tokenNotFound` covers a management id outside the caller's live scope. `tokenUnavailable` covers registry
-or random-source failure, including the limit of 1,024 live grants. The existing `peerDenied` refusal remains
-available when the kernel cannot provide connector credentials.
+`tokenNotFound` covers a management id outside the caller's live scope. `tokenAlreadyIssued` covers a child
+process that already has a live grant from this issuer. `tokenLimit` covers the direct slot and delegation
+depth limits. `tokenUnavailable` covers a registry or random-source failure. The existing `peerDenied`
+refusal remains available when the kernel cannot provide peer credentials.

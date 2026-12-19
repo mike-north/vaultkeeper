@@ -9,7 +9,7 @@ use super::process::{Binding, ProcessPlatform};
 use super::{ErrorCode, Request, Response};
 use base64ct::{Base64UrlUnpadded, Encoding};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::ops::Bound::{Excluded, Unbounded};
 use std::time::{Duration, Instant};
@@ -18,8 +18,12 @@ use zeroize::Zeroizing;
 
 /// Bytes drawn from the OS for each opaque credential.
 const HANDLE_BYTES: usize = 32;
-/// Bound both registry memory and the work per constant-time scan.
-const MAX_TOKENS: usize = 1024;
+/// Each grant owns its direct slots independently of the grants below it.
+const MAX_DIRECT_GRANTS: usize = 5;
+/// Limits the longest chain from the bootstrap grant. Together with the
+/// direct limit, this bounds the full tree to 781 grants without a shared
+/// pool that could consume another issuer's direct slots.
+const MAX_DELEGATION_DEPTH: u8 = 4;
 /// Keep one page within protocol v1's frame even with escaped executable names.
 const PAGE_SIZE: usize = 3;
 const MAX_WIRE_PATH: usize = 768;
@@ -139,6 +143,8 @@ struct Grant {
     handle: DaemonToken,
     binding: Binding,
     issuer: Option<u32>,
+    /// Number of delegation steps after the instance's bootstrap grant.
+    depth: u8,
     expires: Option<Instant>,
 }
 
@@ -148,7 +154,9 @@ impl Grant {
     }
 }
 
-/// One daemon's grants. Revoked ids are never assigned again after removal.
+/// One daemon's grant tree. Issuers have lower ids than their children. An
+/// expired issuer's subtree expires with it, and revocation removes a subtree
+/// before releasing the registry lock. Removed ids are never reassigned.
 pub(super) struct TokenRegistry {
     grants: BTreeMap<u32, Grant>,
     next: u32,
@@ -161,6 +169,7 @@ impl TokenRegistry {
             handle: handle.clone(),
             binding,
             issuer: None,
+            depth: 0,
             expires: None,
         };
         Ok((
@@ -218,9 +227,25 @@ impl TokenRegistry {
                     .checked_add(Duration::from_secs(u64::from(ttl_seconds)))
                     .ok_or(ErrorCode::InvalidTokenTarget)?;
                 let expires = Some(caller.expires.map_or(until, |limit| limit.min(until)));
+                if caller.depth == MAX_DELEGATION_DEPTH {
+                    return Err(ErrorCode::TokenLimit);
+                }
+                let depth = caller.depth + 1;
                 self.grants.retain(|_, grant| grant.is_live(now));
-                if self.grants.len() == MAX_TOKENS {
-                    return Err(ErrorCode::TokenUnavailable);
+                let siblings = self
+                    .grants
+                    .values()
+                    .filter(|grant| grant.issuer == Some(id));
+                // PID and birth time identify the child for slot accounting
+                // across exec. A new executable may need a replacement grant.
+                if siblings.clone().any(|grant| {
+                    grant.binding.pid == child.binding.pid
+                        && grant.binding.start == child.binding.start
+                }) {
+                    return Err(ErrorCode::TokenAlreadyIssued);
+                }
+                if siblings.count() >= MAX_DIRECT_GRANTS {
+                    return Err(ErrorCode::TokenLimit);
                 }
                 let handle = DaemonToken::mint()?;
                 if self.find(&handle) != 0 {
@@ -236,6 +261,7 @@ impl TokenRegistry {
                         handle: handle.clone(),
                         binding: child.binding,
                         issuer: Some(id),
+                        depth,
                         expires,
                     },
                 );
@@ -251,7 +277,7 @@ impl TokenRegistry {
                 if !visible {
                     return Err(ErrorCode::TokenNotFound);
                 }
-                self.grants.remove(&target);
+                self.revoke_subtree(target);
                 Ok(Response::TokenRevoke { id: target })
             }
             Request::TokenList { after_id, .. } => {
@@ -284,6 +310,19 @@ impl TokenRegistry {
             }
             _ => unreachable!("discovery is dispatched outside the token registry"),
         }
+    }
+
+    /// Visit grants in ascending id order so each descendant observes the
+    /// prior removal of its issuer. Unrelated grants retain their slots.
+    fn revoke_subtree(&mut self, target: u32) {
+        let mut ended = HashSet::new();
+        self.grants.retain(|&id, grant| {
+            if id == target || grant.issuer.is_some_and(|issuer| ended.contains(&issuer)) {
+                ended.insert(id);
+                return false;
+            }
+            true
+        });
     }
 
     /// Scan every entry and select an id without branching on handle equality.

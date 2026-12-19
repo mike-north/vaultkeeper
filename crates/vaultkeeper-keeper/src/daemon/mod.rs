@@ -35,9 +35,17 @@
 //! Revocation takes and returns an `id`. Listing returns live `tokens` with
 //! ids, subjects and bindings. If present, pass `nextAfterId` as `afterId`
 //! to continue. Each grant can list or revoke itself and grants it issued.
+//! Revocation immediately ends the selected grant and its descendants.
+//! Issuers have five direct slots and may issue at most one live grant per
+//! child PID and start time. Four delegation steps are available after the
+//! bootstrap grant. `tokenLimit` and `tokenAlreadyIssued` report these bounds.
 //! A child receives its own credential from its parent through a private
 //! channel after its final executable starts. The bootstrap credential is
 //! delivered directly to the process calling [Daemon::start_with_token].
+//!
+//! The daemon checks the peer PID and process start stamp. An executable
+//! change is detectable only when the daemon can read the executable path.
+//! Keep each connected socket private to the process using its grant.
 //!
 //! Unknown operations receive `unknownRequest` if the envelope is well formed.
 //! Known request schemas reject unknown members. Add functionality through new
@@ -52,6 +60,7 @@
 //! `busy`. Framing failures use `frameTooLarge`,
 //! `truncatedFrame`, `readTimeout` and `malformedRequest`. The last also covers
 //! invalid JSON and invalid fields for a known operation.
+//! Refusals record the code and the available kernel peer credentials.
 //!
 //! This transport serves discovery and token management. A future signed operation can request a
 //! challenge in a separate exchange. Optional members of a `hello` reply can
@@ -119,7 +128,7 @@ pub enum Request {
         /// Positive maximum lifetime, further limited by the issuer's grant.
         ttl_seconds: u32,
     },
-    /// End a grant visible to the authenticated connector.
+    /// End a grant visible to the authenticated connector and its descendants.
     #[serde(rename = "token.revoke")]
     TokenRevoke {
         version: u32,
@@ -158,7 +167,7 @@ pub enum Response {
     /// New grant and the only reply that carries its handle.
     #[serde(rename = "token.issue")]
     TokenIssue { id: u32, token: DaemonToken },
-    /// The identified grant has ended.
+    /// The identified grant and its descendants have ended.
     #[serde(rename = "token.revoke")]
     TokenRevoke { id: u32 },
     /// Live grant metadata, ordered by id and bounded by the v1 frame.
@@ -197,6 +206,10 @@ pub enum ErrorCode {
     InvalidTokenTarget,
     /// The caller has no live grant with this id in its management scope.
     TokenNotFound,
+    /// The issuer already has a live grant for this child process.
+    TokenAlreadyIssued,
+    /// The issuer's direct slots or delegation depth are exhausted.
+    TokenLimit,
     /// The keeper could not safely allocate or manage a grant.
     TokenUnavailable,
     /// Local fallback for an unrecognized refusal code.
@@ -225,8 +238,14 @@ impl ErrorCode {
             Self::TokenNotFound => {
                 "TokenNotFound: the grant is ended or outside your scope. List your grants and select a live id."
             }
+            Self::TokenAlreadyIssued => {
+                "TokenAlreadyIssued: this issuer already has a live grant for the child process. Reuse the existing grant or revoke it before issuing another."
+            }
+            Self::TokenLimit => {
+                "TokenLimit: the daemon refused issuance because the direct grant or delegation depth limit was reached. Revoke an unused direct grant or use a shorter delegation chain."
+            }
             Self::TokenUnavailable => {
-                "TokenUnavailable: the daemon could not manage the grant. Revoke unused grants or retry after restarting the daemon."
+                "TokenUnavailable: the daemon could not manage the grant because the registry or random source was unavailable. Retry, then restart the daemon if the failure persists."
             }
             _ => return io::Error::other(format!("{self:?}")),
         };
@@ -238,8 +257,10 @@ impl ErrorCode {
 #[derive(Debug, Serialize)]
 struct AdmissionRefusal {
     event: &'static str,
-    pid: libc::pid_t,
-    uid: libc::uid_t,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pid: Option<libc::pid_t>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    uid: Option<libc::uid_t>,
     code: ErrorCode,
 }
 
@@ -250,6 +271,25 @@ fn audit_refusal(event: AdmissionRefusal) {
     if serde_json::to_writer(&mut stderr, &event).is_ok() {
         let _ = stderr.write_all(b"\n");
     }
+}
+
+/// Audit at the reply boundary so even framing and routing refusals use the
+/// same record. A refusal can occur before credentials or a body are available.
+fn send_admission_response(
+    stream: &mut UnixStream,
+    peer: Option<Peer>,
+    audit: &dyn Fn(AdmissionRefusal),
+    response: Response,
+) {
+    if let Response::Error { code } = &response {
+        audit(AdmissionRefusal {
+            event: "daemonAdmissionRefused",
+            pid: peer.map(|peer| peer.pid),
+            uid: peer.map(|peer| peer.uid),
+            code: *code,
+        });
+    }
+    send_response(stream, response);
 }
 
 /// Require a wire string before applying the unknown-code fallback. Serde's
@@ -341,15 +381,22 @@ impl Daemon {
                                 let peer = match processes.peer(&stream) {
                                     Ok(peer) => peer,
                                     Err(_) => {
-                                        send_response(
+                                        send_admission_response(
                                             &mut stream,
+                                            None,
+                                            audit.as_ref(),
                                             ErrorCode::PeerDenied.response(),
                                         );
                                         continue;
                                     }
                                 };
                                 if connections.len() >= MAX_CONNECTIONS {
-                                    send_response(&mut stream, ErrorCode::Busy.response());
+                                    send_admission_response(
+                                        &mut stream,
+                                        Some(peer),
+                                        audit.as_ref(),
+                                        ErrorCode::Busy.response(),
+                                    );
                                     continue;
                                 }
                                 let control = match stream.try_clone() {
@@ -374,23 +421,12 @@ impl Daemon {
                                         processes.as_ref(),
                                         &registry,
                                     );
-                                    if let Response::Error {
-                                        code:
-                                            code @ (ErrorCode::Unauthenticated
-                                            | ErrorCode::BindingMismatch
-                                            | ErrorCode::InvalidTokenTarget
-                                            | ErrorCode::TokenNotFound
-                                            | ErrorCode::TokenUnavailable),
-                                    } = &response
-                                    {
-                                        audit(AdmissionRefusal {
-                                            event: "daemonAdmissionRefused",
-                                            pid: peer.pid,
-                                            uid: peer.uid,
-                                            code: *code,
-                                        });
-                                    }
-                                    send_response(&mut stream, response);
+                                    send_admission_response(
+                                        &mut stream,
+                                        Some(peer),
+                                        audit.as_ref(),
+                                        response,
+                                    );
                                 }) {
                                     Ok(worker) => connections.push((control, worker)),
                                     Err(_) => {
@@ -737,8 +773,8 @@ fn respond(
     registry: &Mutex<TokenRegistry>,
 ) -> Response {
     let deadline = Instant::now() + TIMEOUT;
-    // A credential captured at connect carries a PID, not an executable or
-    // start stamp. Observe process identity around the request read.
+    // Sample process metadata around the read for the PID returned by the
+    // kernel peer probe before the cap check.
     let accepted = processes
         .process(peer.pid)
         .ok()
@@ -986,8 +1022,10 @@ fn write_all_without_sigpipe(stream: &UnixStream, mut buffer: &[u8]) -> io::Resu
 /// the request write succeeded.
 ///
 /// Send credentials only to an endpoint under trusted path ownership.
-/// The kernel identifies the connector at connect time. Keep each connected
-/// socket private to that process.
+/// Linux and Android report credentials captured at connection setup. macOS
+/// reports the PID last associated with the peer socket when queried and
+/// provides separate peer credentials for audit. Keep the connected socket
+/// private to the process using its grant.
 pub fn exchange(path: &Path, request: &Request) -> io::Result<Response> {
     let address = SockAddr::unix(path)?;
     let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
@@ -1081,5 +1119,8 @@ fn invalid_reply() -> io::Error {
 #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 mod tests;
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "android", target_os = "macos")
+))]
 mod admission_tests;

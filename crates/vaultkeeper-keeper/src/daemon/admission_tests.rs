@@ -29,6 +29,7 @@ impl ProcessPlatform for FakeProcesses {
             PARENT => (1, 1),
             CHILD => (PARENT, self.child_start.load(Ordering::Relaxed)),
             UNRELATED => (1, 3),
+            pid if pid >= PARENT * 8 => (pid / 8, pid as u64),
             _ => return Err(io::ErrorKind::NotFound.into()),
         };
         Ok(Process {
@@ -40,6 +41,11 @@ impl ProcessPlatform for FakeProcesses {
             },
         })
     }
+}
+
+/// Supply distinct child processes for quota, pagination and delegation tests.
+fn child_of(parent: libc::pid_t, index: libc::pid_t) -> libc::pid_t {
+    parent * 8 + index
 }
 
 /// Exchange literal v1 envelopes and inspect the response without printing credentials.
@@ -123,8 +129,8 @@ fn issues_only_to_direct_children_and_authenticates_the_kernel_connector() {
     );
     let denial = audit.try_iter().last().unwrap();
     assert_eq!(denial.code, ErrorCode::BindingMismatch);
-    assert_eq!(denial.pid, PARENT);
-    assert_eq!(denial.uid, effective_uid() ^ 1);
+    assert_eq!(denial.pid, Some(PARENT));
+    assert_eq!(denial.uid, Some(effective_uid() ^ 1));
     assert!(!format!("{denial:?}").contains(child_token.as_str().unwrap()));
 
     connector.store(CHILD, Ordering::Relaxed);
@@ -221,6 +227,7 @@ fn expiry_is_exclusive_and_credentials_are_redacted_in_debug() {
 
 /// Exercise the real macOS credential and process probes on an unprivileged
 /// launcher as well as testing authorization decisions with the fake above.
+#[cfg(target_os = "macos")]
 #[test]
 fn native_launcher_can_use_its_returned_grant() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
@@ -260,7 +267,7 @@ fn list_pages_use_exclusive_cursors_and_stay_within_the_wire_budget() {
                 Request::TokenIssue {
                     version: 1,
                     token: Some(token.clone()),
-                    pid: CHILD,
+                    pid: child_of(PARENT, id as libc::pid_t),
                     ttl_seconds: 60,
                 },
                 Some(&binding),
@@ -299,4 +306,256 @@ fn list_pages_use_exclusive_cursors_and_stay_within_the_wire_budget() {
         assert_eq!(next_after_id, expected_cursor);
         after_id = next_after_id;
     }
+}
+
+/// Construct a grant using the parent relationship supplied by the fixture.
+fn issue(
+    registry: &mut TokenRegistry,
+    platform: &FakeProcesses,
+    issuer_pid: libc::pid_t,
+    issuer_token: &DaemonToken,
+    target_pid: libc::pid_t,
+    now: Instant,
+) -> Result<(u32, DaemonToken), ErrorCode> {
+    let peer = platform.process(issuer_pid).unwrap().binding;
+    let Response::TokenIssue { id, token } = registry.execute(
+        Request::TokenIssue {
+            version: 1,
+            token: Some(issuer_token.clone()),
+            pid: target_pid,
+            ttl_seconds: 60,
+        },
+        Some(&peer),
+        platform,
+        now,
+    )?
+    else {
+        panic!("expected issuance");
+    };
+    Ok((id, token))
+}
+
+impl FakeProcesses {
+    /// Registry-only tests pass a peer binding explicitly to isolate policy.
+    fn registry_fixture() -> Self {
+        Self {
+            connector: Arc::new(AtomicI32::new(PARENT)),
+            child_start: Arc::new(AtomicU64::new(2)),
+        }
+    }
+}
+
+#[test]
+fn revocation_ends_the_entire_delegated_chain() {
+    let platform = FakeProcesses::registry_fixture();
+    let parent = platform.process(PARENT).unwrap().binding;
+    let now = Instant::now();
+    let (mut registry, initial) = TokenRegistry::bootstrap(parent.clone()).unwrap();
+    let (child_id, child_token) =
+        issue(&mut registry, &platform, PARENT, &initial, CHILD, now).unwrap();
+    let grandchild = child_of(CHILD, 1);
+    let (grandchild_id, grandchild_token) = issue(
+        &mut registry,
+        &platform,
+        CHILD,
+        &child_token,
+        grandchild,
+        now,
+    )
+    .unwrap();
+    let later_generation = child_of(grandchild, 1);
+    let (later_id, later_token) = issue(
+        &mut registry,
+        &platform,
+        grandchild,
+        &grandchild_token,
+        later_generation,
+        now,
+    )
+    .unwrap();
+
+    assert_eq!(
+        registry.execute(
+            Request::TokenRevoke {
+                version: 1,
+                token: Some(initial.clone()),
+                id: child_id
+            },
+            Some(&parent),
+            &platform,
+            now,
+        ),
+        Ok(Response::TokenRevoke { id: child_id })
+    );
+    let (replacement_id, _) =
+        issue(&mut registry, &platform, PARENT, &initial, CHILD, now).unwrap();
+    assert_ne!(replacement_id, child_id);
+
+    for (pid, id, handle) in [
+        (grandchild, grandchild_id, grandchild_token),
+        (later_generation, later_id, later_token),
+    ] {
+        let peer = platform.process(pid).unwrap().binding;
+        let operations = [
+            Request::TokenIssue {
+                version: 1,
+                token: Some(handle.clone()),
+                pid: child_of(pid, 1),
+                ttl_seconds: 60,
+            },
+            Request::TokenList {
+                version: 1,
+                token: Some(handle.clone()),
+                after_id: None,
+            },
+            Request::TokenRevoke {
+                version: 1,
+                token: Some(handle),
+                id,
+            },
+        ];
+        for operation in operations {
+            assert_eq!(
+                registry.execute(operation, Some(&peer), &platform, now),
+                Err(ErrorCode::Unauthenticated)
+            );
+        }
+    }
+}
+
+#[test]
+fn delegation_limits_reserve_each_issuers_slots() {
+    let platform = FakeProcesses::registry_fixture();
+    let parent = platform.process(PARENT).unwrap().binding;
+    let now = Instant::now();
+    let (mut registry, initial) = TokenRegistry::bootstrap(parent.clone()).unwrap();
+    let (child_id, child_token) =
+        issue(&mut registry, &platform, PARENT, &initial, CHILD, now).unwrap();
+    let duplicate = issue(&mut registry, &platform, PARENT, &initial, CHILD, now).unwrap_err();
+    assert_eq!(
+        serde_json::to_value(duplicate).unwrap(),
+        "tokenAlreadyIssued"
+    );
+    assert!(
+        duplicate
+            .client_error()
+            .to_string()
+            .contains("Reuse the existing grant or revoke it")
+    );
+
+    // Fill the delegate's entire subtree while the launcher's other slots
+    // remain unused. Depth is counted from the bootstrap grant.
+    let mut generation = vec![(CHILD, child_token)];
+    for depth in 1..=4 {
+        let mut next = Vec::new();
+        for (pid, token) in generation {
+            if depth < 4 {
+                for slot in 0..5 {
+                    let target = child_of(pid, slot);
+                    let (_, grant) =
+                        issue(&mut registry, &platform, pid, &token, target, now).unwrap();
+                    next.push((target, grant));
+                }
+            }
+            let refusal =
+                issue(&mut registry, &platform, pid, &token, child_of(pid, 5), now).unwrap_err();
+            assert_eq!(serde_json::to_value(refusal).unwrap(), "tokenLimit");
+        }
+        generation = next;
+    }
+    for slot in 0..4 {
+        issue(
+            &mut registry,
+            &platform,
+            PARENT,
+            &initial,
+            child_of(PARENT, slot),
+            now,
+        )
+        .unwrap();
+    }
+    let refusal = issue(
+        &mut registry,
+        &platform,
+        PARENT,
+        &initial,
+        child_of(PARENT, 4),
+        now,
+    )
+    .unwrap_err();
+    assert_eq!(serde_json::to_value(refusal).unwrap(), "tokenLimit");
+    assert!(
+        refusal
+            .client_error()
+            .to_string()
+            .contains("Revoke an unused direct grant or use a shorter delegation chain")
+    );
+
+    assert_eq!(
+        registry.execute(
+            Request::TokenRevoke {
+                version: 1,
+                token: Some(initial.clone()),
+                id: child_id
+            },
+            Some(&parent),
+            &platform,
+            now,
+        ),
+        Ok(Response::TokenRevoke { id: child_id })
+    );
+    let (_, new_child) = issue(&mut registry, &platform, PARENT, &initial, CHILD, now).unwrap();
+    issue(
+        &mut registry,
+        &platform,
+        CHILD,
+        &new_child,
+        child_of(CHILD, 0),
+        now,
+    )
+    .unwrap();
+}
+
+#[test]
+fn all_request_refusals_audit_only_kernel_facts_and_code() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let path = root.path().join("keeper/socket");
+    let (log, audit) = mpsc::channel();
+    let (daemon, token) = Daemon::start_with_accept(
+        &path,
+        FakeProcesses::registry_fixture(),
+        PARENT,
+        move |event| log.send(event).unwrap(),
+        UnixListener::accept,
+    )
+    .unwrap();
+    let encoded = serde_json::to_value(&token).unwrap();
+    let refused = [
+        (
+            json!({"op":"token.list","version":1,"token":"malformed-token-marker"}),
+            "malformedRequest",
+        ),
+        (
+            json!({"op":"unknown-operation-marker","version":1,"token":encoded}),
+            "unknownRequest",
+        ),
+        (
+            json!({"op":"token.list","version":0,"token":encoded}),
+            "unsupportedVersion",
+        ),
+    ];
+    for (body, code) in refused {
+        assert_eq!(request(&path, body), json!({"op":"error","code":code}));
+        let event = audit.try_recv().expect("every refusal has an audit record");
+        assert_eq!(
+            serde_json::to_value(event).unwrap(),
+            json!({
+                "event":"daemonAdmissionRefused", "pid":PARENT, "uid":effective_uid() ^ 1, "code":code
+            })
+        );
+    }
+    assert!(audit.try_recv().is_err());
+    daemon.stop().unwrap();
 }
