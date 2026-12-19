@@ -660,7 +660,7 @@ How far a lease reaches is decided by where its keeper runs:
 owner private key does not enter it: it stays in its backend and signs (spec 005 §3.2).
 
 **The CLI has one mode: it talks to the daemon** (decided 2026-12-17). The property sought: **a user never has to
-set the daemon up or start it by hand.** A restart can still ask them to unlock the vault. On every invocation the CLI makes sure, idempotently, that the daemon
+set the daemon up or start it by hand.** A restart needs no person: the daemon inherits the unlock behavior of the backend that holds the master key (§10). On every invocation the CLI makes sure, idempotently, that the daemon
 is installed (a launchd agent or a systemd user service) and running, then executes. That covers first use, a
 reboot and a daemon that was removed. Running without a daemon is not a default mode.
 
@@ -668,8 +668,7 @@ reboot and a daemon that was removed. Running without a daemon is not a default 
 job, is spawned by the CLI and lives only as long as the job. Both listen on a socket and speak the same
 protocol, so there is one code path and one set of tests. Only who starts it and how long it lives differ.
 
-A daemon that was restarted has an empty ledger (§6.2) and needs the vault unlocked. What an automatic restart
-needs from the owner key, and what library-only use does, are open (§10). The embedded
+A daemon that was restarted has an empty ledger (§6.2). Library-only use may stay embedded (§10). The embedded
 and supervisor rows above describe what a keeper in those places would reach, not a mode of the CLI.
 
 ### 6.4 Invariants
@@ -806,14 +805,15 @@ reference.
 | 1 | Decided 2026-12-17: the background daemon (§6.3). | — | — |
 | 2 | Is there a caller that needs a lease redeemed where no keeper is running? | None was found. If one exists, add an encrypted export to custody and do not call it a lease. | §6.5 |
 | 3 | Decided 2026-12-17: a set is a grouping only, with policy per variable (§4.1). Are backend-side collections an optional capability? | Yes. | §8.2 step 5. Not specified here. |
-| 4 | Does code that links the library with no daemon keep working, or must it talk to one? | Decide with the first such consumer. | §6.3, §8.2 |
+| 4 | Decided 2026-12-19 for the first release: the TypeScript library may stay embedded, with no daemon, until the first consumer needs otherwise. The CLI has one mode, through the daemon. | — | — |
 | 5 | Where does the hash record live so that a process of the same user cannot put back an older one? | Accept it in the Default tier and say so. Stronger tiers close it. | §5.5.6 |
 | 6 | Does `policy apply` come with the daemon (C)? | Yes. The daemon needs it to enforce anything beyond the floor. | §8.2 |
 | 7 | How is a placeholder read from an environment pipe later resolved, given that the reader is unknown? | Settle it with the way a placeholder is bound to its caller, still to be designed. | §4.4 |
 | 8 | How are environments delivered on Windows, which has no such pipe or socket peer check? | Not before macOS and Linux work. | §4.4, §4.5 |
 | 9 | Are environments delivered by `run` over a socket, by a named pipe, or both (§4.5)? | `run`; the pipe only as an opt-in for programs it cannot start. | §4.4 |
-| 10 | What does an automatic restart of the daemon need from the owner key and for the vault unlock, and where does the installed service's binary live? A path under an `npx` cache can vanish or be replaced. | Nothing to start it; authority the daemon already holds stays valid until it expires. | §6.3 |
+| 10 | Decided 2026-12-19: a restart needs no person. The daemon inherits the unlock behavior of the backend that holds the master key and adds no prompt of its own: from the login keychain it unlocks silently while the user is logged in; from a password manager it waits for that manager to be unlocked. First-run setup on macOS should recommend the login keychain for the master key. | — | — |
 | 11 | How does a short-lived CI daemon get an owner token and unlock its vault? | Specify it with the daemon. | §6.3 |
+| 12 | Where does the installed service's binary live? A path under an `npx` cache can vanish or be replaced. | Install the binary to a fixed per-user path and point the service at it. | §6.3 |
 
 Not covered by this spec, and left to their own: approval of a change set with one signature (spec 004), policy named
 by reference and looked up (§5.5.4), and remote approval.
