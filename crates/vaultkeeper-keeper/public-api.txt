@@ -1,12 +1,19 @@
 pub mod vaultkeeper_keeper
 pub mod vaultkeeper_keeper::daemon
 #[non_exhaustive] pub enum vaultkeeper_keeper::daemon::ErrorCode
+pub vaultkeeper_keeper::daemon::ErrorCode::BindingMismatch
 pub vaultkeeper_keeper::daemon::ErrorCode::Busy
 pub vaultkeeper_keeper::daemon::ErrorCode::FrameTooLarge
+pub vaultkeeper_keeper::daemon::ErrorCode::InvalidTokenTarget
 pub vaultkeeper_keeper::daemon::ErrorCode::MalformedRequest
 pub vaultkeeper_keeper::daemon::ErrorCode::PeerDenied
 pub vaultkeeper_keeper::daemon::ErrorCode::ReadTimeout
+pub vaultkeeper_keeper::daemon::ErrorCode::TokenAlreadyIssued
+pub vaultkeeper_keeper::daemon::ErrorCode::TokenLimit
+pub vaultkeeper_keeper::daemon::ErrorCode::TokenNotFound
+pub vaultkeeper_keeper::daemon::ErrorCode::TokenUnavailable
 pub vaultkeeper_keeper::daemon::ErrorCode::TruncatedFrame
+pub vaultkeeper_keeper::daemon::ErrorCode::Unauthenticated
 pub vaultkeeper_keeper::daemon::ErrorCode::Unknown
 pub vaultkeeper_keeper::daemon::ErrorCode::UnknownRequest
 pub vaultkeeper_keeper::daemon::ErrorCode::UnsupportedVersion
@@ -15,6 +22,19 @@ pub vaultkeeper_keeper::daemon::Request::Hello
 pub vaultkeeper_keeper::daemon::Request::Hello::versions: alloc::vec::Vec<u32>
 pub vaultkeeper_keeper::daemon::Request::Status
 pub vaultkeeper_keeper::daemon::Request::Status::version: u32
+pub vaultkeeper_keeper::daemon::Request::TokenIssue
+pub vaultkeeper_keeper::daemon::Request::TokenIssue::pid: i32
+pub vaultkeeper_keeper::daemon::Request::TokenIssue::token: core::option::Option<vaultkeeper_keeper::daemon::DaemonToken>
+pub vaultkeeper_keeper::daemon::Request::TokenIssue::ttl_seconds: u32
+pub vaultkeeper_keeper::daemon::Request::TokenIssue::version: u32
+pub vaultkeeper_keeper::daemon::Request::TokenList
+pub vaultkeeper_keeper::daemon::Request::TokenList::after_id: core::option::Option<u32>
+pub vaultkeeper_keeper::daemon::Request::TokenList::token: core::option::Option<vaultkeeper_keeper::daemon::DaemonToken>
+pub vaultkeeper_keeper::daemon::Request::TokenList::version: u32
+pub vaultkeeper_keeper::daemon::Request::TokenRevoke
+pub vaultkeeper_keeper::daemon::Request::TokenRevoke::id: u32
+pub vaultkeeper_keeper::daemon::Request::TokenRevoke::token: core::option::Option<vaultkeeper_keeper::daemon::DaemonToken>
+pub vaultkeeper_keeper::daemon::Request::TokenRevoke::version: u32
 #[non_exhaustive] pub enum vaultkeeper_keeper::daemon::Response
 pub vaultkeeper_keeper::daemon::Response::Error
 pub vaultkeeper_keeper::daemon::Response::Error::code: vaultkeeper_keeper::daemon::ErrorCode
@@ -23,16 +43,44 @@ pub vaultkeeper_keeper::daemon::Response::Hello::daemon_version: alloc::string::
 pub vaultkeeper_keeper::daemon::Response::Hello::instance_id: alloc::string::String
 pub vaultkeeper_keeper::daemon::Response::Hello::version: u32
 pub vaultkeeper_keeper::daemon::Response::Status
+pub vaultkeeper_keeper::daemon::Response::Status::audit_dropped: u64
 pub vaultkeeper_keeper::daemon::Response::Status::instance_id: alloc::string::String
 pub vaultkeeper_keeper::daemon::Response::Status::uptime_seconds: u64
+pub vaultkeeper_keeper::daemon::Response::TokenIssue
+pub vaultkeeper_keeper::daemon::Response::TokenIssue::id: u32
+pub vaultkeeper_keeper::daemon::Response::TokenIssue::token: vaultkeeper_keeper::daemon::DaemonToken
+pub vaultkeeper_keeper::daemon::Response::TokenList
+pub vaultkeeper_keeper::daemon::Response::TokenList::next_after_id: core::option::Option<u32>
+pub vaultkeeper_keeper::daemon::Response::TokenList::tokens: alloc::vec::Vec<vaultkeeper_keeper::daemon::TokenInfo>
+pub vaultkeeper_keeper::daemon::Response::TokenRevoke
+pub vaultkeeper_keeper::daemon::Response::TokenRevoke::id: u32
 pub struct vaultkeeper_keeper::daemon::Daemon
 impl vaultkeeper_keeper::daemon::Daemon
 pub fn vaultkeeper_keeper::daemon::Daemon::is_finished(&self) -> bool
 pub fn vaultkeeper_keeper::daemon::Daemon::start(&std::path::Path) -> std::io::error::Result<Self>
+pub fn vaultkeeper_keeper::daemon::Daemon::start_with_token(&std::path::Path) -> std::io::error::Result<(Self, vaultkeeper_keeper::daemon::DaemonToken)>
 pub fn vaultkeeper_keeper::daemon::Daemon::stop(self) -> std::io::error::Result<()>
 pub fn vaultkeeper_keeper::daemon::Daemon::wait(self) -> std::io::error::Result<()>
 impl core::ops::drop::Drop for vaultkeeper_keeper::daemon::Daemon
 pub fn vaultkeeper_keeper::daemon::Daemon::drop(&mut self)
+pub struct vaultkeeper_keeper::daemon::DaemonToken(_)
+impl core::cmp::Eq for vaultkeeper_keeper::daemon::DaemonToken
+impl core::cmp::PartialEq for vaultkeeper_keeper::daemon::DaemonToken
+pub fn vaultkeeper_keeper::daemon::DaemonToken::eq(&self, &Self) -> bool
+impl core::fmt::Debug for vaultkeeper_keeper::daemon::DaemonToken
+pub fn vaultkeeper_keeper::daemon::DaemonToken::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl serde_core::ser::Serialize for vaultkeeper_keeper::daemon::DaemonToken
+pub fn vaultkeeper_keeper::daemon::DaemonToken::serialize<S: serde_core::ser::Serializer>(&self, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error>
+impl<'de> serde_core::de::Deserialize<'de> for vaultkeeper_keeper::daemon::DaemonToken
+pub fn vaultkeeper_keeper::daemon::DaemonToken::deserialize<D: serde_core::de::Deserializer<'de>>(D) -> core::result::Result<Self, <D as serde_core::de::Deserializer>::Error>
+#[non_exhaustive] pub struct vaultkeeper_keeper::daemon::TokenBinding
+pub vaultkeeper_keeper::daemon::TokenBinding::executable: core::option::Option<alloc::string::String>
+pub vaultkeeper_keeper::daemon::TokenBinding::pid: i32
+pub vaultkeeper_keeper::daemon::TokenBinding::start_time: u64
+#[non_exhaustive] pub struct vaultkeeper_keeper::daemon::TokenInfo
+pub vaultkeeper_keeper::daemon::TokenInfo::binding: vaultkeeper_keeper::daemon::TokenBinding
+pub vaultkeeper_keeper::daemon::TokenInfo::id: u32
+pub vaultkeeper_keeper::daemon::TokenInfo::subject: alloc::string::String
 pub fn vaultkeeper_keeper::daemon::exchange(&std::path::Path, &vaultkeeper_keeper::daemon::Request) -> std::io::error::Result<vaultkeeper_keeper::daemon::Response>
 pub mod vaultkeeper_keeper::lease
 pub enum vaultkeeper_keeper::lease::LeaseError

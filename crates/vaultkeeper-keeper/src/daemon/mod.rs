@@ -1,4 +1,4 @@
-//! Local keeper discovery over a private Unix stream socket.
+//! Local keeper discovery and process-bound admission over a Unix stream socket.
 //!
 //! # Protocol v1
 //!
@@ -24,23 +24,58 @@
 //! the highest mutual version or returns `unsupportedVersion` if there is none.
 //! The `hello` request and the meaning of its reply are stable across versions.
 //! `status` takes an explicit `version` and replies with `uptimeSeconds` (whole
-//! seconds since start) and `instanceId` (an opaque identifier regenerated at
-//! each start). Both operations are stateless discovery. Clients that already
+//! seconds since start), `instanceId` (an opaque identifier regenerated at each
+//! start), and `auditDropped` (the number of refusals the diagnostic queue
+//! could not accept). Both operations are stateless discovery. Clients that already
 //! speak v1 may send `status` directly. An instance identifier can change
 //! between exchanges if the daemon restarts. Treat discovery data as unauthenticated.
+//!
+//! `token.issue`, `token.revoke` and `token.list` use `version: 1` and an
+//! opaque `token` encoded as unpadded base64url. Issuance takes a direct child's
+//! `pid` and positive `ttlSeconds`. The successful `token.issue` reply returns
+//! the id and delivers the new grant's handle to the authenticated issuer
+//! exactly once. No other operation returns a handle.
+//! Revocation takes and returns an `id`. Listing returns live `tokens` with
+//! ids, subjects and bindings. If present, pass `nextAfterId` as `afterId`
+//! to continue. Each grant can list or revoke itself and grants it issued.
+//! Revocation immediately ends the selected grant and its descendants.
+//! Issuers have five direct slots and may issue at most one live grant per
+//! child process instance. Four delegation steps are available after the
+//! bootstrap grant. `tokenLimit` and `tokenAlreadyIssued` report these bounds.
+//! A child receives its own credential from its parent through a private
+//! channel after its final executable starts. The bootstrap credential is
+//! delivered directly to the process calling [Daemon::start_with_token].
+//!
+//! Linux with `SO_PEERPIDFD` checks a descriptor for the process recorded by
+//! the socket at connection setup against the live process binding. On macOS
+//! `LOCAL_PEERTOKEN` reports the PID and generation of the process resolved
+//! for the peer socket at query time. This is a query-time observation.
+//! Where the kernel lacks the generation API, the fallback compares the PID,
+//! sampled birth stamp and available executable observation at issue and
+//! around the frame read. It detects changes in those observations. It cannot
+//! distinguish instances with identical observations before the first lookup.
+//! An executable change is detectable only with a readable executable path.
+//! Keep each connected socket private to the process using its grant.
 //!
 //! Unknown operations receive `unknownRequest` if the envelope is well formed.
 //! Known request schemas reject unknown members. Add functionality through new
 //! operations or explicitly selected versions instead of changing the meaning
 //! of existing requests. Clients ignore additional well-formed reply members.
 //! The reserved reply operation `error` carries one machine-readable string `code`.
-//! Unknown codes are refusals. Replies and diagnostics never echo request
-//! data. An error extension may add structured metadata with the same rule.
-//! Admission uses `peerDenied` and `busy`. Framing failures use `frameTooLarge`,
+//! Unknown codes are refusals. Errors and diagnostics never echo request
+//! data. `unauthenticated` covers absent, unknown and ended grants.
+//! `bindingMismatch` means a live grant could not be tied to the connector.
+//! Credential capture precedes both connection caps and reading a frame.
+//! At most 16 connections may be active, with up to four per kernel peer UID.
+//! A failed kernel credential probe uses `peerDenied`, and a reached cap uses
+//! `busy`. Framing failures use `frameTooLarge`,
 //! `truncatedFrame`, `readTimeout` and `malformedRequest`. The last also covers
 //! invalid JSON and invalid fields for a known operation.
+//! Refusal records contain the code and available kernel peer credentials.
+//! A bounded queue hands them to the diagnostic writer. A full queue drops
+//! new records and increments the counter published by `status`.
 //!
-//! This transport serves discovery. A future signed operation can request a
+//! This transport serves discovery and token management. A future signed operation can request a
 //! challenge in a separate exchange. Optional members of a `hello` reply can
 //! advertise future capabilities. Clients must explicitly opt into a persistent
 //! mode before sending multiple frames. Existing single exchanges continue to
@@ -50,37 +85,86 @@ use serde::{Deserialize, Serialize};
 use socket2::{Domain, SockAddr, Socket, Type};
 use std::ffi::CString;
 use std::fs::{self, File};
-use std::io::{self, Read};
+#[cfg(not(target_os = "macos"))]
+use std::io::Read;
+use std::io::{self, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
+mod process;
+mod token;
 mod wire_json;
 
-/// Version supported for discovery operations in this build.
+use process::{KernelProcesses, Peer, ProcessPlatform};
+use token::TokenRegistry;
+pub use token::{DaemonToken, TokenBinding, TokenInfo};
+
+/// Version supported by this daemon for each recognized operation.
 const VERSION: u32 = 1;
 /// Largest permitted JSON body, excluding the four-byte length.
 const MAX_FRAME: usize = 4096;
 const MAX_CONNECTIONS: usize = 16;
+/// Keep one UID's concurrent connections within its share of the listener.
+const MAX_CONNECTIONS_PER_UID: usize = 4;
+/// Bound queued refusal records while one record is being written.
+const AUDIT_QUEUE_CAPACITY: usize = 64;
 const ACCEPT_BACKOFF_MS: libc::c_int = 10;
 /// I/O budget for receiving one complete exchange in either direction.
 const TIMEOUT: Duration = Duration::from_secs(1);
 
 /// A single request on a fresh connection.
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
+#[serde(
+    tag = "op",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
 #[non_exhaustive]
 pub enum Request {
     /// Discover a mutually supported version and the responding instance.
     Hello { versions: Vec<u32> },
     /// Read the instance's uptime using an explicitly selected version.
     Status { version: u32 },
+    /// Delegate a new grant to a direct child of the authenticated connector.
+    #[serde(rename = "token.issue")]
+    TokenIssue {
+        version: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        token: Option<DaemonToken>,
+        /// Direct child PID as seen by the keeper. The kernel validates it.
+        pid: i32,
+        /// Positive maximum lifetime, further limited by the issuer's grant.
+        ttl_seconds: u32,
+    },
+    /// End a grant visible to the authenticated connector and its descendants.
+    #[serde(rename = "token.revoke")]
+    TokenRevoke {
+        version: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        token: Option<DaemonToken>,
+        id: u32,
+    },
+    /// Read a page of live grant metadata for the connector.
+    #[serde(rename = "token.list")]
+    TokenList {
+        version: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        token: Option<DaemonToken>,
+        /// Exclusive id cursor returned by the previous page.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        after_id: Option<u32>,
+    },
 }
 
 /// The daemon's reply before closing the connection.
@@ -98,6 +182,22 @@ pub enum Response {
     Status {
         uptime_seconds: u64,
         instance_id: String,
+        /// Refusal records dropped by this daemon's diagnostic handoff.
+        #[serde(default)]
+        audit_dropped: u64,
+    },
+    /// Deliver the new grant's handle to the authenticated issuer one time.
+    #[serde(rename = "token.issue")]
+    TokenIssue { id: u32, token: DaemonToken },
+    /// The identified grant and its descendants have ended.
+    #[serde(rename = "token.revoke")]
+    TokenRevoke { id: u32 },
+    /// Live grant metadata, ordered by id and bounded by the v1 frame.
+    #[serde(rename = "token.list")]
+    TokenList {
+        tokens: Vec<TokenInfo>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        next_after_id: Option<u32>,
     },
     /// Refusal independent of which operation was requested.
     Error {
@@ -107,10 +207,11 @@ pub enum Response {
 }
 
 /// Machine-readable failures. Replies never echo request data.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub enum ErrorCode {
+    /// The kernel did not supply usable connector credentials.
     PeerDenied,
     FrameTooLarge,
     TruncatedFrame,
@@ -119,6 +220,20 @@ pub enum ErrorCode {
     UnknownRequest,
     UnsupportedVersion,
     Busy,
+    /// The request supplied no handle the keeper currently recognizes.
+    Unauthenticated,
+    /// The holder's kernel binding could not be verified.
+    BindingMismatch,
+    /// Issuance requires a live direct child PID and positive lifetime.
+    InvalidTokenTarget,
+    /// The caller has no live grant with this id in its management scope.
+    TokenNotFound,
+    /// The issuer already has a live grant for this child process.
+    TokenAlreadyIssued,
+    /// The issuer's direct slots or delegation depth are exhausted.
+    TokenLimit,
+    /// The keeper could not safely allocate or manage a grant.
+    TokenUnavailable,
     /// Local fallback for an unrecognized refusal code.
     #[serde(other)]
     Unknown,
@@ -128,6 +243,110 @@ impl ErrorCode {
     fn response(self) -> Response {
         Response::Error { code: self }
     }
+
+    /// Preserve discovery errors while giving new credential failures an
+    /// explanation that cannot contain request data.
+    fn client_error(&self) -> io::Error {
+        let message = match self {
+            Self::Unauthenticated => {
+                "Unauthenticated: the daemon requires a live token. Obtain a new grant from the process that started the daemon."
+            }
+            Self::BindingMismatch => {
+                "BindingMismatch: the daemon could not verify the process bound to this token. Request a grant for the current process."
+            }
+            Self::InvalidTokenTarget => {
+                "InvalidTokenTarget: the daemon could not issue a grant with those terms. Use the live PID of a direct child and a positive lifetime."
+            }
+            Self::TokenNotFound => {
+                "TokenNotFound: the grant is ended or outside your scope. List your grants and select a live id."
+            }
+            Self::TokenAlreadyIssued => {
+                "TokenAlreadyIssued: this issuer already has a live grant for the child process. Reuse the existing grant or revoke it before issuing another."
+            }
+            Self::TokenLimit => {
+                "TokenLimit: the daemon refused issuance because the direct grant or delegation depth limit was reached. Revoke an unused direct grant or use a shorter delegation chain."
+            }
+            Self::TokenUnavailable => {
+                "TokenUnavailable: the daemon could not manage the grant because the registry or random source was unavailable. Retry, then restart the daemon if the failure persists."
+            }
+            _ => return io::Error::other(format!("{self:?}")),
+        };
+        io::Error::other(message)
+    }
+}
+
+/// Admission records carry only kernel credentials and a stable refusal code.
+#[derive(Debug, Serialize)]
+struct AdmissionRefusal {
+    event: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pid: Option<libc::pid_t>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    uid: Option<libc::uid_t>,
+    code: ErrorCode,
+}
+
+/// The embedding process or service supervisor collects admission records
+/// from stderr. A failed log write cannot turn a refusal into authorization.
+fn audit_refusal(event: AdmissionRefusal) {
+    let mut stderr = io::stderr().lock();
+    if serde_json::to_writer(&mut stderr, &event).is_ok() {
+        let _ = stderr.write_all(b"\n");
+    }
+}
+
+/// Bounded handoff to a single diagnostic writer. Only the writer owns the
+/// sink. Dropping the last sender lets it finish draining if the sink permits.
+struct AdmissionAudit {
+    pending: SyncSender<AdmissionRefusal>,
+    dropped: AtomicU64,
+}
+
+impl AdmissionAudit {
+    fn start(sink: impl Fn(AdmissionRefusal) + Send + 'static) -> io::Result<Self> {
+        let (pending, receiver) = mpsc::sync_channel(AUDIT_QUEUE_CAPACITY);
+        // The writer can wait on an externally owned sink. Shutdown drops
+        // senders and never joins that writer.
+        drop(
+            thread::Builder::new()
+                .name("vaultkeeper-daemon-audit".into())
+                .spawn(move || {
+                    for event in receiver {
+                        sink(event);
+                    }
+                })?,
+        );
+        Ok(Self {
+            pending,
+            dropped: AtomicU64::new(0),
+        })
+    }
+
+    /// A saturated or stopped sink loses diagnostics without delaying a reply.
+    fn record(&self, event: AdmissionRefusal) {
+        if self.pending.try_send(event).is_err() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Audit at the reply boundary so even framing and routing refusals use the
+/// same record. A refusal can occur before credentials or a body are available.
+fn send_admission_response(
+    stream: &mut UnixStream,
+    peer: Option<&Peer>,
+    audit: &AdmissionAudit,
+    response: Response,
+) {
+    if let Response::Error { code } = &response {
+        audit.record(AdmissionRefusal {
+            event: "daemonAdmissionRefused",
+            pid: peer.map(|peer| peer.pid),
+            uid: peer.map(|peer| peer.uid),
+            code: *code,
+        });
+    }
+    send_response(stream, response);
 }
 
 /// Require a wire string before applying the unknown-code fallback. Serde's
@@ -145,43 +364,70 @@ pub struct Daemon {
     worker: Option<JoinHandle<io::Result<()>>>,
 }
 
+/// A connection holds one global slot and one slot for its kernel peer UID
+/// until its exchange finishes. The control descriptor wakes reads at stop.
+struct Connection {
+    uid: libc::uid_t,
+    control: UnixStream,
+    worker: JoinHandle<()>,
+}
+
 impl Daemon {
-    /// Bind within a dedicated private directory. Its parent must already exist.
-    ///
-    /// Keep all ancestors under a trusted root such as `$XDG_RUNTIME_DIR`
-    /// or a directory only the daemon user controls. Only the final directory
-    /// is opened with `O_NOFOLLOW`. Intermediate symlinks are followed.
-    ///
-    /// Requires Linux or Android with procfs available.
+    /// Start a discovery-only instance without retaining the bootstrap grant.
+    /// See [Self::start_with_token] for the socket directory contract.
     pub fn start(path: &Path) -> io::Result<Self> {
-        Self::start_with_checker(path, peer_uid)
+        Self::start_with_token(path).map(|(daemon, _)| daemon)
     }
 
-    fn start_with_checker(
-        path: &Path,
-        peer_uid: impl Fn(&UnixStream) -> io::Result<libc::uid_t> + Send + Sync + 'static,
-    ) -> io::Result<Self> {
-        Self::start_with_accept(path, peer_uid, UnixListener::accept)
+    /// Bind a socket and return the initial grant to the calling process.
+    ///
+    /// Use a dedicated endpoint directory. Its parent must exist and the
+    /// ancestors must be controlled by trusted users. Other users can traverse
+    /// the endpoint directory and connect when ancestor permissions allow.
+    /// Only the final directory is opened with `O_NOFOLLOW`.
+    ///
+    /// The launcher uses the returned grant in memory. For a CLI-launched
+    /// child, wait for its final executable, issue a child grant, and pass
+    /// it through a private pipe. Supports Linux and Android with procfs,
+    /// and macOS.
+    pub fn start_with_token(path: &Path) -> io::Result<(Self, DaemonToken)> {
+        Self::start_with_accept(
+            path,
+            KernelProcesses,
+            current_pid(),
+            audit_refusal,
+            UnixListener::accept,
+        )
     }
 
     fn start_with_accept(
         path: &Path,
-        peer_uid: impl Fn(&UnixStream) -> io::Result<libc::uid_t> + Send + Sync + 'static,
+        processes: impl ProcessPlatform + 'static,
+        launcher: libc::pid_t,
+        audit: impl Fn(AdmissionRefusal) + Send + 'static,
         accept: impl Fn(&UnixListener) -> io::Result<(UnixStream, std::os::unix::net::SocketAddr)>
         + Send
         + 'static,
-    ) -> io::Result<Self> {
+    ) -> io::Result<(Self, DaemonToken)> {
         let path = std::path::absolute(path)?;
+        let binding = processes.process(launcher).map_err(|error| io::Error::new(error.kind(),
+            "The daemon could not verify the launcher process. Start it on a supported system with process metadata available."
+        ))?.binding;
+        let (registry, initial) =
+            TokenRegistry::bootstrap(binding).map_err(|code| code.client_error())?;
+        let registry = Arc::new(Mutex::new(registry));
+        let processes = Arc::new(processes);
         let uid = effective_uid();
         let (listener, endpoint) = bind(path, uid)?;
         let instance_id = uuid::Uuid::new_v4().to_string();
         let started = Instant::now();
         let (wake, shutdown) = UnixStream::pair()?;
+        let audit = Arc::new(AdmissionAudit::start(audit)?);
         let worker = thread::Builder::new()
             .name("vaultkeeper-daemon".into())
             .spawn(move || {
                 let instance_id: Arc<str> = instance_id.into();
-                let mut connections = Vec::<(UnixStream, JoinHandle<()>)>::new();
+                let mut connections = Vec::<Connection>::new();
                 let result = (|| {
                     let mut descriptors = [poll_descriptor(&shutdown), poll_descriptor(&listener)];
                     loop {
@@ -194,17 +440,35 @@ impl Daemon {
                         }
                         // Reap before accepting so finished workers free descriptors
                         // even when accept fails with EMFILE.
-                        connections.retain(|(_, worker)| !worker.is_finished());
+                        connections.retain(|connection| !connection.worker.is_finished());
                         match accept(&listener) {
                             Ok((mut stream, _)) => {
-                                // The owner check precedes the cap so a non-owner never
-                                // learns anything but `peerDenied`, even when full.
-                                if peer_uid(&stream).ok() != Some(uid) {
-                                    send_response(&mut stream, ErrorCode::PeerDenied.response());
-                                    continue;
-                                }
-                                if connections.len() >= MAX_CONNECTIONS {
-                                    send_response(&mut stream, ErrorCode::Busy.response());
+                                let peer = match processes.peer(&stream) {
+                                    Ok(peer) => peer,
+                                    Err(_) => {
+                                        send_admission_response(
+                                            &mut stream,
+                                            None,
+                                            audit.as_ref(),
+                                            ErrorCode::PeerDenied.response(),
+                                        );
+                                        continue;
+                                    }
+                                };
+                                let uid = peer.uid;
+                                if connections.len() >= MAX_CONNECTIONS
+                                    || connections
+                                        .iter()
+                                        .filter(|connection| connection.uid == uid)
+                                        .count()
+                                        >= MAX_CONNECTIONS_PER_UID
+                                {
+                                    send_admission_response(
+                                        &mut stream,
+                                        Some(&peer),
+                                        audit.as_ref(),
+                                        ErrorCode::Busy.response(),
+                                    );
                                     continue;
                                 }
                                 let control = match stream.try_clone() {
@@ -217,11 +481,31 @@ impl Daemon {
                                     }
                                 };
                                 let instance_id = Arc::clone(&instance_id);
+                                let registry = Arc::clone(&registry);
+                                let processes = Arc::clone(&processes);
+                                let audit = Arc::clone(&audit);
                                 match thread::Builder::new().spawn(move || {
-                                    let response = respond(&mut stream, &instance_id, started);
-                                    send_response(&mut stream, response);
+                                    let response = respond(
+                                        &mut stream,
+                                        &instance_id,
+                                        started,
+                                        &peer,
+                                        processes.as_ref(),
+                                        &registry,
+                                        &audit,
+                                    );
+                                    send_admission_response(
+                                        &mut stream,
+                                        Some(&peer),
+                                        audit.as_ref(),
+                                        response,
+                                    );
                                 }) {
-                                    Ok(worker) => connections.push((control, worker)),
+                                    Ok(worker) => connections.push(Connection {
+                                        uid,
+                                        control,
+                                        worker,
+                                    }),
                                     Err(_) => {
                                         if poll(&mut descriptors[..1], ACCEPT_BACKOFF_MS)? {
                                             return Ok(());
@@ -240,19 +524,22 @@ impl Daemon {
                     }
                 })();
                 drop(listener);
-                for (stream, _) in &connections {
-                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                for connection in &connections {
+                    let _ = connection.control.shutdown(Shutdown::Both);
                 }
-                for (_, worker) in connections {
-                    let _ = worker.join();
+                for connection in connections {
+                    let _ = connection.worker.join();
                 }
                 let cleanup = endpoint.cleanup();
                 result.and(cleanup)
             })?;
-        Ok(Self {
-            wake,
-            worker: Some(worker),
-        })
+        Ok((
+            Self {
+                wake,
+                worker: Some(worker),
+            },
+            initial,
+        ))
     }
 
     /// Request shutdown and wait for the socket to be removed.
@@ -400,6 +687,7 @@ impl Drop for Endpoint {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn descriptor_path(fd: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()))
 }
@@ -429,17 +717,40 @@ fn set_socket_mode(endpoint: &Endpoint) -> io::Result<()> {
         ));
     }
     // The procfs magic link names the pinned inode, including after a rename.
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(descriptor_path(&socket), fs::Permissions::from_mode(0o600))
+    fs::set_permissions(descriptor_path(&socket), fs::Permissions::from_mode(0o666))
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(target_os = "macos")]
+fn set_socket_mode(endpoint: &Endpoint) -> io::Result<()> {
+    if endpoint.identity != Some(endpoint.socket_identity()?) {
+        return Err(io::ErrorKind::AddrInUse.into());
+    }
+    // SAFETY: The directory is open, and the name is NUL-terminated.
+    if unsafe {
+        libc::fchmodat(
+            endpoint.directory.as_raw_fd(),
+            endpoint.name.as_ptr(),
+            0o666,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
 fn set_socket_mode(_: &Endpoint) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
 fn bind(path: PathBuf, uid: libc::uid_t) -> io::Result<(UnixListener, Endpoint)> {
-    if !cfg!(any(target_os = "linux", target_os = "android")) {
+    if !cfg!(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos"
+    )) {
         return Err(io::ErrorKind::Unsupported.into());
     }
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
@@ -457,10 +768,10 @@ fn bind(path: PathBuf, uid: libc::uid_t) -> io::Result<(UnixListener, Endpoint)>
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(parent)?;
     let meta = directory.metadata()?;
-    if meta.uid() != uid || meta.mode() & 0o7777 != 0o700 {
+    if meta.uid() != uid || !matches!(meta.mode() & 0o7777, 0o700 | 0o711) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "socket directory must be private and owned by the daemon user",
+            "The daemon cannot bind in this socket directory. Use a dedicated directory owned by the daemon user with mode 0700 or 0711.",
         ));
     }
     // SAFETY: The open directory descriptor remains valid throughout the call.
@@ -473,7 +784,12 @@ fn bind(path: PathBuf, uid: libc::uid_t) -> io::Result<(UnixListener, Endpoint)>
         });
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let anchored_path = descriptor_path(&directory).join(name);
+    // Darwin bind resolves a pathname. The launcher must keep trusted
+    // ancestors stable during startup. Cleanup still uses the directory fd.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let anchored_path = path.clone();
     let address = SockAddr::unix(&anchored_path).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -504,6 +820,13 @@ fn bind(path: PathBuf, uid: libc::uid_t) -> io::Result<(UnixListener, Endpoint)>
     endpoint.identity = Some(endpoint.socket_identity()?);
     set_socket_mode(&endpoint)?;
     listener.set_nonblocking(true)?;
+    // Open traversal only after a dedicated, owner-controlled endpoint is
+    // ready. The socket name remains under the daemon owner's write control.
+    if meta.mode() & 0o7777 == 0o700 {
+        endpoint
+            .directory
+            .set_permissions(fs::Permissions::from_mode(0o711))?;
+    }
     Ok((listener, endpoint))
 }
 
@@ -512,69 +835,25 @@ fn effective_uid() -> libc::uid_t {
     unsafe { libc::geteuid() }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn peer_uid(stream: &UnixStream) -> io::Result<libc::uid_t> {
-    let mut credentials = std::mem::MaybeUninit::<libc::ucred>::uninit();
-    let expected = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    let mut length = expected;
-    // SAFETY: The descriptor is live and the output buffer has the supplied length.
-    if unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            credentials.as_mut_ptr().cast(),
-            &mut length,
-        )
-    } != 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    if length != expected {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    // SAFETY: Successful SO_PEERCRED initialized the full credential structure.
-    Ok(unsafe { credentials.assume_init() }.uid)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn peer_uid(stream: &UnixStream) -> io::Result<libc::uid_t> {
-    #[cfg(any(
-        target_vendor = "apple",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        target_os = "aix",
-        target_os = "nto"
-    ))]
-    {
-        let mut uid = 0;
-        let mut gid = 0;
-        // SAFETY: The descriptor is live and both output pointers are valid.
-        if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(uid)
-    }
-    #[cfg(not(any(
-        target_vendor = "apple",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        target_os = "aix",
-        target_os = "nto"
-    )))]
-    {
-        let _ = stream;
-        Err(io::ErrorKind::Unsupported.into())
-    }
+fn current_pid() -> libc::pid_t {
+    // SAFETY: getpid takes no arguments.
+    unsafe { libc::getpid() }
 }
 
 /// Dispatch only after the connection has supplied one complete request.
-fn respond(stream: &mut UnixStream, instance_id: &str, started: Instant) -> Response {
+fn respond(
+    stream: &mut UnixStream,
+    instance_id: &str,
+    started: Instant,
+    peer: &Peer,
+    processes: &dyn ProcessPlatform,
+    registry: &Mutex<TokenRegistry>,
+    audit: &AdmissionAudit,
+) -> Response {
     let deadline = Instant::now() + TIMEOUT;
+    // Sample process metadata around the read for the PID returned by the
+    // kernel peer probe before the cap check.
+    let accepted = processes.peer_binding(peer).ok();
     let request = match read_frame(stream, deadline).and_then(|body| {
         require_eof(stream, deadline, false)?;
         // Check even unknown operations before choosing a schema or refusal.
@@ -587,7 +866,10 @@ fn respond(stream: &mut UnixStream, instance_id: &str, started: Instant) -> Resp
 
         let envelope: Envelope<'_> =
             serde_json::from_slice(&body).map_err(|_| ErrorCode::MalformedRequest)?;
-        if !matches!(envelope.op.as_ref(), "hello" | "status") {
+        if !matches!(
+            envelope.op.as_ref(),
+            "hello" | "status" | "token.issue" | "token.revoke" | "token.list"
+        ) {
             return Err(ErrorCode::UnknownRequest);
         }
         serde_json::from_slice(&body).map_err(|_| ErrorCode::MalformedRequest)
@@ -604,13 +886,28 @@ fn respond(stream: &mut UnixStream, instance_id: &str, started: Instant) -> Resp
         Request::Status { version: VERSION } => Response::Status {
             uptime_seconds: started.elapsed().as_secs(),
             instance_id: instance_id.into(),
+            audit_dropped: audit.dropped.load(Ordering::Relaxed),
         },
-        _ => ErrorCode::UnsupportedVersion.response(),
+        Request::Hello { .. } | Request::Status { .. } => ErrorCode::UnsupportedVersion.response(),
+        request => {
+            let binding = accepted.filter(|before| {
+                processes
+                    .peer_binding(peer)
+                    .is_ok_and(|current| current.matches(before))
+            });
+            registry
+                .lock()
+                .map_err(|_| ErrorCode::TokenUnavailable)
+                .and_then(|mut registry| {
+                    registry.execute(request, binding.as_ref(), processes, Instant::now())
+                })
+                .unwrap_or_else(ErrorCode::response)
+        }
     }
 }
 
 /// Read the declared frame without allocating for lengths outside the wire cap.
-fn read_frame(stream: &mut UnixStream, deadline: Instant) -> Result<Vec<u8>, ErrorCode> {
+fn read_frame(stream: &mut UnixStream, deadline: Instant) -> Result<Zeroizing<Vec<u8>>, ErrorCode> {
     let mut header = [0; 4];
     read_until(stream, &mut header, deadline)?;
     let length = u32::from_be_bytes(header) as usize;
@@ -620,7 +917,7 @@ fn read_frame(stream: &mut UnixStream, deadline: Instant) -> Result<Vec<u8>, Err
     if length == 0 {
         return Err(ErrorCode::MalformedRequest);
     }
-    let mut body = vec![0; length];
+    let mut body = Zeroizing::new(vec![0; length]);
     read_until(stream, &mut body, deadline)?;
     Ok(body)
 }
@@ -661,6 +958,7 @@ fn read_until(
 
 /// Read bytes or EOF with the original exchange deadline across short reads
 /// and interruptions. The caller decides whether EOF is expected here.
+#[cfg(not(target_os = "macos"))]
 fn read_before_deadline(
     stream: &mut UnixStream,
     buffer: &mut [u8],
@@ -675,6 +973,56 @@ fn read_before_deadline(
         match stream.read(buffer) {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             result => return result,
+        }
+    }
+}
+
+/// Darwin can reject subsecond SO_RCVTIMEO values. Poll against the same
+/// absolute deadline and use a nonblocking read after the readiness signal.
+#[cfg(target_os = "macos")]
+fn read_before_deadline(
+    stream: &mut UnixStream,
+    buffer: &mut [u8],
+    deadline: Instant,
+) -> io::Result<usize> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let mut descriptor = poll_descriptor(stream);
+        let milliseconds = remaining.as_nanos().div_ceil(1_000_000) as libc::c_int;
+        // SAFETY: The pollfd points to the live socket and is writable.
+        let ready = unsafe { libc::poll(&mut descriptor, 1, milliseconds) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if ready == 0 || Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        // SAFETY: The descriptor is live and the buffer covers all bytes
+        // recv is allowed to write.
+        let count = unsafe {
+            libc::recv(
+                stream.as_raw_fd(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        if count >= 0 {
+            return Ok(count as usize);
+        }
+        let error = io::Error::last_os_error();
+        if !matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+        ) {
+            return Err(error);
         }
     }
 }
@@ -697,8 +1045,8 @@ fn send_response(stream: &mut UnixStream, response: Response) {
 }
 
 fn write_frame(stream: &mut UnixStream, message: &impl Serialize) -> io::Result<()> {
-    let mut frame = vec![0; 4];
-    serde_json::to_writer(&mut frame, message)?;
+    let mut frame = Zeroizing::new(vec![0; 4]);
+    serde_json::to_writer(&mut *frame, message)?;
     let length = frame.len() - 4;
     if length > MAX_FRAME {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -711,6 +1059,8 @@ fn write_frame(stream: &mut UnixStream, message: &impl Serialize) -> io::Result<
 /// instead of raising SIGPIPE. Vaultkeeper is embedded in hosts that may not
 /// ignore SIGPIPE, so a client that hangs up must never kill the host.
 fn write_all_without_sigpipe(stream: &UnixStream, mut buffer: &[u8]) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    socket2::SockRef::from(stream).set_nosigpipe(true)?;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     const FLAGS: libc::c_int = libc::MSG_NOSIGNAL;
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -747,10 +1097,11 @@ fn write_all_without_sigpipe(stream: &UnixStream, mut buffer: &[u8]) -> io::Resu
 /// Malformed, truncated or mismatched replies fail with `InvalidData` when
 /// the request write succeeded.
 ///
-/// This helper does not authenticate the server. Use it only for hello and
-/// status until server authentication is added for sensitive requests.
-/// SO_PEERCRED identifies the connector at connect time. Its UID does not
-/// establish who sent an individual request.
+/// Send credentials only to an endpoint under trusted path ownership.
+/// Linux and Android report credentials captured at connection setup. macOS
+/// queries an audit token for the process associated with the peer socket at
+/// the time of the query. Keep the connected socket private to the process
+/// using its grant.
 pub fn exchange(path: &Path, request: &Request) -> io::Result<Response> {
     let address = SockAddr::unix(path)?;
     let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
@@ -813,13 +1164,22 @@ pub fn exchange(path: &Path, request: &Request) -> io::Result<Response> {
         }
     };
     match (&response, request) {
-        (Response::Error { code }, _) => Err(io::Error::other(format!("{code:?}"))),
+        (Response::Error { code }, _) => Err(code.client_error()),
         (Response::Hello { version, .. }, Request::Hello { versions })
             if *version != 0 && versions.contains(version) =>
         {
             write_error.map_or(Ok(response), Err)
         }
         (Response::Status { .. }, Request::Status { .. }) => write_error.map_or(Ok(response), Err),
+        (Response::TokenIssue { .. }, Request::TokenIssue { .. })
+        | (Response::TokenList { .. }, Request::TokenList { .. }) => {
+            write_error.map_or(Ok(response), Err)
+        }
+        (Response::TokenRevoke { id, .. }, Request::TokenRevoke { id: target, .. })
+            if id == target =>
+        {
+            write_error.map_or(Ok(response), Err)
+        }
         _ => Err(invalid_reply()),
     }
 }
@@ -834,3 +1194,9 @@ fn invalid_reply() -> io::Error {
 
 #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 mod tests;
+
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "android", target_os = "macos")
+))]
+mod admission_tests;
