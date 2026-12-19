@@ -21,12 +21,11 @@
 //!
 //! The case-sensitive `op` member identifies the operation. `hello` takes a
 //! `versions` array and returns `version`, `daemonVersion` and `instanceId`.
-//! Version identifiers are JSON integer tokens from 0 through 4294967295.
-//! For compatibility, the token `-0` is also read as zero. Other negative
-//! numbers, fractions, exponent forms and strings are invalid version fields
-//! and cause `malformedRequest`. Zero is unassigned: `status` with `-0` and
-//! `hello` with only `-0` therefore return `unsupportedVersion`; an offer
-//! containing `-0` and a supported version can still succeed.
+//! Version identifiers are unsigned JSON integer tokens from 0 through
+//! 4294967295. A minus sign (including `-0`), fractional or exponent form,
+//! or string is invalid in a version field and causes `malformedRequest`,
+//! even if a `hello` offer also contains a supported version. Zero is
+//! unassigned and an offer with no supported version gets `unsupportedVersion`.
 //! Treat the offer as a set of versions the caller supports. The daemon selects
 //! the highest mutual version or returns `unsupportedVersion` if there is none.
 //! The `hello` request and the meaning of its reply are stable across versions.

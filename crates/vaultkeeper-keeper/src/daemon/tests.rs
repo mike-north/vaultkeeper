@@ -212,13 +212,13 @@ fn out_of_range_number_precedes_operation_dispatch() {
     );
 }
 
-/// Version fields distinguish integer tokens from other JSON value forms,
-/// with the historical negative-zero exception interpreted as zero.
+/// Version fields accept unsigned integer tokens, not equivalent values in
+/// other JSON forms, even alongside a supported version in an offer.
 #[test]
 fn version_token_forms() {
     let (_root, path) = endpoint();
     let _daemon = Daemon::start(&path).unwrap();
-    for token in ["-1", "1.0", "1e0", "\"1\"", "4294967296"] {
+    for token in ["-0", "-1", "1.0", "1e0", "\"1\"", "4294967296"] {
         for body in [
             format!(r#"{{"op":"status","version":{token}}}"#),
             format!(r#"{{"op":"hello","versions":[1,{token}]}}"#),
@@ -229,16 +229,10 @@ fn version_token_forms() {
             );
         }
     }
-    for body in [
-        br#"{"op":"status","version":-0}"#.as_slice(),
-        br#"{"op":"hello","versions":[-0]}"#,
-    ] {
-        assert_eq!(json(&path, body), ErrorCode::UnsupportedVersion.response());
-    }
-    assert!(matches!(
-        json(&path, br#"{"op":"hello","versions":[-0,1]}"#),
-        Response::Hello { version: 1, .. }
-    ));
+    assert_eq!(
+        json(&path, br#"{"op":"hello","versions":[-0]}"#),
+        ErrorCode::MalformedRequest.response()
+    );
 }
 
 /// Arrays count toward the same depth bound as objects, including in metadata
