@@ -13,7 +13,15 @@ vi.mock('../../../src/util/exec.js', () => ({
   execCommand: vi.fn(),
 }))
 
+vi.mock('node:fs/promises', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('node:fs/promises')>()),
+  access: vi.fn(),
+}))
+
+import { access } from 'node:fs/promises'
 import { execCommand } from '../../../src/util/exec.js'
+
+const mockAccess = vi.mocked(access)
 
 const mockExecCommand = vi.mocked(execCommand)
 
@@ -111,33 +119,22 @@ describe('checkPowershell', () => {
 // ---------------------------------------------------------------------------
 
 describe('checkSecurity', () => {
-  it('returns ok when security help succeeds', async () => {
-    mockExecCommand.mockResolvedValue('')
+  it('returns ok when /usr/bin/security is executable, without spawning it', async () => {
+    mockAccess.mockResolvedValue(undefined)
     const result = await checkSecurity()
     expect(result.name).toBe('security')
     expect(result.status).toBe('ok')
+    expect(mockAccess).toHaveBeenCalledWith('/usr/bin/security', expect.any(Number))
+    // Any `security` invocation can reach the real keychain and raise a prompt.
+    expect(mockExecCommand).not.toHaveBeenCalled()
   })
 
-  it('returns ok when security exits non-zero but error message mentions security', async () => {
-    mockExecCommand.mockRejectedValue(new Error('Command failed: security Usage: security ...'))
-    const result = await checkSecurity()
-    expect(result.status).toBe('ok')
-  })
-
-  it('returns missing when security is not found in PATH', async () => {
-    mockExecCommand.mockRejectedValue(new Error('sh: security: command not found'))
-    const result = await checkSecurity()
-    // 'security' appears in the error message so the check sees it as present
-    // (the error message itself contains "security") — this documents the
-    // current behavior for the edge case where the shell error also has "security"
-    expect(result.name).toBe('security')
-  })
-
-  it('returns missing when error does not contain security', async () => {
-    mockExecCommand.mockRejectedValue(new Error('ENOENT no such file or directory'))
+  it('returns missing when /usr/bin/security cannot be accessed', async () => {
+    mockAccess.mockRejectedValue(new Error('ENOENT'))
     const result = await checkSecurity()
     expect(result.status).toBe('missing')
-    expect(result.reason).toContain('PATH')
+    expect(result.reason).toContain('/usr/bin/security')
+    expect(mockExecCommand).not.toHaveBeenCalled()
   })
 })
 
