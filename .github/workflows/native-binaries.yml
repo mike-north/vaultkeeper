@@ -180,6 +180,12 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      # Checkout can clean the workspace, so do it before downloading artifacts.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.source.outputs.tag }}
+          persist-credentials: false
+
       - uses: actions/download-artifact@v4
         with:
           pattern: vaultkeeper-*
@@ -195,11 +201,6 @@ jobs:
           done
           test "$(find . -maxdepth 1 -name '*.tar.gz' | wc -l | tr -d ' ')" = 6
           sha256sum vaultkeeper-*.tar.gz > SHA256SUMS
-
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.source.outputs.tag }}
-          persist-credentials: false
 
       # Avoid recording provenance when the release is a draft or the tag moved.
       - name: Verify release and tag

@@ -38,6 +38,11 @@ class NativeBinariesWorkflowTest < Minitest::Test
     publish = @jobs.fetch('publish')
     assert_includes Array(publish.fetch('needs')), 'build'
     steps = publish.fetch('steps')
+    checkout = steps.index { |step| step['uses']&.start_with?('actions/checkout@') }
+    download = steps.index { |step| step['uses']&.start_with?('actions/download-artifact@') }
+    refute_nil checkout
+    refute_nil download
+    assert_operator checkout, :<, download
     verify = steps.index { |step| step['name'] == 'Verify release and tag' }
     attest = steps.index { |step| step['uses']&.start_with?('actions/attest-build-provenance@') }
     attach = steps.index { |step| step['name'] == 'Attach release artifacts' }
