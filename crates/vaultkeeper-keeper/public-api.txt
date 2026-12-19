@@ -43,6 +43,7 @@ pub vaultkeeper_keeper::daemon::Response::Hello::daemon_version: alloc::string::
 pub vaultkeeper_keeper::daemon::Response::Hello::instance_id: alloc::string::String
 pub vaultkeeper_keeper::daemon::Response::Hello::version: u32
 pub vaultkeeper_keeper::daemon::Response::Status
+pub vaultkeeper_keeper::daemon::Response::Status::audit_dropped: u64
 pub vaultkeeper_keeper::daemon::Response::Status::instance_id: alloc::string::String
 pub vaultkeeper_keeper::daemon::Response::Status::uptime_seconds: u64
 pub vaultkeeper_keeper::daemon::Response::TokenIssue

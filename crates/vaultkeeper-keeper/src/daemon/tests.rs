@@ -360,7 +360,8 @@ fn exchange_supports_additive_reply_metadata_and_codes() {
         exchange_with_reply(&status, &reply).unwrap(),
         Response::Status {
             uptime_seconds: 0,
-            instance_id: "i".into()
+            instance_id: "i".into(),
+            audit_dropped: 0,
         }
     );
     let error_reply = frame(br#"{"op":"error","code":"challengeStale","retryAfterMs":500}"#);
@@ -569,7 +570,12 @@ fn fill_connections(path: &Path) -> Vec<UnixStream> {
 #[test]
 fn replies_busy_at_connection_limit() {
     let (_root, path) = endpoint();
-    let daemon = Daemon::start(&path).unwrap();
+    let calls = std::sync::atomic::AtomicU32::new(0);
+    let daemon = start_with_checker(&path, move |mut peer| {
+        // Distinct peer UIDs exercise the global limit independently.
+        peer.uid = calls.fetch_add(1, Ordering::Relaxed);
+        Ok(peer)
+    });
     let _clients = fill_connections(&path);
     assert_eq!(
         raw(&path, b""),
@@ -586,10 +592,12 @@ fn replies_busy_at_connection_limit() {
 fn checks_kernel_admission_before_the_connection_limit() {
     let (_root, path) = endpoint();
     let calls = std::sync::atomic::AtomicUsize::new(0);
-    let daemon = start_with_checker(&path, move |peer| {
-        if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= MAX_CONNECTIONS {
+    let daemon = start_with_checker(&path, move |mut peer| {
+        let slot = calls.fetch_add(1, Ordering::Relaxed);
+        if slot >= MAX_CONNECTIONS {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
+        peer.uid = slot as libc::uid_t;
         Ok(peer)
     });
     let _clients = fill_connections(&path);

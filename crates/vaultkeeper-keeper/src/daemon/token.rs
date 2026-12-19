@@ -203,7 +203,7 @@ impl TokenRegistry {
             .get(&id)
             .filter(|grant| grant.is_live(now))
             .ok_or(ErrorCode::Unauthenticated)?;
-        if peer != Some(&caller.binding) {
+        if !peer.is_some_and(|peer| peer.matches(&caller.binding)) {
             return Err(ErrorCode::BindingMismatch);
         }
         if *version != super::VERSION {
@@ -220,6 +220,14 @@ impl TokenRegistry {
                 let child = processes
                     .process(pid)
                     .map_err(|_| ErrorCode::InvalidTokenTarget)?;
+                // Keep the target's PPID observation tied to the issuer
+                // already authenticated for this exchange.
+                if !processes
+                    .process(caller.binding.pid)
+                    .is_ok_and(|issuer| caller.binding.matches(&issuer.binding))
+                {
+                    return Err(ErrorCode::BindingMismatch);
+                }
                 if child.parent != caller.binding.pid || pid == caller.binding.pid {
                     return Err(ErrorCode::InvalidTokenTarget);
                 }
@@ -238,10 +246,10 @@ impl TokenRegistry {
                     .filter(|grant| grant.issuer == Some(id));
                 // PID and birth time identify the child for slot accounting
                 // across exec. A new executable may need a replacement grant.
-                if siblings.clone().any(|grant| {
-                    grant.binding.pid == child.binding.pid
-                        && grant.binding.start == child.binding.start
-                }) {
+                if siblings
+                    .clone()
+                    .any(|grant| grant.binding.same_process(&child.binding))
+                {
                     return Err(ErrorCode::TokenAlreadyIssued);
                 }
                 if siblings.count() >= MAX_DIRECT_GRANTS {

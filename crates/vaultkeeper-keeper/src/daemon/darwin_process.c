@@ -1,9 +1,31 @@
 /*
- * Expose only the process facts that Darwin's public sysctl reports across
- * user boundaries. The SDK owns the layout of kinfo_proc.
+ * Extract peer audit-token fields and process birth metadata using SDK types.
  */
+#include <bsm/libbsm.h>
+#include <errno.h>
 #include <stdint.h>
+#include <sys/socket.h>
 #include <sys/sysctl.h>
+#include <sys/un.h>
+
+/*
+ * Return the PID and generation from the same query. Each field describes
+ * the process resolved for the peer socket at the time of the query.
+ */
+int vk_darwin_peer_token(int fd, pid_t *pid, int32_t *version) {
+    audit_token_t token;
+    socklen_t size = sizeof(token);
+
+    if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &size) != 0) {
+        return errno;
+    }
+    if (size != sizeof(token)) {
+        return EINVAL;
+    }
+    *pid = audit_token_to_pid(token);
+    *version = audit_token_to_pidversion(token);
+    return 0;
+}
 
 /*
  * On success, supply the live process's parent and its birth time. Use

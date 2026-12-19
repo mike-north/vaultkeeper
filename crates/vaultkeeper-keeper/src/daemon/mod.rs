@@ -24,27 +24,37 @@
 //! the highest mutual version or returns `unsupportedVersion` if there is none.
 //! The `hello` request and the meaning of its reply are stable across versions.
 //! `status` takes an explicit `version` and replies with `uptimeSeconds` (whole
-//! seconds since start) and `instanceId` (an opaque identifier regenerated at
-//! each start). Both operations are stateless discovery. Clients that already
+//! seconds since start), `instanceId` (an opaque identifier regenerated at each
+//! start), and `auditDropped` (the number of refusals the diagnostic queue
+//! could not accept). Both operations are stateless discovery. Clients that already
 //! speak v1 may send `status` directly. An instance identifier can change
 //! between exchanges if the daemon restarts. Treat discovery data as unauthenticated.
 //!
 //! `token.issue`, `token.revoke` and `token.list` use `version: 1` and an
 //! opaque `token` encoded as unpadded base64url. Issuance takes a direct child's
-//! `pid` and positive `ttlSeconds`, and replies with its `id` and new `token`.
+//! `pid` and positive `ttlSeconds`. The successful `token.issue` reply returns
+//! the id and delivers the new grant's handle to the authenticated issuer
+//! exactly once. No other operation returns a handle.
 //! Revocation takes and returns an `id`. Listing returns live `tokens` with
 //! ids, subjects and bindings. If present, pass `nextAfterId` as `afterId`
 //! to continue. Each grant can list or revoke itself and grants it issued.
 //! Revocation immediately ends the selected grant and its descendants.
 //! Issuers have five direct slots and may issue at most one live grant per
-//! child PID and start time. Four delegation steps are available after the
+//! child process instance. Four delegation steps are available after the
 //! bootstrap grant. `tokenLimit` and `tokenAlreadyIssued` report these bounds.
 //! A child receives its own credential from its parent through a private
 //! channel after its final executable starts. The bootstrap credential is
 //! delivered directly to the process calling [Daemon::start_with_token].
 //!
-//! The daemon checks the peer PID and process start stamp. An executable
-//! change is detectable only when the daemon can read the executable path.
+//! Linux with `SO_PEERPIDFD` checks a descriptor for the process recorded by
+//! the socket at connection setup against the live process binding. On macOS
+//! `LOCAL_PEERTOKEN` reports the PID and generation of the process resolved
+//! for the peer socket at query time. This is a query-time observation.
+//! Where the kernel lacks the generation API, the fallback compares the PID,
+//! sampled birth stamp and available executable observation at issue and
+//! around the frame read. It detects changes in those observations. It cannot
+//! distinguish instances with identical observations before the first lookup.
+//! An executable change is detectable only with a readable executable path.
 //! Keep each connected socket private to the process using its grant.
 //!
 //! Unknown operations receive `unknownRequest` if the envelope is well formed.
@@ -55,12 +65,15 @@
 //! Unknown codes are refusals. Errors and diagnostics never echo request
 //! data. `unauthenticated` covers absent, unknown and ended grants.
 //! `bindingMismatch` means a live grant could not be tied to the connector.
-//! Credential capture precedes the connection cap and reading a frame.
-//! A failed kernel credential probe uses `peerDenied`; a full daemon uses
+//! Credential capture precedes both connection caps and reading a frame.
+//! At most 16 connections may be active, with up to four per kernel peer UID.
+//! A failed kernel credential probe uses `peerDenied`, and a reached cap uses
 //! `busy`. Framing failures use `frameTooLarge`,
 //! `truncatedFrame`, `readTimeout` and `malformedRequest`. The last also covers
 //! invalid JSON and invalid fields for a known operation.
-//! Refusals record the code and the available kernel peer credentials.
+//! Refusal records contain the code and available kernel peer credentials.
+//! A bounded queue hands them to the diagnostic writer. A full queue drops
+//! new records and increments the counter published by `status`.
 //!
 //! This transport serves discovery and token management. A future signed operation can request a
 //! challenge in a separate exchange. Optional members of a `hello` reply can
@@ -81,6 +94,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -99,6 +114,10 @@ const VERSION: u32 = 1;
 /// Largest permitted JSON body, excluding the four-byte length.
 const MAX_FRAME: usize = 4096;
 const MAX_CONNECTIONS: usize = 16;
+/// Keep one UID's concurrent connections within its share of the listener.
+const MAX_CONNECTIONS_PER_UID: usize = 4;
+/// Bound queued refusal records while one record is being written.
+const AUDIT_QUEUE_CAPACITY: usize = 64;
 const ACCEPT_BACKOFF_MS: libc::c_int = 10;
 /// I/O budget for receiving one complete exchange in either direction.
 const TIMEOUT: Duration = Duration::from_secs(1);
@@ -163,8 +182,11 @@ pub enum Response {
     Status {
         uptime_seconds: u64,
         instance_id: String,
+        /// Refusal records dropped by this daemon's diagnostic handoff.
+        #[serde(default)]
+        audit_dropped: u64,
     },
-    /// New grant and the only reply that carries its handle.
+    /// Deliver the new grant's handle to the authenticated issuer one time.
     #[serde(rename = "token.issue")]
     TokenIssue { id: u32, token: DaemonToken },
     /// The identified grant and its descendants have ended.
@@ -273,16 +295,51 @@ fn audit_refusal(event: AdmissionRefusal) {
     }
 }
 
+/// Bounded handoff to a single diagnostic writer. Only the writer owns the
+/// sink. Dropping the last sender lets it finish draining if the sink permits.
+struct AdmissionAudit {
+    pending: SyncSender<AdmissionRefusal>,
+    dropped: AtomicU64,
+}
+
+impl AdmissionAudit {
+    fn start(sink: impl Fn(AdmissionRefusal) + Send + 'static) -> io::Result<Self> {
+        let (pending, receiver) = mpsc::sync_channel(AUDIT_QUEUE_CAPACITY);
+        // The writer can wait on an externally owned sink. Shutdown drops
+        // senders and never joins that writer.
+        drop(
+            thread::Builder::new()
+                .name("vaultkeeper-daemon-audit".into())
+                .spawn(move || {
+                    for event in receiver {
+                        sink(event);
+                    }
+                })?,
+        );
+        Ok(Self {
+            pending,
+            dropped: AtomicU64::new(0),
+        })
+    }
+
+    /// A saturated or stopped sink loses diagnostics without delaying a reply.
+    fn record(&self, event: AdmissionRefusal) {
+        if self.pending.try_send(event).is_err() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Audit at the reply boundary so even framing and routing refusals use the
 /// same record. A refusal can occur before credentials or a body are available.
 fn send_admission_response(
     stream: &mut UnixStream,
-    peer: Option<Peer>,
-    audit: &dyn Fn(AdmissionRefusal),
+    peer: Option<&Peer>,
+    audit: &AdmissionAudit,
     response: Response,
 ) {
     if let Response::Error { code } = &response {
-        audit(AdmissionRefusal {
+        audit.record(AdmissionRefusal {
             event: "daemonAdmissionRefused",
             pid: peer.map(|peer| peer.pid),
             uid: peer.map(|peer| peer.uid),
@@ -305,6 +362,14 @@ fn deserialize_error_code<'de, D: serde::Deserializer<'de>>(
 pub struct Daemon {
     wake: UnixStream,
     worker: Option<JoinHandle<io::Result<()>>>,
+}
+
+/// A connection holds one global slot and one slot for its kernel peer UID
+/// until its exchange finishes. The control descriptor wakes reads at stop.
+struct Connection {
+    uid: libc::uid_t,
+    control: UnixStream,
+    worker: JoinHandle<()>,
 }
 
 impl Daemon {
@@ -339,7 +404,7 @@ impl Daemon {
         path: &Path,
         processes: impl ProcessPlatform + 'static,
         launcher: libc::pid_t,
-        audit: impl Fn(AdmissionRefusal) + Send + Sync + 'static,
+        audit: impl Fn(AdmissionRefusal) + Send + 'static,
         accept: impl Fn(&UnixListener) -> io::Result<(UnixStream, std::os::unix::net::SocketAddr)>
         + Send
         + 'static,
@@ -352,17 +417,17 @@ impl Daemon {
             TokenRegistry::bootstrap(binding).map_err(|code| code.client_error())?;
         let registry = Arc::new(Mutex::new(registry));
         let processes = Arc::new(processes);
-        let audit = Arc::new(audit);
         let uid = effective_uid();
         let (listener, endpoint) = bind(path, uid)?;
         let instance_id = uuid::Uuid::new_v4().to_string();
         let started = Instant::now();
         let (wake, shutdown) = UnixStream::pair()?;
+        let audit = Arc::new(AdmissionAudit::start(audit)?);
         let worker = thread::Builder::new()
             .name("vaultkeeper-daemon".into())
             .spawn(move || {
                 let instance_id: Arc<str> = instance_id.into();
-                let mut connections = Vec::<(UnixStream, JoinHandle<()>)>::new();
+                let mut connections = Vec::<Connection>::new();
                 let result = (|| {
                     let mut descriptors = [poll_descriptor(&shutdown), poll_descriptor(&listener)];
                     loop {
@@ -375,7 +440,7 @@ impl Daemon {
                         }
                         // Reap before accepting so finished workers free descriptors
                         // even when accept fails with EMFILE.
-                        connections.retain(|(_, worker)| !worker.is_finished());
+                        connections.retain(|connection| !connection.worker.is_finished());
                         match accept(&listener) {
                             Ok((mut stream, _)) => {
                                 let peer = match processes.peer(&stream) {
@@ -390,10 +455,17 @@ impl Daemon {
                                         continue;
                                     }
                                 };
-                                if connections.len() >= MAX_CONNECTIONS {
+                                let uid = peer.uid;
+                                if connections.len() >= MAX_CONNECTIONS
+                                    || connections
+                                        .iter()
+                                        .filter(|connection| connection.uid == uid)
+                                        .count()
+                                        >= MAX_CONNECTIONS_PER_UID
+                                {
                                     send_admission_response(
                                         &mut stream,
-                                        Some(peer),
+                                        Some(&peer),
                                         audit.as_ref(),
                                         ErrorCode::Busy.response(),
                                     );
@@ -417,18 +489,23 @@ impl Daemon {
                                         &mut stream,
                                         &instance_id,
                                         started,
-                                        peer,
+                                        &peer,
                                         processes.as_ref(),
                                         &registry,
+                                        &audit,
                                     );
                                     send_admission_response(
                                         &mut stream,
-                                        Some(peer),
+                                        Some(&peer),
                                         audit.as_ref(),
                                         response,
                                     );
                                 }) {
-                                    Ok(worker) => connections.push((control, worker)),
+                                    Ok(worker) => connections.push(Connection {
+                                        uid,
+                                        control,
+                                        worker,
+                                    }),
                                     Err(_) => {
                                         if poll(&mut descriptors[..1], ACCEPT_BACKOFF_MS)? {
                                             return Ok(());
@@ -447,11 +524,11 @@ impl Daemon {
                     }
                 })();
                 drop(listener);
-                for (stream, _) in &connections {
-                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                for connection in &connections {
+                    let _ = connection.control.shutdown(Shutdown::Both);
                 }
-                for (_, worker) in connections {
-                    let _ = worker.join();
+                for connection in connections {
+                    let _ = connection.worker.join();
                 }
                 let cleanup = endpoint.cleanup();
                 result.and(cleanup)
@@ -768,17 +845,15 @@ fn respond(
     stream: &mut UnixStream,
     instance_id: &str,
     started: Instant,
-    peer: Peer,
+    peer: &Peer,
     processes: &dyn ProcessPlatform,
     registry: &Mutex<TokenRegistry>,
+    audit: &AdmissionAudit,
 ) -> Response {
     let deadline = Instant::now() + TIMEOUT;
     // Sample process metadata around the read for the PID returned by the
     // kernel peer probe before the cap check.
-    let accepted = processes
-        .process(peer.pid)
-        .ok()
-        .map(|process| process.binding);
+    let accepted = processes.peer_binding(peer).ok();
     let request = match read_frame(stream, deadline).and_then(|body| {
         require_eof(stream, deadline, false)?;
         // Check even unknown operations before choosing a schema or refusal.
@@ -811,13 +886,14 @@ fn respond(
         Request::Status { version: VERSION } => Response::Status {
             uptime_seconds: started.elapsed().as_secs(),
             instance_id: instance_id.into(),
+            audit_dropped: audit.dropped.load(Ordering::Relaxed),
         },
         Request::Hello { .. } | Request::Status { .. } => ErrorCode::UnsupportedVersion.response(),
         request => {
             let binding = accepted.filter(|before| {
                 processes
-                    .process(peer.pid)
-                    .is_ok_and(|current| current.binding == *before)
+                    .peer_binding(peer)
+                    .is_ok_and(|current| current.matches(before))
             });
             registry
                 .lock()
@@ -1023,9 +1099,9 @@ fn write_all_without_sigpipe(stream: &UnixStream, mut buffer: &[u8]) -> io::Resu
 ///
 /// Send credentials only to an endpoint under trusted path ownership.
 /// Linux and Android report credentials captured at connection setup. macOS
-/// reports the PID last associated with the peer socket when queried and
-/// provides separate peer credentials for audit. Keep the connected socket
-/// private to the process using its grant.
+/// queries an audit token for the process associated with the peer socket at
+/// the time of the query. Keep the connected socket private to the process
+/// using its grant.
 pub fn exchange(path: &Path, request: &Request) -> io::Result<Response> {
     let address = SockAddr::unix(path)?;
     let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;

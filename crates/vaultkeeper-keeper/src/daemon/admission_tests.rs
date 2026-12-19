@@ -1,14 +1,15 @@
 //! Daemon admission contract with kernel facts supplied by a test double.
 
-use super::process::{Binding, Process};
+use super::process::{Binding, Generation, Process};
 use super::*;
 use std::io::Write;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 
 /// The connector's UID deliberately differs from the daemon owner's UID.
 struct FakeProcesses {
     connector: Arc<AtomicI32>,
+    uid: Arc<AtomicU32>,
     child_start: Arc<AtomicU64>,
 }
 
@@ -20,7 +21,8 @@ impl ProcessPlatform for FakeProcesses {
     fn peer(&self, _: &UnixStream) -> io::Result<Peer> {
         Ok(Peer {
             pid: self.connector.load(Ordering::Relaxed),
-            uid: effective_uid() ^ 1,
+            uid: self.uid.load(Ordering::Relaxed),
+            generation: Generation::Sampled,
         })
     }
 
@@ -38,6 +40,7 @@ impl ProcessPlatform for FakeProcesses {
                 pid,
                 start,
                 executable: Some("/fixture/tool".into()),
+                generation: Generation::Sampled,
             },
         })
     }
@@ -74,6 +77,7 @@ fn issues_only_to_direct_children_and_authenticates_the_kernel_connector() {
         FakeProcesses {
             connector: Arc::clone(&connector),
             child_start: Arc::clone(&child_start),
+            ..FakeProcesses::registry_fixture()
         },
         PARENT,
         move |event| {
@@ -127,7 +131,14 @@ fn issues_only_to_direct_children_and_authenticates_the_kernel_connector() {
         request(&path, list(child_token.clone())),
         error("bindingMismatch")
     );
-    let denial = audit.try_iter().last().unwrap();
+    for code in [
+        ErrorCode::Unauthenticated,
+        ErrorCode::Unauthenticated,
+        ErrorCode::InvalidTokenTarget,
+    ] {
+        assert_eq!(audit.recv_timeout(TIMEOUT).unwrap().code, code);
+    }
+    let denial = audit.recv_timeout(TIMEOUT).unwrap();
     assert_eq!(denial.code, ErrorCode::BindingMismatch);
     assert_eq!(denial.pid, Some(PARENT));
     assert_eq!(denial.uid, Some(effective_uid() ^ 1));
@@ -172,6 +183,7 @@ fn expiry_is_exclusive_and_credentials_are_redacted_in_debug() {
     let platform = FakeProcesses {
         connector: Arc::new(AtomicI32::new(PARENT)),
         child_start: Arc::new(AtomicU64::new(2)),
+        ..FakeProcesses::registry_fixture()
     };
     let binding = platform.process(PARENT).unwrap().binding;
     let now = Instant::now();
@@ -257,6 +269,7 @@ fn list_pages_use_exclusive_cursors_and_stay_within_the_wire_budget() {
     let platform = FakeProcesses {
         connector: Arc::new(AtomicI32::new(PARENT)),
         child_start: Arc::new(AtomicU64::new(2)),
+        ..FakeProcesses::registry_fixture()
     };
     let binding = platform.process(PARENT).unwrap().binding;
     let now = Instant::now();
@@ -340,9 +353,140 @@ impl FakeProcesses {
     fn registry_fixture() -> Self {
         Self {
             connector: Arc::new(AtomicI32::new(PARENT)),
+            uid: Arc::new(AtomicU32::new(effective_uid() ^ 1)),
             child_start: Arc::new(AtomicU64::new(2)),
         }
     }
+}
+
+/// Model an old socket generation and a replacement process with the same
+/// sampled PID, birth stamp and executable as the authenticated process.
+struct RecycledPeer {
+    socket_generation: Arc<AtomicU64>,
+    process_generation: Arc<AtomicU64>,
+    processes: FakeProcesses,
+}
+
+impl ProcessPlatform for RecycledPeer {
+    fn peer(&self, stream: &UnixStream) -> io::Result<Peer> {
+        let mut peer = self.processes.peer(stream)?;
+        peer.generation = Generation::Fixture(self.socket_generation.load(Ordering::Relaxed));
+        Ok(peer)
+    }
+
+    fn process(&self, pid: libc::pid_t) -> io::Result<Process> {
+        let mut process = self.processes.process(pid)?;
+        process.binding.generation =
+            Generation::Fixture(self.process_generation.load(Ordering::Relaxed));
+        Ok(process)
+    }
+}
+
+#[test]
+fn refuses_a_peer_generation_that_ended_before_the_first_lookup() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let path = root.path().join("keeper/socket");
+    let socket_generation = Arc::new(AtomicU64::new(2));
+    let process_generation = Arc::new(AtomicU64::new(2));
+    let (daemon, token) = Daemon::start_with_accept(
+        &path,
+        RecycledPeer {
+            socket_generation: Arc::clone(&socket_generation),
+            process_generation: Arc::clone(&process_generation),
+            processes: FakeProcesses::registry_fixture(),
+        },
+        PARENT,
+        |_| {},
+        UnixListener::accept,
+    )
+    .unwrap();
+    let list = json!({"op":"token.list","version":1,"token":token});
+    assert_eq!(request(&path, list.clone())["op"], "token.list");
+    socket_generation.store(1, Ordering::Relaxed);
+    assert_eq!(
+        request(&path, list.clone()),
+        json!({"op":"error","code":"bindingMismatch"})
+    );
+    socket_generation.store(3, Ordering::Relaxed);
+    process_generation.store(3, Ordering::Relaxed);
+    assert_eq!(
+        request(&path, list),
+        json!({"op":"error","code":"bindingMismatch"})
+    );
+    daemon.stop().unwrap();
+}
+
+#[test]
+fn a_full_uid_leaves_capacity_for_other_uids_and_the_grant_holder() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let path = root.path().join("keeper/socket");
+    let processes = FakeProcesses::registry_fixture();
+    let uid = Arc::clone(&processes.uid);
+    let (daemon, token) =
+        Daemon::start_with_accept(&path, processes, PARENT, |_| {}, UnixListener::accept).unwrap();
+    let status = json!({"op":"status","version":1});
+    let clients: Vec<_> = (0..4)
+        .map(|_| UnixStream::connect(&path).unwrap())
+        .collect();
+    let mut excess = UnixStream::connect(&path).unwrap();
+    let refusal = read_frame(&mut excess, Instant::now() + TIMEOUT).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&refusal).unwrap(),
+        json!({"op":"error","code":"busy"})
+    );
+    uid.fetch_xor(2, Ordering::Relaxed);
+    assert_eq!(request(&path, status)["op"], "status");
+    uid.fetch_xor(4, Ordering::Relaxed);
+    assert_eq!(
+        request(&path, json!({"op":"token.list","version":1,"token":token}))["op"],
+        "token.list"
+    );
+    drop(clients);
+    daemon.stop().unwrap();
+}
+
+#[test]
+fn blocked_audit_sink_cannot_delay_replies_or_shutdown() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let path = root.path().join("keeper/socket");
+    let (started, received) = mpsc::channel();
+    let (release_sink, stall) = mpsc::channel::<()>();
+    let stall = Mutex::new(stall);
+    let (daemon, _) = Daemon::start_with_accept(
+        &path,
+        FakeProcesses::registry_fixture(),
+        PARENT,
+        move |_| {
+            let _ = started.send(());
+            let _ = stall.lock().unwrap().recv();
+        },
+        UnixListener::accept,
+    )
+    .unwrap();
+    let release = release_sink;
+    let refused = json!({"op":"token.list","version":1});
+    let expected = json!({"op":"error","code":"unauthenticated"});
+    assert_eq!(request(&path, refused.clone()), expected);
+    received.recv_timeout(TIMEOUT).unwrap();
+    for _ in 0..65 {
+        assert_eq!(request(&path, refused.clone()), expected);
+    }
+    let status = request(&path, json!({"op":"status","version":1}));
+    assert_eq!(status["auditDropped"], 1);
+    let (stop, stopped) = mpsc::channel();
+    let waiter = thread::spawn(move || stop.send(daemon.stop()).unwrap());
+    let result = stopped.recv_timeout(TIMEOUT);
+    drop(release);
+    waiter.join().unwrap();
+    result
+        .expect("shutdown completed with audit output blocked")
+        .unwrap();
 }
 
 #[test]
@@ -548,7 +692,9 @@ fn all_request_refusals_audit_only_kernel_facts_and_code() {
     ];
     for (body, code) in refused {
         assert_eq!(request(&path, body), json!({"op":"error","code":code}));
-        let event = audit.try_recv().expect("every refusal has an audit record");
+        let event = audit
+            .recv_timeout(TIMEOUT)
+            .expect("every refusal has an audit record");
         assert_eq!(
             serde_json::to_value(event).unwrap(),
             json!({
