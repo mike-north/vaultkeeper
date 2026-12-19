@@ -1,4 +1,4 @@
-//! Socket-level conformance tests for discovery and connection lifecycle.
+//! Linux socket conformance, including identity read from the real connector.
 
 use super::*;
 use std::io::Write;
@@ -89,15 +89,45 @@ fn negotiates_version_and_reports_same_instance() {
 }
 
 #[test]
-fn refuses_wrong_uid_before_reading() {
+fn admits_a_different_uid_for_discovery() {
     let (_root, path) = endpoint();
-    let _daemon = Daemon::start_with_checker(&path, |_| Ok(effective_uid() ^ 1)).unwrap();
-    assert_eq!(
-        raw(&path, b""),
-        Response::Error {
-            code: ErrorCode::PeerDenied
-        }
-    );
+    let _daemon = start_with_checker(&path, |mut peer| {
+        peer.uid ^= 1;
+        Ok(peer)
+    });
+    assert!(matches!(
+        json(&path, br#"{"op":"status","version":1}"#),
+        Response::Status { .. }
+    ));
+}
+
+/// Override only the credential probe so the real Linux socket and process
+/// readers still exercise admission and the accept-loop boundary.
+struct CheckPeer<F>(F);
+
+impl<F: Fn(Peer) -> io::Result<Peer> + Send + Sync> ProcessPlatform for CheckPeer<F> {
+    fn peer(&self, stream: &UnixStream) -> io::Result<Peer> {
+        (self.0)(KernelProcesses.peer(stream)?)
+    }
+
+    fn process(&self, pid: libc::pid_t) -> io::Result<Process> {
+        KernelProcesses.process(pid)
+    }
+}
+
+fn start_with_checker(
+    path: &Path,
+    check: impl Fn(Peer) -> io::Result<Peer> + Send + Sync + 'static,
+) -> Daemon {
+    Daemon::start_with_accept(
+        path,
+        CheckPeer(check),
+        current_pid(),
+        |_| {},
+        UnixListener::accept,
+    )
+    .unwrap()
+    .0
 }
 
 #[test]
@@ -389,14 +419,14 @@ fn refuses_live_socket() {
 }
 
 #[test]
-fn sets_private_permissions() {
+fn endpoint_is_connectable_without_granting_other_users_directory_write_access() {
     let (_root, path) = endpoint();
     let _daemon = Daemon::start(&path).unwrap();
     assert_eq!(
         fs::metadata(path.parent().unwrap()).unwrap().mode() & 0o777,
-        0o700
+        0o711
     );
-    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o666);
 }
 
 #[test]
@@ -419,11 +449,10 @@ fn rejects_unknown_request_including_shutdown() {
 fn idle_connection_does_not_block_status_or_shutdown() {
     let (_root, path) = endpoint();
     let (accepted, seen) = std::sync::mpsc::channel();
-    let daemon = Daemon::start_with_checker(&path, move |_| {
+    let daemon = start_with_checker(&path, move |peer| {
         let _ = accepted.send(());
-        Ok(effective_uid())
-    })
-    .unwrap();
+        Ok(peer)
+    });
     let mut idle = UnixStream::connect(&path).unwrap();
     seen.recv_timeout(TIMEOUT).unwrap();
     assert!(matches!(
@@ -493,7 +522,7 @@ fn rejects_second_daemon_on_same_path() {
 }
 
 #[test]
-fn rejects_nonprivate_directory_and_nonsocket_entry() {
+fn rejects_other_directory_modes_and_non_socket_entry() {
     let (_root, path) = endpoint();
     let directory = path.parent().unwrap();
     fs::create_dir(directory).unwrap();
@@ -551,20 +580,17 @@ fn replies_busy_at_connection_limit() {
     daemon.stop().unwrap();
 }
 
-/// A non-owner must get `peerDenied` even at the connection limit, so capacity
-/// is not revealed to a caller that is not the owner.
+/// A connection with unreadable credentials is refused before the cap check.
 #[test]
-fn denies_non_owner_even_at_connection_limit() {
+fn checks_kernel_admission_before_the_connection_limit() {
     let (_root, path) = endpoint();
     let calls = std::sync::atomic::AtomicUsize::new(0);
-    let daemon = Daemon::start_with_checker(&path, move |_| {
-        // The first `MAX_CONNECTIONS` peers are the owner; the next is not.
+    let daemon = start_with_checker(&path, move |peer| {
         if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= MAX_CONNECTIONS {
-            return Ok(effective_uid() ^ 1);
+            return Err(io::ErrorKind::PermissionDenied.into());
         }
-        Ok(effective_uid())
-    })
-    .unwrap();
+        Ok(peer)
+    });
     let _clients = fill_connections(&path);
     assert_eq!(raw(&path, b""), ErrorCode::PeerDenied.response());
     daemon.stop().unwrap();
@@ -602,9 +628,13 @@ fn exchange_times_out_when_listen_backlog_is_full() {
 #[test]
 fn wait_reports_fatal_accept_error() {
     let (_root, path) = endpoint();
-    let daemon = Daemon::start_with_accept(&path, peer_uid, |_| {
-        Err(io::Error::from_raw_os_error(libc::EBADF))
-    })
+    let (daemon, _) = Daemon::start_with_accept(
+        &path,
+        KernelProcesses,
+        current_pid(),
+        |_| {},
+        |_| Err(io::Error::from_raw_os_error(libc::EBADF)),
+    )
     .unwrap();
     assert!(!daemon.is_finished());
     let _client = UnixStream::connect(&path).unwrap();
@@ -615,6 +645,55 @@ fn wait_reports_fatal_accept_error() {
     }
     assert_eq!(daemon.wait().unwrap_err().raw_os_error(), Some(libc::EBADF));
     assert!(!path.exists());
+}
+
+#[test]
+fn linux_connectors_can_use_only_their_own_grant() {
+    use serde_json::json;
+    use std::process::{Command, Stdio};
+    let (_root, path) = endpoint();
+    let (_daemon, token) = Daemon::start_with_token(&path).unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "daemon::tests::kernel_child_entry"])
+        .env("VK_DAEMON_TEST_SOCKET", &path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = i32::try_from(child.id()).unwrap();
+    let issue =
+        |pid| json!({"op":"token.issue","version":1,"token":token,"pid":pid,"ttlSeconds":10});
+    let response = |body: serde_json::Value| json(&path, &serde_json::to_vec(&body).unwrap());
+    assert_eq!(
+        response(issue(current_pid())),
+        ErrorCode::InvalidTokenTarget.response()
+    );
+    let Response::TokenIssue {
+        token: child_token, ..
+    } = response(issue(pid))
+    else {
+        panic!("expected a grant for the direct child");
+    };
+    let mut stdin = child.stdin.take().unwrap();
+    serde_json::to_writer(&mut stdin, &[token, child_token]).unwrap();
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn kernel_child_entry() {
+    let Some(path) = std::env::var_os("VK_DAEMON_TEST_SOCKET") else {
+        return;
+    };
+    let [copied, own]: [DaemonToken; 2] = serde_json::from_reader(io::stdin().lock()).unwrap();
+    let path = Path::new(&path);
+    let list = |token| Request::TokenList {
+        version: 1,
+        token: Some(token),
+        after_id: None,
+    };
+    let send = |request| json(path, &serde_json::to_vec(&request).unwrap());
+    assert_eq!(send(list(copied)), ErrorCode::BindingMismatch.response());
+    assert!(matches!(send(list(own)), Response::TokenList { .. }));
 }
 
 #[test]

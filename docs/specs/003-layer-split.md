@@ -668,6 +668,9 @@ reboot and a daemon that was removed. Running without a daemon is not a default 
 job, is spawned by the CLI and lives only as long as the job. Both listen on a socket and speak the same
 protocol, so there is one code path and one set of tests. Only who starts it and how long it lives differ.
 
+The [daemon v1 authentication notes](007-daemon-request-authentication-v1.md) specify the launcher grant and
+process-bound token operations. The daemon grant identifies a subject for subsequent lease checks.
+
 A daemon that was restarted has an empty ledger (§6.2) and needs the vault unlocked. What an automatic restart
 needs from the owner key, and what library-only use does, are open (§10). The embedded
 and supervisor rows above describe what a keeper in those places would reach, not a mode of the CLI.
