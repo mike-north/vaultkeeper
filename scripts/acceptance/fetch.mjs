@@ -1,10 +1,19 @@
 // Exercise the public SDK against a loopback server and inspect only returned metadata.
 import { once } from 'node:events'
+import { copyFileSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { join } from 'node:path'
 import { VaultKeeper } from '../../packages/vaultkeeper/dist/index.js'
 
 const value = 'vk-mvp-synthetic-secret-83f6'
 let received = false
+/** Copy the SDK's audit log so the records added by the fetch can be told apart from setup's. */
+function copyAudit(moment) {
+  copyFileSync(
+    join(process.env.VAULTKEEPER_CONFIG_DIR, 'keeper-audit-node.jsonl'),
+    join(process.env.MVP_DIR, `embedded-fetch.audit-${moment}`),
+  )
+}
 const server = createServer((request, response) => {
   received = request.headers['x-vault-key'] === value
   response.setHeader('x-echo', request.headers['x-vault-key'] ?? '')
@@ -19,10 +28,12 @@ try {
   })
   const lease = await vault.setup('mvp-secret', { skipTrust: true })
   const authorized = await vault.authorize(lease)
+  copyAudit('before')
   const { response, vaultResponse } = await vault.fetch(authorized.token, {
     url: `http://127.0.0.1:${server.address().port}/`,
     headers: { 'x-vault-key': '{{secret}}' },
   })
+  copyAudit('after')
   const body = await response.text()
   const returned = JSON.stringify({
     lease,

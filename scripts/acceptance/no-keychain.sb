@@ -1,0 +1,8 @@
+; Everything is allowed except launching the macOS keychain tool. Programs can
+; embed its absolute path, so shadowing it on PATH would not be enough.
+; The probe is a harmless stand-in used to confirm that the rule is in force.
+(version 1)
+(allow default)
+(deny process-exec
+  (literal "/usr/bin/security")
+  (regex #"/vk-mvp-exec-probe$"))

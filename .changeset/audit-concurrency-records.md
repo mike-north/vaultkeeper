@@ -1,5 +1,4 @@
 ---
-'@vaultkeeper/wasm': patch
 ---
 
-Check every concurrent audit record while allowing empty separators from tail recovery.
+Strengthen the test for concurrent audit log writers. No published behavior changes.

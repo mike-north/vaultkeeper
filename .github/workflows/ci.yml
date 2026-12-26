@@ -32,10 +32,9 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - run: bash scripts/acceptance/results.test.sh
+      - run: node --test scripts/acceptance/*.test.mjs
       - name: Exercise acceptance path
         run: scripts/acceptance/mvp.sh --expect-red
-        env:
-          GH_TOKEN: ${{ github.token }}
 
   rust:
     name: Rust Build & Test
