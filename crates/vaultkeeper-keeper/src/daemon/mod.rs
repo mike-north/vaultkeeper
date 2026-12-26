@@ -384,6 +384,8 @@ impl Daemon {
     /// Use a dedicated endpoint directory. Its parent must exist and the
     /// ancestors must be controlled by trusted users. Other users can traverse
     /// the endpoint directory and connect when ancestor permissions allow.
+    /// The directory has mode 0711 while the daemon runs. Stopping the daemon
+    /// restores the mode the directory had before startup.
     /// Only the final directory is opened with `O_NOFOLLOW`.
     ///
     /// The launcher uses the returned grant in memory. For a CLI-launched
@@ -625,11 +627,22 @@ fn transient_accept_error(error: &io::Error) -> bool {
     )
 }
 
+/// Permission bits compared and applied for the endpoint directory.
+const MODE_BITS: u32 = 0o7777;
+/// Lets other users reach the socket by name without listing or changing entries.
+const TRAVERSABLE_DIRECTORY: u32 = 0o711;
+
+/// The bound socket and the directory state that lasts only as long as it does.
+/// Both are released by [Endpoint::cleanup], or by drop when startup fails.
+/// The open directory holds the instance lock until that release is complete.
 struct Endpoint {
     directory: File,
     name: CString,
     uid: libc::uid_t,
     identity: Option<(libc::dev_t, libc::ino_t)>,
+    /// Mode to put back at release. Present only while this endpoint's own
+    /// change to the directory is in effect.
+    original_mode: Option<u32>,
 }
 
 impl Endpoint {
@@ -672,18 +685,51 @@ impl Endpoint {
         Ok(())
     }
 
-    fn cleanup(mut self) -> io::Result<()> {
-        self.identity
+    /// Give the directory its serving mode for the lifetime of this endpoint.
+    /// The mode is read under the instance lock, so it cannot be one that
+    /// another instance is about to restore.
+    fn open_traversal(&mut self) -> io::Result<()> {
+        let original = checked_directory_mode(&self.directory, self.uid)?;
+        if original != TRAVERSABLE_DIRECTORY {
+            self.directory
+                .set_permissions(fs::Permissions::from_mode(TRAVERSABLE_DIRECTORY))?;
+            self.original_mode = Some(original);
+        }
+        Ok(())
+    }
+
+    /// Undo [Endpoint::open_traversal]. A directory whose owner or mode was
+    /// changed by someone else in the meantime keeps that newer state.
+    fn restore_directory_mode(&mut self) -> io::Result<()> {
+        let Some(original) = self.original_mode.take() else {
+            return Ok(());
+        };
+        let meta = self.directory.metadata()?;
+        if meta.uid() != self.uid || meta.mode() & MODE_BITS != TRAVERSABLE_DIRECTORY {
+            return Ok(());
+        }
+        self.directory
+            .set_permissions(fs::Permissions::from_mode(original))
+    }
+
+    /// Remove the socket and restore the directory. Each step runs even if the
+    /// other fails, and the first error is returned.
+    fn release(&mut self) -> io::Result<()> {
+        let unlinked = self
+            .identity
             .take()
-            .map_or(Ok(()), |identity| self.unlink(identity))
+            .map_or(Ok(()), |identity| self.unlink(identity));
+        unlinked.and(self.restore_directory_mode())
+    }
+
+    fn cleanup(mut self) -> io::Result<()> {
+        self.release()
     }
 }
 
 impl Drop for Endpoint {
     fn drop(&mut self) {
-        if let Some(identity) = self.identity {
-            let _ = self.unlink(identity);
-        }
+        let _ = self.release();
     }
 }
 
@@ -745,6 +791,20 @@ fn set_socket_mode(_: &Endpoint) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
+/// Read the endpoint directory's mode, accepting only a directory that belongs
+/// to the daemon user and has one of the two supported modes.
+fn checked_directory_mode(directory: &File, uid: libc::uid_t) -> io::Result<u32> {
+    let meta = directory.metadata()?;
+    let mode = meta.mode() & MODE_BITS;
+    if meta.uid() != uid || !matches!(mode, 0o700 | TRAVERSABLE_DIRECTORY) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "The daemon cannot bind in this socket directory. Use a dedicated directory owned by the daemon user with mode 0700 or 0711.",
+        ));
+    }
+    Ok(mode)
+}
+
 fn bind(path: PathBuf, uid: libc::uid_t) -> io::Result<(UnixListener, Endpoint)> {
     if !cfg!(any(
         target_os = "linux",
@@ -767,13 +827,7 @@ fn bind(path: PathBuf, uid: libc::uid_t) -> io::Result<(UnixListener, Endpoint)>
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(parent)?;
-    let meta = directory.metadata()?;
-    if meta.uid() != uid || !matches!(meta.mode() & 0o7777, 0o700 | 0o711) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "The daemon cannot bind in this socket directory. Use a dedicated directory owned by the daemon user with mode 0700 or 0711.",
-        ));
-    }
+    checked_directory_mode(&directory, uid)?;
     // SAFETY: The open directory descriptor remains valid throughout the call.
     if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let error = io::Error::last_os_error();
@@ -801,6 +855,7 @@ fn bind(path: PathBuf, uid: libc::uid_t) -> io::Result<(UnixListener, Endpoint)>
         name: socket_name,
         uid,
         identity: None,
+        original_mode: None,
     };
     match endpoint.socket_identity() {
         Ok(identity) => {
@@ -822,11 +877,7 @@ fn bind(path: PathBuf, uid: libc::uid_t) -> io::Result<(UnixListener, Endpoint)>
     listener.set_nonblocking(true)?;
     // Open traversal only after a dedicated, owner-controlled endpoint is
     // ready. The socket name remains under the daemon owner's write control.
-    if meta.mode() & 0o7777 == 0o700 {
-        endpoint
-            .directory
-            .set_permissions(fs::Permissions::from_mode(0o711))?;
-    }
+    endpoint.open_traversal()?;
     Ok((listener, endpoint))
 }
 

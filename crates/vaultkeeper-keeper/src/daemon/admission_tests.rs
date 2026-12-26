@@ -705,3 +705,135 @@ fn all_request_refusals_audit_only_kernel_facts_and_code() {
     assert!(audit.try_recv().is_err());
     daemon.stop().unwrap();
 }
+
+/// An endpoint in a hermetic directory whose mode the caller chooses.
+fn endpoint_with_mode(mode: u32) -> (tempfile::TempDir, PathBuf) {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let directory = root.path().join("keeper");
+    fs::create_dir(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(mode)).unwrap();
+    (root, directory.join("d.sock"))
+}
+
+fn directory_mode(path: &Path) -> u32 {
+    fs::metadata(path.parent().unwrap()).unwrap().mode() & 0o7777
+}
+
+/// Spec 007: the directory is 0711 while serving and regains its earlier mode.
+#[test]
+fn stopping_restores_the_directory_mode_found_at_startup() {
+    for original in [0o700, 0o711] {
+        let (_root, path) = endpoint_with_mode(original);
+        // The second start covers a directory a previous instance released.
+        for _ in 0..2 {
+            let daemon = Daemon::start(&path).unwrap();
+            assert_eq!(directory_mode(&path), 0o711);
+            daemon.stop().unwrap();
+            assert_eq!(directory_mode(&path), original);
+            assert!(!path.exists());
+        }
+        drop(Daemon::start(&path).unwrap());
+        assert_eq!(directory_mode(&path), original);
+    }
+}
+
+#[test]
+fn stopping_leaves_a_directory_created_at_startup_private() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let path = root.path().join("keeper/d.sock");
+    let daemon = Daemon::start(&path).unwrap();
+    assert_eq!(directory_mode(&path), 0o711);
+    daemon.stop().unwrap();
+    assert_eq!(directory_mode(&path), 0o700);
+}
+
+/// Startup steps after binding can fail. They release the endpoint by drop.
+#[test]
+fn abandoning_a_bound_endpoint_restores_the_directory_mode() {
+    let (_root, path) = endpoint_with_mode(0o700);
+    let bound = bind(path.clone(), effective_uid()).unwrap();
+    assert_eq!(directory_mode(&path), 0o711);
+    drop(bound);
+    assert_eq!(directory_mode(&path), 0o700);
+    assert!(!path.exists());
+}
+
+#[test]
+fn refused_startup_does_not_change_the_directory_mode() {
+    let (_root, path) = endpoint_with_mode(0o700);
+    fs::write(&path, b"keep").unwrap();
+    assert!(matches!(
+        Daemon::start(&path),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists
+    ));
+    assert_eq!(directory_mode(&path), 0o700);
+}
+
+/// A second instance must not end the serving mode of the one holding the lock.
+#[test]
+fn refused_second_instance_keeps_the_serving_directory_mode() {
+    let (_root, path) = endpoint_with_mode(0o700);
+    let daemon = Daemon::start(&path).unwrap();
+    assert!(matches!(
+        Daemon::start(&path),
+        Err(error) if error.kind() == io::ErrorKind::AddrInUse
+    ));
+    assert_eq!(directory_mode(&path), 0o711);
+    daemon.stop().unwrap();
+    assert_eq!(directory_mode(&path), 0o700);
+}
+
+#[test]
+fn directory_of_another_user_is_refused_unchanged() {
+    let (_root, path) = endpoint_with_mode(0o700);
+    // The directory belongs to this user, so any other expected owner differs.
+    let error = bind(path.clone(), effective_uid().wrapping_add(1)).err();
+    assert_eq!(
+        error.map(|error| error.kind()),
+        Some(io::ErrorKind::PermissionDenied)
+    );
+    assert_eq!(directory_mode(&path), 0o700);
+    assert!(!path.exists());
+}
+
+#[test]
+fn directory_mode_is_restored_when_the_socket_cannot_be_removed() {
+    let (_root, path) = endpoint_with_mode(0o700);
+    let daemon = Daemon::start(&path).unwrap();
+    // A replaced entry is not the daemon's to remove.
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, b"replacement").unwrap();
+    assert_eq!(
+        daemon.stop().unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"replacement");
+    assert_eq!(directory_mode(&path), 0o700);
+}
+
+#[test]
+fn stopping_keeps_a_directory_mode_changed_while_running() {
+    let (_root, path) = endpoint_with_mode(0o700);
+    let daemon = Daemon::start(&path).unwrap();
+    let directory = path.parent().unwrap();
+    // Owner write and search still allow the socket to be removed.
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o300)).unwrap();
+    daemon.stop().unwrap();
+    assert_eq!(directory_mode(&path), 0o300);
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// Restoration follows the opened directory rather than whatever has its name.
+#[test]
+fn stopping_restores_a_renamed_directory_and_not_its_replacement() {
+    let (root, path) = endpoint_with_mode(0o700);
+    let daemon = Daemon::start(&path).unwrap();
+    let moved = root.path().join("moved");
+    let directory = path.parent().unwrap();
+    fs::rename(directory, &moved).unwrap();
+    fs::create_dir(directory).unwrap();
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o711)).unwrap();
+    daemon.stop().unwrap();
+    assert_eq!(fs::metadata(&moved).unwrap().mode() & 0o7777, 0o700);
+    assert_eq!(directory_mode(&path), 0o711);
+}

@@ -44,7 +44,8 @@ available executable observation for the peer PID. The fallback distinguishes in
 observations differ.
 
 Use a dedicated, owner-controlled endpoint directory. The daemon grants traversal with mode `0711` and sets
-the socket mode to `0666`. The launcher's chosen ancestors must permit traversal for the intended peers and
+the socket mode to `0666`. At shutdown, or if startup fails, it restores the directory's earlier mode unless the
+owner or mode was changed in the meantime. The launcher's chosen ancestors must permit traversal for the intended peers and
 remain under trusted ownership. Clients send handles only to a trusted endpoint. Service installation and path
 selection for unrelated users remain deployment decisions.
 The macOS endpoint check covers owner and mode until the macOS endpoint slice.
