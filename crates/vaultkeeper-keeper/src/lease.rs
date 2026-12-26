@@ -2,8 +2,9 @@
 //!
 //! A trusted caller supplies unpredictable, unique references and the current
 //! time in a consistent unit. A new ledger is empty and never restores state.
-//! This module does not authenticate callers or make policy decisions. Socket
-//! issuance and redemption must wait for signed requests (spec 005 §4).
+//! The caller authenticates the subject and makes policy decisions. A daemon
+//! grant is one input to that decision. A socket lease operation must compare
+//! the grant's subject with the lease subject before using this ledger.
 //!
 //! Reservation and release serialize with revocation. The release callback is
 //! the actual handoff and runs under the ledger lock: it must be short and must
