@@ -27,7 +27,7 @@ three states.
 | The default needs no ceremony. Stronger protection is opt-in, is never required and does not change how a library builds on vaultkeeper. | 2026-12-16 | §1.1 |
 | Human presence is supported and never required. | 2026-12-16 | §1.1 |
 | The trust anchor is a custody capability: sign and verify, with an identity that an agent cannot silently replace. | 2026-12-16 | §2.4 |
-| The keeper is a long-running background daemon, authorized once with the owner key. | 2026-12-17 | §6.3 |
+| The keeper is a long-running background daemon. | 2026-12-17 | §6.3 |
 | The CLI has one mode, talking to the daemon. It installs and starts the daemon itself when needed. The goal is no ceremony, not no daemon. | 2026-12-17 | §1.1, §6.3 |
 | The daemon is long-lived as a user service, or short-lived when the CLI spawns it for a CI job. Both listen on a socket and speak one protocol. | 2026-12-17 | §6.3 |
 | A set of environment variables is only a grouping. Each variable has a readable name, an opaque placeholder and its own policy. There is no set-wide policy. | 2026-12-17 | §4.1 |
@@ -37,6 +37,10 @@ three states.
 | Policy is an ordinary file on disk. The vault holds only the owner-signed hash of the approved policy, and the keeper refuses a file that does not match. `vaultkeeper policy apply` signs and records a new one. Secrecy of policy is not a goal. | 2026-12-17 | §5.5.6 |
 | Both delivery modes are supported: delegated use, and real values in variables for programs that only read variables. | 2026-12-17 | §4.4 |
 | The build order is the TypeScript cutover, signing, the keeper daemon with its token API, the proxies of spec 005, then pod vaults. | 2026-12-17 | §8.2 |
+| For the first release the TypeScript library may stay embedded, with no daemon, until the first consumer needs otherwise. The CLI has one mode, through the daemon. | 2026-12-19 | §6.3, §10 |
+| For the first release there is no owner key and no owner-signed policy. Both follow the first release. | 2026-12-19 | §5.5.6, §6.3, §10 |
+| Handing a program a real value through `run` is a supported mode. | 2026-12-19 | §4.4, spec 006 §4 |
+| A restart adds no prompt of its own. The daemon inherits the unlock behavior of the backend that holds the store key, and first-run setup on macOS recommends the login keychain. | 2026-12-19 | §6.3, §10 |
 
 **Proposed by this spec.** The building blocks and invariants (§2 to §4), the use flow and obligations (§5), the
 reason codes (§5.3), the field names of the attempt context (§5.5.2), what is sealed and how a seal fails (§2.4), the anchor tiers and their order (§2.5), the target
@@ -656,11 +660,13 @@ How far a lease reaches is decided by where its keeper runs:
 | User keeper | A per-user background process. | Any process of that user. |
 | Sidecar | A keeper under a different user or in a different container. | A sandbox that cannot read the backend at all. |
 
-**Decided 2026-12-17:** the keeper is a long-running background daemon, authorized once with the owner key. The
-owner private key does not enter it: it stays in its backend and signs (spec 005 §3.2).
+**Decided 2026-12-17:** the keeper is a long-running background daemon. **Decided 2026-12-19:** in the first release
+there is no owner key and no owner-signed policy; both follow the first release as a stronger, opt-in tier. Once an
+owner key exists, the daemon is authorized once with it, and the owner private key does not enter the daemon: it stays
+in its backend and signs (spec 005 §3.2).
 
 **The CLI has one mode: it talks to the daemon** (decided 2026-12-17). The property sought: **a user never has to
-set the daemon up or start it by hand.** A restart needs no person: the daemon inherits the unlock behavior of the backend that holds the master key (§10). On every invocation the CLI makes sure, idempotently, that the daemon
+set the daemon up or start it by hand.** A restart adds no prompt of its own: the daemon inherits the unlock behavior of the backend that holds the store key (§10). On every invocation the CLI makes sure, idempotently, that the daemon
 is installed (a launchd agent or a systemd user service) and running, then executes. That covers first use, a
 reboot and a daemon that was removed. Running without a daemon is not a default mode.
 
@@ -807,12 +813,12 @@ reference.
 | 3 | Decided 2026-12-17: a set is a grouping only, with policy per variable (§4.1). Are backend-side collections an optional capability? | Yes. | §8.2 step 5. Not specified here. |
 | 4 | Decided 2026-12-19 for the first release: the TypeScript library may stay embedded, with no daemon, until the first consumer needs otherwise. The CLI has one mode, through the daemon. | — | — |
 | 5 | Where does the hash record live so that a process of the same user cannot put back an older one? | Accept it in the Default tier and say so. Stronger tiers close it. | §5.5.6 |
-| 6 | Does `policy apply` come with the daemon (C)? | Yes. The daemon needs it to enforce anything beyond the floor. | §8.2 |
+| 6 | Does `policy apply` come with the daemon (C)? | Not in the first release, which has no owner-signed policy (decided 2026-12-19). It comes with the owner-key tier, and the daemon needs it to enforce anything beyond the floor. | §8.2 |
 | 7 | How is a placeholder read from an environment pipe later resolved, given that the reader is unknown? | Settle it with the way a placeholder is bound to its caller, still to be designed. | §4.4 |
 | 8 | How are environments delivered on Windows, which has no such pipe or socket peer check? | Not before macOS and Linux work. | §4.4, §4.5 |
 | 9 | Are environments delivered by `run` over a socket, by a named pipe, or both (§4.5)? | `run`; the pipe only as an opt-in for programs it cannot start. | §4.4 |
-| 10 | Decided 2026-12-19: a restart needs no person. The daemon inherits the unlock behavior of the backend that holds the master key and adds no prompt of its own: from the login keychain it unlocks silently while the user is logged in; from a password manager it waits for that manager to be unlocked. First-run setup on macOS should recommend the login keychain for the master key. | — | — |
-| 11 | How does a short-lived CI daemon get an owner token and unlock its vault? | Specify it with the daemon. | §6.3 |
+| 10 | Decided 2026-12-19: a restart adds no prompt of its own. The daemon inherits the unlock behavior of the backend that holds the store key: from the login keychain it unlocks silently while the user is logged in; from a password manager it waits for that manager to be unlocked. First-run setup on macOS should recommend the login keychain for the store key. What an automatic restart needs from the owner key is open for the tier that adds one. | — | — |
+| 11 | How does a short-lived CI daemon unlock its vault and, in the tier that has an owner key, get an owner token? | Specify it with the daemon. | §6.3 |
 | 12 | Where does the installed service's binary live? A path under an `npx` cache can vanish or be replaced. | Install the binary to a fixed per-user path and point the service at it. | §6.3 |
 
 Not covered by this spec, and left to their own: approval of a change set with one signature (spec 004), policy named
