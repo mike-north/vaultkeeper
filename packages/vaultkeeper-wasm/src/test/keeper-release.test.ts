@@ -860,6 +860,102 @@ await test('Node audit is independent of the native CLI audit file', async (t) =
   assert.equal(await readFile(path, 'utf8'), '{"node":true}\n')
 })
 
+/** Check every writer's complete sequence, allowing only empty recovery separators between records. */
+function assertConcurrentAudit(text: string, writers: number, perWriter: number): void {
+  assert.ok(text.endsWith('\n'), 'every record must end in a newline')
+  const groups = new Map<number, number[]>()
+  for (const line of text.split('\n')) {
+    if (line === '') continue
+    const record: unknown = JSON.parse(line)
+    assert.ok(typeof record === 'object' && record !== null && 'process' in record && 'i' in record)
+    assert.deepEqual(Object.keys(record).sort(), ['i', 'process'])
+    assert.ok(typeof record.process === 'number' && Number.isSafeInteger(record.process))
+    assert.ok(typeof record.i === 'number' && Number.isSafeInteger(record.i))
+    const indices = groups.get(record.process) ?? []
+    indices.push(record.i)
+    groups.set(record.process, indices)
+  }
+  assert.equal(groups.size, writers)
+  const expected = Array.from({ length: perWriter }, (_, index) => index)
+  for (const indices of groups.values())
+    assert.deepEqual(
+      indices.sort((a, b) => a - b),
+      expected,
+    )
+}
+
+await test('concurrent audit validation tolerates separators but detects lost or damaged records', () => {
+  const valid =
+    '{"process":1,"i":0}\n\n{"process":1,"i":1}\n{"process":2,"i":0}\n{"process":2,"i":1}\n'
+  assert.doesNotThrow(() => {
+    assertConcurrentAudit(valid, 2, 2)
+  })
+  assert.throws(() => {
+    assertConcurrentAudit(valid.replace('{"process":2,"i":1}\n', ''), 2, 2)
+  })
+  assert.throws(() => {
+    assertConcurrentAudit(valid.replace('{"process":2,"i":1}', '{"process":2,"i":0}'), 2, 2)
+  })
+  assert.throws(() => {
+    assertConcurrentAudit(valid.replace('{"process":2,"i":1}', 'broken'), 2, 2)
+  })
+  assert.throws(() => {
+    assertConcurrentAudit(valid.slice(0, -1), 2, 2)
+  })
+})
+
+await test('two writers recovering the same torn tail retain both records', async (t) => {
+  const { dir, path } = await auditFixture(t)
+  await writeFile(path, 'fragment', { mode: 0o600 })
+  const moduleUrl = new URL('../node-audit.js', import.meta.url).href
+  // Both writers inspect the same fragment before either may append. This
+  // forces the duplicate separator without relying on scheduler timing.
+  const code = `
+    import fs from 'node:fs';
+    import { join } from 'node:path';
+    import { syncBuiltinESMExports } from 'node:module';
+    const dir = process.argv[1], own = process.argv[2], other = process.argv[3];
+    const read = fs.readSync;
+    fs.readSync = (...args) => {
+      const result = read(...args);
+      if (args[2] === 0 && args[3] === 1 && args[4] === 7) {
+        fs.writeFileSync(join(dir, own), 'ready');
+        const deadline = Date.now() + 10000;
+        while (!fs.existsSync(join(dir, other))) {
+          if (Date.now() > deadline) throw new Error('writer barrier timed out');
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+        }
+      }
+      return result;
+    };
+    syncBuiltinESMExports();
+    const { appendKeeperAudit } = await import(${JSON.stringify(moduleUrl)});
+    appendKeeperAudit(dir, JSON.stringify({ process: process.pid, i: 0 }) + '\\n');
+  `
+  await Promise.all([
+    promisify(execFile)(process.execPath, [
+      '--input-type=module',
+      '-e',
+      code,
+      dir,
+      'first',
+      'second',
+    ]),
+    promisify(execFile)(process.execPath, [
+      '--input-type=module',
+      '-e',
+      code,
+      dir,
+      'second',
+      'first',
+    ]),
+  ])
+  const text = await readFile(path, 'utf8')
+  assert.ok(text.startsWith('fragment\n'))
+  assert.ok(text.includes('\n\n'), 'each writer separated the observed torn tail')
+  assertConcurrentAudit(text.slice('fragment\n'.length), 2, 1)
+})
+
 await test('concurrent processes append whole independent records', async (t) => {
   const { dir, path } = await auditFixture(t)
   const moduleUrl = new URL('../node-audit.js', import.meta.url).href
@@ -869,9 +965,7 @@ await test('concurrent processes append whole independent records', async (t) =>
       promisify(execFile)(process.execPath, ['--input-type=module', '-e', code, dir]),
     ),
   )
-  const lines = (await readFile(path, 'utf8')).trimEnd().split('\n')
-  assert.equal(lines.length, 300)
-  assert.equal(new Set(lines.map((line) => JSON.stringify(JSON.parse(line)))).size, 300)
+  assertConcurrentAudit(await readFile(path, 'utf8'), 6, 50)
 })
 
 await test(
