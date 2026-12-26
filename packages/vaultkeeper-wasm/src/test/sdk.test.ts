@@ -1179,6 +1179,47 @@ describe('@vaultkeeper/wasm SDK', () => {
     })
   })
 
+  // The SDK reports the configured lease policy with the same shape as config.json
+  // (spec 006 §4), and its public VaultConfig type exposes that field.
+  it('reads a config with a lease policy', async () => {
+    await withTempDir(async (dir) => {
+      const config = {
+        version: 1,
+        backends: [{ type: 'file', enabled: true }],
+        keyRotation: { gracePeriodDays: 7 },
+        defaults: { ttlMinutes: 60, trustTier: 3 },
+        policy: { leaseSeconds: 60 },
+      }
+      await writeFile(join(dir, 'config.json'), JSON.stringify(config, null, 2) + '\n')
+      const vault = await VaultKeeper.create({ skipDoctor: true }, dir)
+      try {
+        const leaseSeconds: number | undefined = vault.config().policy?.leaseSeconds
+        assert.equal(leaseSeconds, 60)
+        assert.deepEqual(vault.config().policy, { leaseSeconds: 60 })
+      } finally {
+        vault.dispose()
+      }
+    })
+  })
+
+  // The configuration reader accepts only an object for `policy` (spec 006 §4).
+  it('refuses a config whose lease policy is an array', async () => {
+    await withTempDir(async (dir) => {
+      const config = {
+        version: 1,
+        backends: [{ type: 'file', enabled: true }],
+        keyRotation: { gracePeriodDays: 7 },
+        defaults: { ttlMinutes: 60, trustTier: 3 },
+        policy: [5],
+      }
+      await writeFile(join(dir, 'config.json'), JSON.stringify(config, null, 2) + '\n')
+      await assert.rejects(
+        () => VaultKeeper.create({ skipDoctor: true }, dir),
+        /policy.*must be an object/i,
+      )
+    })
+  })
+
   // Regression for #98 / #235: with no config.json present at all, the
   // zero-config default resolved by the Rust core (and exposed through this
   // wasm SDK) must be the 'file' backend on every platform — never a

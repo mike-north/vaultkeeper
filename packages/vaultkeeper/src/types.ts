@@ -527,7 +527,11 @@ export interface VaultConfig {
     /** Default trust tier for executable identity verification. */
     trustTier: TrustTier
   }
-  /** Keeper lease lifetime configuration; omitted values use the built-in policy. */
+  /**
+   * Vault-wide lease lifetime in seconds, a whole number from 1 through 31,536,000.
+   * The value is validated when the configuration is loaded but is not yet applied to
+   * issued tokens, whose lifetime comes from `ttlMinutes`.
+   */
   policy?: { leaseSeconds?: number | undefined } | undefined
   /** Development mode configuration. When present, identity checks are relaxed for listed executables. */
   developmentMode?:

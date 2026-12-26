@@ -126,7 +126,7 @@ Key rotation policy.
 
 </td><td>
 
-_(Optional)_ Keeper lease lifetime configuration; omitted values use the built-in policy.
+_(Optional)_ Vault-wide lease lifetime in seconds, a whole number from 1 through 31,536,000. The value is validated when the configuration is loaded but is not yet applied to issued tokens, whose lifetime comes from `ttlMinutes`<!-- -->.
 
 
 </td></tr>

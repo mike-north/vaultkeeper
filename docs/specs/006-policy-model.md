@@ -89,6 +89,8 @@ The `policy` object in `config.json` optionally carries `leaseSeconds`, an integ
 31,536,000 inclusive. An absent value selects 3,600 seconds. Unknown fields in `policy` are
 configuration errors. The keeper computes the exclusive expiry with checked addition in seconds;
 an unrepresentable expiry is refused. The issuance decision reason is `policy-v1-lease-seconds`.
+Today the setting is validated when the configuration is loaded but is not yet applied to issued
+tokens, whose lifetime still comes from `ttlMinutes`.
 
 The first version is configuration values only. It accepts no user-written condition, in celscript or CEL.
 

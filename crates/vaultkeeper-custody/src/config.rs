@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 pub const MAX_LEASE_SECONDS: u64 = 31_536_000;
 
 /// Vault-wide lease settings; omitted fields use the keeper's built-in policy.
+///
+/// Readers validate these settings. They do not change the lifetime of issued tokens,
+/// which comes from the configured or requested `ttlMinutes`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PolicyConfig {
@@ -29,7 +32,7 @@ fn present_seconds<'de, D: serde::Deserializer<'de>>(
     }
     if let Some(value) = number.as_f64()
         && value.is_finite()
-        && (0.0..=31_536_000.0).contains(&value)
+        && (0.0..=MAX_LEASE_SECONDS as f64).contains(&value)
         && value.fract() == 0.0
     {
         return format!("{value:.0}")

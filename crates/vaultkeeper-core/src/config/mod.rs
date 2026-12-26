@@ -135,6 +135,13 @@ pub fn load_config_from_str(json: &str) -> Result<VaultConfig, VaultError> {
         ))
     })?;
     if let Some(policy) = value.get("policy") {
+        // A derived struct also deserializes from a sequence, so the object shape is checked first.
+        if !policy.is_object() {
+            return Err(VaultError::Other(
+                "Invalid policy because it must be an object; fix policy in the config and retry."
+                    .to_string(),
+            ));
+        }
         let policy: vaultkeeper_custody::config::PolicyConfig = serde_json::from_value(
             policy.clone(),
         )
