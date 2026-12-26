@@ -1,0 +1,256 @@
+# Builds the Rust CLI for every supported platform. Archives belong to the
+# `@vaultkeeper/wasm@<version>` release: that npm package and the Cargo workspace share one
+# version, while `@vaultkeeper/cli` is the separately versioned TypeScript CLI.
+name: Native binaries
+
+on:
+  pull_request:
+    paths:
+      - 'crates/**'
+      - '.cargo/**'
+      - 'Cargo.*'
+      - '.github/workflows/native-binaries.yml'
+      - 'scripts/native-binaries-workflow.test.rb'
+  # The Release workflow calls this after publishing. Releases created with the default
+  # GITHUB_TOKEN do not start other workflows, so a `release` trigger would never run.
+  workflow_call:
+    inputs:
+      tag:
+        description: Published @vaultkeeper/wasm@<version> tag to build
+        required: true
+        type: string
+      dry-run:
+        description: Build and test without attaching artifacts
+        required: true
+        type: boolean
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published @vaultkeeper/wasm@<version> tag to build
+        required: true
+        type: string
+      dry-run:
+        description: Build and test without attaching artifacts
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  workflow-test:
+    name: Native workflow invariants
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: ruby scripts/native-binaries-workflow.test.rb
+
+  source:
+    name: Resolve native source
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.commit.outputs.commit }}
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      # A called workflow sees its caller's event, so only a pull request has no tag.
+      # Treat the input as data and reject ref syntax before checkout.
+      - name: Validate tag
+        id: tag
+        env:
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          if [[ "$EVENT" == 'pull_request' ]]; then
+            exit 0
+          fi
+          if [[ ! "$TAG" =~ ^@vaultkeeper/wasm@[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo 'Expected an @vaultkeeper/wasm@<version> tag.' >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        if: github.event_name != 'pull_request'
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          persist-credentials: false
+
+      # An attestation describes the event's commit. Refuse publication when that
+      # identity differs from the tag checkout. A release run is the push of the tagged
+      # commit to main; a manual run must be dispatched on the tag ref itself.
+      - name: Record and verify source
+        id: commit
+        env:
+          EVENT: ${{ github.event_name }}
+          DRY_RUN: ${{ inputs.dry-run }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        shell: bash
+        run: |
+          commit=$(git rev-parse HEAD)
+          if [[ "$EVENT" != 'pull_request' && "$DRY_RUN" != 'true' ]]; then
+            if [[ "$commit" != "$GITHUB_SHA" ]]; then
+              echo 'The workflow must run at the release tag commit.' >&2
+              exit 1
+            fi
+            if [[ "$EVENT" == 'workflow_dispatch' && "$GITHUB_REF" != "refs/tags/$TAG" ]]; then
+              echo 'Dispatch the workflow on the release tag ref itself.' >&2
+              exit 1
+            fi
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build and smoke test ${{ matrix.target }}
+    needs: source
+    # Explicit results replace the implicit success(), which can also consider the caller's
+    # jobs: the Release job may fail on another package after this version was released.
+    if: ${{ !cancelled() && needs.source.result == 'success' }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-15
+            artifact: vaultkeeper-aarch64-apple-darwin
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+            artifact: vaultkeeper-x86_64-apple-darwin
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+            artifact: vaultkeeper-x86_64-unknown-linux-gnu
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            artifact: vaultkeeper-aarch64-unknown-linux-gnu
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+            artifact: vaultkeeper-x86_64-unknown-linux-musl
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            artifact: vaultkeeper-aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.source.outputs.commit }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install musl toolchain
+        if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Build native CLI
+        run: cargo build --locked --release -p vaultkeeper-cli --target "${{ matrix.target }}"
+
+      # Test the contents of the archive that will be uploaded, not a second build.
+      - name: Package binary
+        shell: bash
+        run: |
+          mkdir -p package
+          cp "target/${{ matrix.target }}/release/vaultkeeper" package/vaultkeeper
+          tar -C package -czf "${{ matrix.artifact }}.tar.gz" vaultkeeper
+
+      - name: Smoke test packaged binary
+        env:
+          TAG: ${{ needs.source.outputs.tag }}
+        shell: bash
+        run: |
+          mkdir -p smoke
+          tar -xzf "${{ matrix.artifact }}.tar.gz" -C smoke
+          export VAULTKEEPER_CONFIG_DIR="$RUNNER_TEMP/vaultkeeper-smoke"
+          version=$(./smoke/vaultkeeper --version)
+          echo "$version"
+          # A pull request has no tag. A release archive must report the released version.
+          if [[ -n "$TAG" && "$version" != "vaultkeeper ${TAG##*@}" ]]; then
+            echo "Expected version ${TAG##*@}." >&2
+            exit 1
+          fi
+          ./smoke/vaultkeeper doctor
+
+      # Runs called from Release share its artifacts, so use a prefix of their own.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-archive-${{ matrix.target }}
+          path: ${{ matrix.artifact }}.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Attest and attach native binaries
+    needs: [source, build]
+    if: >-
+      ${{ !cancelled() && needs.source.result == 'success' && needs.build.result == 'success' &&
+      github.event_name != 'pull_request' && inputs.dry-run == false }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      # Checkout can clean the workspace, so do it before downloading artifacts.
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.source.outputs.tag }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-archive-*
+          merge-multiple: true
+          path: artifacts
+
+      - name: Check artifact set and write checksums
+        shell: bash
+        run: |
+          cd artifacts
+          for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            test -f "vaultkeeper-${target}.tar.gz"
+          done
+          test "$(find . -maxdepth 1 -name '*.tar.gz' | wc -l | tr -d ' ')" = 6
+          sha256sum vaultkeeper-*.tar.gz > SHA256SUMS
+
+      # Avoid recording provenance when the release is a draft or the tag moved.
+      - name: Verify release and tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.source.outputs.tag }}
+          COMMIT: ${{ needs.source.outputs.commit }}
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$COMMIT"
+          git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$COMMIT"
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = false
+
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            artifacts/vaultkeeper-*.tar.gz
+            artifacts/SHA256SUMS
+
+      # Recheck immediately before upload as attestation may take time. Existing
+      # assets are never replaced, including after a partial upload.
+      - name: Attach release artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.source.outputs.tag }}
+          COMMIT: ${{ needs.source.outputs.commit }}
+        shell: bash
+        run: |
+          git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$COMMIT"
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = false
+          gh release upload "$TAG" artifacts/vaultkeeper-*.tar.gz artifacts/SHA256SUMS
