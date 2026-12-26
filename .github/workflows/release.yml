@@ -20,7 +20,8 @@ on:
         required: true
         type: string
 
-# Every job is read-only unless it grants itself more. Only `release` (Changesets + npm) writes.
+# Every job is read-only unless it grants itself more. Only `release` (Changesets + npm) and
+# `native-binaries` (release assets and their attestations) write.
 permissions:
   contents: read
 
@@ -346,3 +347,40 @@ jobs:
           KEEPER_MISSING: ${{ needs.crates-state.outputs.keeper-missing }}
           CORE_MISSING: ${{ needs.crates-state.outputs.core-missing }}
           CLI_MISSING: ${{ needs.crates-state.outputs.cli-missing }}
+
+  # Names the release that native archives belong to. The Cargo workspace shares its version with
+  # @vaultkeeper/wasm, so the archives go with that package's release and are skipped when it was
+  # not published. Like crates-state, this follows the published packages even when Changesets
+  # failed on another one, because the release for each published package still exists.
+  native-release:
+    name: Resolve native release
+    needs: release
+    if: ${{ !cancelled() && needs.release.result != 'skipped' && contains(needs.release.outputs.published-packages, '"@vaultkeeper/wasm"') }}
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - name: Resolve release tag
+        id: tag
+        env:
+          PUBLISHED_PACKAGES: ${{ needs.release.outputs.published-packages }}
+        shell: bash
+        run: |
+          tag=$(jq -er '.[] | select(.name == "@vaultkeeper/wasm") | "\(.name)@\(.version)"' <<< "$PUBLISHED_PACKAGES")
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  # A direct call: the release above was created with GITHUB_TOKEN, whose events start no workflow.
+  # To retry later, dispatch the Native binaries workflow on the release tag.
+  native-binaries:
+    name: Native binaries
+    needs: native-release
+    if: ${{ !cancelled() && needs.native-release.result == 'success' }}
+    # The upper bound for the called workflow, which grants it only to its publish job.
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/native-binaries.yml
+    with:
+      tag: ${{ needs.native-release.outputs.tag }}
+      dry-run: false

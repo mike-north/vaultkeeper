@@ -601,8 +601,17 @@ function workflowText() {
   return readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8')
 }
 
-// Job order in release.yml: validate, rust, ci, release, crates-state, publish-crates.
-const jobOrder = ['validate', 'rust', 'ci', 'release', 'crates-state', 'publish-crates']
+// Job order in release.yml.
+const jobOrder = [
+  'validate',
+  'rust',
+  'ci',
+  'release',
+  'crates-state',
+  'publish-crates',
+  'native-release',
+  'native-binaries',
+]
 
 function jobText(workflow, name) {
   const next = jobOrder[jobOrder.indexOf(name) + 1]
@@ -713,7 +722,7 @@ test('a push cannot replace a queued manual recovery, and pushes still run one a
   assert.match(concurrency, /^ {2}cancel-in-progress: false$/m)
 })
 
-test('the workflow grants no write access by default; only release writes', () => {
+test('the workflow grants no write access by default; only release and native assets write', () => {
   const workflow = workflowText()
   const header = workflow.split('\njobs:\n')[0]
   assert.match(header, /\npermissions:\n  contents: read\n(?:\n|#)/)
@@ -724,8 +733,70 @@ test('the workflow grants no write access by default; only release writes', () =
       assert.match(job, /\n    permissions:\n      contents: write\n/)
       continue
     }
+    if (name === 'native-binaries') {
+      assert.match(
+        job,
+        /\n    permissions:\n      contents: write\n      id-token: write\n      attestations: write\n    uses:/,
+      )
+      continue
+    }
     assert.doesNotMatch(withoutComments(job), /: write\b/, `${name} must not grant write access`)
   }
+})
+
+// Run the workflow's own tag step against a Changesets publishedPackages value.
+function nativeReleaseTag(publishedPackages) {
+  const step = stepText(jobText(workflowText(), 'native-release'), 'Resolve release tag')
+  const script = step?.split('        run: |\n')[1]?.replace(/^ {10}/gm, '')
+  assert.ok(script, 'missing tag script')
+  const directory = mkdtempSync(join(tmpdir(), 'native-release-'))
+  const output = join(directory, 'output')
+  try {
+    execFileSync('bash', ['-eo', 'pipefail', '-c', script], {
+      env: {
+        ...process.env,
+        PUBLISHED_PACKAGES: JSON.stringify(publishedPackages),
+        GITHUB_OUTPUT: output,
+      },
+      stdio: 'pipe',
+    })
+    return readFileSync(output, 'utf8')
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+}
+
+// Changesets tags each package as <name>@<version>; the native CLI shares the WASM version.
+test('native archives target the WASM release tag, not another published package', () => {
+  const others = [
+    { name: '@vaultkeeper/cli', version: '0.4.1' },
+    { name: 'vaultkeeper', version: '0.10.1' },
+  ]
+  assert.equal(
+    nativeReleaseTag([...others, { name: '@vaultkeeper/wasm', version: '0.7.0' }]),
+    'tag=@vaultkeeper/wasm@0.7.0\n',
+  )
+  assert.throws(() => nativeReleaseTag(others))
+})
+
+test('a release calls the native binaries workflow instead of relying on a release event', () => {
+  const workflow = workflowText()
+  const resolve = jobText(workflow, 'native-release')
+  assert.equal(jobKey(resolve, 'needs'), 'release')
+  // Changesets can fail on one package after the WASM package was released.
+  assert.equal(
+    jobKey(resolve, 'if'),
+    `\${{ !cancelled() && needs.release.result != 'skipped' && contains(needs.release.outputs.published-packages, '"@vaultkeeper/wasm"') }}`,
+  )
+  const native = jobText(workflow, 'native-binaries')
+  assert.equal(jobKey(native, 'needs'), 'native-release')
+  assert.equal(
+    jobKey(native, 'if'),
+    "${{ !cancelled() && needs.native-release.result == 'success' }}",
+  )
+  assert.equal(jobKey(native, 'uses'), './.github/workflows/native-binaries.yml')
+  assert.match(native, /^      tag: \$\{\{ needs\.native-release\.outputs\.tag \}\}$/m)
+  assert.match(native, /^      dry-run: false$/m)
 })
 
 test('the dispatched release commit is validated before any job builds it', () => {
@@ -829,10 +900,22 @@ test('a manual recovery dispatch never runs install, build, Changesets, or npm-p
     )
     .filter((step) => !step.includes("if: github.event_name == 'push'"))
   assert.deepEqual(ungated, [])
-  // Only the release job may enter npm-publish or mint an OIDC token.
+  // Only the release job may enter npm-publish. Besides it, only native-binaries may mint an OIDC
+  // token, for build attestations.
   for (const name of jobOrder.filter((job) => job !== 'release')) {
-    assert.doesNotMatch(withoutComments(jobText(workflow, name)), /npm-publish|id-token/, name)
+    const job = withoutComments(jobText(workflow, name))
+    assert.doesNotMatch(job, /npm-publish/, name)
+    if (name !== 'native-binaries') assert.doesNotMatch(job, /id-token/, name)
   }
+  // A dispatch skips release, which skips native-release and then native-binaries.
+  assert.match(
+    jobKey(jobText(workflow, 'native-release'), 'if'),
+    /&& needs\.release\.result != 'skipped' &&/,
+  )
+  assert.match(
+    jobKey(jobText(workflow, 'native-binaries'), 'if'),
+    /&& needs\.native-release\.result == 'success' \}\}$/,
+  )
   const state = stepText(jobText(workflow, 'crates-state'), 'Determine crates release state')
   assert.match(state, /RELEASE_COMMIT: \$\{\{ inputs\.release-commit \}\}/)
   // The input reaches the script only through the environment, never the shell text.

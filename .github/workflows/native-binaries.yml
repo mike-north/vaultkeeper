@@ -1,3 +1,6 @@
+# Builds the Rust CLI for every supported platform. Archives belong to the
+# `@vaultkeeper/wasm@<version>` release: that npm package and the Cargo workspace share one
+# version, while `@vaultkeeper/cli` is the separately versioned TypeScript CLI.
 name: Native binaries
 
 on:
@@ -8,12 +11,22 @@ on:
       - 'Cargo.*'
       - '.github/workflows/native-binaries.yml'
       - 'scripts/native-binaries-workflow.test.rb'
-  release:
-    types: [published]
+  # The Release workflow calls this after publishing. Releases created with the default
+  # GITHUB_TOKEN do not start other workflows, so a `release` trigger would never run.
+  workflow_call:
+    inputs:
+      tag:
+        description: Published @vaultkeeper/wasm@<version> tag to build
+        required: true
+        type: string
+      dry-run:
+        description: Build and test without attaching artifacts
+        required: true
+        type: boolean
   workflow_dispatch:
     inputs:
       tag:
-        description: Published vaultkeeper-cli tag to build
+        description: Published @vaultkeeper/wasm@<version> tag to build
         required: true
         type: string
       dry-run:
@@ -38,43 +51,33 @@ jobs:
 
   source:
     name: Resolve native source
-    if: >-
-      github.event_name != 'release' ||
-      startsWith(github.event.release.tag_name, 'vaultkeeper-cli-v')
     runs-on: ubuntu-latest
     outputs:
       commit: ${{ steps.commit.outputs.commit }}
       tag: ${{ steps.tag.outputs.tag }}
     steps:
-      # Treat manual input as data and reject ref syntax before checkout.
+      # A called workflow sees its caller's event, so only a pull request has no tag.
+      # Treat the input as data and reject ref syntax before checkout.
       - name: Validate tag
         id: tag
         env:
           EVENT: ${{ github.event_name }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-          INPUT_TAG: ${{ inputs.tag }}
+          TAG: ${{ inputs.tag }}
         shell: bash
         run: |
           if [[ "$EVENT" == 'pull_request' ]]; then
             exit 0
           fi
-          tag="${RELEASE_TAG:-$INPUT_TAG}"
-          if [[ ! "$tag" =~ ^vaultkeeper-cli-v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
-            echo 'Expected a vaultkeeper-cli-v<version> tag.' >&2
+          if [[ ! "$TAG" =~ ^@vaultkeeper/wasm@[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo 'Expected an @vaultkeeper/wasm@<version> tag.' >&2
             exit 1
           fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v4
-        if: github.event_name == 'release'
+        if: github.event_name != 'pull_request'
         with:
-          ref: ${{ github.event.release.tag_name }}
-          persist-credentials: false
-
-      - uses: actions/checkout@v4
-        if: github.event_name == 'workflow_dispatch'
-        with:
-          ref: ${{ steps.tag.outputs.tag }}
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
           persist-credentials: false
 
       - uses: actions/checkout@v4
@@ -83,7 +86,8 @@ jobs:
           persist-credentials: false
 
       # An attestation describes the event's commit. Refuse publication when that
-      # identity differs from the tag checkout, including manual runs on a branch.
+      # identity differs from the tag checkout. A release run is the push of the tagged
+      # commit to main; a manual run must be dispatched on the tag ref itself.
       - name: Record and verify source
         id: commit
         env:
@@ -93,9 +97,13 @@ jobs:
         shell: bash
         run: |
           commit=$(git rev-parse HEAD)
-          if [[ "$EVENT" == 'release' || ( "$EVENT" == 'workflow_dispatch' && "$DRY_RUN" != 'true' ) ]]; then
-            if [[ "$commit" != "$GITHUB_SHA" || "$GITHUB_REF" != "refs/tags/$TAG" ]]; then
-              echo 'The workflow must run at the release tag commit. Dispatch the tag ref itself.' >&2
+          if [[ "$EVENT" != 'pull_request' && "$DRY_RUN" != 'true' ]]; then
+            if [[ "$commit" != "$GITHUB_SHA" ]]; then
+              echo 'The workflow must run at the release tag commit.' >&2
+              exit 1
+            fi
+            if [[ "$EVENT" == 'workflow_dispatch' && "$GITHUB_REF" != "refs/tags/$TAG" ]]; then
+              echo 'Dispatch the workflow on the release tag ref itself.' >&2
               exit 1
             fi
           fi
@@ -104,6 +112,9 @@ jobs:
   build:
     name: Build and smoke test ${{ matrix.target }}
     needs: source
+    # Explicit results replace the implicit success(), which can also consider the caller's
+    # jobs: the Release job may fail on another package after this version was released.
+    if: ${{ !cancelled() && needs.source.result == 'success' }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -153,17 +164,26 @@ jobs:
           tar -C package -czf "${{ matrix.artifact }}.tar.gz" vaultkeeper
 
       - name: Smoke test packaged binary
+        env:
+          TAG: ${{ needs.source.outputs.tag }}
         shell: bash
         run: |
           mkdir -p smoke
           tar -xzf "${{ matrix.artifact }}.tar.gz" -C smoke
           export VAULTKEEPER_CONFIG_DIR="$RUNNER_TEMP/vaultkeeper-smoke"
-          ./smoke/vaultkeeper --version
+          version=$(./smoke/vaultkeeper --version)
+          echo "$version"
+          # A pull request has no tag. A release archive must report the released version.
+          if [[ -n "$TAG" && "$version" != "vaultkeeper ${TAG##*@}" ]]; then
+            echo "Expected version ${TAG##*@}." >&2
+            exit 1
+          fi
           ./smoke/vaultkeeper doctor
 
+      # Runs called from Release share its artifacts, so use a prefix of their own.
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact }}
+          name: native-archive-${{ matrix.target }}
           path: ${{ matrix.artifact }}.tar.gz
           if-no-files-found: error
           retention-days: 7
@@ -172,8 +192,8 @@ jobs:
     name: Attest and attach native binaries
     needs: [source, build]
     if: >-
-      github.event_name == 'release' ||
-      (github.event_name == 'workflow_dispatch' && inputs.dry-run == false)
+      ${{ !cancelled() && needs.source.result == 'success' && needs.build.result == 'success' &&
+      github.event_name != 'pull_request' && inputs.dry-run == false }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -183,12 +203,12 @@ jobs:
       # Checkout can clean the workspace, so do it before downloading artifacts.
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.source.outputs.tag }}
+          ref: refs/tags/${{ needs.source.outputs.tag }}
           persist-credentials: false
 
       - uses: actions/download-artifact@v4
         with:
-          pattern: vaultkeeper-*
+          pattern: native-archive-*
           merge-multiple: true
           path: artifacts
 
