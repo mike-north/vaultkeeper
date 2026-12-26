@@ -95,6 +95,10 @@ Later, `N` can become the **default**: a request may then name a lifetime, and o
 Raising the limit is a separate, explicit change. The first version offers no `extend`, since every lease has
 the one length.
 
+The first version also supports handing a program a real value through `run`, as a variable it only reads
+(spec 003 §4.4). Such a lease is no different from any other: it is granted for `N` seconds and ends at the same
+time.
+
 Two choices keep it from breaking:
 
 1. **`N` is named for what it is, not as a default or a limit.** Today's `defaults.ttlMinutes` can be overridden
