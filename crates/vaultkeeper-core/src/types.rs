@@ -325,6 +325,10 @@ pub struct VaultConfig {
     pub key_rotation: KeyRotationPolicy,
     /// Default values applied to `setup()` when options are not provided.
     pub defaults: VaultDefaults,
+    /// Vault-wide keeper lease policy, or the keeper's default when omitted.
+    /// Validated on load, but not yet applied to issued tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<vaultkeeper_custody::config::PolicyConfig>,
     /// Development mode configuration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub development_mode: Option<DevelopmentMode>,

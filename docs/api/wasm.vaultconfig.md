@@ -107,6 +107,25 @@ _(Optional)_
 </td></tr>
 <tr><td>
 
+[policy?](./wasm.vaultconfig.policy.md)
+
+
+</td><td>
+
+
+</td><td>
+
+{ leaseSeconds?: number; }
+
+
+</td><td>
+
+_(Optional)_ Vault-wide lease lifetime in seconds, a whole number from 1 through 31,536,000. The value is validated when the configuration is loaded but is not yet applied to issued tokens, whose lifetime comes from `ttlMinutes`<!-- -->.
+
+
+</td></tr>
+<tr><td>
+
 [version](./wasm.vaultconfig.version.md)
 
 

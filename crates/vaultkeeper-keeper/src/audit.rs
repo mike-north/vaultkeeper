@@ -18,6 +18,8 @@ pub enum Reason {
     SinkNotAllowed,
     NotConfigured,
     PolicyError,
+    /// A lease lifetime was granted under the vault's seconds-based policy.
+    PolicyV1LeaseSeconds,
     /// The configured backend could not establish capability for this operation.
     PresenceUnavailable,
     /// Custody yielded material without evidence of the required action.
@@ -34,6 +36,7 @@ impl Reason {
             Self::SinkNotAllowed => "sink-not-allowed",
             Self::NotConfigured => "not-configured",
             Self::PolicyError => "policy-error",
+            Self::PolicyV1LeaseSeconds => "policy-v1-lease-seconds",
             Self::PresenceUnavailable => "presence-unavailable",
             Self::PresenceNotProven => "presence-not-proven",
             Self::LeaseEnded => "lease-ended",

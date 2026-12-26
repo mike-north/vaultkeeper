@@ -113,6 +113,25 @@ Key rotation policy.
 </td></tr>
 <tr><td>
 
+[policy?](./vaultkeeper.vaultconfig.policy.md)
+
+
+</td><td>
+
+
+</td><td>
+
+{ leaseSeconds?: number \| undefined; } \| undefined
+
+
+</td><td>
+
+_(Optional)_ Vault-wide lease lifetime in seconds, a whole number from 1 through 31,536,000. The value is validated when the configuration is loaded but is not yet applied to issued tokens, whose lifetime comes from `ttlMinutes`<!-- -->.
+
+
+</td></tr>
+<tr><td>
+
 [version](./vaultkeeper.vaultconfig.version.md)
 
 

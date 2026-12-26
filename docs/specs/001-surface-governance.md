@@ -962,6 +962,9 @@ whether membership is intentional.
   only `ENOENT` and `ENOTDIR` as an absent record path.
 - **Config & platform:** `VaultConfig`, `loadConfig`, `getDefaultConfigDir`, `getPlatformDefaultConfigDir`,
   `TrustTier`, `KeyStatus`, `Platform`.
+  The optional `policy.leaseSeconds` field is a whole number from 1 through 31,536,000;
+  unknown policy fields are refused. The value is validated when the configuration is loaded but is
+  not yet applied to issued tokens, whose lifetime still comes from `ttlMinutes`.
 - **Doctor:** `runDoctor` / `VaultKeeper.doctor`, `RunDoctorOptions`, `PreflightResult`, `PreflightCheck`,
   `ScopedPreflightCheck`, `PreflightCheckError`, `PreflightCheckErrorKind`, `PreflightCheckStatus`.
 - **Error hierarchy:** `VaultError` plus ~30 subclasses — the sole failure surface (L3). **Designed

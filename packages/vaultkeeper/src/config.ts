@@ -365,6 +365,37 @@ export function validateConfig(config: unknown): VaultConfig {
     },
   }
 
+  if (config.policy !== undefined) {
+    if (!isObject(config.policy)) {
+      throw new ConfigValidationError(
+        'Invalid policy because it must be an object; fix policy in the config and retry',
+        'policy',
+      )
+    }
+    for (const key of Object.keys(config.policy)) {
+      if (key !== 'leaseSeconds') {
+        throw new ConfigValidationError(
+          `Invalid policy because it contains unknown key ${JSON.stringify(key)}; remove that key and retry`,
+          `policy.${key}`,
+        )
+      }
+    }
+    const seconds = config.policy.leaseSeconds
+    if (
+      seconds !== undefined &&
+      (typeof seconds !== 'number' ||
+        !Number.isInteger(seconds) ||
+        seconds < 1 ||
+        seconds > 31_536_000)
+    ) {
+      throw new ConfigValidationError(
+        'Invalid policy.leaseSeconds because it must be a positive integer no greater than 31536000 seconds; fix policy.leaseSeconds in the config and retry',
+        'policy.leaseSeconds',
+      )
+    }
+    result.policy = seconds === undefined ? {} : { leaseSeconds: seconds }
+  }
+
   if (config.developmentMode !== undefined) {
     if (!isObject(config.developmentMode)) {
       throw new ConfigValidationError('Config developmentMode must be an object', 'developmentMode')

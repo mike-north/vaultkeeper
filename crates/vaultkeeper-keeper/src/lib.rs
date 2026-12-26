@@ -10,6 +10,7 @@ pub mod daemon;
 mod embedded;
 mod flow;
 pub mod lease;
+pub mod policy;
 mod presence;
 #[cfg(not(target_arch = "wasm32"))]
 mod sealed;

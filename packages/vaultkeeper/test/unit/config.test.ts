@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach, beforeAll, afterAll } from 'vitest'
+import { readFileSync } from 'node:fs'
 import {
   validateConfig,
   loadConfig,
@@ -54,6 +55,36 @@ function validConfigJson(): Record<string, unknown> {
 // ---------------------------------------------------------------------------
 
 describe('validateConfig', () => {
+  it('checks the shared lease policy cases at load', () => {
+    const cases: unknown = JSON.parse(
+      readFileSync(
+        new URL(
+          '../../../../crates/vaultkeeper-core/tests/fixtures/policy-config-cases.json',
+          import.meta.url,
+        ),
+        'utf8',
+      ),
+    )
+    if (!Array.isArray(cases)) throw new Error('Invalid fixture')
+    for (const entry of Array.from<unknown>(cases)) {
+      if (
+        typeof entry !== 'object' ||
+        entry === null ||
+        !('policy' in entry) ||
+        !('valid' in entry) ||
+        typeof entry.valid !== 'boolean' ||
+        !('name' in entry) ||
+        typeof entry.name !== 'string'
+      )
+        throw new Error('Invalid policy case')
+      const config = { ...validConfigJson(), policy: entry.policy }
+      if (entry.valid) {
+        expect(validateConfig(config).policy).toEqual(entry.policy)
+      } else {
+        expect(() => validateConfig(config), entry.name).toThrow(ConfigValidationError)
+      }
+    }
+  })
   it('should accept a valid minimal config', () => {
     const result = validateConfig(validConfigJson())
     expect(result.version).toBe(1)
